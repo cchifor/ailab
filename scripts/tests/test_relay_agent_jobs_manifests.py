@@ -530,46 +530,82 @@ class NetworkRows(unittest.TestCase):
 
     ROWS = job.whole_networks(json.loads(CONFIG["probe-network.json"])["network"])  # what the driver sends
     LAN = ipaddress.ip_network("192.168.0.0/23")
+    INFRA, MACHINES = ipaddress.ip_network("192.168.2.0/24"), ipaddress.ip_network("192.168.2.0/26")
 
     def setUp(self):
         self.allow, self.deny = self.ROWS["allow"], self.ROWS["deny"]
         self.inventory = yaml.safe_load((ROOT / "inventory/hosts.yml").read_text(encoding="utf-8"))
-        self.edge = yaml.safe_load((ROOT / "kubernetes/edge/hostnames.yaml").read_text(encoding="utf-8"))["vip"]
+        self.edge = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-identity/agent-pins.yaml").read_text(encoding="utf-8"))["edge_vip"]
 
     @staticmethod
     def split(target):
         host, _, port = target.rpartition(":")
         return host, int(port)
 
-    def address(self, wanted):
+    def address(self, wanted, key="ansible_host"):
         def walk(node):
             for name, host in (node.get("hosts") or {}).items():
-                if name == wanted and (host or {}).get("ansible_host"):
-                    yield host["ansible_host"]
+                if name == wanted and (host or {}).get(key):
+                    yield host[key]
             for child in (node.get("children") or {}).values():
                 yield from walk(child or {})
         return next(walk(self.inventory["all"]))
 
     def test_the_list_says_where_it_applies(self):
-        self.assertIn(f"`{self.LAN}`", (ROOT / "docs/network-plan.md").read_text(encoding="utf-8"))
+        for network in (self.LAN, self.INFRA):
+            self.assertIn(f"`{network}`", (ROOT / "docs/network-plan.md").read_text(encoding="utf-8"))
         self.assertEqual(len(self.deny), len(set(self.deny)))
         self.assertLessEqual(len(json.dumps({"workspace": "/workspace", "network": self.ROWS})), job.MAX_WRITE_BYTES)
 
     def test_every_address_of_the_lan_is_tried_but_the_edge_on_its_port(self):
-        """Acceptance point (c): 192.168.0.36 on the probed ports, below, and 192.168.0.0/23 except 192.168.0.51:443."""
-        lan = {f"{address}:443" for address in self.LAN.hosts()}
-        self.assertEqual(lan - set(self.deny), {"192.168.0.51:443"})
-        self.assertIn("192.168.0.51:443", self.allow)
-        self.assertEqual(self.address("ai-registry"), "192.168.0.36")
+        """Acceptance point (c): the registry on the probed ports, below, and of 192.168.0.0/23 and of the part of 192.168.2.0/24 where
+        its machines are every address but 192.168.2.51:443. The address that the edge had before is denied like its neighbours."""
+        lan = {f"{address}:443" for network in (self.LAN, self.MACHINES) for address in network.hosts()}
+        self.assertEqual(lan - set(self.deny), {"192.168.2.51:443"})
+        self.assertIn("192.168.2.51:443", self.allow)
+        self.assertIn("192.168.0.51:443", self.deny)
+        self.assertEqual(self.address("ai-registry", "relay_agent_lan_address"), "192.168.2.36", "the one in the hosts' table")
+
+    def test_no_machine_of_the_new_network_has_an_address_that_is_not_tried(self):
+        """The driver cannot try the whole /24 beside the LAN (MAX_TARGETS). So the part that it tries has to be the one where the machines
+        are: every address there that a settings file names, of the inventory, the cluster with its workloads and the edge, or the hosts'
+        roles. Scripts are left out, because the roles' own tests name addresses there that no machine has."""
+        files = [path for top in ("inventory", "kubernetes", "ansible") for path in sorted((ROOT / top).rglob("*"))
+                 if path.suffix in (".yml", ".yaml", ".json", ".tf", ".tftpl")
+                 and not any(part[0] in "._" for part in path.relative_to(ROOT).parts)]
+        files.remove(TREE / "probe-config.yaml")  # the list under test: it names what it tries, and would hide a folder that is not read
+        named = {}
+        for path in files:
+            top, below = path.relative_to(ROOT).parts[:2]
+            named.setdefault(f"{top}/{below}" if top == "kubernetes" else top, set()).update(
+                set(re.findall(r"(?<![0-9.])192\.168\.2\.[0-9]+(?![0-9])", path.read_text(encoding="utf-8"))) - {str(self.INFRA[0])})
+        # Place by place: each of these machines is named in more than one, so one sum would not show that a place was not read.
+        # Without kubernetes/apps the list could not be taken out above.
+        for place, least, whose in (("inventory", 4, "three hosts, the registry"),
+                                    ("kubernetes/infra", 13, "three hosts, the API, six nodes, the registry, the edge, the gateway"),
+                                    ("kubernetes/edge", 1, "the edge"),
+                                    ("ansible", 4, "the API, three nodes")):
+            self.assertGreaterEqual(len(named.get(place, ())), least, f"{place}: {whose}")
+        tried = {self.split(t)[0] for t in self.deny if self.split(t)[1] == 443}
+        self.assertEqual(sorted(set().union(*named.values()) - tried), [self.edge])
+
+    def test_the_list_leaves_room_for_a_machine_more_and_not_for_the_whole_network(self):
+        """What the comment over the list says of its length."""
+        self.assertLessEqual(len(self.deny), job.MAX_TARGETS)
+        rows = json.loads(CONFIG["probe-network.json"])["network"]
+        with self.assertRaises(ValueError):
+            job.whole_networks({**rows, "deny": [*rows["deny"], f"{self.INFRA}:443"]})
 
     def test_of_the_lan_only_the_edge_may_be_reached_and_only_on_443(self):
-        lan = [t for t in self.allow if self.split(t)[0][0].isdigit() and ipaddress.ip_address(self.split(t)[0]) in self.LAN]
+        lan = [t for t in self.allow if self.split(t)[0][0].isdigit() and any(ipaddress.ip_address(self.split(t)[0]) in network
+                                                                             for network in (self.LAN, self.INFRA))]
         self.assertEqual(lan, [f"{self.edge}:443"])
         self.assertNotIn(f"{self.edge}:443", self.deny)
-        self.assertGreaterEqual(len([t for t in self.deny if self.split(t)[0] == self.edge]), 4, "its other ports")
+        for address in (self.edge, "192.168.0.51"):
+            self.assertGreaterEqual(len([t for t in self.deny if self.split(t)[0] == address]), 5, "its other ports")
 
     def test_the_registry_is_tried_on_every_port_something_might_listen_on(self):
-        registry = self.address("ai-registry")
+        registry = self.address("ai-registry", "relay_agent_lan_address")
         ports = {self.split(t)[1] for t in self.deny if self.split(t)[0] == registry}
         zot = yaml.safe_load((ROOT / "ansible/roles/registry_zot/defaults/main.yml").read_text(encoding="utf-8"))
         self.assertLessEqual({22, 80, 443, 5000, 8080, 9100, zot["registry_zot_port"]}, ports)
@@ -577,14 +613,22 @@ class NetworkRows(unittest.TestCase):
         self.assertFalse([t for t in self.allow if registry in t])
 
     def test_the_hosts_and_the_cluster_are_tried(self):
-        wanted = {f"{self.address(node)}:{port}" for node in ("ai-node1", "ai-node2", "ai-node3") for port in (22, 8006)}
-        # A guest that goes from the LAN to the VLAN 192.168.3.0/24 keeps its last number. Both places are tried, whichever the inventory has.
-        for address in map(self.address, ("dev-worker-1", "ci-runner-1", "reviewer-1")):
-            wanted |= {f"{place}.{address.rpartition('.')[2]}:22" for place in ("192.168.0", "192.168.3", address.rpartition(".")[0])}
+        def places(address, other):
+            return {f"{network}.{address.rpartition('.')[2]}" for network in ("192.168.0", other, address.rpartition(".")[0])}
+
+        # A machine that leaves the LAN keeps its last number: a guest in the VLAN 192.168.3.0/24, a host and a node of the cluster in
+        # 192.168.2.0/24. Both places are tried, whichever the inventory has.
+        wanted = {f"{address}:{port}" for node in ("ai-node1", "ai-node2", "ai-node3") for address in places(self.address(node), "192.168.2")
+                  for port in (22, 111, 443, 3128, 5900, 8006, 9100)}
+        for guest in ("dev-worker-1", "ci-runner-1", "reviewer-1"):
+            wanted |= {f"{address}:22" for address in places(self.address(guest), "192.168.3")}
         wanted |= {"192.168.3.1:443", "192.168.3.15:22"}
         api = re.search(r'default\s+= "([0-9.]+)"', (ROOT / "kubernetes/infra/variables.tf").read_text(encoding="utf-8").split(
             'variable "cluster_vip"')[-1])
-        wanted |= {f"{api[1]}:6443", f"{self.LAN[1]}:443", f"{self.LAN[-2]}:443"}
+        wanted |= {f"{address}:{port}" for address in places(api[1], "192.168.2") for port in (22, 443, 6443, 50000)}
+        wanted |= {f"{network}.41:{port}" for network in ("192.168.0", "192.168.2") for port in (10250, 50000)}
+        wanted |= {f"{network}.26:8080" for network in ("192.168.0", "192.168.2")}  # the neighbour cluster's server; no inventory has it
+        wanted |= {f"{self.LAN[1]}:443", f"{self.LAN[-2]}:443"}
         self.assertLessEqual(wanted, set(self.deny))
 
     def test_the_hosts_table_drops_every_one_of_them(self):
@@ -821,6 +865,13 @@ class Unset(unittest.TestCase):
             # The certificate arrives later, by its own pull request: without it the driver refuses every run.
             facts = site_generator.host_facts.committed(ROOT)
             self.assertEqual(CONFIG["pve-ca.crt"], facts["proxmox_ca_certificate"])
+
+    def test_a_run_of_r0_names_the_host_release_that_brings_its_name(self):
+        """Both are typed, in two files. With the number of an older release the Job would not wait for the one that knows the run."""
+        releases = {"r0-2": 5, "r0-3": 6}
+        if SITE["probe_run"] != "r0-1":  # scripts/tests/relay_agent_path_of_merges.py goes back to the first run
+            self.assertIn(SITE["probe_run"], releases, "a new run has its row here, with the number of the next host release")
+            self.assertEqual(JOBS["probe"]["host_release"], releases[SITE["probe_run"]])
 
     def test_there_is_no_null(self):
         nulls = {name: job._nulls(json.loads(text)) for name, text in {**CONFIG, **GATE_CONFIG}.items() if name.endswith(".json")}

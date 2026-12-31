@@ -3,7 +3,7 @@
 # a passwordless-sudo shell — answered anyone on the LAN with no credentials at all, and had no
 # Origin check against cross-site WebSocket hijacking. This file makes every path authenticated:
 # Cloudflare Access JWT (validated here, at the origin) on the tunnel path, Basic auth + a bridge
-# cookie on the LAN/Tailscale path. Behind the gate: file paste into the agents (dw-upload +
+# cookie on the LAN path. Behind the gate: file paste into the agents (dw-upload +
 # dw_paste.js on the terminal page). Own tag: `-t web-gate` (the playbook's SOPS pre_task carries it).
 # docs/runbooks/dev-workers.md § "Remote access (web terminals)";
 # plans/2026-09-28-dw-web-terminal-auth-and-file-paste-plan.md.

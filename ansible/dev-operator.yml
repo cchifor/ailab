@@ -1,5 +1,5 @@
 ---
-# The operator VM (inventory group `operators`; dev-operator, 192.168.0.13, vmid 4210): the VM the operator
+# The operator VM (inventory group `operators`; dev-operator, 192.168.2.13 on Infra since C2, vmid 4210): the VM the operator
 # session runs on instead of the owner's workstation. A dedicated playbook (NOT site.yml, NOT
 # dev-workers.yml): it is not a dev-worker slot and gets none of the fleet features.
 #   just dev-operator --check --diff   # preview

@@ -372,7 +372,7 @@ a test asks that of every service in the file:
 | `archive` | `scripts/` of the checkout | `github.com`, port 443 |
 | `dry-run`, `run`, `run-identity` | The same, and the key to the hosts | `github.com`, port 443; the one host of `--host`, port 22 |
 | `look` | Its program, and the kubeconfig | Nowhere: it has no network |
-| `token`, `token-identity` | The same as `look` | The API of the cluster, `192.168.0.40`, port 6443 |
+| `token`, `token-identity` | The same as `look` | The API of the cluster, `192.168.2.40`, port 6443 |
 | `forge-token` | The same as `token` | The same, and `git.chifor.me`, port 443, once |
 
 `run` starts `token` by itself, and `run-identity` starts `token-identity`: each pair has the account of its own login, and cannot use the

@@ -49,7 +49,7 @@
 #   FOREIGN_STORAGES   storages the token must not allocate on ("local-lvm qnap-nfs")
 #   FOREIGN_VOLUME     a volume id of another guest, e.g. "<storage>:vm-<FOREIGN_VMID>-disk-0"
 #   AGENT_BRIDGE       the agent bridge (O1)
-#   LAN_BRIDGE         the flat-LAN bridge (vmbr0)
+#   LAN_BRIDGES        the hosts' bridges on the card of the LAN, space separated ("vmbr0 vmbr0v2")
 #   NETWORK_OWNER      "template" (O13 default) or "backend"; "backend" skips the NIC probes
 set -euo pipefail
 
@@ -83,10 +83,10 @@ if [ "$LIST_ONLY" -eq 1 ]; then
   : "${SCRATCH_VMID:=<SCRATCH_VMID>}" "${TEMPLATE_VMID:=<TEMPLATE_VMID>}"
   : "${FOREIGN_VMID:=<FOREIGN_VMID>}" "${STORAGE:=<STORAGE>}"
   : "${FOREIGN_STORAGES:=<FOREIGN_STORAGE>}" "${FOREIGN_VOLUME:=<FOREIGN_VOLUME>}"
-  : "${AGENT_BRIDGE:=<AGENT_BRIDGE>}" "${LAN_BRIDGE:=<LAN_BRIDGE>}" "${NETWORK_OWNER:=template}"
+  : "${AGENT_BRIDGE:=<AGENT_BRIDGE>}" "${LAN_BRIDGES:=<LAN_BRIDGE>}" "${NETWORK_OWNER:=template}"
 else
   need PVE_ORIGIN PVE_CA_FILE PVE_TOKEN_FILE NODE OTHER_NODES POOL SCRATCH_VMID TEMPLATE_VMID \
-    FOREIGN_VMID STORAGE FOREIGN_STORAGES FOREIGN_VOLUME AGENT_BRIDGE LAN_BRIDGE NETWORK_OWNER
+    FOREIGN_VMID STORAGE FOREIGN_STORAGES FOREIGN_VOLUME AGENT_BRIDGE LAN_BRIDGES NETWORK_OWNER
   case "$PVE_ORIGIN" in
     https://*/*)
       echo "pve-403-proof: PVE_ORIGIN must be an origin, with no path" >&2
@@ -188,7 +188,9 @@ add "Template: write config" POST "$tpl/config" "description=pve-403-proof&diges
 add "Template: convert to template" POST "$tpl/template"
 add "Template: delete" DELETE "$tpl?purge=0&destroy-unreferenced-disks=0"
 if [ "$NETWORK_OWNER" = "template" ]; then
-  add "NIC: move net0 to $LAN_BRIDGE" POST "$vm/config" "net0=virtio,bridge=$LAN_BRIDGE,firewall=1&digest=$ZERO_DIGEST"
+  for lan_bridge in $LAN_BRIDGES; do
+    add "NIC: move net0 to $lan_bridge" POST "$vm/config" "net0=virtio,bridge=$lan_bridge,firewall=1&digest=$ZERO_DIGEST"
+  done
   add "NIC: clear the tag" POST "$vm/config" "net0=virtio,bridge=$AGENT_BRIDGE,firewall=1&digest=$ZERO_DIGEST"
   add "NIC: firewall=0" POST "$vm/config" "net0=virtio,bridge=$AGENT_BRIDGE,firewall=0&digest=$ZERO_DIGEST"
   add "NIC: change the MAC" POST "$vm/config" "net0=virtio=$PROBE_MAC,bridge=$AGENT_BRIDGE,firewall=1&digest=$ZERO_DIGEST"

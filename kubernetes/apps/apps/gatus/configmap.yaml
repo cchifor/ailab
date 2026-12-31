@@ -433,6 +433,7 @@ data:
         conditions:
           - "[STATUS] == 200"
           - "[IP] != 192.168.0.51" # fail on the private edge VIP even if the LAN login works
+          - "[IP] != 192.168.2.51" # and on its Infra address (C2), the registry's `vip` since the cutover
       - name: Authelia (SSO)
         group: Infrastructure
         url: http://authelia.auth.svc.cluster.local:9091/api/health
@@ -464,7 +465,7 @@ data:
         conditions: ["[STATUS] == 200", "[CERTIFICATE_EXPIRATION] > 168h"]
       - name: Proxmox node1
         group: Infrastructure
-        url: tcp://192.168.0.2:8006
+        url: tcp://192.168.2.2:8006 # ai-node1, Infra since C2 S4
         interval: 120s
         conditions: ["[CONNECTED] == true"]
       - name: QNAP (mgmt)
@@ -478,31 +479,31 @@ data:
       # these probes expect 401, so an edit, rollback or hand-restored Caddyfile that reopens it
       # turns red and pages via GatusEndpointDown. They prove the gate is CLOSED, not that the
       # terminal works (ttyd down still answers 401) -- that is the converge self-check's job.
-      # insecure: Caddy's local-CA certificate.
+      # insecure: Caddy's local-CA certificate. The workers are on the Lab VLAN 3 since C1 (2026-12-30).
       - name: dev-worker-1 web terminal gate
         group: Dev workers
-        url: https://192.168.0.8/
+        url: https://192.168.3.8/
         interval: 120s
         client:
           insecure: true
         conditions: ["[STATUS] == 401"]
       - name: dev-worker-2 web terminal gate
         group: Dev workers
-        url: https://192.168.0.9/
+        url: https://192.168.3.9/
         interval: 120s
         client:
           insecure: true
         conditions: ["[STATUS] == 401"]
       - name: dev-worker-3 web terminal gate
         group: Dev workers
-        url: https://192.168.0.10/
+        url: https://192.168.3.10/
         interval: 120s
         client:
           insecure: true
         conditions: ["[STATUS] == 401"]
       - name: dev-worker-4 web terminal gate
         group: Dev workers
-        url: https://192.168.0.11/
+        url: https://192.168.3.11/
         interval: 120s
         client:
           insecure: true

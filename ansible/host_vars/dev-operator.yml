@@ -1,5 +1,5 @@
 ---
-# dev-operator (192.168.0.13, vmid 4210 on ai-node2; created as operator-1 on 2026-12-27, renamed 2026-12-28).
+# dev-operator (192.168.2.13 on Infra since C2, vmid 4210 on ai-node2; created as operator-1 on 2026-12-27, renamed 2026-12-28).
 # The operator session's VM (owner decision 2026-12-27/28): docs/runbooks/dev-workers.md, "The operator VM".
 
 # The ailab checkout the admin set is linked into, at the workstation's layout (~/work/home/ailab, with the
@@ -11,3 +11,11 @@ dev_operator_ailab_checkouts:
 # The address is Gitea's NO_REPLY_ADDRESS form, as for the dev-worker bots (dev_worker_git_user_email).
 dev_operator_git_user_name: workstation-bot
 dev_operator_git_user_email: workstation-bot@noreply.git.chifor.me
+
+# dockerd's default-address-pools (dev_worker/tasks/docker.yml, defaults/main.yml). Without it the built-in last pool
+# is 192.168.0.0/16 in /20s, which holds Home, the Lab VLAN and the Infra VLAN this VM moves to in C2
+# (docs/runbooks/infra-zone-move.md): a Docker network cut from it would take the VM's own network away from every
+# container. The fleet image's value. The role writes daemon.json but restarts dockerd only with
+# -e dev_worker_docker_restart_on_config_change=true: do that when no container is running (the C2 rehearsal runs here).
+dev_worker_docker_address_pools:
+  - { base: 10.251.0.0/16, size: 24 }

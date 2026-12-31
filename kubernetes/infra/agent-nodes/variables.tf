@@ -113,7 +113,9 @@ variable "cluster_name" {
 variable "cluster_vip" {
   description = "Shared control-plane VIP (k8s API endpoint) the worker registers against."
   type        = string
-  default     = "192.168.0.40"
+  # The Infra VLAN's API VIP since C2 S5 (2026-12-30), as kubernetes/infra/variables.tf's cluster_vip. Change
+  # both together: talos.tf builds every worker's cluster endpoint from this one.
+  default     = "192.168.2.40"
 }
 
 # WS2 (Thunderbolt CSI, ADR 0011): the QNAP storage service IP on the TB/storage fabric. Each agent
@@ -174,7 +176,46 @@ variable "agent_nodes" {
     vlan_id        = optional(number)
     gateway        = optional(string)
     network_prefix = optional(number)
+    # C2 (docs/runbooks/infra-zone-move.md): edge_vip = the edge VIP this node's pods reach the cluster_access
+    # hosts at (extraHostEntries), else the one in kubernetes/edge/lan-hosts.json; net_zone = the node label
+    # ailab.io/net-zone, "home" (untagged 192.168.0.0/24) or "infra" (VLAN 2, 192.168.2.0/24). Both LIVE.
+    edge_vip = optional(string)
+    net_zone = optional(string, "home")
   }))
+  validation {
+    condition     = alltrue([for v in values(var.agent_nodes) : contains(["home", "infra"], v.net_zone)])
+    error_message = "agent_nodes[*].net_zone must be \"home\" or \"infra\"."
+  }
+  validation {
+    # Dotted quad, each octet 0-255 (the regex alone let 999.1.1.1 through; cidrhost refuses it).
+    condition = alltrue([for v in values(var.agent_nodes) : alltrue([
+      for a in compact([v.ip, v.host_ip, v.gateway, v.edge_vip]) :
+      can(regex("^([0-9]{1,3}[.]){3}[0-9]{1,3}$", a)) && can(cidrhost("${a}/32", 0))
+    ])])
+    error_message = "agent_nodes[*].ip, host_ip, gateway and edge_vip must be IPv4 addresses."
+  }
+  validation {
+    # The zone follows the placement: untagged = Home, VLAN 2 = Infra (docs/network-plan.md). A moved node
+    # cannot keep the Home label, and a Home node cannot carry the Infra one.
+    condition     = alltrue([for v in values(var.agent_nodes) : v.vlan_id == null ? v.net_zone == "home" : (v.vlan_id == 2 && v.net_zone == "infra")])
+    error_message = "agent_nodes[*]: untagged means net_zone \"home\"; vlan_id 2 (Infra) means net_zone \"infra\". No other vlan_id."
+  }
+  validation {
+    # A moved node names its own subnet's addresses: the Infra edge VIP (no rule lets Infra reach
+    # 192.168.0.51), and the gateway and the host's next-hop on-link. The checks run only where the address
+    # fields are valid (the rule above reports the rest).
+    condition = alltrue([for v in values(var.agent_nodes) : v.vlan_id == null || (
+      v.edge_vip != null && v.network_prefix != null && v.gateway != null &&
+      alltrue([for a in [v.host_ip, v.gateway, coalesce(v.edge_vip, v.ip)] :
+        try(cidrhost("${a}/${v.network_prefix}", 0) == cidrhost("${v.ip}/${v.network_prefix}", 0), false)
+      ])
+    )])
+    error_message = "agent_nodes[*] with a vlan_id must set edge_vip (the edge VIP of its subnet, 192.168.2.51 on Infra), and its host_ip, gateway and edge_vip must be inside its own subnet (ip/network_prefix)."
+  }
+  validation {
+    condition     = alltrue([for v in values(var.agent_nodes) : v.network_prefix == null || (coalesce(v.network_prefix, 24) >= 16 && coalesce(v.network_prefix, 24) <= 30)])
+    error_message = "agent_nodes[*].network_prefix must be 16-30."
+  }
   validation {
     # 0 would silently mean "untagged" to bpg: omit the field for that instead.
     condition     = alltrue([for v in values(var.agent_nodes) : coalesce(v.vlan_id, 1) >= 1 && coalesce(v.vlan_id, 1) <= 4094])
@@ -189,8 +230,8 @@ variable "agent_nodes" {
     error_message = "agent_nodes[*] with a vlan_id must also set gateway and network_prefix (the module-wide values are the untagged mgmt LAN's)."
   }
   default = {
-    "agent-node-1" = { node_name = "ai-node1", vm_id = 4301, ip = "192.168.0.47", host_ip = "192.168.0.2", hostname = "agent-node-1" }
-    "agent-node-2" = { node_name = "ai-node2", vm_id = 4302, ip = "192.168.0.48", host_ip = "192.168.0.3", hostname = "agent-node-2" }
-    "agent-node-3" = { node_name = "ai-node3", vm_id = 4303, ip = "192.168.0.49", host_ip = "192.168.0.4", hostname = "agent-node-3" }
+    "agent-node-1" = { node_name = "ai-node1", vm_id = 4301, ip = "192.168.2.47", host_ip = "192.168.2.2", hostname = "agent-node-1", vlan_id = 2, gateway = "192.168.2.1", network_prefix = 24, edge_vip = "192.168.2.51", net_zone = "infra" } # C2 S4
+    "agent-node-2" = { node_name = "ai-node2", vm_id = 4302, ip = "192.168.2.48", host_ip = "192.168.2.3", hostname = "agent-node-2", vlan_id = 2, gateway = "192.168.2.1", network_prefix = 24, edge_vip = "192.168.2.51", net_zone = "infra" } # C2 S2
+    "agent-node-3" = { node_name = "ai-node3", vm_id = 4303, ip = "192.168.2.49", host_ip = "192.168.2.4", hostname = "agent-node-3", vlan_id = 2, gateway = "192.168.2.1", network_prefix = 24, edge_vip = "192.168.2.51", net_zone = "infra" } # C2 S3
   }
 }

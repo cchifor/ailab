@@ -310,7 +310,7 @@ replacement with `bpf-lb-sock=false`), so the `toEndpoints` kube-dns rule alone 
 traffic: the bundle also allows DNS to that ClusterIP as a `/32` (measured 2026-11-09). The value
 is pinned in `runtime-pins.json` (`kubevirt.spike_bundle.cluster_dns.cluster_ip`), recorded in
 `workload-metadata.json`, and checked against the live Service before the apply below. The
-estate LAN `192.168.0.0/23`, RFC 1918 172.16/12 and the tailnet CGNAT range stay denied, even
+estate LAN `192.168.0.0/23`, RFC 1918 172.16/12 and the CGNAT range stay denied, even
 through those FQDNs. If the packages cannot install, readiness never passes, and S2 records
 `fail`, not success. A NetworkPolicy also denies all ingress and all other egress for the namespace.
 

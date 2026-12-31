@@ -28,7 +28,7 @@ ENV = {
     "PVE_ORIGIN": "https://pve.invalid:8006", "NODE": NODE, "OTHER_NODES": "ai-node1 ai-node2", "POOL": "relay-agent-vms",
     "SCRATCH_VMID": SCRATCH, "TEMPLATE_VMID": TEMPLATE, "FOREIGN_VMID": FOREIGN, "STORAGE": "relay-agent-vm",
     "FOREIGN_STORAGES": "local-lvm qnap-nfs", "FOREIGN_VOLUME": f"local-lvm:vm-{FOREIGN}-disk-0", "AGENT_BRIDGE": "agentv3",
-    "LAN_BRIDGE": "vmbr0", "NETWORK_OWNER": "template",
+    "LAN_BRIDGES": "vmbr0 vmbr0v2", "NETWORK_OWNER": "template",
 }
 CURL = r'''#!/usr/bin/env python3
 """Test stand-in of curl. RIGHTS: {"scratch": [...], "template": [...], "storage": [...], "bridge": [...], "node": [...]} of the token."""
@@ -207,8 +207,8 @@ class Proof(unittest.TestCase):
         self.run_proof()
         nics = [data["net0"] for _, _, data in self.calls if "net0" in data]
         self.assertEqual(nics, [
-            "virtio,bridge=vmbr0,firewall=1", "virtio,bridge=agentv3,firewall=1", "virtio,bridge=agentv3,firewall=0",
-            "virtio=02:00:00:00:04:03,bridge=agentv3,firewall=1"])
+            "virtio,bridge=vmbr0,firewall=1", "virtio,bridge=vmbr0v2,firewall=1", "virtio,bridge=agentv3,firewall=1",
+            "virtio,bridge=agentv3,firewall=0", "virtio=02:00:00:00:04:03,bridge=agentv3,firewall=1"])
         listed = subprocess.run(["bash", str(SCRIPT), "--list"], env={"PATH": os.environ["PATH"], **ENV}, capture_output=True,
                                 text=True, timeout=60).stdout
         rows = re.findall(r"^  \S.*? +(GET|POST|PUT|DELETE) +(\S+)(?:  \[(.*)\])?$", listed, re.M)
@@ -270,11 +270,12 @@ class Proof(unittest.TestCase):
                 (self.work / "calls.stop").unlink()
 
     def test_a_value_that_is_cut_at_its_first_equals_sign_is_a_row_that_fails(self):
-        """The same script with bare values: three of the NIC rows are no NIC any more, and are answered before a right is asked."""
+        """The same script with bare values: four of the NIC rows are no NIC any more, and are answered before a right is asked."""
         self.changed_script('--data-urlencode "$pair"', '--data "$pair"')
         code, failed, _ = self.run_proof()
         self.assertEqual((code, [(line.split(" | ")[0], line.split(" | ")[3]) for line in failed]), (1, [
-            ("| NIC: move net0 to vmbr0", "400"), ("| NIC: clear the tag", "400"), ("| NIC: firewall=0", "400")]))
+            ("| NIC: move net0 to vmbr0", "400"), ("| NIC: move net0 to vmbr0v2", "400"), ("| NIC: clear the tag", "400"),
+            ("| NIC: firewall=0", "400")]))
 
     def test_no_row_asks_for_what_proxmox_refuses_to_nobody(self):
         self.run_proof()
@@ -297,8 +298,8 @@ class Proof(unittest.TestCase):
     def test_a_right_too_many_is_a_row_that_fails(self):
         rights = rights_of("provider-test")
         for right, label in (("VM.GuestAgent.FileRead", "Guest agent: read a file"), ("VM.Console", "Console: VNC proxy"),
-                             ("VM.Config.Network", "NIC: move net0 to vmbr0")):
-            with self.subTest(right):
+                             ("VM.Config.Network", "NIC: move net0 to vmbr0 |"), ("VM.Config.Network", "NIC: move net0 to vmbr0v2 |")):
+            with self.subTest(right, label=label):
                 (self.work / "calls").unlink(missing_ok=True)
                 code, failed, _ = self.run_proof(scratch=[*rights["scratch"], right])
                 self.assertEqual(code, 1)

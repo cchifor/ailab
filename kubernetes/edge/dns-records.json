@@ -1,10 +1,10 @@
 {
   "_generated": "by scripts/edge/render.py from kubernetes/edge/hostnames.yaml; do not edit, run `just edge-render`",
-  "registry_sha256": "b528b1b9d6376a0a4903ef68797598561c46e538346cba473262bd517f772711",
-  "binding_sha256": "d4ce29536d826cce4b68fff94e5d5629f17607ce1e9a6bb4d2a570e0ecfcd649",
+  "registry_sha256": "580624ce0560407650e062247029ae5147c2c9d18fd56e4afe8ce5c7a8bdf1ca",
+  "binding_sha256": "33954a9a5004c084622d6804639def1eca6ee8bebdd6446f25834cb14f74a41c",
   "zone": "chifor.me",
   "tunnel_id": "f93d9a6a-5172-43d3-8bef-13460ea7607b",
-  "vip": "192.168.0.51",
+  "vip": "192.168.2.51",
   "records": {
     "alertmanager": {
       "mode": "tunnel",
@@ -184,7 +184,7 @@
     "specpulse": {
       "mode": "private",
       "type": "A",
-      "content": "192.168.0.51",
+      "content": "192.168.2.51",
       "proxied": false,
       "ttl": 60
     },

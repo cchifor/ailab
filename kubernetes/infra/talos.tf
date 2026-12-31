@@ -14,19 +14,24 @@ data "talos_machine_configuration" "cp" {
 locals {
   # The edge registry's LAN view (scripts/edge/render.py): the VIP and the cluster_access hosts.
   edge_lan = jsondecode(file("${path.module}/../edge/lan-hosts.json"))
+  # The etcd ingress allow-list: every CP's current address plus both C2 address sets (variables.tf), sorted so
+  # that moving one CP renders the same list on the other two.
+  etcd_peer_ips = sort(distinct(concat([for _, c in var.control_planes : c.ip], var.etcd_peer_extra_ips)))
   cp_patches = {
     for k, v in var.control_planes : k => templatefile("${path.module}/machine-config/controlplane.yaml.tftpl", {
       node_ip            = v.ip
-      prefix             = var.network_prefix
-      gateway            = var.gateway
-      vip                = var.cluster_vip
+      prefix             = coalesce(v.network_prefix, var.network_prefix) # per-CP override (C2), else module-wide
+      gateway            = coalesce(v.gateway, var.gateway)
+      vip                = coalesce(v.vip, var.cluster_vip) # this CP's Talos VIP; cluster_endpoint stays var.cluster_vip
       nameservers        = jsonencode(var.nameservers)
       host_ip            = v.host_ip # WS2: next-hop for the TB storage /32 route
       storage_service_ip = var.storage_service_ip
-      storage_tier       = v.storage_tier                          # WS2: node label for fast-storage workload affinity
-      cp_ips             = [for _, c in var.control_planes : c.ip] # etcd ingress allow-list
+      storage_tier       = v.storage_tier      # WS2: node label for fast-storage workload affinity
+      net_zone           = v.net_zone          # C2: node label ailab.io/net-zone (the MetalLB advertisements select by it)
+      cp_ips             = local.etcd_peer_ips # etcd ingress allow-list
+      cert_sans          = var.api_cert_sans   # C2: both API VIPs and every CP address of both subnets
       install_image      = "factory.talos.dev/nocloud-installer/${talos_image_factory_schematic.this.id}:${var.talos_version}"
-      edge_vip           = local.edge_lan.vip
+      edge_vip           = coalesce(v.edge_vip, local.edge_lan.vip)
       cluster_hosts      = local.edge_lan.cluster_hosts
     })
   }
@@ -69,6 +74,13 @@ resource "talos_machine_bootstrap" "this" {
   node                 = var.control_planes["cp1"].ip
   endpoint             = var.control_planes["cp1"].ip
 
+  # C2: cp1's address changes when it moves to the Infra VLAN. A new node/endpoint here would REPLACE
+  # this resource, i.e. bootstrap etcd again on a cluster that has been running since 2026-06. The
+  # bootstrap happened once; its arguments only matter at create.
+  lifecycle {
+    ignore_changes = [node, endpoint]
+  }
+
   depends_on = [talos_machine_configuration_apply.cp]
 }
 
@@ -84,7 +96,34 @@ resource "talos_cluster_kubeconfig" "this" {
   node                 = var.control_planes["cp1"].ip
   endpoint             = var.control_planes["cp1"].ip
 
+  # C2. node/endpoint are only where the kubeconfig is fetched from: its server is the cluster endpoint.
+  # Provider 0.12 changes them IN PLACE, with no fetch. It fetches again only on create, or when the
+  # client certificate is inside certificate_renewal_duration (720h) of its expiry, and then it dials the
+  # PLANNED endpoint. So they follow cp1's current address: no ignore_changes. With ignore_changes, that
+  # renewal would dial cp1's old Home address after the move and fail.
+  # The server inside the kubeconfig is the cluster endpoint at fetch time. Nothing in the provider
+  # fetches again when the endpoint changes (S5, docs/runbooks/infra-zone-move.md), so the
+  # terraform_data below replaces this resource when it does. The replace runs after the machine-config
+  # apply (depends_on chain), so the new kubeconfig names the new endpoint.
+  # create_before_destroy: a replace fetches the new kubeconfig FIRST. If that fetch fails, nothing is
+  # destroyed: state and _out/kubeconfig keep the old one. Destroying this resource only drops it from
+  # state; the old client certificate stays valid until it expires (same cluster CA). Nothing else reads
+  # the resource: agent-nodes takes machine_secrets, client_configuration, schematic_id and the PATH
+  # kubeconfig_path from this state, and its kubernetes provider reads the file at that path.
+  lifecycle {
+    replace_triggered_by  = [terraform_data.cluster_endpoint]
+    create_before_destroy = true
+  }
+
   depends_on = [talos_machine_bootstrap.this]
+}
+
+# The cluster endpoint as a resource, for replace_triggered_by above (a variable cannot be referenced
+# there). The first apply after it lands creates it, and the create triggers the rule once: that apply
+# also fetches a fresh admin kubeconfig from cp1 and rewrites _out/kubeconfig (the old one stays valid,
+# same CA). Plan 2026-12-30 at the defaults: these two plus the three pending cp config updates, no VM.
+resource "terraform_data" "cluster_endpoint" {
+  input = "https://${var.cluster_vip}:6443"
 }
 
 # Note: talos_cluster_health is intentionally omitted here — nodes stay NotReady until Cilium

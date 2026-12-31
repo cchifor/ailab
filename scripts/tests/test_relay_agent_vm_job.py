@@ -3230,6 +3230,48 @@ class Gate(GateCase):
         self.assertEqual([len(self.cli_calls(asked)) for asked in (False, True)], before)
         self.assertEqual((self.fake.calls, self.data(R1_MAP)), ([], kept), "nothing was asked of Proxmox, and the record is the same")
 
+    def test_a_job_made_anew_for_the_next_r0_run_ends_at_its_record_and_asks_nobody_else(self):
+        """The Job carries the name of the R0 run, so a new one makes it anew under the old name of its own. The record is all it reads."""
+        for passed, status in (("true", 0), ("false", 1)):
+            with self.subTest(passed=passed):
+                record = {"run_id": "r1-1", "passed": passed}
+                self.make_configmap(R1_MAP, record)
+                self.prometheus.queries.clear()
+                code, events = self.gate(RELAY_AGENT_JOB_R0_RUN_ID="r0-2")
+                self.assertEqual((code, events), (status, [{"event": "already_recorded", "run_id": "r1-1", "passed": passed == "true"}]))
+                self.assertEqual((self.fake.calls, self.prometheus.queries, self.cli_calls(), self.cli_calls(asked=True)), ([], [], [], []))
+                self.assertEqual(self.data(R1_MAP), record)
+
+    def test_it_ends_there_with_the_committed_settings_too(self):
+        """The settings, the network list and the two runs as probe-config.yaml has them. The test's own are where the list lies, and what
+        is not set there yet: the runs, and the pin of the relay release."""
+        maps = {document["metadata"]["name"]: document["data"] for document in yaml.safe_load_all(
+            (SCRIPT.parent / "probe-config.yaml").read_text(encoding="utf-8")) if document and document.get("data")}
+        committed, site = maps["relay-agent-jobs-config"], maps["relay-agent-jobs-site"]
+        run, r0_run = (site[key].replace(job.UNSET_RUN_ID, unset) for key, unset in (("gate_run", "r1-1"), ("probe_run", "r0-1")))
+        config = json.loads(committed["jobs.json"])
+        if config["relay"] == {"probe_commit": "", "probe_path": "", "probe_sha256": ""}:  # the gate refuses that: a test of its own, below
+            config["relay"] = {"probe_commit": RELAY_COMMIT, "probe_path": PROBE_PATH, "probe_sha256": PROBE_SHA256}
+        network = config["gate"]["network"]
+        (self.work / "network.json").write_text(committed[pathlib.PurePosixPath(network["probe_config_file"]).name], encoding="utf-8")
+        network["probe_config_file"] = str(self.work / "network.json")
+        self.make_configmap(config["gate"]["configmap"], {"run_id": run, "passed": "true"})
+        code, events = self.gate(run_id=run, config=config, RELAY_AGENT_JOB_R0_RUN_ID=r0_run)
+        self.assertEqual((code, events), (0, [{"event": "already_recorded", "run_id": run, "passed": True}]))
+        (asked,) = self.kubectl_calls()
+        self.assertIn(f"get configmap {config['gate']['configmap']}", asked, "the record is all it reads in the cluster")
+        self.assertEqual((self.fake.calls, self.prometheus.queries, self.cli_calls(), self.cli_calls(asked=True)), ([], [], [], []))
+
+    def test_only_a_whole_record_of_the_same_run_ends_it(self):
+        """With the record of another run, or with none, the same Job is a run: it asks Proxmox and writes a verdict of its own."""
+        for record in ({"run_id": "r1-0", "passed": "true"}, {"run_id": "r1-1"}, {"run_id": "r1-1", "passed": "yes"}, {}):
+            with self.subTest(record):
+                self.make_configmap(R1_MAP, record)
+                code, events = self.gate("read-fails", RELAY_AGENT_JOB_R0_RUN_ID="r0-1")
+                self.assertEqual((code, [e["event"] for e in events if e["event"] in ("already_recorded", "gate_started")]), (1, ["gate_started"]))
+                self.assertTrue(self.fake.calls)
+                self.assertEqual((self.data(R1_MAP)["run_id"], self.data(R1_MAP)["passed"]), ("r1-1", "false"))
+
     def test_a_missing_deadline_stop_fails_the_gate_and_starts_no_other_vm(self):
         self.assertEqual(self.gate("no-deadline-stop", config=self.config(gate__deadline_grace_seconds=0.5))[0], 1)
         steps = self.steps()

@@ -6,6 +6,7 @@ The fake holds the same objects the live controller showed on 2026-10-27 (the Ne
 *.lan records, the Home network, the DDNS entries) so ownership is tested against real neighbours.
 """
 import copy
+import ipaddress
 import pathlib
 import sys
 import tempfile
@@ -115,6 +116,8 @@ class Base(unittest.TestCase):
         # committed desired state and verifies its transition from this baseline.
         self.g["lan"]["dhcp_start"] = "192.168.0.52"
         self.reg = render.load()
+        # the VIP of that baseline too: these scenarios say nothing about where the committed one lives (VipNetwork does)
+        self.reg["vip"] = "192.168.0.51"
         for h in self.reg["hosts"].values():
             h["lan_dns"] = False
         # the committed guest records are not on the 2026-10-27 baseline either; GuestRecords sets its own
@@ -676,6 +679,176 @@ class Dhcp(Base):
     def test_wrong_network_is_refused(self):
         self.api.inv["networkconf"][0]["ip_subnet"] = "192.168.0.1/24"
         self.assertTrue(any("not 'Home'" in e or "192.168.0.1/23" in e for e in self.plan()["errors"]))
+
+
+class VipNetwork(Base):
+    """The VIP lives in Home or in the one other network that gateway.yaml names, vip_network."""
+
+    BOTH = "192.168.0.0/23 or 192.168.2.0/24"
+
+    def setUp(self):
+        super().setUp()
+        self.infra = self.api.inv["networkconf"][1]  # 192.168.2.1/24 on the controller
+        self.infra["dhcpd_enabled"] = False
+
+    def at(self, vip, **kw):
+        self.reg["vip"] = vip
+        return self.plan(**kw)
+
+    def test_the_committed_file_names_one_other_network(self):
+        self.assertEqual(gateway.load_gateway()["vip_network"], "192.168.2.1/24")
+
+    def test_the_committed_vip_has_a_good_place_in_the_committed_networks(self):
+        g, vip = gateway.load_gateway(), ipaddress.ip_address(render.load()["vip"])
+        self.assertEqual(gateway.vip_errors(vip, gateway.vip_networks(g)), [])
+        start, stop = (ipaddress.ip_address(g["lan"][k]) for k in ("dhcp_start", "dhcp_stop"))
+        self.assertFalse(start <= vip <= stop, f"{vip} is in Home's DHCP range {start}-{stop}")
+
+    def test_home_and_the_named_network_hold_it(self):
+        self.lan_dns("router")
+        self.g["port_forward"]["enabled"] = True
+        for vip in ("192.168.0.51", "192.168.0.2", "192.168.2.51", "192.168.2.2", "192.168.2.254"):
+            with self.subTest(vip):
+                plan = self.at(vip)
+                self.assertEqual((plan["errors"], len(plan["warnings"])), ([], 1), plan["warnings"])  # --skip-vip-check's own
+                fields = {o["key"]: o["fields"] for o in plan["ops"]}
+                self.assertEqual((fields["edge-vip.lan"]["value"], fields["ailab-edge-https"]["fwd"]), (vip, vip))
+                self.assertEqual(fields["router.chifor.me"]["value"], "edge-vip.lan")
+
+    def test_a_move_updates_the_vips_record_and_the_forward_and_nothing_else(self):
+        self.lan_dns("router", "git")
+        self.g["port_forward"]["enabled"] = True
+        self.g["local_dns"]["guest_records"] = {"dw1.lan": "192.168.0.8"}
+        gate, gateway.vip_answers = gateway.vip_answers, lambda *_: True
+        self.addCleanup(setattr, gateway, "vip_answers", gate)
+        self.apply(self.plan())
+        plan = self.at("192.168.2.51")
+        self.assertEqual(plan["errors"], [])
+        self.assertEqual(self.ops(plan), [("update", "dns", "edge-vip.lan"), ("update", "forward", "ailab-edge-https")])
+        self.apply(plan)
+        self.assertEqual(self.plan()["ops"], [])
+
+    def test_every_other_network_is_refused_and_both_are_named(self):
+        for vip in ("192.168.50.51", "192.168.99.51", "203.0.113.5",  # a third network, and none of the house
+                    "192.168.3.51"):  # a guest network is no place for the VIP
+            with self.subTest(vip):
+                self.assertEqual(self.at(vip)["errors"], [f"vip {vip} is not on {self.BOTH}"])
+        self.assertIn("192.168.3.1/24", self.g["local_dns"]["guest_networks"])
+
+    def test_without_the_key_the_vip_lives_in_home_alone(self):
+        del self.g["vip_network"]
+        self.assertEqual(self.at("192.168.0.51")["errors"], [])
+        self.assertEqual(self.at("192.168.2.51")["errors"], ["vip 192.168.2.51 is not on 192.168.0.0/23"])
+
+    def test_the_vip_is_a_host_and_not_the_gateway(self):
+        for vip, net in (("192.168.2.1", "192.168.2.0/24"), ("192.168.2.0", "192.168.2.0/24"), ("192.168.2.255", "192.168.2.0/24"),
+                         ("192.168.0.1", "192.168.0.0/23"), ("192.168.0.0", "192.168.0.0/23")):
+            with self.subTest(vip):
+                self.assertEqual(self.at(vip)["errors"], [f"vip {vip} is the gateway's, the network or the broadcast address of {net}"])
+        self.assertIn("vip 192.168.1.255 is the gateway's, the network or the broadcast address of 192.168.0.0/23",
+                      self.at("192.168.1.255")["errors"])
+
+    def test_homes_dhcp_range(self):
+        self.assertEqual(self.at("192.168.0.60")["errors"],
+                         ["vip 192.168.0.60 lies inside the desired DHCP range 192.168.0.52-192.168.1.254"])
+
+    def dhcp(self, start="192.168.2.6", stop="192.168.2.254", on=True, subnet="192.168.2.1/24"):
+        self.infra.update(dhcpd_enabled=on, dhcpd_start=start, dhcpd_stop=stop, ip_subnet=subnet)
+        plan = self.at("192.168.2.51", skip_vip_check=False)
+        home = self.at("192.168.0.51", skip_vip_check=False)  # a VIP in Home has nothing to do with it
+        self.assertEqual((home["errors"], home["warnings"]), ([], []))
+        return plan["errors"], plan["warnings"]
+
+    def test_a_range_the_controller_serves_over_the_vip_is_refused(self):
+        for start, stop in (("192.168.2.6", "192.168.2.254"), ("192.168.2.51", "192.168.2.51"), ("192.168.2.2", "192.168.2.51")):
+            said = f"vip 192.168.2.51 lies inside the DHCP range {start}-{stop} that the controller serves on Lab: change it there first"
+            for subnet in ("192.168.2.1/24", "192.168.2.1/255.255.255.0"):  # the same network in other words
+                with self.subTest(start=start, stop=stop, subnet=subnet):
+                    self.assertEqual(self.dhcp(start, stop, subnet=subnet), ([said], []))
+            with self.subTest("a gateway of another address", start=start, stop=stop):
+                self.assertEqual(self.dhcp(start, stop, subnet="192.168.2.254/24")[0], [said])
+
+    def test_no_word_only_when_the_range_is_clear_or_dhcp_is_off(self):
+        self.assertEqual(self.dhcp("192.168.2.52"), ([], []))
+        self.assertEqual(self.dhcp(stop="192.168.2.50"), ([], []))
+        self.assertEqual(self.dhcp(on=False), ([], []))
+        self.assertEqual(self.dhcp("", "", on=False), ([], []))
+
+    def test_a_range_that_was_not_checked_is_said(self):
+        said = "the DHCP range of 192.168.2.0/24 was NOT checked for vip 192.168.2.51: "
+        clear = "192.168.2.100"
+        for case, why in (({"start": ""}, "the DHCP settings of Lab cannot be read"),
+                          ({"start": None}, "the DHCP settings of Lab cannot be read"),
+                          ({"start": clear, "stop": "x"}, "the DHCP settings of Lab cannot be read"),
+                          ({"start": "192.168.2.254", "stop": "192.168.2.6"}, "the DHCP settings of Lab cannot be read"),
+                          ({"start": "192.168.20.6", "stop": "192.168.20.9"}, "the DHCP settings of Lab cannot be read"),
+                          ({"start": clear, "on": None}, "the DHCP settings of Lab cannot be read"),
+                          ({"start": clear, "subnet": "192.168.2.254/24"}, "the controller has 192.168.2.254/24 there (Lab), not 192.168.2.1/24"),
+                          ({"on": False, "subnet": "192.168.2.1/25"}, "the controller has 192.168.2.1/25 there (Lab), not 192.168.2.1/24"),
+                          ({"subnet": "192.168.20.1/24"}, "the controller has no such network"),
+                          ({"subnet": None}, "the controller has no such network"),
+                          ({"subnet": "x"}, "the controller has no such network")):
+            with self.subTest(case):
+                self.assertEqual(self.dhcp(**case), ([], [said + why]))
+        self.api.inv["networkconf"].remove(self.infra)
+        self.assertEqual(self.dhcp(), ([], [said + "the controller has no such network"]))
+
+    def test_a_range_that_changes_after_the_plan_stops_the_apply(self):
+        plan = self.at("192.168.2.51")
+        self.assertEqual(plan["errors"], [])
+        self.infra.update(dhcpd_enabled=True, dhcpd_start="192.168.2.6", dhcpd_stop="192.168.2.254")
+        anew = self.plan()  # what the apply command makes first
+        self.assertTrue(anew["errors"])
+        self.assertNotEqual(anew["hash"], plan["hash"])
+        with self.assertRaises(gateway.GatewayError) as cm:
+            self.apply(plan)
+        self.assertIn("the controller changed between the plan and the apply", str(cm.exception))
+        self.assertEqual(self.api.calls, [])
+
+    def load(self, **keys):
+        import yaml
+        doc = yaml.safe_load(gateway.GATEWAY.read_text(encoding="utf-8"))
+        for key, value in keys.items():
+            doc[key] = value
+        path = pathlib.Path(self.tmp.name) / "g.yaml"
+        path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+        return gateway.load_gateway(path)
+
+    def test_the_key_is_one_gateway_address_with_its_prefix(self):
+        self.assertEqual(self.load(vip_network="192.168.20.1/24")["vip_network"], "192.168.20.1/24")
+        for bad in ("192.168.2.0/24", "192.168.2.1", "192.168.2.255/24", "2001:db8::1/64", "x", 1, None, [], ["192.168.2.1/24"]):
+            with self.assertRaises(gateway.GatewayError, msg=repr(bad)) as cm:
+                self.load(vip_network=bad)
+            self.assertIn(f"network {bad!r} is not an IPv4 gateway address/prefix", str(cm.exception))
+
+    def test_it_shares_no_address_with_home_or_a_guest_network(self):
+        home, guests = "lan.subnet 192.168.0.0/23", "local_dns.guest_networks 192.168.3.0/24"
+        for bad, net, other in (("192.168.1.1/24", "192.168.1.0/24", home),  # inside Home
+                                ("192.168.0.1/23", "192.168.0.0/23", home),  # Home
+                                ("192.168.0.1/16", "192.168.0.0/16", home),  # around both
+                                ("192.168.3.1/24", "192.168.3.0/24", guests),  # a guest network
+                                ("192.168.3.129/25", "192.168.3.128/25", guests),  # inside one
+                                ("192.168.2.1/23", "192.168.2.0/23", guests)):  # around one
+            with self.subTest(bad):
+                with self.assertRaises(gateway.GatewayError) as cm:
+                    self.load(vip_network=bad)
+                self.assertIn(f"vip_network {net} overlaps {other}", str(cm.exception))
+
+    def test_it_is_no_network_for_guest_records(self):
+        doc = self.load()["local_dns"]
+        with self.assertRaises(gateway.GatewayError) as cm:
+            self.load(local_dns={**doc, "guest_records": {"dw1.lan": "192.168.2.8"}})
+        self.assertIn("'192.168.2.8' is not an IPv4 address in 192.168.0.0/23, 192.168.3.0/24", str(cm.exception))
+
+    def test_the_plan_of_a_vip_in_home_does_not_depend_on_the_key(self):
+        self.g, self.reg = gateway.load_gateway(), {**render.load(), "vip": "192.168.0.51"}  # every committed host and record
+        self.g["port_forward"]["enabled"] = True
+        for kw in ({}, {"adopt": ["Home"]}, {"only": ["dns"]}, {"only": ["forward"], "skip_vip_check": False}):
+            with self.subTest(kw):
+                with_key = self.plan(**kw)
+                without = gateway.make_plan({k: v for k, v in self.g.items() if k != "vip_network"}, self.reg, self.state,
+                                            self.api.inventory(), **{"skip_vip_check": True, **kw})
+                self.assertEqual((with_key, gateway.show(with_key)), (without, gateway.show(without)))
 
 
 class Binding(Base):
