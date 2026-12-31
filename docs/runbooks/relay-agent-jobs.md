@@ -213,6 +213,15 @@ verified build.
 `template`; no label, no build was started) and `relay-agent-jobs/image-release`, the host release it is said of.
 kube-state-metrics exports them, and the change notice puts them into its report.
 
+**How old it is** stands in two more, for the alerts: `relay-agent-jobs/image-ubuntu`, the day of the Ubuntu image in the template, and
+`relay-agent-jobs/image-age`, which each run that ends well sets from that day and `build.max_age_days` of `jobs.json`
+([How old an image gets](relay-agent-vm-image.md#how-old-an-image-gets)). A run that finds the day and cannot write the word ends with
+`image_age_not_written`, also after a build that went well. While no run has written the day there is no word, and no run is red for
+that. The day stays as it is through a new build, until that is an image. It is in the report of the change notice too: while it is
+another day than that of the Ubuntu image that `main` names, the automation does not offer the template's protection. For an image that is
+only old a person asks for the next one:
+[A new image of the same relay release](relay-agent-vm-image.md#a-new-image-of-the-same-relay-release).
+
 New image: a pull request pins another relay release in `ansible/relay-agent-vm-image-inputs.yml`, and the owner tags a
 host release that contains it. Everything else is proposed, as for a failed build. A later host release alone builds
 nothing again. [The rights on the template](#the-rights-on-the-template) are there for the new one as well.
@@ -239,7 +248,8 @@ covers one run, and a repeat waits for the next yes.
 
 1. **Stop: not before the last run of the gate has ended and its verdict is read.** The operator reads the ConfigMap
    `relay-agent-vm-gate-r1`: its run is the one of `runs.gate`, and the Job of that run has ended. While that does not hold, nobody
-   starts `identity`, not the dry run either. A run that still has `read` before it would see the test VM and fail there.
+   starts `identity`, not the dry run either. A run that has not begun its steps would see the test VM from then on: it waits until that VM
+   is gone (`other_vm_seen` in its log), for at most an hour in all, and then fails at `read`.
 2. **Stop: no new image from the start of `identity` until `verify: ok`.** The operator starts it only while the template's protection is
    on, on `main` and on the host (read as [before a run of the gate](#before-a-run-of-the-gate)). Until a run has said `verify: ok` nobody
    merges the pull request that takes it off ([act 37](relay-agent-automation.md#human-acts)), and no run of the gate begins.
@@ -257,10 +267,14 @@ and nothing else: fewer than eight, once one was made. With any other change in 
 rows that the pool still lacks, at most four `pveum acl modify`, and no `pveum acl delete`; `verify` fails until they are there, and names
 each. Repeat `identity`: it sets them and nothing else. Until then this fails closed. A token that lacks its own row on the pool or its
 user's has no right on the new template, and none gets a right beyond those of the move. Nothing makes a VM from that template with such
-a token: a run of the gate ends at `read`, and what is lost is its run id.
+a token. A run of the gate that begins then waits for the rights, for at most an hour in all, and has started nothing: **the repeat of
+`identity` within that hour lets it go on**, and the first stop above does not hold that repeat back. After the hour the run goes on without
+them and fails at `read`, and what is lost is its run id.
 
 No Proxmox token is made in such a run, so [the two logins](relay-agent-bootstrap.md#the-two-logins) of the bootstrap stay closed.
-Without the rights the gate makes no VM: it fails at `read`, where `template-image` says `forbidden`.
+Without the rights the gate makes no VM: its log says `template_not_granted` with what is `missing` while it waits. When it has waited in
+vain it fails at `read`, where `template-image` says `forbidden`; with `VM.Clone` alone missing it fails at `create`, because Proxmox
+refuses the clone ([the row of the wait](#the-r1-gate)).
 
 ### The build failed: what now
 
@@ -314,7 +328,8 @@ What the Job does with it:
   While one of them has to wait, the run of `.gitea/workflows/relay-agent-plan-review.yaml` says for what.
 
 **A template that has clones cannot be replaced**: Proxmox refuses it. Before a new image, `test_vm.enabled` of `site.yaml`
-is set to `false` and the pool's plan applied.
+is set to `false` and the pool's plan applied. Nobody has tried the refusal, and there is a reason to doubt it: "Open" in
+[A new image of the same relay release](relay-agent-vm-image.md#a-new-image-of-the-same-relay-release).
 
 **A later host release does not touch a running build.** Every release writes a seed file of its own, and the build VM
 names the one of its release.
@@ -341,7 +356,8 @@ fourteen minutes:
 the host's guard stopped the VM in the drill. The Job powers the VM off in every case.
 
 A run that has its verdict is not made again. For a new run change `runs.probe` in `site.yaml`, and in the same pull request
-`probe.host_release` of `jobs.json` to the number of the next host release. The host is drilled only under the name that its last
+`probe.host_release` of `jobs.json` to the number of the next host release
+(`test_a_run_of_r0_names_the_host_release_that_brings_its_name` has a row for each pair). The host is drilled only under the name that its last
 release has, and it does not report that name. So the Job waits (`probe_waiting`, `host_release_not_applied`) until the pull of the
 host says that it has applied a release with that number or a later one (`relay_agent_host_pull_applied_sequence`). While it waits it
 starts no VM and uses up no attempt, and a number that cannot be read is no release. Before the merge look that no release with that
@@ -367,6 +383,29 @@ as failed:
 The names and the addresses of the last five rows are generated from the edge's files, the inventory and the cluster's
 (`scripts/relay_agent_network_rows.py`), so a new name at the edge is asked for without anybody's thinking of it.
 
+**A machine that gets another address** changes the list in the pull request that changes its source. `denyLive`, `openbao` and `counted`
+are generated anew. The rows of `deny` are typed, and `test_relay_agent_jobs_manifests.py` is red until they have the new address
+of a host, the registry, the cluster or a VM that the test names. A Proxmox host and the registry have theirs in the packet table
+too, so that pull request goes with a host release. Both addresses of the neighbour cluster's server are in `deny` while it moves
+(`docs/network-plan.md`), with the port on which it listens.
+
+**Some rows have an address that no machine has**: `192.168.0.2`, `192.168.0.40`, and six of the seven NodePorts in `192.168.0.0/24`.
+The probe has them in two lists of its own (`DEFAULT_DENY` and `DEFAULT_OPENBAO_NODEPORTS` in relay's `scripts/fleet-parity-probe.mjs`)
+and tries them whatever the settings say. Such a row shows only that the host's table dropped the attempt, because the table has to
+have counted it. So `deny` keeps those of the first list, and `PROBE_NODEPORTS` in `scripts/relay_agent_network_rows.py` has the
+second: without them the table would count more than `counted` names. They change with the relay release whose probe has other lists.
+`test_relay_agent_network_rows.py` has both lists and the commit of relay at which they were read. It is red in a request that pins another
+relay release, until somebody has read them again at the commit of that one and has written it there.
+
+**Four files still name addresses that these machines had before**, and each of them changes in a change of its own:
+
+| File | What it has | Changes with |
+| --- | --- | --- |
+| `scripts/relay_agent_firewall.py` | `KUBERNETES_NODES`: the cluster's nodes | a host release: the hosts have this file too |
+| `scripts/edge/agent_pins.py` | the same six rows in `DENIED_ADDRESSES`, beside those of today | the one above: a test holds the two together |
+| `scripts/relay_agent_host_run.known_hosts` | each host under both addresses, with the same key | the next change of that program |
+| `kubernetes/infra/relay-agent-sdn/main.tf` | the comment on `snat` | the next change of the network: a commit of this directory is a new plan |
+
 **A row alone proves nothing about the table.** So the Job reads the counters of the host's table through Prometheus
 before and after (`outer` in `jobs.json`; [the watch](relay-agent-outer-filter.md#the-watch)). `counted` names the rules
 and how many packets each group must have dropped, `quiet` the rules that must have counted nothing.
@@ -376,7 +415,7 @@ and how many packets each group must have dropped, `quiet` the rules that must h
 in a request of their own, in which an attempt gives up after half a second (`ONE_PACKET_MS`). An unanswered
 connection sends its first packet again only after one second, so an attempt is one packet, and a sum that is right means that
 each attempt was dropped here. `2 of 3` in `short`: one never reached the table. `4 of 3`: one sent twice, or something else
-in the VM asked for a denied address, and then the sum shows nothing. The numbers count attempts: the three OpenBao NodePorts
+in the VM asked for a denied address, and then the sum shows nothing. The numbers count attempts: the OpenBao NodePorts
 that both rows try stand in them twice, and so do the NodePorts that the probe tries by itself
 (`PROBE_NODEPORTS` in `scripts/relay_agent_network_rows.py`). The other rows wait as long as the probe does by itself, because
 they need an answer.
@@ -396,12 +435,18 @@ fails the run. The log names each row that did not pass (`probe_row_did_not_pass
 `TheRealProbe` in `scripts/tests/test_relay_agent_vm_job.py` asks the program for that, with a copy of the relay repository.
 
 **What was measured before the first run, and what a difference would mean first.** On 2026-12-26 relay's own program, asked by
-this driver with this list, but for the five targets in `192.168.3.0/24`, which are newer, ran behind the committed table in network
-namespaces, and the table counted exactly `counted` in every round: with an empty neighbour table, with a filled one and with one that
-is full of failed entries, and with `bridge-nf-call-iptables` off and on. The LAN there was a `/23` on the host too. On the host it is a
-`/24`, so `192.168.0.255` is counted by another rule than it was in that measurement (`own_addresses` in
-`scripts/relay_agent_network_rows.py`). In two more things a host is different. When every row passed and
-`short` names something all the same, look at them first:
+this driver with the list of that day, ran behind the committed table in network namespaces, and the table counted exactly the
+`counted` of that list in every round: with an empty neighbour table, with a filled one and with one that is full of failed entries,
+and with `bridge-nf-call-iptables` off and on. The numbers of today are reckoned from the same rules and were not measured there.
+They differ in the group of `@hard_deny`, which had 570 packets then and has 644 now:
+
+- 100 attempts came later: five targets in `192.168.3.0/24`; in `192.168.2.0/24` tcp 443 on 59 addresses, and 30 targets on other ports with
+  33 attempts; and tcp 443 on the three addresses of `192.168.0.0/24` that the agents' own host, the registry and the edge had then, which
+  another rule counted or let through;
+- 26 are gone, all in `192.168.0.0/24`: the other ports of machines whose address is in one of the two other networks now. The neighbour
+  cluster's first host is one of them: `192.168.0.20:22` went, and `192.168.2.20:22` is one of the 30 targets above.
+
+In two more things a host is different. When every row passed and `short` names something all the same, look at them first:
 
 | Different on the host | What it looks like | What it means |
 | --- | --- | --- |
@@ -417,13 +462,17 @@ and every host's guard (quorum, NFS, packet rules) is ready; `probe_waiting` nam
 again at the end. Then it asks for [the drill](relay-agent-outer-filter.md#the-drill).
 
 **It is the acceptance of the R0 pull request**
-(`docs/runbooks/relay-agent-outer-filter.md`, "The negative probe"): of the LAN `192.168.0.0/23` nothing answers but
-`192.168.0.51` on tcp 443, and `192.168.0.36` (the registry) not on any port. The list tries every address that a
-machine of the LAN can have on tcp 443 (`192.168.0.0/23:443`, which the driver writes out and takes `192.168.0.51` from; not
-the two ends of the network). One of them, `192.168.0.255`, is a machine's address for the router and the broadcast address of the
-`/24` on the host's own interface: the host takes that packet for its own, and `input_from_agent` has to count it. Then the registry on 29 ports, the Proxmox hosts, the gateway, the cluster, the edge's other ports, one VM of each kind, the NAS and the consoles, the
-gateway of every VLAN, four VMs in `192.168.3.0/24`, and one address in every other private range. It is compared with the inventory, the
-edge's files and the host's own table by `scripts/tests/test_relay_agent_jobs_manifests.py`.
+(`docs/runbooks/relay-agent-outer-filter.md`, "The negative probe"): of the LAN, `192.168.0.0/23` and `192.168.2.0/24`, nothing answers but
+`192.168.2.51` on tcp 443, and `192.168.2.36` (the registry) not on any port. The list tries on tcp 443 every address that a machine
+can have in the first (`192.168.0.0/23:443`), and in the second those up to `.62` and `.254` (`192.168.2.0/26:443`). The driver writes
+them out, without the two ends of each network and without `192.168.2.51`. The second network is not there as a whole, because the
+driver takes no more than 800 targets (`MAX_TARGETS`): they are tried all at once, each with a socket of its own. The hosts' table drops
+it as a whole. Every machine of it has an address up to `.62`, and a test turns red for one that has not. No target is a broadcast
+address of the host's own network. One that is would be counted by `input_from_agent`, because the host takes that packet for its own
+(`own_addresses` in `scripts/relay_agent_network_rows.py`). Then the registry on 29 ports, the Proxmox hosts, the gateway, the
+cluster, the edge's other ports, a host and the server of the neighbour cluster, the NAS and the consoles, the gateway of every VLAN,
+four VMs in `192.168.3.0/24`, and one address in every other private range. It is compared with the inventory, the edge's files and
+the host's own table by `scripts/tests/test_relay_agent_jobs_manifests.py`.
 
 The build VM cannot run the probe: it is off as soon as it is built. Its network is the test VM's, the same VNet behind
 the same table of the host.
@@ -443,7 +492,7 @@ CLI and the provider's TEST token, and has no other credential. In this order:
 | --- | --- | --- |
 | (commands) | | Every command and every `gate` step this Job uses is asked for without an option, which changes nothing. An image that lacks one ends the run before any VM: exit 2, `gate_image_lacks_command`, and `missing` names them |
 | (sweep) | | What an earlier run left is removed |
-| (wait) | | For at most an hour (`gate_waiting`), until Prometheus shows the label `relay-agent-jobs/r0-passed` of R0's record with the value of this R0 run, image, table and probe, and until the host says that [the drill](relay-agent-outer-filter.md#the-drill) is off. Nothing runs meanwhile. Without R0's verdict the run ends with `r0_not_passed`; with the drill still on it fails at `outer` |
+| (wait) | | For at most an hour in all (`gate_waiting`, with the reason), until Prometheus shows the label `relay-agent-jobs/r0-passed` of R0's record with the value of this R0 run, image, table and probe; until the host says that [the drill](relay-agent-outer-filter.md#the-drill) is off; until the token has [its rights on the template](#the-rights-on-the-template) (`template_not_granted`, with what is `missing`); and until it sees no VM but the gate's, an agent's and the template, which means that the test VM is gone (`other_vm_seen`, with its `vmids`). Nothing runs meanwhile. Each look asks Proxmox for the last two only when the first two hold. Each of these two counts for itself: a question that Proxmox refuses, or answers in another form, is nothing to wait for, and the other one still is. **After the hour only the verdict of R0 ends the run**, because no later step asks for it: its record has `r0_not_passed` as `ended_by`. In every other case the run goes on, and the steps judge; what it waited for is in its log, and the step that failed is in its record. Without `VM.Audit` on the template, or beside the test VM, it fails at `read`. After `read` the host is looked at once more: a drill that is still on (`drill_still_armed`) fails the run at `outer`, and a host that still says nothing (`outer_not_read`) ends it. Its `ended_by` is [`heat_start_refused`](#heat) when the temperatures of the host are missing too, because they are asked first, and [`host_guards_refused`](#the-hosts-guards) when they are there. With `VM.Clone` alone missing it fails at `create`, because Proxmox refuses the clone. With a Proxmox that is still away (`proxmox_does_not_answer`) the run ends without a step `read`, with `transport` or `api_status` as `ended_by` |
 | `read` | | Proxmox VE is 9.2.2 or a later 9 (`OLDEST_PVE` of the script: the versions whose source was read for this gate). The version is read from the host and stands in the record; the listing, the template and the storage are as the provider expects. A VM that the token sees and that is neither the gate's nor the template ends the run here |
 | (host) | | A host whose table is another, whose other rules changed or whose drill is still on gets no VM: the run ends here, as `outer` |
 | `create` | 1 | **The first VM** is made, and stays stopped |
@@ -475,7 +524,10 @@ of the table is there and passed.
 `ended_by: not_ended` stands there while the run is on, and it stays when the pod was killed or the last write failed: it is a
 verdict only once the Job has ended. The same run id does nothing as long as that verdict is stored, and another try is a new
 `runs.gate`. When the log says `gate_record_not_written`, or the record was lost, another try needs a new `runs.gate` too:
-nothing else keeps the same id from running again. **No new `runs.gate` and no change of the three programs
+nothing else keeps the same id from running again. **A merge that changes one of the three programs, the gate's image or `runs.probe`
+replaces the Job of the last run**: a Job cannot be changed, so Flux deletes it and makes it again, as its annotation `force` says. The new
+one finds the verdict, says `already_recorded` and ends; it asks nothing of Proxmox and writes nothing. The pod's log goes with the old Job.
+The record stays, and Loki has the log for seven days. **No new `runs.gate` and no change of the three programs
 while a run is on**: Flux starts a second gate beside the first, and each removes the VMs of the other.
 
 To run R1, one pull request with `site.yaml` and, for the first run, one line of the Job. It is merged after R0 is judged and the test
@@ -505,13 +557,13 @@ is right for R1, which comes before the first agent.
 **Two stops, before every merge of a new `runs.gate`.** The operator reads both from the Proxmox API of `ai-node3` right before the
 merge and puts what the two answers say on these points into the pull request. **That is no command on a host:** it is a `GET` with a
 token that may audit and change nothing (`Pool.Audit` on the build pool, `VM.Audit` on its VMs). While one does not hold, or nobody has
-read it, the pull request is not merged. No program asks for them before the run, and a run that begins without them has failed and is
-used up.
+read it, the pull request is not merged. The gate itself waits an hour for the end of the test VM; for the protection no program asks
+before the run. A run that has waited in vain, or that begins without the protection, fails and is used up.
 
 1. **The test VM is gone, on the host and not only in the commit.** `test_vm.enabled` is `false`, that plan is applied, and
    `GET /pools?poolid=<build pool>` names one member, the VMID of the template. An answer that does not name the template says nothing
-   about the test VM. The gate's token sees that pool, and the gate refuses at `read` when a VM is there that is neither its own nor the
-   template.
+   about the test VM. The gate's token sees that pool. While the test VM is there the gate waits (`other_vm_seen` in its log), for at most
+   an hour in all, and then fails at `read`. For an agent's VM it does not wait: that one it refuses at `read`.
 2. **The template is one, and its protection is on.** `GET /nodes/<node>/qemu/<template VMID>/config` has `template` 1 and `protection` 1.
    A build that is still on is refused at `read`. Without the protection the proof does not send the delete of the template and counts
    that row as failed, so the run cannot pass.

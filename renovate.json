@@ -195,6 +195,23 @@
       "enabled": false
     },
     {
+      "description": "Keep OpenTofu in the relay-agent workflows in the 1.12 series. CI validates the modules and writes their lock files for the OpenTofu that the cluster runs, so it does not run ahead of that one; docs/runbooks/relay-agent-applier.md and the test named here say which version it is. #2987 proposed 1.13.14. Patches within 1.12 still flow. The package is the name Renovate's github-actions manager gives `tofu_version` of opentofu/setup-opentofu (read in 44.150.1, known-actions/github-releases.ts); its depName `opentofu` would match nothing here. extractVersion takes the `v` off the release tags before versions are compared, so a patch is written as the files have it, 1.12.16 and not v1.12.16. Lift this hold in the change that moves the cluster to a new series. Pinned by scripts/tests/test_renovate_config.py (test_opentofu_in_ci_stays_in_the_series_of_the_appliers_runner), which compares it with the version that the cluster's manifest names.",
+      "matchFileNames": [
+        ".gitea/workflows/relay-agent-offline-check.yaml",
+        ".gitea/workflows/relay-agent-sdn.yaml",
+        ".gitea/workflows/relay-agent-site-render.yaml"
+      ],
+      "matchPackageNames": ["opentofu/opentofu"],
+      "extractVersion": "^v(?<version>.+)$",
+      "allowedVersions": "/^1\\.12\\./"
+    },
+    {
+      "description": "Keep the Python of scripts/relay-agent-host-run/compose.yaml in the 3.13 series. scripts/relay_agent_host_run.py was tested with that series (its test runs in Debian 13, whose Python is 3.13). #3015 proposed 3.15. New digests of the 3.13 image still flow: allowedVersions filters newer versions only. Scoped to this one file, so other Python images keep their updates. Lift this hold in a change that runs the program's tests (scripts/tests/relay-agent-host-run/compose.yaml) with the new series. Pinned by scripts/tests/test_renovate_config.py (test_the_host_run_containers_python_stays_in_its_tested_series).",
+      "matchFileNames": ["scripts/relay-agent-host-run/compose.yaml"],
+      "matchPackageNames": ["docker.io/library/python"],
+      "allowedVersions": "/^3\\.13[.-]/"
+    },
+    {
       "description": "pi-web's live browser suite (scripts/browser/pi-web/): @playwright/test in package.json launches the browser builds of its own version, and the Dockerfile's mcr.microsoft.com/playwright image is what ships them, so the npm package and the image tag move in ONE PR. minimumGroupSize 2 keeps Renovate from opening that PR with only one of the two, since the npm release and the image can become visible in different runs. scripts/tests/test_pi_web_playwright_versions.py fails CI when the two differ, whoever made the change. Scoped to that directory, so other @playwright/test users keep their own updates. Must stay BEFORE the campaign freeze rule, which test_campaign_freeze_holds_relay_paths requires to be last.",
       "matchFileNames": ["scripts/browser/pi-web/**"],
       "matchPackageNames": ["mcr.microsoft.com/playwright", "@playwright/test"],

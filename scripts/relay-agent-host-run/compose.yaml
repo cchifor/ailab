@@ -3,10 +3,10 @@
 #
 #   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm look
 #   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm archive --commit <full commit id of main>
-#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm dry-run --host 192.168.0.4 --approved "<the line>" host
-#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run --host 192.168.0.4 --approved "<the line>" host
-#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run-identity --host 192.168.0.4 --approved "<the line>" identity
-#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm --no-deps run --host 192.168.0.4 --approved "<the line>" teardown
+#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm dry-run --host 192.168.2.4 --approved "<the line>" host
+#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run --host 192.168.2.4 --approved "<the line>" host
+#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run-identity --host 192.168.2.4 --approved "<the line>" identity
+#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm --no-deps run --host 192.168.2.4 --approved "<the line>" teardown
 #   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm forge-token sweep
 #
 # `look` says whether the kubeconfig is one that this program uses: `yes`, or which word of it is wrong. It has no network and makes no token.
@@ -41,8 +41,8 @@
 #
 # WHERE THEY CONNECT, and nowhere else:
 #   github.com, port 443          archive, dry-run, run and run-identity, to read main. Without a login
-#   192.168.0.2, .3 or .4         dry-run, run and run-identity, port 22: the one host of --host
-#   192.168.0.40, port 6443       token, token-identity and forge-token: the API of the cluster
+#   192.168.2.2, .3 or .4         dry-run, run and run-identity, port 22: the one host of --host
+#   192.168.2.40, port 6443       token, token-identity and forge-token: the API of the cluster
 #   git.chifor.me, port 443       forge-token, once: that the token is refused after its end
 #   nowhere                       look: it has no network
 #
@@ -68,7 +68,7 @@ x-safe: &safe
 
 x-base: &base
   <<: *safe
-  image: docker.io/library/python:3.13-bookworm@sha256:073ffebb96ae4d0ed73ccad59f08c47bd84af8a79f5258130f8458ac50ad9ff4
+  image: docker.io/library/python:3.13-bookworm@sha256:13fd93ea124518ab0c504b2eabd13e11d22706a958c82c0091b0399f22c2f82f
   tmpfs: ["/home/hostrun:mode=0700,uid=1000,gid=1000,size=512m,noexec,nosuid,nodev"]
   environment: { HOME: /home/hostrun, PYTHONDONTWRITEBYTECODE: "1" }
   cpus: 2

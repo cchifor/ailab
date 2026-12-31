@@ -53,10 +53,10 @@ change ([relay-agent-bootstrap.md](relay-agent-bootstrap.md)).
 | Bridged across a firewall bridge (in and out on the same `fwbr`) | Not judged here |
 | Anything on the firewall bridge of another guest (a Talos control plane, a runner) | Not judged here |
 | From an agent VNet, forwarded, IPv6 | Drop |
-| From an agent VNet to the LAN registry `192.168.0.36`, any port, any protocol, any source | Drop, by a rule of its own before every other IPv4 rule: its own counter, its own log prefix |
-| From an agent VNet, forwarded, leaving by anything but `vmbr0` | Drop (the storage links, another VNet, a sibling on the same VNet) |
+| From an agent VNet to the LAN registry `192.168.2.36`, any port, any protocol, any source | Drop, by a rule of its own before every other IPv4 rule: its own counter, its own log prefix |
+| From an agent VNet, forwarded, leaving by anything but `vmbr0v2` | Drop (`vmbr0`, the storage links, another VNet, a sibling on the same VNet) |
 | From an agent VNet, forwarded, source outside that VNet's `/24` | Drop |
-| From an agent VNet to `192.168.0.51` tcp/443 (the edge pin, from the pin table) | Accept |
+| From an agent VNet to `192.168.2.51` tcp/443 (the edge pin, from the pin table) | Accept |
 | From an agent VNet to the hard-deny set of plan A5 | Drop |
 | From an agent VNet to the internet on 25, 465, 587, 53 or 853, tcp or udp | Drop, each by a rule and a counter of its own. The ports are `EXCEPT_PORTS` and `DNS_PORT` of `scripts/relay_agent_firewall.py`, the one source that the NIC group and `exceptPorts` of relay's site input use too |
 | From an agent VNet to anything else (the internet) | Passes this table; the NIC group (S21b) is what narrows it |
@@ -89,29 +89,37 @@ table's, and the ARP rule of the second table for the firewall bridges.
 
 ### The LAN registry
 
-No guest of an agent VNet may reach the registry (`192.168.0.36`): what an agent VM runs comes out of its
+No guest of an agent VNet may reach the registry (`192.168.2.36`): what an agent VM runs comes out of its
 image and through the edge, and the images on the registry are not an agent's to read. The hard-deny set
 holds its address already. The rule for it alone is there so that **an attempt is visible**:
 
 ```
-chain forward_from_agent { meta nfproto ipv6 ...  ip daddr 192.168.0.36 counter goto drop_registry  ... }
+chain forward_from_agent { meta nfproto ipv6 ...  ip daddr 192.168.2.36 counter goto drop_registry  ... }
 chain drop_registry      { limit rate 5/second burst 20 packets log prefix "relay-agent-outer registry: " level info
                            counter drop }
 ```
 
-The renderer takes the address from the group `registry` of `inventory/hosts.yml`: a registry that moves is a
-stale table, and the check fails. `verify` refuses a table in which that rule is not the first after the IPv6 drop, and one with any accept that
+The renderer takes the address from `relay_agent_lan_address` in the group `registry` of `inventory/hosts.yml`, as it does for the
+hosts. `verify` refuses a table in which that rule is not the first after the IPv6 drop, and one with any accept that
 covers the address; the pin table refuses the address as a pin (`scripts/edge/agent_pins.py`). A frame a guest
 addresses to its own firewall bridge meets the firewall-bridge guard first and counts there.
 
 ### The two chains that change a packet
 
-`snat_from_agent` (`type nat hook postrouting`) rewrites what an agent `/24` sends out of `vmbr0` to that
+`snat_from_agent` (`type nat hook postrouting`) rewrites what an agent `/24` sends out of `vmbr0v2` to that
 host's LAN address. `ct_zone_agent` (`type filter hook prerouting`, before conntrack) tracks packets on
 the firewall bridge of an **agent** VM in zone 1, so that their bridged pass does not settle the
 translation of the routed one. Proxmox's SDN would write both itself, the second for every guest of the
 host (`-i fwbr+`), so its `snat` is off in `kubernetes/infra/relay-agent-sdn`. A host whose table is gone
 has no translation either: its agents get no answer from the LAN, and nothing else changes.
+
+That address is `relay_agent_lan_address` of the host in `inventory/hosts.yml`. It is the host's `ansible_host`, and the check of
+the site values (`scripts/relay_agent_site.py`) refuses an inventory in which the two differ. The hosts compare the table by its
+hash, so both change only in the pull request whose host release brings the new table to the hosts. A host that has another
+address than its table gives its agents no answer from outside until the release. Nothing is opened by it. The bridge with
+that address, `vmbr0v2`, is in the table too (`UPLINK` in `scripts/relay_agent_outer_filter.py`): when an address goes to another
+bridge of the host, the same release changes both. `vmbr0`, the bridge of the other guests on the same card, is in no rule, and is no
+way out for an agent VNet.
 
 ### The agents' share of the connection table
 
@@ -127,7 +135,7 @@ load (below), and nothing here changes it.
 The number is for the VNet and not for one VM, because the first version runs one VM at a time. With more
 than one, a VM can use up what its siblings share; it cannot reach the host's other guests.
 
-A packet that conntrack calls invalid is dropped too: it would not be translated, and would leave `vmbr0`
+A packet that conntrack calls invalid is dropped too: it would not be translated, and would leave the host
 with an address of the VNet.
 
 ### Which address a VM may use
@@ -174,7 +182,7 @@ For an agent VM the two rules are expected to touch no legitimate traffic, for t
 inferred from Linux bridge behaviour and neither tested on a host**:
 
 - a firewall bridge carries no host address. What a guest sends to the host, or through it, leaves
-  the firewall bridge by the veth pair and arrives on the VNet bridge or on `vmbr0`;
+  the firewall bridge by the veth pair and arrives on the VNet bridge or on another bridge of the host;
 - a frame that is only bridged across a firewall bridge passes the forward hook (with
   `bridge-nf-call-iptables` on) with the same bridge as incoming and outgoing interface, which the
   forward rule excludes.
@@ -303,7 +311,7 @@ run.
    nft list tables                                        # every table that exists today
    iptables -V                                            # (nf_tables) or (legacy)
    sysctl net.bridge.bridge-nf-call-iptables 2>&1
-   sysctl net.ipv4.ip_forward net.ipv4.conf.vmbr0.forwarding
+   sysctl net.ipv4.ip_forward net.ipv4.conf.vmbr0.forwarding net.ipv4.conf.vmbr0v2.forwarding
    sysctl net.ipv4.conf.all.arp_ignore net.ipv4.conf.all.rp_filter net.ipv4.conf.default.rp_filter
    sysctl net.ipv4.conf.default.forwarding
    ip -br link show type bridge | grep -E '^fwbr' ; echo "exit $?"     # every firewall bridge on this host
@@ -316,7 +324,9 @@ run.
    Stop if `nft` or `unshare` is missing: this role installs no package on a hypervisor, and adding
    one is a decision. Stop if `nftables.service` is enabled or active: it runs `flush ruleset`,
    which would remove this table and every iptables rule on the host; find
-   out who enabled it. Stop if one of the three tables already exists. Record the rest: the
+   out who enabled it. Stop if one of the three tables already exists. Stop if `net.ipv4.ip_forward` or
+   `net.ipv4.conf.vmbr0v2.forwarding` is not 1: the answers to an agent arrive on that bridge. What `vmbr0`'s switch says does
+   not matter for the agents. Record the rest: the
    `nft list tables` output is what [Read-back](#read-back) compares with.
 
    The four lines about `fwbr` are for [the firewall bridges](#the-firewall-bridges). `arp_ignore` and
@@ -339,7 +349,7 @@ run.
    ```
 
    From outside the host, read-only: etcd is 3 of 3 and in sync
-   (`kubernetes/infra/_out/talosctl-1142.exe -n 192.168.0.41 etcd status`), and `https://<host>:8006`
+   (`kubernetes/infra/_out/talosctl-1142.exe -n 192.168.2.41 etcd status`), and `https://<host>:8006`
    and port 22 answer.
 7. **No session is needed.** The draft asked for an operator's SSH session held open through the
    load. The wrapper arms the dead-man on the host and decides on the host; if the host cannot be
@@ -473,6 +483,14 @@ any time. At the end of each good release the wrapper takes a new reading (`rela
 moved since the last one (`other rules|` in its journal). So R0 asks what changed since that release, not since the
 timer was armed months ago.
 
+**One program takes the reading and another one judges it.** The wrapper arms the timer with the program that lies on the
+host. Then the converge lays down the one of the new release, and that one compares. So a release that loads a new table has
+to read exactly what the release before it read: one switch more ends its trial red, although nothing has moved. A change of
+the reading comes with a release that leaves the table as it is. That one arms no timer, and at its end it takes the first new
+reading. `test_the_reading_is_the_one_of_the_program_that_lies_on_the_hosts` holds this. It is also why `vmbr0v2` is not among
+the switches yet, although the answers to the agents arrive there: it comes with the next release that loads no new table.
+Until then the operator reads that switch before a release that loads a table ([Preconditions](#preconditions), point 4).
+
 The chains pve-firewall writes per guest (`PVEFW-`, `GROUP-`, `tap<vmid>...`) are left out of the
 comparison: they come and go with the guests. The reads below are for an incident at the host's
 console; nobody runs them for an apply.
@@ -507,7 +525,7 @@ in the build pool, holding no secret. `kubernetes/apps/relay-agent-jobs/parity-p
 the checks from inside it through the guest agent and stores the result; the next plan destroys
 the VM.
 
-**The edge change (S20d) comes first, never after.** Without it a VM reaches `192.168.0.51` as its host's LAN address, which
+**The edge change (S20d) comes first, never after.** Without it a VM reaches `192.168.2.51` as its host's LAN address, which
 the edge trusts like any device of the LAN, and it would be served every internal name. This table cannot help: it sees an
 address and a port, not a name.
 
@@ -518,7 +536,7 @@ The draft's hand procedure had six steps. The table keeps their numbers, because
 | --- | --- | --- |
 | 1. Before | `pve-firewall status` is `disabled/running`; the check with `--require-enabled` exits 0 | The host tier's run; the datacenter firewall is not enabled in the first version |
 | 2. Create the test VM | A stock live image, on the console, outside every pool | The pool object's test VM, a linked clone of the template |
-| 3. In the guest | An address of the `/24`; the gateway as route and resolver; link-local IPv6 only; a renewal; `relay.chifor.me` resolves to `192.168.0.51`; the internet answers; the gateway does not answer a ping; the host's 8006 and a LAN address time out | The network rows of R0 and of R1: what must answer and what must not. A row that connects proves a lease, its gateway and its resolver. **Read by nobody**: the renewal, the absence of a routable IPv6 address, the ping of the gateway |
+| 3. In the guest | An address of the `/24`; the gateway as route and resolver; link-local IPv6 only; a renewal; `relay.chifor.me` resolves to `192.168.2.51`; the internet answers; the gateway does not answer a ping; the host's 8006 and a LAN address time out | The network rows of R0 and of R1: what must answer and what must not. A row that connects proves a lease, its gateway and its resolver. **Read by nobody**: the renewal, the absence of a routable IPv6 address, the ping of the gateway |
 | 4. The same again through a firewall bridge | The NIC with `firewall=1`; from the guest, the host's LAN address on-link and a LAN address through the bridge's MAC; all three attempts time out, with `drop:` lines showing `IN=fwbr<vmid>i0` | The template's NIC has the flag, so every clone sits behind `fwbr<vmid>i0` and the R0 network rows and the R1 gate run through it. The attempts that need a hand-made route or neighbour entry have no object yet; see [Open](#open), item 11 |
 | 5. On the host | The lease and the renewal in the journal of `relay-agent-vnet-dns`; the DHCP and DNS counters above 0; `new:` lines with the guest's address, not the host's; `drop:` lines for the refused attempts | The counters: the Jobs read them before and after the network rows ([The watch](#the-watch)). **The lease, the renewal and the lines are read by nobody**: they stay in the host's own journal ([Where the log lines are kept](#where-the-log-lines-are-kept)) |
 | 6. Destroy it | The VM is gone; nothing is attached; its firewall bridge is gone | The pool object's next plan, after `test_vm_enabled` is false |
@@ -536,13 +554,13 @@ What must hold, whoever reads it:
 
 The acceptance of the network, for R0 and for every later release:
 
-> From an agent VM and the probe VM (and the build VM) no connection to `192.168.0.36` on any port, and none to
-> the LAN `192.168.0.0/23` other than `192.168.0.51` tcp 443.
+> From an agent VM and the probe VM (and the build VM) no connection to `192.168.2.36` on any port, and none to
+> the LAN, `192.168.0.0/23` and `192.168.2.0/24`, other than `192.168.2.51` tcp 443.
 
 | Part | Held by |
 | --- | --- |
-| The rendered table lets none through, whatever the address in a VNet, the port, the protocol or the state | `scripts/tests/test_relay_agent_outer_filter.py`: every address of the three `/24`s to the registry, and every address of the LAN `/23` |
-| No rule of the first version allows it, at the edge or in a pin | `scripts/edge/agent_pins.py` refuses `192.168.0.36` as a pin; the outer filter refuses an accept that covers it |
+| The rendered table lets none through, whatever the address in a VNet, the port, the protocol or the state | `scripts/tests/test_relay_agent_outer_filter.py`: every address of the three `/24`s to the registry, and every address of the LAN's `/23` and `/24` |
+| No rule of the first version allows it, at the edge or in a pin | `scripts/edge/agent_pins.py` refuses the registry's address as a pin; the outer filter refuses an accept that covers it |
 | On the running host, from inside a VM | The probe Jobs of `kubernetes/apps/relay-agent-jobs`: a list of addresses and ports that must not answer, and the edge, which must ([relay-agent-jobs.md](relay-agent-jobs.md)). A probe tries ports, it cannot try all 65535: the table's own test is what covers the rest |
 | The attempts are dropped HERE | The Jobs read this table's counters before and after the rows ([The watch](#the-watch)). Every group of targets has the rule that must have counted it, with the number of attempts, which are one packet each. A connection that failed and was not counted did not reach this table, and proves nothing about it |
 
@@ -624,7 +642,7 @@ Record per host in `results/s20e-outer.md` in the relay repository
 ## Reading the logs
 
 ```bash
-journalctl -k --no-pager | grep 'relay-agent-outer new: '    # IN=<vnet> OUT=vmbr0 SRC=<guest> DST= PROTO= DPT=
+journalctl -k --no-pager | grep 'relay-agent-outer new: '    # IN=<vnet> OUT=vmbr0v2 SRC=<guest> DST= PROTO= DPT=
 journalctl -k --no-pager | grep 'relay-agent-outer drop: '
 journalctl -k --no-pager | grep 'relay-agent-outer registry: '   # an attempt to reach the LAN registry
 nft list chain inet relay_agent_outer forward_from_agent | grep drop_registry   # how many packets, in all
@@ -834,7 +852,7 @@ Each of these is an assumption of the draft. The step that settles it is named.
 | `nft` accepts a named set of type `ifname` with `flags interval` and prefix elements (`"fwbr9100i*"`), and prints it the same way for the kernel's table and for the scratch one. From the nftables release notes (1.0.3 and later; Proxmox VE 9 is on Debian 13), not read on a host | Step 1, the scratch-namespace proof: a refusal stops the run with nothing loaded |
 | `nft -s list ruleset` and `iptables-save` print the same text twice while nobody changes a rule | The first `deadman cancel`. If they do not, the cancel is refused and the timer removes the table: the safe side |
 | `nft list table` prints each rule as the file has it but for the counter's numbers, so that the watch's `rule` is the text the Jobs ask for | R0: a rule that is not reported under its name fails the run (`not counted at all`) |
-| With `bridge-nf-call-iptables` on, frames bridged on `vmbr0` pass this table's forward chain untouched | Step 5: the two zero counts |
+| With `bridge-nf-call-iptables` on, frames bridged on `vmbr0` or `vmbr0v2` pass this table's forward chain untouched | Step 5: the two zero counts |
 | SNAT happens after the forward hook, so the log shows the guest's address | The lease check, step 4 |
 | The unit, ordered before `network-pre.target`, loads at boot (the kernel loads `nf_tables`, conntrack and the log module on demand that early) and before `pve-guests` | S21e |
 | udev applies `sysctl.d` to a bridge when it appears, and the `-` prefix is accepted | Step 8, after S20b creates a VNet on a host that already has the file; S21e |

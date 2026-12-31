@@ -30,7 +30,8 @@ variable "relay_worker_nodes" {
   validation {
     condition = alltrue([for k, v in var.relay_worker_nodes :
       k == "relay-worker-1" && v.node_name == "ai-node3" && v.vm_id == 4304 &&
-      v.ip == "192.168.0.52" && v.host_ip == "192.168.0.4" &&
+      # host_ip: ai-node3 on Home, or on Infra since C2 S3 (2026-12-30); the worker itself stays on .52 until its move.
+      v.ip == "192.168.0.52" && contains(["192.168.0.4", "192.168.2.4"], v.host_ip) &&
       v.cores == 12 && v.memory_mib == 24576 && v.disk_gb == 200
     ])
     error_message = "Only the measured ai-node3 pilot (4304, .52, 12 CPU/24 GiB/200 GiB) is approved by this capacity proposal; widening requires a reviewed change."

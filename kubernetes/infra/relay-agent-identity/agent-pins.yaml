@@ -14,7 +14,7 @@
 #
 # Rules, enforced by scripts/edge/agent_pins.py and scripts/tests/test_agent_pins.py (CI: script-tests):
 #   - two kinds of row and no third: `vnet-gateway` (one per Proxmox host) and `edge` (one per edge host name);
-#   - an `edge` row's address is the edge VIP (`vip` in hostnames.yaml), tcp/443 only, tier `agent`;
+#   - an `edge` row's address is `edge_vip` below, tcp/443 only, tier `agent`;
 #   - the `edge` rows are exactly relay, git and router. Adding a host is an owner decision (OA3, O17): change
 #     AGENT_EDGE_HOSTS in agent_pins.py in the same pull request, so the addition is visible in review;
 #   - a `vnet-gateway` row carries DNS (udp and tcp 53) and DHCP (udp 67) only. DHCP is not a firewall rule:
@@ -28,8 +28,10 @@
 # and every reader that turns this table into a rule (S21b, D14) must use the complete form.
 version: 1
 
-# Must equal `vip` in kubernetes/edge/hostnames.yaml (192.168.0.51, the MetalLB pool `edge`).
-edge_vip: 192.168.0.51
+# The edge's address in the packet table that the hosts have loaded. It is the `vip` of kubernetes/edge/hostnames.yaml, and
+# agent_pins.py refuses another one. The hosts compare their table by its hash, so this line and the three `edge` rows
+# below change only in the pull request of a host release, and that `vip` with them.
+edge_vip: 192.168.2.51
 
 pins:
   # ---- the VNet gateway of each host: the only resolver and the DHCP server of that host's agent VNet ----------
@@ -67,14 +69,14 @@ pins:
       - { name: dhcp, proto: udp, port: 67, via: vm-dhcp-option }
 
   # ---- the edge VIP, tcp/443, for the host names admitted to the agent tier (S20d) -------------------------------
-  # One address and one port for all three: the firewall group holds ONE allow (192.168.0.51/32 tcp 443), and the
+  # One address and one port for all three: the firewall group holds ONE allow (192.168.2.51/32 tcp 443), and the
   # edge decides by host name. Agents reach the VIP as their host's LAN address (SNAT), which is why S20d adds the
   # agent tier in the same change that takes .2/.3/.4 out of the LAN tier.
   - id: edge-relay
     kind: edge
     host: relay
     endpoint: the Relay hub (connector channel, nonce redemption, brokered credentials)
-    address: 192.168.0.51
+    address: 192.168.2.51
     edge_tier: agent
     services:
       - { name: https, proto: tcp, port: 443, via: security-group-rule }
@@ -82,7 +84,7 @@ pins:
     kind: edge
     host: git
     endpoint: the forge (Gitea); live proof in S48
-    address: 192.168.0.51
+    address: 192.168.2.51
     edge_tier: agent
     services:
       - { name: https, proto: tcp, port: 443, via: security-group-rule }
@@ -90,7 +92,7 @@ pins:
     kind: edge
     host: router
     endpoint: the LLM Router edge (inference with a hub-brokered key)
-    address: 192.168.0.51
+    address: 192.168.2.51
     edge_tier: agent
     services:
       - { name: https, proto: tcp, port: 443, via: security-group-rule }

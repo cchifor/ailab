@@ -34,10 +34,10 @@
 version: 1
 
 proxmox:
-  # false: the API certificate of the node is VERIFIED, for the address the endpoint names (https://<ansible_host of
-  # identity.yaml's node>:8006/), under the CA certificate of host-facts.yaml. There is no insecure mode anywhere: the
-  # Jobs' driver has none, and the runners get the CA in kubernetes/apps/relay-agent-iac/pve-ca.yaml. `true` would
-  # hand the Proxmox token to whoever answers at that address.
+  # false: the API certificate of the node is VERIFIED, for the address the endpoint names (https://<relay_agent_lan_address
+  # of identity.yaml's node in inventory/hosts.yml>:8006/, the one that the hosts' packet table has too), under the CA
+  # certificate of host-facts.yaml. There is no insecure mode anywhere: the Jobs' driver has none, and the runners get the CA
+  # in kubernetes/apps/relay-agent-iac/pve-ca.yaml. `true` would hand the Proxmox token to whoever answers at that address.
   insecure: false
 
 release:
@@ -130,7 +130,7 @@ runs:
   # The R0 run. A new value runs the probe again. The host that is drilled knows the name only from a host release, so the
   # same pull request sets `probe.host_release` of kubernetes/apps/relay-agent-jobs/probe-config.yaml to the number of the
   # next one, and no VM starts for the run before that one is applied (docs/runbooks/relay-agent-jobs.md).
-  probe: r0-2
+  probe: r0-3
   # The R1 run and the image of its gate (digest-pinned). NOT PART OF R0. `unset` and the `registry.invalid` name mean "no R1
   # run": the gate Job is committed suspended with them, and `.invalid` never resolves (RFC 2606).
   # BEFORE A NEW VALUE IS MERGED HERE THE HOST HAS SAID THAT THE TEST VM IS GONE and that the template is protected: the gate's token

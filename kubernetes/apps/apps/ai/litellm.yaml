@@ -63,7 +63,7 @@ data:
       # from the restored llama-swap entry's -c/--parallel, and regenerate the consumers with
       # `just af-gen-litellm` (never hand-edit Open WebUI's model_ids or the checksum).
       # ---- CLOUD GPU CLUSTER (cloud3, 3x RTX 3090 = 72 GiB VRAM; GPU3 pulled, cloudlab #52) --------------
-      # Served by llama-swap in LXC 5101 on cloud3 at 192.168.0.26:8080 — a plain LAN address, not a
+      # Served by llama-swap in LXC 5101 on cloud3 at 192.168.2.26:8080 (Infra, VLAN 2, since C2) — a plain address, not a
       # k8s Service: the `pve` cloud cluster is a SEPARATE Proxmox cluster and these are not cluster
       # workloads. Serving side: git.chifor.me/cchifor/cloudlab (host/llama-swap.yaml).
       #
@@ -144,7 +144,7 @@ data:
       # It does NOT self-heal: the unit sets Restart=no, and switching it to Restart=on-failure would
       # NOT help either, because the process never dies -- it keeps serving 200s. Only a restart or a
       # CONTENT-validating check ends it. RECOVERY -- note WHERE it runs: the engine is LXC 5103
-      # (192.168.0.28), so the command is `pct exec 5103 -- systemctl restart vllm-qwen38` on the
+      # (192.168.2.28), so the command is `pct exec 5103 -- systemctl restart vllm-qwen38` on the
       # cloud2 HOST (192.168.0.21), i.e. `python scripts/node-ssh.py 192.168.0.21 "pct exec 5103 --
       # systemctl restart vllm-qwen38"` from cloudlab. Run against .28 it does not exist. THE RESTART
       # IS NOT THE FIRST ACTION: runbook §11 makes the capture mandatory first (serve.log tail,
@@ -354,7 +354,7 @@ data:
       - model_name: qwen3.8-27b-vllm-cloud
         litellm_params:
           model: openai/qwen3.8-27b
-          api_base: http://192.168.0.28:18020/v1
+          api_base: http://192.168.2.28:18020/v1
           api_key: "sk-noauth"
           temperature: 1.0
           top_p: 0.95
@@ -368,7 +368,7 @@ data:
       - model_name: qwen3.8-27b-vllm-cloud
         litellm_params:
           model: openai/qwen3.8-27b
-          api_base: http://192.168.0.26:8080/v1
+          api_base: http://192.168.2.26:8080/v1
           api_key: "sk-noauth"
           temperature: 1.0
           top_p: 0.95
@@ -397,7 +397,7 @@ data:
       - model_name: qwen3.8-27b-vllm-fast-cloud
         litellm_params:
           model: openai/qwen3.8-27b
-          api_base: http://192.168.0.28:18020/v1
+          api_base: http://192.168.2.28:18020/v1
           api_key: "sk-noauth"
           temperature: 0.7
           top_p: 0.8
@@ -428,7 +428,7 @@ data:
       # chat stored on this id picks another model. It was the PLANNING tier from 2026-09-08 (80B-class
       # MoE, ~60 tok/s decode on cloud3's llama.cpp b12020, max_input_tokens 229376 = 262144 - 32768).
       # ---- IMAGE GENERATION: cloud1, Qwen-Image-2.1 ON DEMAND (since 2026-11-07; ADR 0033) ------
-      # Served through cloud1's llama-swap on 192.168.0.27:8080 (LXC 5102, cloudlab runbook §16): the
+      # Served through cloud1's llama-swap on 192.168.2.27:8080 (LXC 5102, cloudlab runbook §16): the
       # same qwen-image-api + loopback ComfyUI as before, now started on demand on one of cloud1's two
       # RTX 3090s. Both model ids are aliases of llama-swap's `qwen-image` entry, forwarded as themselves,
       # so the model id still picks the workflow; nothing else of a request reaches the graph.
@@ -439,7 +439,9 @@ data:
       # llama-swap holds it through the load for up to its healthCheckTimeout (900 s). The 22.5 s / 4.8 s
       # figures below are WARM renders on cloud2; cloud1's cold path is measured by its phase-2 gates.
       # No NetworkPolicy selects LiteLLM (namespace ai has only text-embeddings'), so its egress to
-      # 192.168.0.27:8080 needs no rule. Until 2026-11-07 this was cloud2's 192.168.0.28:8190 on
+      # 192.168.2.27:8080 needs no rule in the cluster. Since C2 (2026-12) the CT and the cluster's nodes are both on
+      # Infra (VLAN 2), so the path stays in that zone and no inter-VLAN gateway rule is involved.
+      # Until 2026-11-07 this was cloud2's 192.168.0.28:8190 on
       # GPU-db1d635e, a card that now serves cloud2's qwen.
       #   qwen-image-2.1       Comfy-Org template, INT8, 40 steps (edits 25)   1024² warm 22.5 s, edit 24.5 s
       #   qwen-image-2.1-fast  Viggle turbo v0.2.1 LoRA unmerged, 6 steps      1024² warm  4.8 s, edit 12.7 s
@@ -460,13 +462,13 @@ data:
       - model_name: qwen-image-2.1-cloud
         litellm_params:
           model: openai/qwen-image-2.1
-          api_base: http://192.168.0.27:8080/v1
+          api_base: http://192.168.2.27:8080/v1
           api_key: "sk-noauth"
         model_info: { mode: image_generation }
       - model_name: qwen-image-2.1-fast-cloud
         litellm_params:
           model: openai/qwen-image-2.1-fast
-          api_base: http://192.168.0.27:8080/v1
+          api_base: http://192.168.2.27:8080/v1
           api_key: "sk-noauth"
         model_info: { mode: image_generation }
       # qwen3.8-27b — the quality tier, ON-DEMAND on node1 (.44) :8082 via its own llama-swap
@@ -982,7 +984,13 @@ spec:
         # config LiteLLM parses changes; one rolling restart.
         # BUMPED 2026-11-06: cloud3 rejoins qwen3.8-27b-vllm-cloud as its second deployment.
         # BUMPED 2026-11-07: the two image routes move to cloud1's llama-swap (192.168.0.27:8080).
-        checksum/config: "a8da7b97ce7a"
+        # BUMPED 2026-12-31: the two image routes follow cloud-exec-1 (CT 5102) to its Infra address
+        # (192.168.2.27:8080, C2).
+        # BUMPED 2026-12-31: qwen3.8-27b-vllm-cloud's cloud3 deployment follows cloud-llm-3 (CT 5101) to its Infra
+        # address (192.168.2.26:8080, C2).
+        # BUMPED 2026-12-31: qwen3.8-27b-vllm-cloud and qwen3.8-27b-vllm-fast-cloud's cloud2 engine follows cloud-exec-2
+        # (CT 5103) to its Infra address (192.168.2.28:18020, C2).
+        checksum/config: "91208a31c633"
         # Rolls the pod when chatgpt_chat.py changes. That file is merged into the litellm-config
         # ConfigMap by kustomization.yaml (kustomize configMapGenerator, behavior: merge, no name
         # hash), so like config.yaml it updates IN PLACE and nothing else rolls the Deployment on an

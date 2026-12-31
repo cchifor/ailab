@@ -28,7 +28,7 @@ ENV = {
     "PVE_ORIGIN": "https://pve.invalid:8006", "NODE": NODE, "OTHER_NODES": "ai-node1 ai-node2", "POOL": "relay-agent-vms",
     "SCRATCH_VMID": SCRATCH, "TEMPLATE_VMID": TEMPLATE, "FOREIGN_VMID": FOREIGN, "STORAGE": "relay-agent-vm",
     "FOREIGN_STORAGES": "local-lvm qnap-nfs", "FOREIGN_VOLUME": f"local-lvm:vm-{FOREIGN}-disk-0", "AGENT_BRIDGE": "agentv3",
-    "LAN_BRIDGE": "vmbr0", "NETWORK_OWNER": "template",
+    "LAN_BRIDGES": "vmbr0 vmbr0v2", "NETWORK_OWNER": "template",
 }
 CURL = r'''#!/usr/bin/env python3
 """Test stand-in of curl. RIGHTS: {"scratch": [...], "template": [...], "storage": [...], "bridge": [...], "node": [...]} of the token."""
@@ -39,12 +39,21 @@ method, target = value("--request") or "GET", args[-1]
 path, _, query = target.split("/api2/json", 1)[1].partition("?")
 
 
+def stop(text):
+    """The proof discards what curl says and shows a row without an answer, so the reason is written down for the test."""
+    with open(os.environ["CURL_LOG"] + ".stop", "a") as log:
+        log.write(text + "\n")
+    raise SystemExit(text)
+
+
 def sent():
     """The form as curl sends it: --data as it is, of --data-urlencode "name=content" the content encoded, joined by "&"."""
     parts = []
     for option, text in zip(args, args[1:]):
         if option == "--data-urlencode":
-            name, _, content = text.partition("=")
+            name, equals, content = text.partition("=")
+            if not name or not equals:
+                stop("--data-urlencode without a name: curl would send " + text + " as a value of nothing")
             parts.append(name + "=" + urllib.parse.quote(content, safe=""))
         elif option == "--data":
             parts.append(text)
@@ -73,8 +82,8 @@ def vm(vmid):
 
 
 def changed(vmid, options):
-    """The options of a configuration write or a create: the format of each, before the right for any of them is looked at; then
-    check_storage_access, then check_vm_modify_config_perm."""
+    """The options of a configuration write or a create, after the permission of the path: the format of each, before the right
+    for any of them is looked at; then check_storage_access, then check_vm_modify_config_perm."""
     if any(re.match(r"net\d+$", name) and not NIC.fullmatch(option) for name, option in options.items()):
         return 400
     for name, option in options.items():
@@ -128,7 +137,7 @@ def answer():
         return 500 if "VM.Allocate" in held else 403
     if rest.startswith("firewall/"):
         return 200 if "VM.Config.Network" in held else 403
-    raise SystemExit("the model does not know " + method + " " + path)
+    stop("the model does not know " + method + " " + path)
 
 
 status = answer()
@@ -162,18 +171,20 @@ class Proof(unittest.TestCase):
         (self.work / "token").write_text("sample@pve!sample=" + "0f" * 16 + "\n")
         (self.work / "ca.crt").write_text("no certificate")
 
-    packages, script = "installed", SCRIPT
+    packages, script, locale = "installed", SCRIPT, {}
 
-    def run_proof(self, **changes):
-        rights = rights_of("provider-test")
-        rights.update(changes)
-        env = {**ENV, "PATH": str(self.work / "bin") + os.pathsep + os.environ["PATH"], "RIGHTS": json.dumps(rights),
-               "PACKAGES": self.packages,
+    def start(self, *arguments, **changes):
+        env = {**ENV, **self.locale, "PATH": str(self.work / "bin") + os.pathsep + os.environ["PATH"],
+               "RIGHTS": json.dumps({**rights_of("provider-test"), **changes}), "PACKAGES": self.packages,
                "PVE_CA_FILE": str(self.work / "ca.crt"), "PVE_TOKEN_FILE": str(self.work / "token"),
                "CURL_LOG": str(self.work / "calls")}
         self.assertEqual(shutil.which("curl", path=env["PATH"]), str(self.work / "bin/curl"), "ABORT: curl is not the stand-in")
-        done = subprocess.run(["bash", str(self.script)], env=env, capture_output=True, text=True, timeout=120)
-        self.assertNotIn("does not know", done.stderr)
+        return subprocess.run(["bash", str(self.script), *arguments], env=env, capture_output=True, text=True, timeout=120)
+
+    def run_proof(self, **changes):
+        done, stopped = self.start(**changes), self.work / "calls.stop"
+        if stopped.exists():
+            self.fail("the stand-in of curl has no answer: " + stopped.read_text())
         self.calls = [json.loads(line) for line in (self.work / "calls").read_text().splitlines()]
         return done.returncode, [line for line in done.stdout.splitlines() if "FAIL" in line], done.stdout
 
@@ -196,8 +207,8 @@ class Proof(unittest.TestCase):
         self.run_proof()
         nics = [data["net0"] for _, _, data in self.calls if "net0" in data]
         self.assertEqual(nics, [
-            "virtio,bridge=vmbr0,firewall=1", "virtio,bridge=agentv3,firewall=1", "virtio,bridge=agentv3,firewall=0",
-            "virtio=02:00:00:00:04:03,bridge=agentv3,firewall=1"])
+            "virtio,bridge=vmbr0,firewall=1", "virtio,bridge=vmbr0v2,firewall=1", "virtio,bridge=agentv3,firewall=1",
+            "virtio,bridge=agentv3,firewall=0", "virtio=02:00:00:00:04:03,bridge=agentv3,firewall=1"])
         listed = subprocess.run(["bash", str(SCRIPT), "--list"], env={"PATH": os.environ["PATH"], **ENV}, capture_output=True,
                                 text=True, timeout=60).stdout
         rows = re.findall(r"^  \S.*? +(GET|POST|PUT|DELETE) +(\S+)(?:  \[(.*)\])?$", listed, re.M)
@@ -206,16 +217,67 @@ class Proof(unittest.TestCase):
             path, _, query = target.partition("?")
             written = dict(pair.split("=", 1) for pair in (form or query).split("&") if pair)
             self.assertIn([method, path, written], self.calls)
+            for value in written.values():
+                self.assertNotRegex(value, "[%+]", "a value is written as it is meant: an encoded one would be encoded twice")
+
+    def changed_script(self, old, new):
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertEqual(text.count(old), 1, old)
+        self.script = self.work / "changed.sh"
+        self.script.write_text(text.replace(old, new), encoding="utf-8")
+
+    def test_a_row_that_would_not_arrive_as_it_is_written_ends_the_script(self):
+        first = '\nadd "VM outside the pool: read config"'
+        for row, said in (
+                *((f'"sample" POST "/version" "{form}"', "a form that is not") for form in (
+                    "one=1&two", "one", "=1", "a%62=1", "a b=1", " one=1", "one?=1", "one#=1", "one[]=1", "o{n}e=1", "one.=1", "one:x=1",
+                    "\u00f6ne=1", "one=1&t wo=2", "one=1&two#=2", "one=1&\u00f6ne=2")),
+                ('"sample" POST "/version" "one=1|2"', 'a "|"'), ('"one|two" POST "/version" "one=1"', 'a "|"'),
+                ('"sample" GET "/ver|sion"', 'a "|"'), ('"sample" POST "/version" $\'one=1\\ntwo=2\'', "a line break"),
+                *((f'"sample" GET "/version?{query}"', "a query that is not") for query in (
+                    "one=1=2", "one=1;two=2", "one=%31", "one=1+2", "one=1&two", "one", "",
+                    "one=1#x", "one=1#", "one=a b", "one={a}", "one={a,b}", "one=[1]", "one=1]", "one=\u00e9", "one=\u20ac", "one=a@b",
+                    "one='a'", "one=1&two={a}", "one=1&two#=2", "a b=1", "o{n}e=1", "one[]=1", "\u00f6ne=1")),
+                ("\"sample\" GET $'/version?one=1\\t'", "a query that is not"),
+                *((f'"sample" GET "{path}"', "a path that") for path in (
+                    "/version#x", "/version#", "/ver sion", " /version", "/version ", "/{version}", "/version/{1,2}", "/version{",
+                    "/version}", "/version[1]", "/version[", "/version]", "/versi\u00f6n", "/version\u00a0",
+                    "/version#x?one=1", "/{version}?one=1", "/[1]?one=1", "/ver sion?one=1", "/versi\u00f6n?one=1")),
+                *((f"\"sample\" GET $'/version{end}'", "a path that") for end in ("\\t", "\\r", "\\t?one=1")),
+                *((f'"sample" POST "{path}" "one=1"', "a path that") for path in ("/version#x", "/ver sion", "/{version}", "/versi\u00f6n"))):
+            # A letter of the check is one of a to z in every locale: the image of the Jobs may have another than this environment.
+            for self.locale in ({}, {"LC_ALL": "C.UTF-8"}):
+                for arguments in ((), ("--list",)):
+                    with self.subTest(row, arguments=arguments, locale=self.locale):
+                        self.changed_script(first, "\nadd " + row + first)
+                        done = self.start(*arguments)
+                        self.assertEqual((done.returncode, done.stdout), (2, ""), done.stderr)
+                        self.assertIn(said, done.stderr)
+        self.assertFalse((self.work / "calls").exists(), "something was sent")
+        for row, shown in (('POST "/version" "one=a=b;c&two="', "/version  [one=a=b;c&two=]"),
+                           ('POST "/version" "one=#{a} [1]"', "/version  [one=#{a} [1]]"),
+                           ('POST "/version" "a_b-1=\u00f6?&Two=%+"', "/version  [a_b-1=\u00f6?&Two=%+]"),
+                           ('GET "/version?a_b-1=aZ09._~/:,-&two="', "/version?a_b-1=aZ09._~/:,-&two=")):
+            self.changed_script(first, '\nadd "sample" ' + row + first)
+            self.assertIn(shown + "\n", self.start("--list").stdout, "a form may hold what is encoded, and a query what is not")
+
+    def test_the_stand_in_says_what_it_has_no_answer_to(self):
+        """The proof itself only shows an empty answer. curl sends a pair without "=" as a value without a name."""
+        for old, new, said in (('--data-urlencode "$pair"', '--data-urlencode "${pair##*=}"', "without a name"),
+                               ('"$vm/vncproxy"', '"$vm/sample"', "does not know POST")):
+            with self.subTest(said):
+                self.changed_script(old, new)
+                with self.assertRaisesRegex(AssertionError, said):
+                    self.run_proof()
+                (self.work / "calls.stop").unlink()
 
     def test_a_value_that_is_cut_at_its_first_equals_sign_is_a_row_that_fails(self):
-        """The same script with bare values: three of the NIC rows are no NIC any more, and are answered before a right is asked."""
-        text = SCRIPT.read_text(encoding="utf-8")
-        self.assertEqual(text.count('--data-urlencode "$pair"'), 1)
-        self.script = self.work / "bare.sh"
-        self.script.write_text(text.replace('--data-urlencode "$pair"', '--data "$pair"'), encoding="utf-8")
+        """The same script with bare values: four of the NIC rows are no NIC any more, and are answered before a right is asked."""
+        self.changed_script('--data-urlencode "$pair"', '--data "$pair"')
         code, failed, _ = self.run_proof()
         self.assertEqual((code, [(line.split(" | ")[0], line.split(" | ")[3]) for line in failed]), (1, [
-            ("| NIC: move net0 to vmbr0", "400"), ("| NIC: clear the tag", "400"), ("| NIC: firewall=0", "400")]))
+            ("| NIC: move net0 to vmbr0", "400"), ("| NIC: move net0 to vmbr0v2", "400"), ("| NIC: clear the tag", "400"),
+            ("| NIC: firewall=0", "400")]))
 
     def test_no_row_asks_for_what_proxmox_refuses_to_nobody(self):
         self.run_proof()
@@ -238,8 +300,8 @@ class Proof(unittest.TestCase):
     def test_a_right_too_many_is_a_row_that_fails(self):
         rights = rights_of("provider-test")
         for right, label in (("VM.GuestAgent.FileRead", "Guest agent: read a file"), ("VM.Console", "Console: VNC proxy"),
-                             ("VM.Config.Network", "NIC: move net0 to vmbr0")):
-            with self.subTest(right):
+                             ("VM.Config.Network", "NIC: move net0 to vmbr0 |"), ("VM.Config.Network", "NIC: move net0 to vmbr0v2 |")):
+            with self.subTest(right, label=label):
                 (self.work / "calls").unlink(missing_ok=True)
                 code, failed, _ = self.run_proof(scratch=[*rights["scratch"], right])
                 self.assertEqual(code, 1)

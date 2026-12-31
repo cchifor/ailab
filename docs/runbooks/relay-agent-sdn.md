@@ -331,7 +331,7 @@ is a gap to report there. It is not a reason to run the step by hand.
 | 0. Baseline, on every host | `ip`, routes, `interfaces.sha256.before`, `test ! -e /etc/network/interfaces.new && echo no-pending`, `iptables-save`, forwarding sysctls, `nf_conntrack_count`, `pvecm status`, the NFS mount, the control plane, `pve-firewall status`; etcd status 3 of 3 from outside | The SDN guard's snapshot on each host; the notice CronJob for the cluster-side reads |
 | 1. Arm the dead-man timer on every host | Copy `relay-agent-sdn-deadman` to the host, `arm`, read `status`; `NOT ARMED, DO NOT APPLY` stops everything | The host tier installs the guard from the signed tag; the guard arms itself. Nothing is copied to a host |
 | 2. Apply the saved plan | The plan whose text was reviewed | The controller, after the `approvePlan` commit |
-| 3. The hosts are alive | Quorum, NFS, the control plane, `vmbr0`'s address, the routes, `main-unchanged`, `no-pending`, failed units; etcd status | The SDN guard's health check. A failure is not cancelled: the guard restores |
+| 3. The hosts are alive | Quorum, NFS, the control plane, the host's own address, the routes, `main-unchanged`, `no-pending`, failed units; etcd status | The SDN guard's health check. A failure is not cancelled: the guard restores |
 | 4. What was created | The zone, VNet and subnet from the API; the SDN interfaces file; the bridge; the forwarding sysctls; no difference in `nft list ruleset`, `iptables-save` or the raw table; and that the other two hosts have none of it | The controller's second plan and outputs for the API objects; `kubernetes/apps/relay-agent-jobs/r1-gate-job.yaml` for what a guest can reach; the SDN guard for the rules and the sysctls, also that the new VNet's own is 1; the host tier's checks for the rest of the host side |
 | 5. Conntrack, then cancel the timers | `nf_conntrack_count` beside the baseline; cancel only after steps 3 and 4 passed | The SDN guard |
 | 6. dnsmasq on the VNet | The S20c role converged with the VNet named; its check | The service starts by itself; the pull wrapper converges the applied release again when the bridge appears |
@@ -347,9 +347,10 @@ These hold whoever reads them. They are what the gate and the review check again
   switches only the VNet's own two came, `net.ipv4.conf.<vnet>.forwarding` and `net.ipv6.conf.<vnet>.forwarding`, both with the
   value 1. `net.ipv6.conf.all.forwarding` is 0 as before, so the host forwards no IPv6. The SDN guard holds this on every host
   and undoes the apply otherwise.
-- **On `ai-node1` and `ai-node2` nothing turns on `net.ipv4.conf.vmbr0.forwarding`.** An answer from the
-  LAN to a guest arrives on `vmbr0` and needs it. `ai-node3` has it through `storage_router`. It is
-  settled before a VNet is applied on another host, not in this stage.
+- **An answer from the LAN to a guest arrives on `vmbr0v2` and needs `net.ipv4.conf.vmbr0v2.forwarding`.** The role
+  `storage_router` turns on `net.ipv4.ip_forward`, and is on for all three hosts (`ansible/host_vars`). What the switch of the
+  bridge itself says is read on the host: on `ai-node3` before the host release that names this bridge, on another one before
+  a VNet is applied there.
 - On the VNet's host: `ls /sys/class/net/<vnet>/brif/ | wc -l` is 0 until the first test VM, the
   bridge has the gateway address and no global IPv6, and `relay-agent-vnet-dns-check --interface <vnet> --vnet <vnet>`
   exits 0.
@@ -447,7 +448,7 @@ so everything under [If a timer fired](#if-a-timer-fired) applies.
 | Stage | Takes |
 | --- | --- |
 | S20c | The zone id and the VNet name of each host, in `host_vars`. Per host, not shared |
-| S20e | `python scripts/relay_agent_sdn.py subnets --complete`: per host the bridge name, the `/24` and the gateway, before this stage applies. After it: whether forwarding went on for `vmbr0` (step 4), and `relay-agent-outer-filter check --vnet <vnet>` on the host, since the bridge is new. `disable_ipv6` on each VNet bridge is S20e's |
+| S20e | `python scripts/relay_agent_sdn.py subnets --complete`: per host the bridge name, the `/24` and the gateway, before this stage applies. After it: whether forwarding went on for `vmbr0v2` (step 4), and `relay-agent-outer-filter check --vnet <vnet>` on the host, since the bridge is new. `disable_ipv6` on each VNet bridge is S20e's |
 | S20a, S21b | The three gateway addresses in `kubernetes/infra/relay-agent-identity/agent-pins.yaml` |
 | S18b | The VNet name of the host for the template's NIC (`tofu output agent_vnets`) |
 | S19, D12 | `tofu output sdn_use_acl_paths`: one `SDN.Use` row per VNet, no propagation |
@@ -461,8 +462,9 @@ so everything under [If a timer fired](#if-a-timer-fired) applies.
 - `relay-agent-sdn` runs `tofu fmt -check`, `tofu init -backend=false -lockfile=readonly`,
   `tofu validate` and the dead-man behaviour test, and the same three `tofu` commands plus
   `scripts/relay_agent_firewall.py check` for the sibling module `kubernetes/infra/relay-agent-firewall`
-  (S21b), in one job. It uses no credential and never plans. Its setup action and
-  OpenTofu version have no precedent in this repository: confirm them before merging. It fails for a
+  (S21b), in one job. It uses no credential and never plans. Before merging, confirm that the setup
+  action's commit is that of the release named beside it, and that the OpenTofu version is a patch of the
+  series that the applier's runner has (the header of the workflow says which, and why). It fails for a
   module without its lock file (above).
 - No workflow holds a Proxmox credential and no workflow applies.
 - `just relay-agent-offline-check` runs the offline part of the same checks locally. It reads
@@ -555,10 +557,10 @@ Each of these is an assumption of the draft. The step that settles it is named.
 ## Open
 
 - **One zone per host or one zone for all**: for the owner to confirm (above).
-- **Forwarding on `ai-node1` and `ai-node2`.** An apply that turned on `net.ipv4.ip_forward` or
-  `vmbr0`'s switch is undone by the SDN guard. Those two hosts then forward from the VNet and not back
-  to it. Before a VNet is applied there, a reviewed change has to say how `vmbr0` forwards for agents
-  and for nothing else.
+- **Forwarding on `ai-node1` and `ai-node2`.** The role `storage_router` turns on `net.ipv4.ip_forward` there too. What
+  `net.ipv4.conf.vmbr0v2.forwarding` says on the two has not been read. Before a VNet is applied there it is, and a reviewed
+  change says how `vmbr0v2` forwards for agents and for nothing else. An apply that turns on another switch than the VNet's own
+  is undone by the SDN guard.
 - **Provider version.** This module and `relay-agent-firewall` both pin `~> 0.127`, as
   `kubernetes/infra/` and the runners do. The plan records 0.125.1 in use on the estate, and the
   attribute names here were read at that tag. The committed lock files name 0.127.0. If `tofu validate`

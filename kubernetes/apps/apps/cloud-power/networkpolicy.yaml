@@ -11,7 +11,7 @@
 # unauthenticated caller achieves there is turning the cluster ON.
 #
 # Egress is deliberately unrestricted: the API pod must reach the three Proxmox nodes on
-# 192.168.0.2x:8006 and the wol Service, and pinning those here would duplicate NODES.
+# 192.168.2.2x:8006 (Infra since 2026-12-31) and the wol Service, and pinning those here would duplicate NODES.
 #
 # VALIDATE after applying:
 #   * the cloud-power pod must stay Ready — kubelet probes have to reach it. Default Cilium allows

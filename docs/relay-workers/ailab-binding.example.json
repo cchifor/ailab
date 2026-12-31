@@ -4,7 +4,7 @@
   "installation": "ailab-relay-workers-pilot",
   "cluster": {
     "expected_context": "admin@ai",
-    "expected_api_server": "https://192.168.0.40:6443",
+    "expected_api_server": "https://192.168.2.40:6443",
     "expected_kube_system_uid": "faf3a521-bd08-4d6d-ba5c-9dc7da903819"
   },
   "pins": {

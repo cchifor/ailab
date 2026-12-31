@@ -1,6 +1,6 @@
 {
   "_comment": "SYNTHETIC fixture derived from repo manifests at 6881689b (CLAUDE.md inventory, agent-nodes module, runtimeclasses.yaml, storage manifests, cilium-values.yaml). NOT collected from a live cluster.",
-  "api_server": "https://192.168.0.40:6443",
+  "api_server": "https://192.168.2.40:6443",
   "collected_at": "2026-11-08T00:00:00Z",
   "context": "admin@ai",
   "context_exists": true,

@@ -1,10 +1,10 @@
 {
   "_generated": "by scripts/edge/render.py from kubernetes/edge/hostnames.yaml; do not edit, run `just edge-render`",
-  "registry_sha256": "cd27558593e6c5954a80f6c553556ad0abc12e2e946719c1472df95285fb4f20",
-  "binding_sha256": "f491cb2f0cbecfb146dd696e621e24164a5e78ad6b0c94a9890335784a439fce",
+  "registry_sha256": "2710958ac0f80a1ed6d313ee815f2cab1b59d055ac4329e0d1de732bf37890cb",
+  "binding_sha256": "e2ba0537f6d9675a88bee7cd03aeea33b55119b86f01ef945313e4d656a5060b",
   "zone": "chifor.me",
   "tunnel_id": "f93d9a6a-5172-43d3-8bef-13460ea7607b",
-  "vip": "192.168.0.51",
+  "vip": "192.168.2.51",
   "records": {
     "alertmanager": {
       "mode": "tunnel",
@@ -184,7 +184,7 @@
     "specpulse": {
       "mode": "private",
       "type": "A",
-      "content": "192.168.0.51",
+      "content": "192.168.2.51",
       "proxied": false,
       "ttl": 60
     },
@@ -219,6 +219,13 @@
       "content": "f93d9a6a-5172-43d3-8bef-13460ea7607b.cfargotunnel.com",
       "proxied": true,
       "ttl": 1
+    },
+    "tracerig": {
+      "mode": "private",
+      "type": "A",
+      "content": "192.168.2.51",
+      "proxied": false,
+      "ttl": 60
     },
     "trueswarm": {
       "mode": "tunnel",

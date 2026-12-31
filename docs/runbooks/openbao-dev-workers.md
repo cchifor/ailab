@@ -149,8 +149,8 @@ Secret.
   token on all four. The shared copy stays until the worker-identities plan's Phase 5 strips it.
 
   `litellm_diag_*` (added 2026-09-22) is the fleet's **LiteLLM diagnostic credential**: a per-org
-  VIRTUAL key on the `litellm-local` gateway (LAN NodePort `http://192.168.0.41:30400/v1`, the value
-  of `litellm_diag_base`), org `dev-workers-diag` in `kubernetes/apps/apps/ai/litellm-vkeys.yaml`,
+  VIRTUAL key on the `litellm-local` gateway (LAN NodePort 30400 on a control plane; `litellm_diag_base`
+  holds the URL), org `dev-workers-diag` in `kubernetes/apps/apps/ai/litellm-vkeys.yaml`,
   whitelisted to exactly the models in `litellm_diag_models` (`qwen3.8-27b-vllm-cloud`, the route the
   production platform calls on the main gateway, mirrored verbatim onto litellm-local for this
   purpose; `qwen3.8-27b-ailab` was dropped 2026-12-07 when that route was retired, ADR 0044), `max_budget` 5
@@ -353,12 +353,12 @@ Secret.
 
 | Worker | IP | vmid | role + policy |
 |---|---|---|---|
-| dev-worker-1 | 192.168.0.8  | 4201 | `dev-worker-1` |
-| dev-worker-2 | 192.168.0.9  | 4202 | `dev-worker-2` |
-| dev-worker-3 | 192.168.0.10 | 4204 | `dev-worker-3` |
-| dev-worker-4 | 192.168.0.11 | 4205 | `dev-worker-4` |
-| dev-worker-5 | 192.168.0.45 | 4207 | `dev-worker-5` (2026-12-27 as dev-worker-7; renamed 2026-12-28) |
-| dev-worker-6 | 192.168.0.46 | 4208 | `dev-worker-6` (2026-12-27 as dev-worker-8; renamed 2026-12-28) |
+| dev-worker-1 | 192.168.3.8 (Lab VLAN 3 since 2026-12-30, C1) | 4201 | `dev-worker-1` |
+| dev-worker-2 | 192.168.3.9 (Lab VLAN 3 since 2026-12-30, C1) | 4202 | `dev-worker-2` |
+| dev-worker-3 | 192.168.3.10 (Lab VLAN 3 since 2026-12-30, C1) | 4204 | `dev-worker-3` |
+| dev-worker-4 | 192.168.3.11 (Lab VLAN 3 since 2026-12-30, C1) | 4205 | `dev-worker-4` |
+| dev-worker-5 | 192.168.3.45 (Lab VLAN 3 since 2026-12-30, C1) | 4207 | `dev-worker-5` (2026-12-27 as dev-worker-7; renamed 2026-12-28) |
+| dev-worker-6 | 192.168.3.46 (Lab VLAN 3 since 2026-12-30, C1) | 4208 | `dev-worker-6` (2026-12-27 as dev-worker-8; renamed 2026-12-28) |
 
 Slot ≠ vmid since the 2026-09-23 re-slot (`plans/2026-09-21-retire-dev-workers-3-6-plan.md`):
 vmid 4204 (ex-dev-worker-4) holds slot 3 and vmid 4205 (ex-dev-worker-5) holds slot 4. Role names
@@ -417,7 +417,7 @@ kubectl --context admin@ai -n openbao delete pod openbao-0
 kubectl --context admin@ai -n openbao wait --for=condition=Ready pod/openbao-0 --timeout=5m
 
 # 3. prove the SAN is actually served on the NodePort
-openssl s_client -connect 192.168.0.41:30820 -servername openbao.lan.chifor.me </dev/null 2>/dev/null \
+openssl s_client -connect 192.168.2.41:30820 -servername openbao.lan.chifor.me </dev/null 2>/dev/null \
   | openssl x509 -noout -ext subjectAltName
 #    must list DNS:openbao.lan.chifor.me alongside the existing svc names
 ```
@@ -645,7 +645,7 @@ Run it twice — the second run should report near-zero `changed` (the role's id
 ### (g) Verify on a worker
 
 ```bash
-ssh c4@192.168.0.8
+ssh c4@192.168.3.8
 
 systemctl status openbao-agent                 # active (running), no restart loop
 sudo journalctl -u openbao-agent -n 30         # "authentication successful" / "renewed auth token"
@@ -707,7 +707,7 @@ The role does the gating itself — you do not have to run a checklist:
 Verify by hand before moving to the next host, then repeat for `-l dev-worker-2` … `-6`.
 
 ```bash
-ssh c4@192.168.0.8
+ssh c4@192.168.3.8
 helm --kubeconfig ~/.helmtest/kubeconfig upgrade --install smoke \
   ~/ailab/kubernetes/apps/infrastructure/helmtest/hack/smoke-chart \
   -f ~/ailab/kubernetes/apps/infrastructure/helmtest/hack/values-restricted.yaml --wait --history-max 3
@@ -811,6 +811,52 @@ removes the `dev-worker-N-bot` line, re-renders `dev-worker-bot` from `common`, 
 the `common` instructions; verify with step 4 — the rendered credential's `/user` must now print
 `dev-worker-bot False`. It needs `common`'s shared tokens, so it is available only until Phase 5
 revokes them.
+
+## GitHub login (per host)
+
+`gh`, and `git` on `https://github.com`, logged in as the owner's own GitHub account `cchifor` on the
+hosts the owner names. Today that is `dev-worker-6` only.
+
+- **The token is the owner's.** It is the `cchifor` login, with broad scopes: whatever the owner's
+  GitHub account can do, an agent on that host can do too, the `github.com/cchifor/*` mirrors included.
+  So it goes only to a host the owner names, by one line in that host's `ansible/host_vars/<slot>.yml`
+  (`dev_worker_github_token_from_openbao: true`), never in `group_vars`. `test-github-login.sh` pins
+  the list, so adding a host also changes that test.
+- **Where it lives.** Field `github_token` of the slot's own document `af/dev-workers/<slot>`, seeded
+  from the `<slot>.json` key of `devworker-seeds.sops.yaml` (dev-worker-6: #2947). Only that slot's
+  AppRole policy reads it. On the slot, `cred get <slot> github_token | wc -c` (length only).
+- **What the converge does.** `-t openbao` (the command in (f), `-l <slot>`) probes the field under the
+  slot's own AppRole, without printing it. A value that is not `[A-Za-z0-9_]` stops the play. If the
+  field is readable, the agent gets a `template` stanza that renders each user's
+  `~/.config/gh/hosts.yml` (0600, in a 0700 `~/.config/gh`), gh's multi-account layout naming
+  `dev_worker_github_user`, the token JSON-quoted. git gets `credential.https://github.com.helper` as the
+  pair that `gh auth setup-git` writes: an empty reset, then `!/usr/bin/gh auth git-credential`.
+  git.chifor.me keeps the read-only store and its pinned username. If the field is not there (yet, or
+  any more), nothing renders, a `hosts.yml` the agent rendered before is removed, and the converge says
+  so; run it again once the seed has landed. The health check requires each file (0600, the user's,
+  naming the account). One that is missing (`gh auth logout`) or rewritten (another account or mode)
+  makes the converge remove it and restart the agent, which renders it again. Turning a host on replaces
+  a gh login made there by hand.
+- **Verify** (on the slot): `gh auth status 2>&1 | grep -i 'logged in'` names `cchifor`, and
+  `printf 'protocol=https\nhost=github.com\n\n' | git credential fill | sed -n 's/^username=//p'`
+  prints `cchifor` (the username only, never the password line).
+- **Rotation.** Write the new token to the vault AND re-encrypt it into the seed (`<slot>.json` in
+  `devworker-seeds.sops.yaml`) in the same change. A vault-only write is reverted by the next daily
+  provision run (seed wins), and a seed-only change reaches the host only when the Job next runs. The
+  agent re-renders `hosts.yml` when the value changes, with no converge. OVERWRITE the field, never
+  delete it and add it again: while the stanza is live, a missing field stops the agent
+  (`error_on_missing_key`), and it takes `~/.git-credentials` with it until the next converge drops the
+  stanza. Then revoke the old token on GitHub.
+- **Switch a host off, in this order.** (1) Drop its host_vars line and converge it. The stanza goes, and
+  so does every `hosts.yml` the agent rendered: while the switch's record
+  `/etc/openbao-agent/github-hosts.rendered` exists, each user's file whatever gh has made of it since;
+  without the record, only a file whose first line is the role's marker (`dev_worker_github_hosts_marker`).
+  Then the record goes. A gh login made by hand after that is left alone, and so is git's github.com pair,
+  which holds no secret. (2) Only then delete the field from the vault, for the reason under Rotation.
+  Dropping it from the seed does not delete it from live KV (seed-wins never removes a key, see the
+  precedence note above): add `<slot> github_token` to `MOVED_FIELDS` in `devworker-provision-job.yaml`
+  in the same change that drops it from the seed (its JSON merge patch nulls the key on every run).
+  (3) Revoke the token if no host needs it.
 
 ## Host-owned codex logins (dev workers, since 2026-09-29)
 
@@ -1143,7 +1189,7 @@ printed.
 
 **Check on the VM:** `sudo systemctl is-active openbao-agent`,
 `ls -ld /var/lib/ailab-admin` (`drwxr-s--- root c4`), `ls -l /var/lib/ailab-admin` (eight files, all `-rw-r----- root c4`), `ls -l ~/.git-credentials` (a link into it),
-`kubectl get nodes`, `talosctl -n 192.168.0.41 version --short`, `bash scripts/gitea-api.sh GET /user | jq -r .login`
+`kubectl get nodes`, `talosctl -e 192.168.2.41 -n 192.168.2.41 version --short`, `bash scripts/gitea-api.sh GET /user | jq -r .login`
 (`workstation-bot`) and `sops -d ansible/secrets/dev-worker.sops.yaml >/dev/null && echo decrypts`.
 
 **Rotation.** Write the changed field with `bao kv patch -mount=af operator-hosts/dev-operator <field>=@<file>`.
@@ -1207,7 +1253,7 @@ The cut-over. Revoke nothing until step 5 has shown the new key in use:
 | `cred: /run/openbao-agent/token not readable` | The user is not in the `openbao-agent` group, or the agent is not running. | `id <user>`; log out/in after the first playbook run (group membership is per-session). Else `systemctl status openbao-agent`. |
 | Agent logs `invalid role or secret ID` (400) | The secret-id was destroyed/rotated, or the vault was wiped (all secret-ids die with it), or `/etc/openbao-agent/secret-id` never got the real value. | Re-mint (e) for that host and re-run the playbook. Check the role still exists: `bao read auth/approle/role/dev-worker-N`. |
 | Agent logs TLS/x509 errors | The server has not restarted since the SAN was added, or `ailab-root-ca.crt` is missing on the host. | Re-run activation (b); check `/usr/local/share/ca-certificates/ailab-root-ca.crt` + `update-ca-certificates`. |
-| Agent logs `lookup openbao.lan.chifor.me ... no such host` (every ~4 min, sink token never written, `cred` dead) | The worker **rebooted**: the Proxmox cloud-init user-data has `manage_etc_hosts: true`, so cloud-init rewrites `/etc/hosts` from `/etc/cloud/templates/hosts.debian.tmpl` on every boot and drops the pinned block (2026-09-11: all six workers at once). | Re-run the playbook (`just dev-workers`) — since 2026-09-12 it pins the block in the template too, so it survives reboots. Hand fix on one box: append the three `192.168.0.4{1,2,3} openbao.lan.chifor.me` lines to BOTH files, `systemctl restart openbao-agent`, `cred list`. |
+| Agent logs `lookup openbao.lan.chifor.me ... no such host` (every ~4 min, sink token never written, `cred` dead) | The worker **rebooted**: the Proxmox cloud-init user-data has `manage_etc_hosts: true`, so cloud-init rewrites `/etc/hosts` from `/etc/cloud/templates/hosts.debian.tmpl` on every boot and drops the pinned block (2026-09-11: all six workers at once). | Re-run the playbook (`just dev-workers`) — since 2026-09-12 it pins the block in the template too, so it survives reboots. Hand fix on one box: append `192.168.2.42 openbao.lan.chifor.me`, `192.168.2.43 openbao.lan.chifor.me` and `192.168.2.41 openbao.lan.chifor.me`, one line each and in this order, to BOTH files, `systemctl restart openbao-agent`, `cred list`. |
 | Connection refused / timeout to `openbao.lan.chifor.me:30820` | `/etc/hosts` block missing (see the row above), or all three nodes down, or the Service was removed. | `getent hosts openbao.lan.chifor.me`; `kubectl --context admin@ai -n openbao get svc openbao-lan`. |
 | `openbao-lan` has **no endpoints** | The vault is **sealed** — the `openbao-active` label is absent, by design (a sealed vault is unreachable rather than answering 503s). | Unseal: check the unsealer Deployment (`docs/runbooks/openbao-recovery.md`). |
 | Agent dies and stays dead | `exit_on_retry_failure = true` on template rendering — a missing KV path is fatal by design. | `journalctl -u openbao-agent`; usually `af/dev-workers/common` is missing its field → check the provision Job ran. A 404 on `af/data/dev-workers/codex-auth` means the host still renders the RETIRED shared codex login (deleted 2026-10-31, § "The shared codex login"): drop the `codex-auth` template from that host's agent config rather than recreating the document. |

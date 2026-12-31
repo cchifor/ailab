@@ -28,12 +28,12 @@ per-worker overrides: `memory_floating_mib` (12 GiB floor on dw3 and 16 GiB on d
 
 | Host | Node | vmid | IP | Sizing |
 |---|---|---|---|---|
-| dev-worker-1 | ai-node1 | 4201 | 192.168.0.8  | 8 vCPU / 16 GiB (**16** floor = ceiling, node1) / 60+128 GiB |
-| dev-worker-2 | ai-node2 | 4202 | 192.168.0.9  | 8 vCPU / 16 GiB (**8**–16 balloon, node2 floor) / 60+**225** GiB |
-| dev-worker-3 | ai-node1 | 4204 | 192.168.0.10 | 8 vCPU / 16 GiB (**12**–16 balloon, node1 floor) / 60+128 GiB |
-| dev-worker-4 | ai-node2 | 4205 | 192.168.0.11 | 8 vCPU / 16 GiB (**6**–16 balloon, node2 floor) / 60+128 GiB |
-| dev-worker-5 | ai-node1 | 4207 | 192.168.0.45 | 8 vCPU / 16 GiB (4–16 balloon, the uniform floor: ai-node1 has no room for more) / 60+128 GiB (2026-12-27 as dev-worker-7; renamed 2026-12-28) |
-| dev-worker-6 | ai-node2 | 4208 | 192.168.0.46 | 8 vCPU / 16 GiB (**8**–16 balloon) / 60+128 GiB (2026-12-27 as dev-worker-8, after ci-runner-10's retirement; renamed 2026-12-28) |
+| dev-worker-1 | ai-node1 | 4201 | 192.168.3.8 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.8) | 8 vCPU / 16 GiB (**16** floor = ceiling, node1) / 60+128 GiB |
+| dev-worker-2 | ai-node2 | 4202 | 192.168.3.9 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.9) | 8 vCPU / 16 GiB (**8**–16 balloon, node2 floor) / 60+**225** GiB |
+| dev-worker-3 | ai-node1 | 4204 | 192.168.3.10 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.10) | 8 vCPU / 16 GiB (**12**–16 balloon, node1 floor) / 60+128 GiB |
+| dev-worker-4 | ai-node2 | 4205 | 192.168.3.11 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.11) | 8 vCPU / 16 GiB (**6**–16 balloon, node2 floor) / 60+128 GiB |
+| dev-worker-5 | ai-node1 | 4207 | 192.168.3.45 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.45) | 8 vCPU / 16 GiB (4–16 balloon, the uniform floor: ai-node1 has no room for more) / 60+128 GiB (2026-12-27 as dev-worker-7; renamed 2026-12-28) |
+| dev-worker-6 | ai-node2 | 4208 | 192.168.3.46 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.46) | 8 vCPU / 16 GiB (**8**–16 balloon) / 60+128 GiB (2026-12-27 as dev-worker-8, after ci-runner-10's retirement; renamed 2026-12-28) |
 
 **Slot ≠ vmid since 2026-09-23.** The first **dev-worker-6** (ai-node3, 4206, 192.168.0.13) was **retired
 2026-09-21** and **slot 3's original VM** (ai-node3, 4203) on **2026-09-23**, both to fund the second
@@ -68,9 +68,9 @@ rollbacks live there). No dev-worker runs on ai-node3 any more.
 ## The operator VM (`dev-operator`)
 
 The VM the operator session runs on instead of the owner's workstation (2026-12-27, owner decision):
-`dev-operator` (created as `operator-1`, renamed 2026-12-28), vmid 4210 on ai-node2, `192.168.0.13` (user `c4`). The same tofu module and base image
-as the dev workers (`role = "operator"` in `dev_worker_nodes`, tag `operator`), but **not a dev-worker
-slot**:
+`dev-operator` (created as `operator-1`, renamed 2026-12-28), vmid 4210 on ai-node2, `192.168.2.13` on the
+Infra VLAN 2 since C2 (user `c4`). The same tofu module and base image as the dev workers
+(`role = "operator"` in `dev_worker_nodes`, tag `operator`), but **not a dev-worker slot**:
 
 - `scripts/check-slot-enumerations.py` counts only `dev-worker-N` keys, so it is outside the slot
   lists (OpenBao dev-worker roles, platform access, helmtest, per-slot Gitea logins).
@@ -78,6 +78,19 @@ slot**:
   not `dev-worker-N`, and none of the fleet features belong on this VM: no shared LAN web-terminal
   password, no public `dwN.chifor.me` tunnel, no platform observer, no helmtest namespace, no
   dev-worker OpenBao policy. SSH only, with keys.
+- On `Infra` by a hand retag (`infra_vlan_guests`, `kubernetes/infra/dev-workers/infra-vlan.tf`). The
+  undo is by hand too, in the move's order:
+  1. On the guest, still running: the netplan back to Home, not applied:
+     `sudo sed -i -e 's#"192\.168\.2\.13/24"#"192.168.0.13/24"#' -e 's#via: "192\.168\.2\.1"#via: "192.168.0.1"#' /etc/netplan/50-cloud-init.yaml && sudo netplan generate`.
+     Then `sudo grep -rn '192\.168\.' /etc/netplan/` shows only `"192.168.0.13/24"` and `via: "192.168.0.1"`.
+  2. On ai-node2: `qm set 4210 --ipconfig0 ip=192.168.0.13/24,gw=192.168.0.1 --name dev-operator`, then
+     `qm cloudinit update 4210`.
+  3. A graceful stop: `qm shutdown 4210 --timeout 180`, until `qm status 4210` says `stopped`.
+  4. While it is stopped: `qm set 4210 --net0 virtio=BC:24:11:A9:3E:2E,bridge=vmbr0,firewall=0` (no tag),
+     then `qm start 4210`.
+
+  The same change takes `dev-operator` out of `infra_vlan_guests`: otherwise a full apply of the module
+  retags the NIC to VLAN 2.
 - Its guest configuration is `ansible/dev-operator.yml` (role `dev_operator`, `just dev-operator`), never
   `just dev-workers`. The role imports `dev_worker`'s task files one by one for the same tool set as a dev
   worker (packages, Docker, tmux, Node, Claude Code, Codex, the toolchains, kubectl/helm/k9s, gh), and
@@ -133,6 +146,8 @@ slot**:
   agent renders to `/var/lib/ailab-admin/llm-router-key`. There is no `cred` here, so
   `dev_worker_codex_router_key_file` selects the helper that reads that file (`codex-router-key-file.j2`, no cache:
   the file keeps its last render through an OpenBao outage). `just dev-operator -t openbao,codex`.
+  `pi` runs on the same key and route ("Pi on PATH" below; the Pi runtime only, no `local-agent`):
+  `just dev-operator -t pi`.
   Claude Code has no model access here yet, because the router refuses unmodified Claude Code (2.1.358). Probed on
   2026-12-29 with this key through `pool-claude`
   (`ANTHROPIC_BASE_URL=https://router.chifor.me`, `X-Router-Route: pool-claude`, `apiKeyHelper`):
@@ -283,19 +298,19 @@ below).
   for it (a `started = false` quarantine, a memory or disk change) carries none. One that does means the tree lists
   it: do not apply; find out why first.
 - **Where tofu runs.** The runners' and dev-workers' state (and cloudlab's `ci-runners` state) is on `dev-worker-4`
-  ("Which copy counts", above), and `dev-worker-4` moves. Once it is on `Lab`, its tofu needs `192.168.3.11` →
-  `192.168.0.2`–`.4` (and cloudlab's `.20`–`.22`) tcp/8006 and tcp/22, which the C1 flow list does not grant (its rule
-  7 is for `.13` only). Its own move also stops it in the middle of its own apply: "dev-worker-4, last", below.
+  ("Which copy counts", above), and `dev-worker-4` moves. It is on `Lab` (`192.168.3.11`) since 2026-12-30, so its
+  tofu needs tcp/8006 and tcp/22 to the Proxmox hosts' Infra addresses: ai-node1–3 at `192.168.2.2`–`.4` (since C2,
+  2026-12-30; `192.168.0.2`–`.4` before) and cloudlab's cloud1–3 at `192.168.2.20`–`.22` (since C3, 2026-12-31;
+  `192.168.0.20`–`.22` before). The C1 flow list does not grant that (its rule 7 is for `.13` only), and today
+  tofu from `dev-worker-4` is blocked: on 2026-12-31 at 13:45Z, with all three cloud hosts up, it could open none of
+  `192.168.2.2`, `.20`, `.21` or `.22` on tcp/8006 or tcp/22. Its own move also stops it in the middle of its own
+  apply: "dev-worker-4, last", below.
 - **Address-bound config that follows a guest** is not in the C1 commits, so give each its own change before or with
   that guest's move: `inventory/hosts.yml` `ansible_host` (until then a converge needs `-e ansible_host=192.168.3.N`),
   the monitoring Endpoints (`ci-runner-node`, `dev-worker-node`, `reviewer-node` in
   `kubernetes/apps/infrastructure/monitoring/*-node.yaml`; silence the guest's TargetDown during its move), Gatus,
   the `dw1`–`dw4` edge backends and cloudflared rules, `scripts/check-ci-runners.py`, and `edge_lan_resolver_server`
   (`192.168.0.1`; `192.168.3.1` for the moved groups).
-- **An owner decision, not in these commits: the tailnet route.** `kubernetes/apps/edge-connector/connector.yaml`
-  advertises only `192.168.0.0/24` (and `10.55.0.0/24`) to the tailnet, so tailnet access to a guest ends when it
-  moves. Adding `192.168.3.0/24` changes a live file and needs a route approval outside the repo (the Tailscale admin
-  console, or an autoApprovers rule): the owner decides, and `connector.yaml` stays as it is for C1 until then.
 
 ### Per guest
 
@@ -397,9 +412,11 @@ saying `192.168.3.N`. What the modules (`kubernetes/infra/{runners,dev-workers}/
     192.168.3.N` in the same places.
 11. **Checks, in the guest.** Every one must pass, or undo (step 12).
     - `ip -br addr` shows `192.168.3.N/24` and no `192.168.0.N`; `ip route` has `default via 192.168.3.1`.
-    - `getent hosts git.chifor.me` → `192.168.0.51`. Runners read it from `/etc/hosts` (`lan_direct_dns`). Dev workers
-      and reviewers ask the `edge_lan_resolver` drop-in, which still names `192.168.0.1`: if that does not answer from
-      `Lab`, point the drop-in at `192.168.3.1` (`resolvectl status` shows the server in use).
+    - `getent hosts git.chifor.me` → `192.168.2.51`. Runners read it from `/etc/hosts` (`lan_direct_dns`); one that still
+      says `192.168.0.51` was last converged before the VIP moved (2026-12-30): converge it from the present `main` and
+      check again, no undo for that. Dev workers and reviewers ask the `edge_lan_resolver` drop-in, which still names
+      `192.168.0.1`: if that does not answer from `Lab`, point the drop-in at `192.168.3.1` (`resolvectl status` shows
+      the server in use).
     - The forge over HTTPS, through the edge's LAN tier: `curl -sS https://git.chifor.me/api/healthz` answers Gitea's
       JSON (`"status": "pass"`), not the edge's 403 page.
     - The registry: `getent hosts registry.chifor.me` → `192.168.0.36`, and
@@ -479,9 +496,10 @@ module also sets `reboot_after_update = false`. What differs:
 - **The first tag per host.** cloud1, cloud2 and cloud3 each get `vmbr0v3` and the bond's `bond0.3` at their first
   tagged start: `cloud-ci-18` makes cloud2's, and the first runner moved on cloud1 and on cloud3 makes theirs. On
   each, read the bridge first as above (`vlan_filtering` → `0`; the C1 spec read it on 2026-12-29), then step 8: `ip
-  -br link | grep -E 'vmbr0v3|\.3@'`, and `ip -br addr show vmbr0` still `192.168.0.20/23`, `.21/23` or `.22/23`. After a
-  later `just network <host>` (cloudlab's `converge-network.sh`) on a host with tagged guests, check that `vmbr0v3`
-  is still there.
+  -br link | grep -E 'vmbr0v3|\.3@'`, and the host's own address unchanged: since C3 (2026-12-31), `ip -br addr
+  show vmbr0` shows no IPv4 address and `ip -br addr show vmbr0v2` shows `192.168.2.20/24`, `.21/24` or `.22/24`
+  (before C3, `vmbr0` held `192.168.0.2N/23`). After a later `just network <host> <primary> <mac>` (cloudlab's
+  `converge-network.sh`) on a host with tagged guests, check that `vmbr0v3` is still there.
 - **The MAC check and the keys.** Steps 9 and 10 as above, on the cloud host (`tap<vmid>i0`) and the UniFi client list,
   then re-pin `192.168.3.N` on the workstation and in the WSL converge clone, from which ailab's `just cloud-runners`
   configures the pool. Remove the `192.168.0.N` line when the Home row is released.
@@ -538,17 +556,17 @@ registration from VLAN 3 before anything else moves. Before it: "Before the firs
    any other line, do not apply. Never apply the old plan file again. Until step 6 has installed the agent, a
    whole-module plan or a plan of cloud-ci-18 waits the same 15 minutes on it. After the apply: `qm config 6118 |
    grep ^net0` shows step 1's MAC and `tag=3`, and `qm status 6118` → `running`. It is cloud2's first tagged guest:
-   step 8 of "Per guest" on cloud2 (`vmbr0v3`, `bond0.3`, the host's `192.168.0.21/23` unchanged). *Undo:* step 7.
+   step 8 of "Per guest" on cloud2 (`vmbr0v3`, `bond0.3`, the host's address unchanged: `192.168.0.21/23` on `vmbr0` then, `192.168.2.21/24` on `vmbr0v2` since 2026-12-31). *Undo:* step 7.
 5. **Checks.** The MAC check (step 9: `bridge fdb show dev tap6118i0 | grep -i <MAC>` on cloud2, and the UniFi client
    list shows `192.168.3.56` with that MAC). Then pin the key, a first one with no stale line:
    `ssh-keyscan -t ed25519 192.168.3.56 >> ~/.ssh/known_hosts` on the workstation and in the WSL converge clone. In
    the guest (`ssh ubuntu@192.168.3.56`):
    - `ip -br addr` → `192.168.3.56/24`; `ip route` → `default via 192.168.3.1`;
    - DNS: `resolvectl query github.com` answers (the public resolvers, through `Lab`'s Internet), and
-     `dig +short git.chifor.me @192.168.3.1` ends in `192.168.0.51` (the gateway's `edge-vip.lan` record answers on
+     `dig +short git.chifor.me @192.168.3.1` ends in `192.168.2.51` (the gateway's `edge-vip.lan` record answers on
      `Lab`: the spec's open DNS question);
    - the forge through the edge's LAN tier, before the converge pins `/etc/hosts`:
-     `curl -sS --resolve git.chifor.me:443:192.168.0.51 https://git.chifor.me/api/healthz` → Gitea's `"status":
+     `curl -sS --resolve git.chifor.me:443:192.168.2.51 https://git.chifor.me/api/healthz` → Gitea's `"status":
      "pass"`, not the edge's 403 page;
    - the registry: `curl -sS -o /dev/null -w '%{http_code}\n' https://registry.chifor.me/v2/` → `200` (its public A
      record is `192.168.0.36`).
@@ -556,7 +574,8 @@ registration from VLAN 3 before anything else moves. Before it: "Before the firs
    in-guest RAM scan (8 x `memtester 1200M`, one full loop, 0 failures). Then one ailab PR uncomments cloud-ci-18's
    inventory entry (prepared at `192.168.3.56`) and adds `192.168.3.56` to the `ci-runner-cloud` Endpoints; then
    `just cloud-runners -l cloud-ci-18`. Passed when it is `online` in Gitea, its first job ends green, and
-   `getent hosts git.chifor.me` → `192.168.0.51` from `/etc/hosts` (`lan_direct_dns`).
+   `getent hosts git.chifor.me` → `192.168.2.51` from `/etc/hosts` (`lan_direct_dns`). An older `192.168.0.51` there
+   means that the checkout of this converge is older than the VIP's move: update it and converge again, no undo.
 7. **Undo** (a failed check). It has no `Home` life to go back to, so the way back is two applies: first stop it,
    then untag it.
    1. **Stop first, still tagged on `Lab`.** Put `started = false` on its entry (it keeps `lab_only = true`) in the
@@ -663,7 +682,7 @@ just dev-workers-plan dev-worker-1    # one VM: saves kubernetes/infra/dev-worke
 just dev-workers-apply dev-worker-1   # applies only that saved plan; then the next VM, the same two steps
 
 # 2. reach the guests (c4 is created by cloud-init on first boot)
-just ping-dev-workers      # or: ssh c4@192.168.0.8
+just ping-dev-workers      # or: ssh c4@192.168.3.8
 
 # 3. ansible — configure (Claude Code + Codex + docker + tmux + ttyd/Caddy + dashboard …)
 just dev-workers
@@ -683,7 +702,7 @@ By default **everything runs as `c4`**
 so you log in **once as `c4`** and both the console and the web UI are authenticated:
 
 ```bash
-ssh c4@192.168.0.8           # (.9/.10/.11) — the ttyd web UI is the SAME c4 session
+ssh c4@192.168.3.8           # (.9/.10/.11) — the ttyd web UI is the SAME c4 session
 claude                       # Claude (Max/Pro) OAuth login  → ~/.claude
 codex login                  # Codex (ChatGPT) login         → ~/.codex
 gh auth login                # for the dashboard 'github' window (gh-dash)
@@ -695,7 +714,7 @@ started in one continues seamlessly in the other.
 
 Verify:
 ```bash
-ssh c4@192.168.0.8 'claude --version && codex --version'   # both resolve from ~/.npm-global/bin
+ssh c4@192.168.3.8 'claude --version && codex --version'   # both resolve from ~/.npm-global/bin
 ```
 
 **Codex version + model are ansible-managed** (role `dev_worker`, `tasks/codex.yml`, tag `codex`):
@@ -1158,8 +1177,9 @@ skill (each user's `~/.claude/skills/`) and a block in `~/.claude/CLAUDE.md` tel
 - the AGENTS.md and CLAUDE.md blocks (marker `local models`);
 - the skill;
 - `/usr/local/bin/local-agent` (`files/local-agent`), `/etc/qwen-agent.env` and `/etc/tmpfiles.d/qwen-agent.conf`
-  (`tasks/qwen_agent.yml`, tag `qwen-agent`). The same tasks install the Pi runtime and the recipe under
-  `/opt/qwen-pi`, which are kept when the local models are off.
+  (`tasks/qwen_agent.yml`, tag `qwen-agent`). The same file installs the recipe, and imports `tasks/pi_runtime.yml`
+  (tag `pi`), which installs the Pi runtime under `/opt/qwen-pi`. Both are kept when the local models are off; the
+  runtime is also installed while `pi` on PATH is on (next section).
 
 All are removed when either is false. `dev_worker_codex_local_models_enabled: false` retires only the local models
 and keeps the router and `dw-N`. List: `dev_worker_codex_local_profiles` in `defaults/main.yml`; a profile dropped
@@ -1183,6 +1203,45 @@ from it is removed too. Apply with `ansible-playbook dev-workers.yml -t codex`.
 | `400 UNSUPPORTED_INPUT: custom_tool_call …` | the conversation started on a GPT model with custom tools; start a new one on the local model |
 | `429 ... busy` on `qwen-27b` | both boxes are at their concurrency (4 each); with one box down, its sibling's queue holds the request up to 80 s first. Retry later |
 | `413 PAYLOAD_TOO_LARGE … Responses subset` | the 2 MiB cap; start a fresh session (or `/compact`) |
+
+#### Pi on PATH (since 2026-12-31)
+Owner, 2026-12-31: "add pi in the command path on all dev workers and operator". On every dev worker and on the
+operator VM, `pi` runs the Pi coding agent (`@earendil-works/pi-coding-agent`, the version pinned in
+`files/tool-manifest.json`) on the LLM router, with the host's own router key, the way codex does:
+- `/usr/local/bin/pi` is a small wrapper (`templates/pi-command.j2`) that runs `/opt/qwen-pi/current/bin/pi`. It is
+  not a symlink, because `bin/pi` finds its release, and that release's own Node, from its own path.
+- Each user's `~/.pi/agent/models.json` gets one provider, `llm-router`: `https://router.chifor.me/v1`, the Responses
+  API, and `apiKey: "!/usr/local/bin/codex-router-key"`. That is codex's key command; Pi runs it on every request and
+  caches nothing. Its one model is codex's (`dev_worker_codex_model`, `gpt-6.3-astra`). There is no route header, so
+  the key's own route applies (`dw-N`, the codex pool), as for codex.
+- `~/.pi/agent/settings.json` gets `defaultProvider: llm-router`, `defaultModel: <codex's model>` and
+  `defaultThinkingLevel: <codex's effort>` (`xhigh`). A level Pi does not know (`ultra`) is left unset.
+- Everything else in both files is the user's own and stays: other providers, other settings. The role rewrites a
+  file only when its own part differs, so Pi's own rewrites cause no churn. The files are 0600, `~/.pi` and
+  `~/.pi/agent` are 0700. All of this runs as the user (`become_user`), and a link among these paths is never
+  followed. Its output names files only, never their content.
+- A path the role cannot use (a link, not a JSON object, or the user may not read or write it) is left as it is. The
+  rest of the converge goes on, and the run fails at its end, naming it (the last task of the role).
+- On the operator VM: the Pi runtime and these files only (`roles/dev_operator` imports `pi_runtime.yml` and `pi.yml`).
+  It gets no `local-agent`, no recipe and no Qwen model, following its no local-model agents decision.
+
+Use: `pi` (interactive), `pi -p "<prompt>"` (one answer, then exit). `pi --model llm-router/<id>` needs the id in
+`dev_worker_pi_router_models`.
+
+**Managed by** role `dev_worker`, `tasks/pi_runtime.yml` and `tasks/pi.yml`, tag `pi`, while
+`dev_worker_codex_router_enabled` and `dev_worker_pi_enabled` are both true (`defaults/main.yml`; the operator VM sets
+it in `group_vars/operators.yml`). The router-key helper's two tasks in `tasks/codex.yml` carry the tag too, so
+`-t pi` alone gives a host the key command and changes nothing else of codex's. Turn either off and the command, the
+`llm-router` provider and the two defaults that name it go. The runtime is never removed, as before.
+- Dev workers: `ansible-playbook dev-workers.yml -l dev-worker-N -t pi` (first with `--check --diff`).
+- Operator VM: `just dev-operator -t pi`.
+
+| symptom | cause / fix |
+|---|---|
+| `pi: command not found` | the host has not converged since 2026-12-31: `-t pi` as above |
+| a missing-key error or `401` from `llm-router` | `/usr/local/bin/codex-router-key` fails: run it as the user (it prints the key, so pipe it to `wc -c`); see "Codex through the router" |
+| the converge fails at its end, `Pi files left as they were: <path>: <reason>` | that path is a link, is not a JSON object, or the user may not read or write it: replace the link with a real file or directory, or fix or remove the file, as the user; then `-t pi` again |
+| `pi` runs an older version | the runtime follows the manifest's pin; `-t pi` installs the new release and switches `current` |
 
 ### Optional: sandboxed separate agent account
 To isolate the headless agent from `c4`'s sudo, set `dev_worker_agent_user: claude-agent` in
@@ -1292,7 +1351,7 @@ the session scratchpad clone — hand the tfstate to the main checkout and verif
 > scheduler does: `wsl.exe -e bash -lc "~/.ailab-converge/fleet-converge-daily.sh"`. The
 > tolerant-diff-decode fix once went 22 hours undeployed while platform#1074 failed 66 times on
 > both personas — that is the cost of assuming deployment happened. If you suspect drift:
-> `ssh c4@192.168.0.24 md5sum /usr/local/lib/reviewbot/reviewbot.py` against
+> `ssh c4@192.168.3.24 md5sum /usr/local/lib/reviewbot/reviewbot.py` against
 > `md5sum ansible/roles/pr_reviewer/files/reviewbot.py` on main.
 
 ### Stage the packaged reviewer or roll back
@@ -2955,13 +3014,11 @@ paths, so list any case variant that exists in the tree, or keep such a PR vetoe
 
 **A decided change of `policy.json`** goes in as one commit that the operator sends with
 `scripts/reviewer-policy-edit.py`. The policy is private, so this repository holds only the change, in the code of that
-tool. The present one (2026-12-30) adds `dev-worker-5-bot` and `dev-worker-6-bot` to the global `merge_authors`, as
-`dev-worker-1-bot` to `-4-bot` are: the role's `pr_reviewer_merge_authors` has named them since the owner's decision of
-2026-12-27, but the live policy did not, so the packaged reviewers reviewed slot 5's and 6's pull requests and never merged
-them. It starts from `chifor/reviewer-coord` `main` `2f2f185d`, the list merge of 2026-12-28 (below). The one before it
-(live 2026-12-28, `d20966384a79`) took dsh out of its three places, and added the six paths of ADR 0052, condition 6, and
-`ansible/roles/pr_reviewer/` to the owner's paths of `cchifor/ailab`. `epoch` and `v` stay: a reviewer that sees another
-epoch stops until it is restarted.
+tool. The present one adds two more paths to the owner's paths of `cchifor/ailab` (`owner_approval_paths_by_repo`):
+`scripts/relay-operator.py` and `scripts/relay-admin-call.py`, as the role's `pr_reviewer_owner_approval_paths_by_repo`
+names them. It starts from the commit of `chifor/reviewer-coord` `main` that the tool names (`BEFORE_COMMIT`). The one
+before it, which that commit holds, added `kubernetes/apps/infrastructure/monitoring/relay-agent-image-rules.yaml` to the
+same list. `epoch` and `v` stay: a reviewer that sees another epoch stops until it is restarted.
 
 The tool knows two files, the one before and the one after the change, and does nothing while another one is live. It
 finds both itself, through git in the forge's pod, so nobody copies the policy or builds a request. It starts a write only
@@ -2978,8 +3035,9 @@ Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes 
    python3 scripts/reviewer-policy-edit.py write
    ```
 
-   A login that is not in the output is a merge author already. A login in another letter case (`Dev-Worker-5-Bot`) is
-   refused, not taken as there: the tool stops with "in another letter case: decide that file by hand", and nothing is sent.
+   It prints exactly two lines with `+` and none with `-`: `+ owner_approval_paths_by_repo > cchifor/ailab: "…"`, one for
+   each path above. If the list has one of them already, or in another spelling (another letter case, a `/` in front), the
+   tool refuses and says which, and nothing is sent.
 3. The same with `--execute`. It ends with `LIVE`, the digest that both reviewers must report, and the ids of the new
    commit and file. After `NOT LIVE` its last lines say why, and what comes next: no write was sent, the forge refused it, or
    the answer was lost. After `NOT KNOWN` run `reviewer-policy-edit.py verify` first. The same command may always run again:
@@ -3017,12 +3075,12 @@ If a reviewer refuses the new file, it stops all its work. **To undo**, run `rev
 with `--execute`: it puts back the exact bytes from before, also when other files of that `main` have changed since.
 For the next change, a reviewed pull request puts the new start and the new change into the tool.
 
-**The act that completes the list** comes after that change, and **not before the owner's yes**. It is a pull request in
-`chifor/reviewer-coord` with two files: `policy.json` with the reviewed list
-(`pr_reviewer_owner_approval_paths_by_repo`), and the record of the files below every path that the list begins to protect
-(`relay-agent-automation.md`, "The owner's act that fills the list"). `scripts/reviewer-list-complete.py` makes both files,
-opens the pull request, merges exactly the commit that was reviewed, and can take the act back. Without `--execute` it
-shows the difference and every call, and sends nothing.
+**The act that completes the list** comes after that change, and **not before the owner's yes**. It was done on 2026-12-28
+(`2f2f185d`); a later entry goes in as a decided change, as above. The act is a pull request in `chifor/reviewer-coord` with
+two files: `policy.json` with the reviewed list (`pr_reviewer_owner_approval_paths_by_repo`), and the record of the files
+below every path that the list begins to protect (`relay-agent-automation.md`, "The owner's act that fills the list").
+`scripts/reviewer-list-complete.py` makes both files, opens the pull request, merges exactly the commit that was reviewed,
+and can take the act back. Without `--execute` it shows the difference and every call, and sends nothing.
 
 **The tool does not check the owner's yes.** Before every line with `--execute`, the undo included, the operator reads the
 owner's approval of this act on the forge and names in the step where it stands. Without it the operator stops. The act can
@@ -3294,7 +3352,7 @@ staged ones. The `seats` tag provisions WITHOUT touching reviewbot.py or restart
    `/etc/sudoers.d/reviewbot-llm` with every seat user (active and staged) in one validated file.
 3. **Log in DIRECTLY as the seat user** — no scratch HOME, no copy, nothing to delete:
    ```
-   ssh c4@192.168.0.25
+   ssh c4@192.168.3.25
    sudo -n -u codexrunN HOME=/home/codexrunN setsid nohup /usr/bin/codex login --device-auth \
        > /tmp/seat-N-login.log 2>&1 < /dev/null &
    sleep 10 && cat /tmp/seat-N-login.log    # prints the URL and a one-time code, then polls
@@ -3390,12 +3448,12 @@ Three things differ from the codex seats:
    **Logging a seat in** — the CLI prompts for a pasted code on stdin, so the flow runs detached
    with its stdin held open on a fifo (`/home/c4/seat-login.sh`, kept on the host):
    ```
-   ssh c4@192.168.0.24 '/home/c4/seat-login.sh start clauderun2'      # prints the URL to open
+   ssh c4@192.168.3.24 '/home/c4/seat-login.sh start clauderun2'      # prints the URL to open
    # sign in as THE SEAT'S ACCOUNT in a private window (a warm browser session reuses the
    # wrong account silently - it did, on the first attempt), then:
-   ssh c4@192.168.0.24 '/home/c4/seat-login.sh code clauderun2 <pasted code>'
-   ssh c4@192.168.0.24 'sudo -n rm -f /home/clauderun2/.claude/oauth-token'     # BEFORE the check
-   ssh c4@192.168.0.24 'sudo -n -u clauderun2 HOME=/home/clauderun2 /usr/local/lib/reviewbot/claude-usage.py'
+   ssh c4@192.168.3.24 '/home/c4/seat-login.sh code clauderun2 <pasted code>'
+   ssh c4@192.168.3.24 'sudo -n rm -f /home/clauderun2/.claude/oauth-token'     # BEFORE the check
+   ssh c4@192.168.3.24 'sudo -n -u clauderun2 HOME=/home/clauderun2 /usr/local/lib/reviewbot/claude-usage.py'
    ```
    The last line is the check that matters: `"ok": true` with the expected `email`. The
    token file is removed first because both the wrapper and the probe PREFER it when present —
@@ -3919,7 +3977,7 @@ one-person company — so it gets one host, a memory cap, and a kill switch.
   secrets; agent-resume on: the point of the pilot), the `herdr.service` system unit (runs
   `herdr server` headless as c4, memory-capped like agentforge), and the `herdr-pilot-reset` hatch.
 - **Attach:** SSH in (you land in tmux `main` via the auto-attach) and run `herdr` in a pane — or
-  bypass tmux entirely with `ssh -t c4@192.168.0.11 herdr` (a remote command runs a non-login
+  bypass tmux entirely with `ssh -t c4@192.168.3.11 herdr` (a remote command runs a non-login
   shell, so the `/etc/profile.d` hook is never sourced; the hook itself fires for login shells
   with an SSH tty). **Prefix collision:** tmux and herdr both use `ctrl+b`; inside a tmux pane,
   `ctrl+b ctrl+b <key>` reaches herdr.
@@ -4027,7 +4085,7 @@ change with `-t tmux`).
 
 **herdr remote attach (dev-worker-4).** Install herdr ≥ 0.8.2 on the workstation
 (`powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"` — 0.8.2 is the
-first stable with Windows `--remote`), attach with `herdr --remote ssh://c4@192.168.0.11`, copy a
+first stable with Windows `--remote`), attach with `herdr --remote ssh://c4@192.168.3.11`, copy a
 screenshot, focus the agent's pane, press `ctrl+v`: herdr ships the PNG over the SSH connection
 (16 MiB cap), stages it under `/tmp/herdr-clipboard-images-<uid>/` (0600; deleted when the client
 disconnects and after 24 h — have the agent read it before detaching) and bracket-pastes the path. If
@@ -4357,9 +4415,9 @@ worker at a time:
 cd ansible && export ANSIBLE_CONFIG="$(pwd)/ansible.cfg"
 ansible-playbook dev-workers.yml -l dev-worker-2 -t fstrim --check --diff   # fstab diff, units, the stock timer masked
 ansible-playbook dev-workers.yml -l dev-worker-2 -t fstrim                  # then again: changed=0
-ssh c4@192.168.0.9 'systemctl list-timers dev-worker-fstrim.timer fstrim.timer; findmnt -no OPTIONS /'
+ssh c4@192.168.3.9 'systemctl list-timers dev-worker-fstrim.timer fstrim.timer; findmnt -no OPTIONS /'
 # after its first night:
-ssh c4@192.168.0.9 'journalctl -u dev-worker-fstrim --since -1d --no-pager | tail; cat /var/lib/prometheus/node-exporter/node_fstrim.prom'
+ssh c4@192.168.3.9 'journalctl -u dev-worker-fstrim --since -1d --no-pager | tail; cat /var/lib/prometheus/node-exporter/node_fstrim.prom'
 ```
 
 Kill switch: set `dev_worker_fstrim_enabled: false` in the worker's host_vars and converge with `--tags fstrim`.
@@ -4452,7 +4510,7 @@ networks are drawn from the pool.
 - docker: `docker run --rm hello-world`
 - tmux: `tmux ls` shows `main`; the dashboard is the `sessions` session (`claude-dashboard`)
 - ttyd: `https://dwN.chifor.me` (CF Access login) from anywhere, or `https://192.168.0.N/` on
-  LAN/Tailscale (trust the Caddy local-CA cert, then the `c4` web login) — see § "Remote access"
+  the LAN (trust the Caddy local-CA cert, then the `c4` web login) — see § "Remote access"
 - metrics: `curl -s localhost:9100/metrics | head`
 - agents (both `c4` + `claude-agent`): `which claude codex` resolve under `~/.npm-global/bin`;
   `claude --version`, `codex --version`; `getfacl ~/.claude ~/.codex` shows c4 `rx`
@@ -4476,7 +4534,7 @@ checked the WebSocket's Origin (plans/2026-09-28-dw-web-terminal-auth-and-file-p
 | Path | URL | Authentication |
 |---|---|---|
 | Public (anywhere) | `https://dwN.chifor.me` (Homepage **Dev Workers** tile) | Cloudflare Access login; the worker then validates Access's JWT itself |
-| LAN / Tailscale | `https://192.168.0.N/` (`https://dev-worker-N/`) | web login `c4` + the fleet LAN password, once per browser session |
+| LAN | `https://192.168.0.N/` (`https://dev-worker-N/`) | web login `c4` + the fleet LAN password, once per browser session |
 | SSH | `ssh c4@192.168.0.N` | unchanged (keys) |
 
 **How the gate works** (`ansible/roles/dev_worker/tasks/web_gate.yml`, `templates/Caddyfile.j2`).

@@ -247,7 +247,7 @@ The same login by hand, on a host with the `bao` CLI (the name is not in the LAN
 address is an IP and the TLS name is set; `jwt=-` reads the token from stdin):
 
 ```bash
-export BAO_ADDR=https://192.168.0.41:30820 BAO_TLS_SERVER_NAME=openbao.lan.chifor.me \
+export BAO_ADDR=https://192.168.2.41:30820 BAO_TLS_SERVER_NAME=openbao.lan.chifor.me \
   BAO_CACERT=ansible/roles/openbao_agent/files/ailab-root-ca.crt
 BAO_TOKEN="$(kubectl --context admin@ai -n openbao-clients create token home-net-unifi \
     --duration=10m --audience=openbao-home-net-unifi \
@@ -351,7 +351,7 @@ it.
   token via the vault provider, scripts via a helper) is the second half of this work.
 - The Proxmox api_token exists in five tfvars copies; collapsing those to one sourced location
   would shrink the rotation surface from six edits to two.
-- The pve/cloud GPU cluster (cloud1–3, 192.168.0.20–.22) has no credential here — it is outside the
+- The pve/cloud GPU cluster (cloud1–3, 192.168.2.20–.22 on Infra since 2026-12-31) has no credential here — it is outside the
   estate's IaC entirely (no tofu root, no ansible group); onboarding it is its own task.
 - `.env` `SSO_PASSWORD` has zero consumers in the repo and is not in `.env.example` — confirm and
   delete rather than escrow.

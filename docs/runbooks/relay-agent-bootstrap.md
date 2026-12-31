@@ -332,9 +332,9 @@ directory. Then the run is refused, and the directory has to be taken away befor
 ```bash
 docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm look
 docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm archive --commit <full commit id of main>
-docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm dry-run --host 192.168.0.4 --approved "<the line>" host
-docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run --host 192.168.0.4 --approved "<the line>" host
-docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run-identity --host 192.168.0.4 --approved "<the line>" identity
+docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm dry-run --host 192.168.2.4 --approved "<the line>" host
+docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run --host 192.168.2.4 --approved "<the line>" host
+docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run-identity --host 192.168.2.4 --approved "<the line>" identity
 ```
 
 1. **`look`** says whether the kubeconfig is one that this program uses: `yes`, or `NO` with the word of it that is wrong, and never a
@@ -372,7 +372,7 @@ a test asks that of every service in the file:
 | `archive` | `scripts/` of the checkout | `github.com`, port 443 |
 | `dry-run`, `run`, `run-identity` | The same, and the key to the hosts | `github.com`, port 443; the one host of `--host`, port 22 |
 | `look` | Its program, and the kubeconfig | Nowhere: it has no network |
-| `token`, `token-identity` | The same as `look` | The API of the cluster, `192.168.0.40`, port 6443 |
+| `token`, `token-identity` | The same as `look` | The API of the cluster, `192.168.2.40`, port 6443 |
 | `forge-token` | The same as `token` | The same, and `git.chifor.me`, port 443, once |
 
 `run` starts `token` by itself, and `run-identity` starts `token-identity`: each pair has the account of its own login, and cannot use the
@@ -602,8 +602,8 @@ They get there [from another machine](#from-another-machine), with a new line fo
 started without the container that could ask for one, by `--no-deps`:
 
 ```bash
-docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm dry-run --host 192.168.0.4 --approved "<the line>" teardown
-docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm --no-deps run --host 192.168.0.4 --approved "<the line>" teardown
+docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm dry-run --host 192.168.2.4 --approved "<the line>" teardown
+docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm --no-deps run --host 192.168.2.4 --approved "<the line>" teardown
 docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm --no-deps run --host <the address of each other host> --approved "<the line>" teardown --host-only
 ```
 

@@ -96,17 +96,17 @@ data:
       # Access app + DNS record go with the cloudflare module's apply AFTER this ingress change
       # has rolled out.
       - hostname: dw1.chifor.me
-        service: https://192.168.0.8
-        originRequest: { noTLSVerify: true, httpHostHeader: "192.168.0.8" }
+        service: https://192.168.3.8
+        originRequest: { noTLSVerify: true, httpHostHeader: "192.168.3.8" }
       - hostname: dw2.chifor.me
-        service: https://192.168.0.9
-        originRequest: { noTLSVerify: true, httpHostHeader: "192.168.0.9" }
+        service: https://192.168.3.9
+        originRequest: { noTLSVerify: true, httpHostHeader: "192.168.3.9" }
       - hostname: dw3.chifor.me
-        service: https://192.168.0.10
-        originRequest: { noTLSVerify: true, httpHostHeader: "192.168.0.10" }
+        service: https://192.168.3.10
+        originRequest: { noTLSVerify: true, httpHostHeader: "192.168.3.10" }
       - hostname: dw4.chifor.me
-        service: https://192.168.0.11
-        originRequest: { noTLSVerify: true, httpHostHeader: "192.168.0.11" }
+        service: https://192.168.3.11
+        originRequest: { noTLSVerify: true, httpHostHeader: "192.168.3.11" }
       # In-cluster k8s tools: Headlamp (read-only cluster explorer) + Hubble UI (Cilium L3/L4/L7
       # network flows). GATED by Cloudflare Access (kubernetes/infra/cloudflare/access.tf k8s_tools).
       - hostname: k8s.chifor.me
@@ -118,7 +118,9 @@ data:
       # originRequest.caPool + originServerName instead, ADR 0007 follow-up); Prometheus + Alertmanager
       # are in-cluster with NO native auth, so Access is the ONLY gate in front of them.
       - hostname: proxmox.chifor.me
-        service: https://192.168.0.2:8006
+        # ai-node2 on the Infra VLAN, as hostnames.yaml says: any cluster member serves the whole cluster's UI,
+        # and ai-node1's Home address went away when it moved (C2 S4).
+        service: https://192.168.2.3:8006
         originRequest: { noTLSVerify: true }
       - hostname: qnap.chifor.me
         service: https://192.168.1.225
@@ -221,7 +223,7 @@ spec:
         # routes until something restarts them. A new hostname then looks deployed but 404s at the
         # edge. Bump this whenever the ingress list changes -- it is the rollout trigger. (Same trap
         # cloud-power's kustomization documents for app code.)
-        chifor.me/config-revision: "2026-12-14-specpulse-ai"
+        chifor.me/config-revision: "2026-12-31-proxmox-infra"
       labels:
         app.kubernetes.io/name: cloudflared
     spec:

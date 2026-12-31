@@ -1,5 +1,5 @@
 ---
-# dev-operator (192.168.0.13, vmid 4210 on ai-node2; created as operator-1 on 2026-12-27, renamed 2026-12-28).
+# dev-operator (192.168.2.13 on Infra since C2, vmid 4210 on ai-node2; created as operator-1 on 2026-12-27, renamed 2026-12-28).
 # The operator session's VM (owner decision 2026-12-27/28): docs/runbooks/dev-workers.md, "The operator VM".
 
 # The ailab checkout the admin set is linked into, at the workstation's layout (~/work/home/ailab, with the

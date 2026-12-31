@@ -275,7 +275,7 @@ class Producers(unittest.TestCase):
     def test_the_label_of_the_config_map_is_exported_and_read(self):
         allowed = values()["kube-state-metrics"]["metricLabelsAllowlist"]
         self.assertEqual([f"configmaps=[{self.job.CHANGE_BEFORE},{self.job.CHANGE_AFTER},{self.job.IMAGE_STATE},{self.job.IMAGE_RELEASE},"
-                          f"{self.job.R0_PASSED}]"],
+                          f"{self.job.IMAGE_UBUNTU},{self.job.IMAGE_AGE},{self.job.R0_PASSED}]"],
                          [entry for entry in allowed if entry.startswith("configmaps=")])
         for phase, label in (("before", self.job.CHANGE_BEFORE), ("after", self.job.CHANGE_AFTER)):
             exported = "label_" + re.sub(r"[^a-zA-Z0-9_]", "_", label)

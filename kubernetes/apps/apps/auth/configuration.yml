@@ -153,6 +153,7 @@ access_control:
         - 'k8s.chifor.me'
         - 'pi.chifor.me'
         - 'prometheus.chifor.me'
+        - 'tracerig.chifor.me'
       subject: ['group:admins']
       policy: 'one_factor'
     - domain:
@@ -162,6 +163,7 @@ access_control:
         - 'k8s.chifor.me'
         - 'pi.chifor.me'
         - 'prometheus.chifor.me'
+        - 'tracerig.chifor.me'
       policy: 'deny'
 session:
   # Shared session store (ADR 0016): both authelia replicas see the same sessions. Password via

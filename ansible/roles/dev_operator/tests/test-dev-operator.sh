@@ -92,7 +92,7 @@ import pathlib, sys, yaml
 tasks, listed = pathlib.Path(sys.argv[1]), open(sys.argv[2]).read()
 fleet = ["ttyd_caddy", "web_gate", "image_paste", "cloudflared", "cpu_priority", "jobs", "herdr", "restic",
          "sshd", "git_identity", "git_forge", "openbao", "openbao_switch", "openbao_rollback", "pin_gitea_username",
-         "registry_login", "qwen_agent", "subagents", "firewall"]
+         "registry_login", "qwen_agent", "subagents", "firewall", "github_credential"]
 def names(path):
     out, todo = set(), list(yaml.safe_load(path.read_text()) or [])
     while todo:
