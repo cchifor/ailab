@@ -38,7 +38,7 @@ class Release(unittest.TestCase):
     def test_nothing_about_the_pinned_release_is_still_open(self):
         for name, text in [("defaults/main.yml", DEFAULTS), ("the runbook", CURRENT)]:
             with self.subTest(name=name):
-                self.assertNotIn("GAP", text)
+                self.assertEqual([line for line in text.splitlines() if "GAP" in line], [])
 
     def test_the_runbook_names_the_pinned_release_first(self):
         self.assertEqual(CURRENT.split("*", 1)[0], PIN["version"])
