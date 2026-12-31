@@ -722,6 +722,11 @@ class RealGit(Tree):
         self.module.write_text("# module\n", encoding="utf-8")
         self.git("init", "-q", "-b", "main")
         self.decide()
+        # What a request for another Ubuntu image compares beside the files of the two roles.
+        self.host = site.HOST_VARS.format(node=yaml.safe_load((self.root / site.IDENTITY).read_text(encoding="utf-8"))["node"])
+        for rel in (site.GROUP_VARS, self.host):
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / rel).write_text("sample: 1\n", encoding="utf-8")
         self.first = self.commit("the decisions")
         self.git("tag", TAG)
 
@@ -872,10 +877,16 @@ class RealGit(Tree):
         ca = INPUTS["hub"]["ca_file"]
         for rel in (*inside.values(), ca, "ansible/roles/relay_agent_vm/tests/x.sh"):
             write(rel, "of the release\n")
-        host = site.HOST_VARS.format(node=yaml.safe_load((self.root / site.IDENTITY).read_text(encoding="utf-8"))["node"])
+        host = self.host
         present, seed = "relay_agent_host_build_seed_state: present\n", "relay_agent_vm_build_seed_manage_content: false\n"
         write(host, present + seed)
-        write(site.GROUP_VARS, "sample: 1\n")
+        lacks = {"sample-host-4": site.IDENTITY, "sample-host-5": site.GROUP_VARS, "sample-host-6": host}
+        for tag, rel in lacks.items():
+            held = (self.root / rel).read_text(encoding="utf-8")
+            (self.root / rel).unlink()
+            self.commit(f"without {rel}")
+            self.git("tag", tag)
+            write(rel, held)
         self.commit("the role")
         self.git("tag", "sample-host-8")
         self.facts(image_release_tag="sample-host-8")
@@ -920,6 +931,17 @@ class RealGit(Tree):
                 said = refused()
                 self.assertEqual(len(said), 1 if name else 0)
                 self.assertTrue(not name or f"differs from this branch in {rel} ({name}). " in said[0], said)
+                self.git("checkout", "-q", "--", ".")
+        # A file of these that is not there never counts as an empty one: not in the release, not here, and not when both lack it.
+        for tag, rel in lacks.items():
+            with self.subTest(tag, lacks=rel):
+                self.facts(image_release_tag=tag)
+                self.assertIn(f"{rel} (is not there)", "".join(refused()), "the release lacks it")
+                if rel != site.IDENTITY:  # without that one here nothing of this file is read at all
+                    (self.root / rel).unlink()
+                    self.assertIn(f"{rel} (is not there)", "".join(refused()), "both lack it")
+                    self.facts(image_release_tag="sample-host-8")
+                    self.assertIn(f"{rel} (is not there)", "".join(refused()), "this branch lacks it")
                 self.git("checkout", "-q", "--", ".")
         for rel in inside.values():
             write(rel, "of the request\n")
@@ -1041,6 +1063,8 @@ class RealGit(Tree):
         self.assertEqual(ask("the-failed-over-a-gap", {"sha256": "e" * 64}, "sample-host-11"),
                          [f"git cannot read {site.SITE_VALUES} at {repaired[:10]}"])
         self.assertEqual(real.text(repaired, "sample/no-such-file"), "", "and a file that was never there is empty")
+        with self.assertRaisesRegex(site.Problem, "git cannot read sample/no-such-file at 0000000000"):
+            real.has("0" * 40, "sample/no-such-file")  # a commit that is not here is not one without the file
 
     def test_a_tag_that_is_missing_or_not_on_main_is_refused(self):
         real = site.Git(self.root)

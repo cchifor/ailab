@@ -200,9 +200,9 @@ build that fails then leaves no template, and another one needs another host rel
 
 - **The request of step 2 names a release with the same files.** `scripts/relay_agent_site.py check` refuses the request while one of them
   differs and names it (`BUILD_FILES` there; the tests of the role do not count). It compares the storage of the seed as well, and each
-  variable of the image role and of the seed role in `ansible/group_vars/all.yml` and in the `host_vars` of the host with the seed. Then
-  the same request also sets `image_release_tag` to a host release that has them, `relay-agent-host-<number>`. When there is none, a
-  host release comes first.
+  variable of the image role and of the seed role in `ansible/group_vars/all.yml` and in the `host_vars` of the host with the seed. Where
+  one of these files is not there, in the release or in the request, that is a difference too. Then the same request also sets
+  `image_release_tag` to a host release that has them, `relay-agent-host-<number>`. When there is none, a host release comes first.
 - **The host with the build seed must have applied that release**, because its seed file is on the host only from then on. Read the number
   before the merge: `relay_agent_host_pull_applied_sequence` in Prometheus, for the node that `identity.yaml` names. The automation
   offers that release by itself only for another relay release or a failed build.

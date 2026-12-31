@@ -431,17 +431,23 @@ class Git:
             raise Problem(f"git cannot tell what {rel} has said before")
         return found
 
+    def has(self, commit, rel):
+        """Whether that commit has such a file."""
+        code, out = self._run("ls-tree", "--name-only", commit, "--", rel)
+        if code != 0:
+            raise Problem(f"git cannot read {rel} at {commit[:10]}")
+        return bool(out)
+
     def text(self, commit, rel):
         """What `rel` holds at that commit; empty when that commit has no such file. What git cannot read is not empty."""
-        code, out = self._run("ls-tree", "--name-only", commit, "--", rel)
-        if code == 0 and out:
-            code, out = self._run("show", f"{commit}:{rel}")
+        code, out = self._run("show", f"{commit}:{rel}") if self.has(commit, rel) else (0, "")
         if code != 0:
             raise Problem(f"git cannot read {rel} at {commit[:10]}")
         return out
 
     def differ(self, commit, paths):
-        """The files of `paths` that this checkout holds otherwise than that commit."""
+        """The files of `paths` that this checkout holds otherwise than that commit. A new file that nobody has added to git yet is not
+        among them: a check before the `git add` does not see it, the one of the commit does."""
         code, out = self._run("diff", "--name-only", commit, "--", *paths)
         if code != 0:
             raise Problem(f"git cannot compare this checkout with {commit[:10]}")
@@ -765,12 +771,19 @@ def the_way_back(git, image, commit):
 
 def beside_the_roles(read):
     """{what: its value} of what decides the build and its seed and is no file of theirs: the storage where the seed lies, and each
-    ROLE_VARIABLE that is set for the host that writes it. READ gives a file as a mapping, an empty one when it is not there."""
+    ROLE_VARIABLE that is set for the host that writes it. READ gives a file as a mapping, and None when it is not there. That never
+    counts as an empty file: what stands for it is equal to nothing, also not when the other side lacks the file as well."""
     identity = read(IDENTITY)
-    found = {f"{IDENTITY} (storage.image)": (identity.get("storage") or {}).get("image")}
+    if identity is None:
+        return {f"{IDENTITY} (is not there)": object()}
+    found = {f"{IDENTITY} (storage.image)": repr((identity.get("storage") or {}).get("image"))}
     for rel in (GROUP_VARS, HOST_VARS.format(node=identity.get("node"))):
-        found.update({f"{rel} ({name})": value for name, value in read(rel).items() if ROLE_VARIABLE.fullmatch(name)})
-    return {what: repr(value) for what, value in found.items()}
+        held = read(rel)
+        if held is None:
+            found[f"{rel} (is not there)"] = object()
+        else:
+            found.update({f"{rel} ({name})": repr(value) for name, value in held.items() if ROLE_VARIABLE.fullmatch(name)})
+    return found
 
 
 def another_build(git, inputs, tag, commit):
@@ -785,8 +798,8 @@ def another_build(git, inputs, tag, commit):
     files = git.differ(commit, (*BUILD_FILES, inputs["hub"]["ca_file"], *NOT_BUILT))
     if said(commit).get("hub") != inputs["hub"]:
         files.append(f"{INPUTS} (hub)")
-    then = beside_the_roles(lambda rel: said(commit, rel))
-    now = beside_the_roles(lambda rel: _load(git.root, rel) if (git.root / rel).is_file() else {})
+    then = beside_the_roles(lambda rel: said(commit, rel) if git.has(commit, rel) else None)
+    now = beside_the_roles(lambda rel: _load(git.root, rel) if (git.root / rel).is_file() else None)
     files += [what for what in sorted({*then, *now}) if then.get(what) != now.get(what)]
     if not files or the_way_back(git, inputs["image"], commit):
         return []
