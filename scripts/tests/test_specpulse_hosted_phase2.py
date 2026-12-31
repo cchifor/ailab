@@ -28,9 +28,8 @@ import test_specpulse_hosted_identity as base  # noqa: E402  (a module import: i
 
 ROOT = base.REPO / "kubernetes/apps/specpulse-hosted"
 LAYERS = ("identity", "identity-dump", "registry-copy", "data", "install", "app")
-# SpecPulse main 7982e610, digest prefix 679ecf76 (cchifor/specpulse#265 and #274
-# to #279: the statements of the data layer are SQLAlchemy Core constructs; no migration), the same digest as
-# apps/specpulse-hosted-move names. Before it: main 7a9565b9, digest prefix c44c86b9 (cchifor/specpulse#266: the two
+# SpecPulse main 7982e610, digest prefix 679ecf76 (cchifor/specpulse#265 and #274 to #279: the statements of the data
+# layer are SQLAlchemy Core constructs; no migration), the same digest as apps/specpulse-hosted-move names. Before it: main 7a9565b9, digest prefix c44c86b9 (cchifor/specpulse#266: the two
 # secret commands work on a workspace on PostgreSQL). Before that: main 40f3dcca, digest prefix b5acfd5b
 # (cchifor/specpulse#264: three page reads in a few statements each). Before that: main b35917db,
 # digest prefix efeb57c5 (cchifor/specpulse#263: on PostgreSQL the feature page shows the evidence of several open

@@ -2917,12 +2917,11 @@ With no Job listed it runs nothing but the site's own Recreate. Both builds have
 stores nothing in a new form, so `b5acfd5b` reads everything that `c44c86b9` wrote. Under `b5acfd5b` the two
 commands end with `UnsupportedSQL` again.
 
-2026-12-30: moves from `c44c86b9` (specpulse `7a9565b9`, publish run 216968) to
-`679ecf76` (specpulse `7982e610`, publish run 219477). In
-between are #265 and #274 to #279, the conversion of the data layer, and #271 and #272, which change tests and CI
-alone. The standalone takes the same build in a pull request of its own, which is merged and checked first. This one
-is not merged while a run is in progress on this site. The merge restarts the site (Recreate): visitors see 503 until
-the new pod is Ready.
+2026-12-30: moves from `c44c86b9` (specpulse `7a9565b9`, publish run 216968) to `679ecf76` (specpulse `7982e610`,
+publish run 219477). In between are #265 and #274 to #279, the conversion of the data layer, and #271 and #272, which
+change tests and CI alone. The standalone takes the same build in a pull request of its own, which is merged and
+checked first. This one is not merged while a run is in progress on this site. The merge restarts the site
+(Recreate): visitors see 503 until the new pod is Ready.
 
 - **The statements of the data layer are SQLAlchemy 2.1 Core constructs**, where they were SQL texts: one place in
   the store compiles a construct into the text that a connection sends. Every page, every run and the commands of a
@@ -2934,10 +2933,19 @@ the new pod is Ready.
   a partial index with such a value. A prepared statement goes over to a generic plan, which does not. The cost is a
   plan for every statement. So for the day after the roll the times of the pages and of a run, and the load of the
   data server, are compared with the readings taken before it.
-- **A process loads SQLAlchemy and every table's model when it starts, and refuses another release of the library**
-  than the one the application pins (`sqlalchemy==2.1.10`), with a message that names both numbers. That holds for
-  `web` and `provision`, and for every command of a hosted deployment. The image of the publish workflow is
-  built from the repository's own Dockerfile, which installs that pin; an image built another way does not start.
+- **`web` and `provision` load SQLAlchemy and every table's model when they start, and refuse another release of the
+  library** than the one the application pins (`sqlalchemy==2.1.10`), with a message that names both numbers: both
+  are `python -m specpulse.hosted`, which imports the data layer. `migrate`, the init container, does not load the
+  library at its start: the command line loads it with the first construct it sends, and the migration runner sends
+  texts. So a refusal of the release shows in the logs of `web` and `provision`, with the pod past its init
+  containers; were `migrate` ever to load it, the pod would stay in `Init:CrashLoopBackOff` and the message would be
+  in `K logs deploy/specpulse-hosted -c migrate`, which the steps below read too. The image of the publish workflow
+  is built from the repository's own Dockerfile, which installs that pin; an image built another way does not start.
+- **The nightly copy of the registry runs in this image too** (`registry-copy/kustomization.yaml`), as
+  `python -I -B /opt/registry-copy/copy.py`: a program of this repository that imports the standard library alone,
+  no module of the application, so the refusal above cannot meet it. It needs the image's Python and SQLite, which
+  are the base image's and did not change. Its first run on the new image is checked all the same (below). The
+  identity dump and the install Job do not run in this image.
 - **No migration**, for a workspace or for the identity database, and no change of the schema. One new dependency
   (above); no new setting, environment variable or Secret.
 - **No restore point is taken for this roll, and no Job runs.** A release without a migration does not wait for a
@@ -2947,39 +2955,64 @@ the new pod is Ready.
   `scripts/tests/test_specpulse_hosted_phase2.py`, and the digest in `registry-copy/kustomization.yaml`, which the
   nightly copy of the registry runs in and a test keeps equal to the site's. Never the install Job.
 
-**Before the merge**, the readings that the times after it are compared with: how long the dashboard, **Iterations**
-and one feature set take to open for a signed-in member, how long the last run took, and the CPU of the data
-server's pod over the last day.
+**Before the merge**, the readings that the times after it are compared with, written into a comment on the pull
+request of the pin:
 
-**After the merge**, both read only, from outside the container:
+- For a signed-in member, in the browser's network panel, the time of the document request of the dashboard, of
+  **Iterations** and of one feature set: each opened three times, the middle value noted.
+- How long the last run took (the Runs page).
+- The CPU of the data server: `K top pod -l cnpg.io/cluster=sp-data-pg --containers`, read three times a minute
+  apart while nobody runs anything.
+
+**After the merge**, all read only, from outside the container:
 
 ```sh
-K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}{range .items[*].status.containerStatuses[*]}{.name}={.restartCount}{"\n"}{end}'
+K() { kubectl --context admin@ai -n specpulse-hosted "$@"; }
+K rollout status deploy/specpulse-hosted --timeout=600s
+K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}'
+sleep 120; K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*]}{.metadata.name}{range .status.containerStatuses[*]} {.name}={.ready}/{.restartCount}{end}{"\n"}{end}'
 K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].status.containerStatuses[*]}{.name}={.restartCount}{"\n"}{end}' && logs=$(K logs deploy/specpulse-hosted -c web) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /NotAvailable/ {n++} /Request failed/ {r++} /Traceback/ {t++} END {print "UnsupportedSQL", u+0, "NotAvailable", n+0, "Request failed", r+0, "Traceback", t+0}'
 ```
 
-- The first prints `prepare`, `migrate`, `web` and `provision`, each with
-  `registry.chifor.me/specpulse/specpulse@sha256:679ecf765c9cbd48750177225745f4009a23ea8ceda19a432e102c5a904530c7`,
-  then `web=0` and `provision=0`. The pod stays 2/2 Ready for at least 2 minutes: Ready is the answer of `/healthz`.
-  Readiness is read, not taken from the lines above, which a pod that never came up prints too:
-  `K wait --for=condition=Ready pod -l app.kubernetes.io/name=specpulse-hosted --timeout=180s` ends with
-  `condition met`. When it ends with a timeout, the pod did not come up and nothing below is a result: read why,
-  each as a command of its own (`K describe pod -l app.kubernetes.io/name=specpulse-hosted`,
-  `K logs deploy/specpulse-hosted -c migrate`, `K logs deploy/specpulse-hosted -c web` and
-  `K logs deploy/specpulse-hosted -c web --previous`, the last of which prints the start that failed once the
-  container has restarted), then go back (below). A refusal of the library's release is a message there that
-  names both numbers.
-- A member of a workspace signs in and opens the dashboard, **Iterations**, and one feature set with its **History**
-  and **Code** tabs, so that the log holds requests of this start.
-- Only then the second command: it prints `web=0` and `provision=0` again, then
-  `UnsupportedSQL 0 NotAvailable 0 Request failed 0 Traceback 0`. When the log cannot be read it prints kubectl's
-  error and no counts: that is no result. The log is of the latest start alone: when `web` is above 0, the start
-  before it is read first, as it is, with `K logs deploy/specpulse-hosted -c web --previous`, and then counted the
-  same way with `--previous` on the second command's `K logs`. Asked once more, a kubectl error that stays means
-  the pod is read as above, not asked again.
-- The query times: the same pages take about as long as before the merge, the next run ends as the runs before it
-  did and in about the same time, and the CPU of the data server's pod stays where it was. The second command is run
-  again after that run.
+1. `rollout status` follows the new ReplicaSet, so it cannot be answered by the old pod, and it waits through the
+   gap in which a Recreate has no pod. It ends with `deployment "specpulse-hosted" successfully rolled out`. When
+   it ends with a timeout instead, `K get pod -l app.kubernetes.io/name=specpulse-hosted` says which case it is.
+   A pod in `Init:0/2`, `Init:1/2`,
+   `PodInitializing` or `ContainerCreating` with 0 restarts is still starting (a slow pull, `prepare`, `migrate`):
+   the same `rollout status` is run once more. A pod in `Init:Error`, `Init:CrashLoopBackOff`, `Error`,
+   `CrashLoopBackOff` or `ImagePullBackOff`, or one that is still starting after the second wait, did not come up
+   and nothing below is a result: read why, each as a command of its own
+   (`K describe pod -l app.kubernetes.io/name=specpulse-hosted`,
+   `K logs deploy/specpulse-hosted -c migrate`, `K logs deploy/specpulse-hosted -c web`,
+   `K logs deploy/specpulse-hosted -c provision` and `K logs deploy/specpulse-hosted -c web --previous`, the last
+   of which prints the start that failed once the container has restarted), then go back (below). A refusal of the
+   library's release is a message there that names both numbers.
+2. The second command prints `prepare`, `migrate`, `web` and `provision`, each with
+   `registry.chifor.me/specpulse/specpulse@sha256:679ecf765c9cbd48750177225745f4009a23ea8ceda19a432e102c5a904530c7`,
+   and one pod alone.
+3. The third waits two minutes and prints that pod's name with `web=true/0` and `provision=true/0`: both
+   containers Ready (Ready is the answer of `/healthz`) and neither restarted since the roll. A `false` or a
+   count above 0 is read as the timeout of step 1 is.
+4. A member of a workspace signs in and opens the dashboard, **Iterations**, and one feature set with its **History**
+   and **Code** tabs, so that the log holds requests of this start.
+5. Only then the fourth command: it prints `web=0` and `provision=0`, then
+   `UnsupportedSQL 0 NotAvailable 0 Request failed 0 Traceback 0`. When the log cannot be read it prints kubectl's
+   error and no counts: that is no result. The log is of the latest start alone: when `web` is above 0, the start
+   before it is read first, as it is, with `K logs deploy/specpulse-hosted -c web --previous`, and then counted the
+   same way with `--previous` on the fourth command's `K logs`. Asked once more, a kubectl error that stays means
+   the pod is read as in step 1, not asked again.
+6. The query times, read as before the merge and written into the same comment: the three pages, the next run, and
+   the data server's CPU. A page whose middle value is more than twice its reading before the merge and over one
+   second, a run that takes more than one and a half times the last one for a comparable change, or a CPU that
+   stays above twice its reading while nobody runs anything, is looked at the same day: the data server keeps no
+   statistics per statement, so the look is the slow page's requests in the log of `web` and the plan of its
+   statements on a copy. Going back (below) is the answer when the site is slow for its members and the cause is
+   not found that day. The fourth command is run again after that run.
+7. The first copy of the registry on the new image: either a copy by hand right after step 3 ("Run a copy of the
+   registry by hand" below: `condition met` and a last log line `COPY_OK /copies/<time>`), or, the morning after
+   the roll, `K get job -l batch.kubernetes.io/cronjob-name=sp-registry-copy` shows the night's Job with
+   `1/1` completions and the checks of "Nightly copy of the registry" answer `OK` for the newest copy. A copy that
+   failed on the new image and not on the old one is a reason to go back.
 
 **Going back to `c44c86b9` is a re-pin**: put
 `sha256:c44c86b95d16cc17c2dd23ab745b6052567c08503845d077982539df20faa310` back in the places that "Pins" names.
