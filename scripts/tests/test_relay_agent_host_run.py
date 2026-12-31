@@ -23,6 +23,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -46,7 +47,7 @@ places = tool.places
 DIR = REPO / "scripts/relay-agent-host-run"
 ACCOUNT = "relay-agent-release-key-read"
 HELD_TO, LOOK_UP, FORGE_TOKEN_APPROVED = tool.held_to, places.look_up, tool.forge_token_approved  # most tests put a stand-in in their place
-UNKNOWN = tool.unknown
+UNKNOWN, FORGE_S = tool.unknown, tool.FORGE_S
 SSHD = shutil.which("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
 ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 ASKED = "RELAY_AGENT_HOST_RUN_REQUIRE_SSHD"
@@ -150,7 +151,8 @@ def token_of(account=ACCOUNT, seconds=600, **other):
     return f"{head}.{body}." + "CANARYsignature" * 5
 
 
-CLUSTER = {"server": "https://192.168.0.40:6443", "certificate-authority-data": "DATA+OMITTED"}
+API = places.CLUSTER[0]  # test_the_four_are_what_the_repository_says holds it against the cluster's own files
+CLUSTER = {"server": f"https://{API}:6443", "certificate-authority-data": "DATA+OMITTED"}
 USER = {"client-certificate-data": "DATA+OMITTED", "client-key-data": "DATA+OMITTED"}
 
 
@@ -164,9 +166,10 @@ def token_service(where, *words, token=None, cluster=CLUSTER, user=USER, kubectl
     for name, answer in answers.items():
         (where / f"{name}.json").write_text(json.dumps(answer), encoding="utf-8")
     kubectl = where / "kubectl"
-    kubectl.write_text(f'#!/bin/sh\necho "$*" >>"{where}/asked"\nenv >>"{where}/env"\n[ {kubectl_ends} = 0 ] || {{ echo "it says why" >&2; '
-                       f'exit {kubectl_ends}; }}\ncase " $* " in\n*" config view "*) exec cat "{where}/view.json" ;;\n'
-                       f'*" create token "*) while [ -e "{where}/hold" ]; do sleep 0.1; done; exec cat "{where}/create.json" ;;\nesac\nexit 9\n',
+    there = shlex.quote(str(where))
+    kubectl.write_text(f'#!/bin/sh\necho "$*" >>{there}/asked\nenv >>{there}/env\n[ {kubectl_ends} = 0 ] || {{ echo "it says why" >&2; '
+                       f'exit {kubectl_ends}; }}\ncase " $* " in\n*" config view "*) exec cat {there}/view.json ;;\n'
+                       f'*" create token "*) while [ -e {there}/hold ]; do sleep 0.1; done; exec cat {there}/create.json ;;\nesac\nexit 9\n',
                        encoding="utf-8")
     kubectl.chmod(0o755)
     code = ("import pathlib, sys; sys.path.insert(0, sys.argv[1]); import cluster_token as t; t.KUBECTL = sys.argv[2] + '/kubectl'; "
@@ -352,7 +355,7 @@ class Archive(Base):
             (self.program / f"relay-agent-host-run/{name}.py").write_text("raise SystemExit(f'{__name__} is not that of Python')\n", encoding="utf-8")
         for words, code, said in ((["-I", "-B", "relay-agent-host-run/cluster_token.py", "x"], 2, "compose.yaml names the one account"),
                                   (["-I", "-B", "relay-agent-host-run/cluster_token.py", "look"], 2, "NO: "),
-                                  (["-I", "-B", "relay-agent-host-run/forge_token.py", "x"], 2, "this program takes no words"),
+                                  (["-I", "-B", "relay-agent-host-run/forge_token.py", "x"], 2, "this program takes no word but `sweep`"),
                                   (["-B", "relay_agent_host_run.py", "run", "--host", "x", "--approved", "x", "host"], 2, "--approved is the one line")):
             if words[2].endswith("forge_token.py") and not importlib.util.find_spec("fcntl"):
                 continue  # it is for Linux
@@ -542,8 +545,12 @@ class BeforeItConnects(Base):
 
         walk(inventory)
         rows = [line.split() for line in tool.KNOWN_HOSTS.read_text(encoding="utf-8").splitlines() if line and not line.startswith("#")]
-        self.assertEqual(sorted(set(found)), sorted(row[0] for row in rows))
-        self.assertEqual(3, len({row[2] for row in rows}))
+        # A host moves with its last number and its key from one of the two networks to the other (docs/network-plan.md). Each is there
+        # with both addresses, whichever the inventory has.
+        numbers = {host.rpartition(".")[2] for host in found}
+        self.assertEqual(sorted(f"{network}.{number}" for network in ("192.168.0", "192.168.2") for number in numbers), sorted(row[0] for row in rows))
+        self.assertEqual((3, 3), (len(numbers), len({row[2] for row in rows})))
+        self.assertEqual(3, len({(row[0].rpartition(".")[2], row[2]) for row in rows}), "one key for one host, at both addresses")
         for host in found:
             tool.pinned(host)
 
@@ -558,7 +565,9 @@ class FourPlaces(Base):
                                        ["host_pull"]["mirror_url"])
         self.assertEqual(("https", None, "", (mirror.hostname, 443)), (mirror.scheme, mirror.port, mirror.query, places.GITHUB))
         vip = re.search(r'variable "cluster_vip" \{.*?default\s+= "([\d.]+)"', (REPO / "kubernetes/infra/variables.tf").read_text(encoding="utf-8"), re.S)
-        self.assertEqual((vip[1], 6443), places.CLUSTER)
+        self.assertEqual((vip[1], 6443), places.CLUSTER, "`cluster_vip` and the one address that the program asks change together: "
+                         "CLUSTER in places.py, the head of compose.yaml beside it, and the table in docs/runbooks/relay-agent-bootstrap.md")
+        self.assertIn(f"The API of the cluster, `{API}`, port 6443", (REPO / "docs/runbooks/relay-agent-bootstrap.md").read_text(encoding="utf-8"))
         self.assertEqual(22, places.SSH)
         self.assertEqual(("git.chifor.me", 443), places.FORGE)
 
@@ -572,7 +581,7 @@ class FourPlaces(Base):
                 self.assertEqual([("a step", name, f"{address}:{port}")], record(places.line(entries[-1])))
         with mock.patch.object(places, "look_up", side_effect=AssertionError("looked up")):
             for name, port in (("example.org", 443), ("github.com", 80), ("github.com.evil.invalid", 443), ("192.168.0.4", 2222),
-                               ("192.168.0.3", 22), ("192.168.0.36", 443), ("192.168.0.40", 22), ("127.0.0.1", 443)):
+                               ("192.168.0.3", 22), ("192.168.0.36", 443), (API, 22), ("127.0.0.1", 443)):
                 with self.subTest(name, port=port), self.assertRaisesRegex(places.Refused, "is not connected to: it is none of github.com:443, "):
                     known.connection("a step", name, port)
                 (step, said, rest), = record(places.line(entries[-1]))
@@ -585,7 +594,7 @@ class FourPlaces(Base):
         with mock.patch.object(places, "look_up", side_effect=OSError("no such name")), self.assertRaises(places.Refused):
             places.Places(self.ALL, entries.append).connection("read main", *places.GITHUB)
         self.assertIn("REFUSED: the name has no address: no such name", places.line(entries[0]))
-        self.assertEqual("192.168.0.40", LOOK_UP(*places.CLUSTER), "an address is its own, and nobody is asked")
+        self.assertEqual(API, LOOK_UP(*places.CLUSTER), "an address is its own, and nobody is asked")
 
     def test_each_command_knows_only_its_own_places(self):
         made = []
@@ -702,7 +711,7 @@ class TokenService(Base):
         got, said, code, out = self.both(token=token)
         self.assertEqual((token, 0), (got, code), out)
         self.assertEqual(["config view --minify", self.CREATE], asked_of(self.beside))
-        self.assertEqual([("ask the cluster for a token", "192.168.0.40", "192.168.0.40:6443")], record(said))
+        self.assertEqual([("ask the cluster for a token", API, f"{API}:6443")], record(said))
         self.assertEqual(record(said), record(out))
         self.assertRegex(said, rf"(?m)^token of {ACCOUNT} for relay-agent-bootstrap, good for 600 s, until \d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 
@@ -724,8 +733,8 @@ class TokenService(Base):
 
     def test_a_kubeconfig_that_leads_elsewhere_is_refused_before_it_connects(self):
         for change, needle in (({"server": "https://192.0.2.66:6443"}, "192.0.2.66:6443 is not connected to"),
-                               ({"server": "https://192.168.0.40"}, "is not connected to"),
-                               ({"server": "http://192.168.0.40:6443"}, "is not connected to"),
+                               ({"server": f"https://{API}"}, "is not connected to"),
+                               ({"server": f"http://{API}:6443"}, "is not connected to"),
                                ({"proxy-url": "http://192.0.2.66:1"}, "says more than this program knows: proxy-url"),
                                ({"tls-server-name": "x"}, "says more than this program knows: tls-server-name"),
                                ({"insecure-skip-tls-verify": True}, "says more than this program knows: insecure-skip-tls-verify")):
@@ -854,7 +863,7 @@ class TokenService(Base):
         (self.beside / "ask/ready").touch()
         self.until(lambda: self.CREATE in asked_of(self.beside))
         service.kill()
-        self.assertEqual([("ask the cluster for a token", "192.168.0.40", "192.168.0.40:6443")], record(service.communicate(timeout=60)[0]))
+        self.assertEqual([("ask the cluster for a token", API, f"{API}:6443")], record(service.communicate(timeout=60)[0]))
 
     def look(self, *more, **answers):
         """-> how `look` ended, and what it said. It waits for nobody, and asks kubectl one question, for which that connects to nothing."""
@@ -867,10 +876,10 @@ class TokenService(Base):
         return child.returncode, out
 
     def test_look_says_yes_or_which_word_is_wrong_and_never_a_value(self):
-        self.assertEqual((0, "yes: the kubeconfig has the context admin@ai, the server https://192.168.0.40:6443, and no word that this program "
+        self.assertEqual((0, f"yes: the kubeconfig has the context admin@ai, the server https://{API}:6443, and no word that this program "
                              "does not know\n"), self.look())
-        for changed, said in (({"cluster": {**CLUSTER, "server": "https://canary.invalid:6443"}}, "its server is not https://192.168.0.40:6443"),
-                              ({"cluster": {**CLUSTER, "server": "https://192.168.0.40"}}, "its server is not https://192.168.0.40:6443"),
+        for changed, said in (({"cluster": {**CLUSTER, "server": "https://canary.invalid:6443"}}, f"its server is not https://{API}:6443"),
+                              ({"cluster": {**CLUSTER, "server": f"https://{API}"}}, f"its server is not https://{API}:6443"),
                               ({"cluster": {**CLUSTER, "proxy-url": "http://canary.invalid"}}, "the kubeconfig says more than this program knows: proxy-url"),
                               ({"user": {**USER, "token": "canary"}}, "the kubeconfig says more than this program knows: token"),
                               ({"cluster": {"server": CLUSTER["server"]}}, "the kubeconfig does not say: certificate-authority-data"),
@@ -890,10 +899,15 @@ here = pathlib.Path(sys.argv[2])
 f.cluster.KUBECTL, f.cluster.ASK, f.cluster.ANSWER, f.cluster.WAIT_S = str(here / "kubectl"), here / "ask-forge", here / "login/forge", 20
 f.places.FORGE, f.HOLD_S, f.APPROVED = ("127.0.0.1", int(sys.argv[3])), float(sys.argv[4]), sys.argv[5] == "True"
 f.Forge = lambda address, name, port: http.client.HTTPConnection(address, port, timeout=30)
+f.ENDED_S, run = (0.1, 0.1), f.cluster.subprocess.run
+if (here / "late").exists():  # the kubectl that makes the token is cut off, long before its 60 s
+    f.ENDED_S = 3, 0.1
+    f.cluster.subprocess.run = lambda words, **how: run(words, **{**how, "timeout": 3 if "generate-access-token" in words else how["timeout"]})
 sys.exit(f.main(sys.argv[6:]))
 """
 
-# Stands for kubectl, for the forge's pod and for its database, whose rows are the names in one file.
+# Stands for kubectl, for the forge's pod and for its database, whose rows are the names in one file. With `late` the row of a new token comes
+# only so many seconds after the question, whatever becomes of who asked. With `later` it comes right after the next deletion.
 FORGE_KUBECTL = """#!%s -I
 import json, pathlib, re, sys, time
 here = pathlib.Path(%r)
@@ -901,25 +915,40 @@ words = sys.argv[3:]
 said, rows = " ".join(words), json.loads((here / "rows").read_text())
 with open(here / "asked", "a") as file:
     file.write(said + "\\n")
+if (here / "comes").exists() and time.time() >= (comes := json.loads((here / "comes").read_text()))["at"]:
+    rows.append(comes["name"])
+    (here / "comes").unlink()
 while (here / "hold").exists() and "generate-access-token" in words:
     time.sleep(0.1)
 if words[0] == "config":
     print((here / "view").read_text())
 elif words[0] == "get":
     print("" if (here / "no-primary").exists() and "infra-pg" in said else "pod/one")
+elif "generate-access-token" in words and (here / "late").exists():
+    comes = {"name": words[words.index("--token-name") + 1], "at": time.time() + float((here / "late").read_text())}
+    (here / "comes").write_text(json.dumps(comes))
+    time.sleep(120)
 elif "generate-access-token" in words:
     rows.append(words[words.index("--token-name") + 1])
     print((here / "made").read_text())
 elif "psql" in words:
     text = sys.stdin.read()
+    if text.count("access_token") != text.count("from access_token where uid=(select id from \\"user\\" where name='chifor') and name"):
+        sys.exit("it asks for more than the names of one account: " + text)
     if old := re.search(r"delete .* name like '([\\w-]+)%%' and name < '([\\w-]+)'", text):
-        gone = [row for row in rows if row.startswith(old[1]) and row < old[2]]
+        gone = [row for row in rows if row.startswith(old[1]) and row < old[2] and not (here / "keeps").exists()]
         print(len(gone))
+        if every := re.search(r"\\nselect .* name like '([\\w-]+)%%';", text):
+            print(len([row for row in rows if row.startswith(every[1]) and row not in gone]))
     else:
         name, = set(re.findall(r" name='(relay-agent-host-run-\\d{14}-[0-9a-f]{8})';", text))
-        gone = [] if (here / "keeps").exists() else [name]
+        gone = [] if (here / "keeps").exists() or (here / "keeps-once").exists() else [name]
+        (here / "keeps-once").unlink(missing_ok=True)
         print(rows.count(name) if not gone else 0)
     rows = [row for row in rows if row not in gone]
+    if (here / "later").exists() and gone:
+        (here / "later").unlink()
+        rows += gone
 else:
     sys.exit("it does not know: " + said)
 (here / "rows").write_text(json.dumps(rows))
@@ -928,7 +957,8 @@ else:
 
 @unittest.skipUnless(sys.platform == "linux", "the program is for a Linux container")
 class ForgeToken(Base):
-    """forge_token.py in a process of its own, and the whole run of `identity` in this one. It is switched on here and nowhere else."""
+    """forge_token.py in a process of its own, and the whole run of `identity` in this one. Whether it is approved is said here, for both, and
+    not by the line in the program: test_the_line_in_the_program_allows_it alone reads that one."""
 
     TOKEN = "0123456789abcdef" * 2 + "01234567"
 
@@ -968,12 +998,12 @@ class ForgeToken(Base):
     def rows(self):
         return json.loads((self.beside / "rows").read_text(encoding="utf-8"))
 
-    def service(self, *words, approved=True, hold=60):
-        """It starts with empty directories, as Docker makes them."""
+    def service(self, *words, approved=True, hold=60, again=False):
+        """It starts with empty directories, as Docker makes them. AGAIN: with what is in them, as long as a run is still there that uses them."""
         for name in ("ask-forge", "login"):
-            shutil.rmtree(self.beside / name, ignore_errors=True)
+            again or shutil.rmtree(self.beside / name, ignore_errors=True)
         for name in ("ask-forge", "login/forge"):
-            (self.beside / name).mkdir(parents=True)
+            (self.beside / name).mkdir(parents=True, exist_ok=again)
         self.child = subprocess.Popen([sys.executable, "-I", "-B", "-c", FORGE_SERVICE, str(DIR), str(self.beside), str(self.port), str(hold),
                                        str(approved), *words], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         return self.child
@@ -995,9 +1025,12 @@ class ForgeToken(Base):
         self.assertEqual([], self.sent)
         return code, err
 
-    def test_it_is_switched_off(self):
-        self.assertRegex((DIR / "forge_token.py").read_text(encoding="utf-8"), r"(?m)^APPROVED = False  # only a reviewed change of this line ",
-                         "BEFORE THAT LINE IS CHANGED: the head of the file says what is tried first, two runs from two checkouts")
+    def test_the_line_in_the_program_allows_it(self):
+        self.assertRegex((DIR / "forge_token.py").read_text(encoding="utf-8"), r"(?m)^APPROVED = True  # only a reviewed change of this line ",
+                         "that line is changed by a pull request of its own, which the owner approves")
+        self.assertTrue(FORGE_TOKEN_APPROVED(), "the run reads the same line")
+
+    def test_without_that_approval_it_makes_none_and_connects_to_nothing(self):
         code, err = self.identity(approved=False)
         self.assertEqual((2, 2, []), (code, self.code, self.sent), err)
         self.assertIn("REFUSED: no forge token: that a forge token is made for `identity` is not approved yet", err)
@@ -1012,7 +1045,7 @@ class ForgeToken(Base):
             with self.subTest(said), mock.patch.object(places, "__file__", str(self.dir / "places.py")):
                 self.assertEqual(approved, FORGE_TOKEN_APPROVED())
         service = self.service()
-        with mock.patch.object(tool, "forge_token_approved", FORGE_TOKEN_APPROVED):
+        with mock.patch.object(tool, "forge_token_approved", lambda: False):
             code, err = self.run_alone()
         self.assertEqual((2, "nobody asked for a forge token, and none was made\n"), (code, service.communicate(timeout=60)[0]), err)
         self.assertIn("REFUSED: no forge token was made: that one is made for `identity` is not approved yet", err)
@@ -1028,12 +1061,15 @@ class ForgeToken(Base):
             (self.beside / "login/forge/gone").write_text(json.dumps({"connections": [], **gone}), encoding="utf-8")
 
     def test_when_nobody_knows_whether_there_is_one_no_name_is_made_up(self):
-        self.beside_it()
-        with mock.patch.object(tool, "FORGE_S", 0):
-            code, err = self.run_alone()
-        self.assertEqual(5, code, err)
-        self.assertIn(f"\nit is not known whether a forge token was made. Its name, if there is one, is in {tool.LOGS} forge-token\n", err)
-        self.assertNotRegex(err, "relay-agent-host-run-|delete from|no forge token was made")
+        for gone in ({}, {"name": None, "problem": "x"}):
+            with self.subTest(gone), mock.patch.object(tool, "FORGE_S", 60 if gone else 0):
+                self.beside_it(**gone)
+                started = time.monotonic()
+                code, err = self.run_alone()
+                self.assertEqual(5, code, err)
+                self.assertIn(f"\nit is not known whether a forge token was made. Its name, if there is one, is in {tool.LOGS} forge-token\n", err)
+                self.assertNotRegex(err, "relay-agent-host-run-|delete from|no forge token was made")
+                self.assertLess(time.monotonic() - started, 60, "it does not wait for more when the last word is there")
 
     def test_without_an_answer_the_name_comes_with_the_last_word(self):
         """Somebody stopped the container while it made the token: the answer was there for a moment, and this side did not see it."""
@@ -1059,17 +1095,20 @@ class ForgeToken(Base):
                 time.sleep(0.05)
             self.assertFalse(answer.exists(), "it is there until it was read, and not as long as the run takes")
 
+        clients = []
+        self.answers = lambda handler: (clients.append(handler.headers["User-Agent"]), handler.send_error(401))
         self.meanwhile = meanwhile
         code, err = self.identity()
+        self.assertEqual(["relay-agent-forge-token/1"], clients, "it names itself: else the forge's public address may answer, and not the forge")
         self.assertEqual((0, 0, []), (code, self.code, self.rows()), err + self.out)
         self.assertEqual([[self.TOKEN, "the cluster's for relay-agent-iac-bootstrap"]], self.sent, "in the order in which the script reads them")
         asked = (self.beside / "asked").read_text(encoding="utf-8").splitlines()
         made, = [line for line in asked if "generate-access-token" in line]
-        self.assertRegex(made, r"^exec pod/one --namespace=gitea --container=gitea -- gitea admin user generate-access-token --username chifor "
+        self.assertRegex(made, r"^exec pod/one --namespace=gitea --container=gitea -- timeout -k 5 30 gitea admin user generate-access-token --username chifor "
                                r"--token-name relay-agent-host-run-\d{14}-[0-9a-f]{8} --scopes read:repository --raw$")
         self.assertRegex(err, r"(?m)^forge token (\S+) made for this run$(.|\n)*^the run itself ended with 0$(.|\n)*"
                               r"^forge token \1 deleted, and refused at its next use$")
-        cluster = "192.168.0.40", "192.168.0.40:6443"
+        cluster = API, f"{API}:6443"
         self.assertEqual(["GET /api/v1/repos/cchifor/ailab/branch_protections/main HTTP/1.1"], self.asked_forge)
         self.assertEqual([("read main", "github.com", "192.0.2.1:443"), ("look for the forge", *cluster),
                           *[("delete the forge tokens of earlier runs", *cluster)] * 2, ("make the forge token", *cluster),
@@ -1132,6 +1171,7 @@ class ForgeToken(Base):
             handler.end_headers()
 
         for answers, needle in ((lambda handler: handler.send_error(200), "answered with 200"), (redirect, "answered with 302"),
+                                (lambda handler: handler.send_error(403), "answered with 403"),
                                 (lambda handler: handler.wfile.write(b"garbage\r\n"), "answered with None"),
                                 (lambda handler: None, "answered with None")):
             with self.subTest(needle):
@@ -1158,7 +1198,68 @@ class ForgeToken(Base):
                 code, err = self.identity()
                 self.assertEqual((5, 5, [], []), (code, self.code, self.rows(), self.sent), err)
                 self.assertIn("REFUSED: no forge token: the forge made no token. Nothing was sent to a host", err)
-                self.assertIn("it is not known whether the forge made it after all", err)
+                self.assertRegex(err, "IS NOT PROVEN GONE: it is not known whether the forge made it after all. It was deleted by its name twice, ")
+
+    def deletions(self):
+        return len(re.findall(r"(?m)^connection \S+ delete the forge token: ", self.out)) / 2  # each looks for the primary first
+
+    def test_a_token_that_the_forge_makes_after_its_kubectl_was_cut_off_does_not_stay(self):
+        """The program in the pod goes on without that kubectl. A signal while this one waits for its end changes nothing."""
+        def stop():
+            self.until((self.beside / "comes").exists)
+            time.sleep(4)  # 3 s are the time of that kubectl, and then it waits for 3 s
+            self.child.send_signal(signal.SIGTERM)
+
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped):
+                self.has(late=4.5, rows=[])
+                (self.beside / "comes").unlink(missing_ok=True)
+                beside = threading.Thread(target=stop if stopped else lambda: None)
+                beside.start()
+                code, err = self.identity()
+                beside.join(60)
+                self.assertFalse((self.beside / "comes").exists(), "the row came while this program was still there")
+                self.assertEqual((5, 5, [], [], 2), (code, self.code, self.rows(), self.sent, self.deletions()), err + self.out)
+                self.assertIn("deleted by its name twice, the first time 3 s after that kubectl had ended, and the database does not list it", err)
+
+    def test_a_row_that_comes_after_the_first_deletion_is_deleted_too(self):
+        """The database had been told to write it before the program in the pod was ended."""
+        (self.beside / "made").write_text("", encoding="utf-8")
+        (self.beside / "later").touch()
+        code, err = self.identity()
+        self.assertEqual((5, 5, [], 2), (code, self.code, self.rows(), self.deletions()), err + self.out)
+        self.assertFalse((self.beside / "later").exists())
+
+    def test_of_the_two_deletions_the_last_one_counts(self):
+        (self.beside / "made").write_text("", encoding="utf-8")
+        for keeps, left, said in (("keeps-once", 0, "It was deleted by its name once, and before that in vain, and the database does not list it"),
+                                  ("keeps", 1, "IS NOT PROVEN GONE: the database still lists it. Delete it now")):
+            with self.subTest(keeps):
+                self.has(rows=[])
+                (self.beside / keeps).touch()
+                code, err = self.identity()
+                self.assertEqual((5, 5, left, 2), (code, self.code, len(self.rows()), self.deletions()), err + self.out)
+                self.assertIn(said, err)
+                self.assertNotIn("deleted by its name twice", err)
+
+    def test_the_two_limits_are_longer_than_the_longest_way(self):
+        """How long a run waits for the container beside it, and how long Docker waits for the end of that one."""
+        import forge_token  # not on Windows
+        kubectl_s, = re.findall(r"capture_output=True, timeout=(\d+)\)", (DIR / "cluster_token.py").read_text(encoding="utf-8"))
+        forge_s, = re.findall(r"super\(\).__init__\(name, port, timeout=(\d+),", (DIR / "forge_token.py").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(forge_token.ENDED_S[0], forge_token.POD_S + forge_token.KILL_S + 5)
+        ways = {}
+        for made in (self.TOKEN, ""):
+            (self.beside / "made").write_text(made, encoding="utf-8")
+            (self.beside / "asked").unlink(missing_ok=True)
+            self.identity()
+            asked = (self.beside / "asked").read_text(encoding="utf-8").splitlines()
+            before = 1 + max(number for number, line in enumerate(asked) if "generate-access-token" in line)
+            ways[made] = int(kubectl_s) * before, int(kubectl_s) * (len(asked) - before) + (3 * int(forge_s) if made else sum(forge_token.ENDED_S))
+        self.assertEqual({self.TOKEN: (300, 210), "": (300, 285)}, ways, "the numbers in forge_token.py")
+        self.assertGreater(FORGE_S, max(max(way) for way in ways.values()))
+        grace = yaml.safe_load((DIR / "compose.yaml").read_text(encoding="utf-8"))["services"]["forge-token"]["stop_grace_period"]
+        self.assertGreater(60 * int(grace.removesuffix("m")), max(map(sum, ways.values())))
 
     def test_who_cannot_delete_a_token_makes_none(self):
         (self.beside / "no-primary").touch()
@@ -1168,9 +1269,51 @@ class ForgeToken(Base):
         self.assertNotIn("generate-access-token", (self.beside / "asked").read_text(encoding="utf-8"))
         self.assertIn("\nno forge token was made\n", err)
 
-    def test_what_an_earlier_run_left_goes_first_and_nothing_else(self):
+    def names_from(self, *ago):
         now = time.time()
-        left, young = (f"relay-agent-host-run-{time.strftime('%Y%m%d%H%M%S', time.gmtime(now - ago))}-0123abcd" for ago in (4000, 60))
+        return [f"relay-agent-host-run-{time.strftime('%Y%m%d%H%M%S', time.gmtime(now - seconds))}-0123abcd" for seconds in ago]
+
+    def test_the_word_sweep_takes_away_what_a_run_left_and_makes_nothing(self):
+        """The operator's line for a token that is there after the last run. It counts for it neither whether a token is approved, nor what a
+        run and the container beside it have said to each other, and it does not touch that."""
+        (old, older, young), foreign = self.names_from(3700, 90000, 60), ["another", "relay-agent-host", "relay-agent-host-ran-20200101000000-0123abcd"]
+        cluster, gone = API, "forge token(s) of earlier runs deleted,"
+        for has, stays, code, said in (([old, *foreign, older], foreign, 0, f"2 {gone} and the database has none of this program any more\n"),
+                                       (foreign, foreign, 0, f"0 {gone} and the database has none of this program any more\n"),
+                                       ([old, young, *foreign], [young, *foreign], 5, f"1 {gone} 1 STILL THERE. One of less than an hour ago stays")):
+            for approved in (False, True):
+                with self.subTest(has, approved=approved):
+                    self.has(rows=has)
+                    (self.beside / "asked").unlink(missing_ok=True)
+                    self.beside_it(name=young, problem="")
+                    for word in ("held", "ready", "taken"):
+                        (self.beside / "ask-forge" / word).touch()
+                    before = (self.beside / "login/forge/gone").read_bytes()
+                    out = self.service("sweep", approved=approved, again=True).communicate(timeout=60)[0]
+                    self.assertEqual((code, stays), (self.child.returncode, self.rows()), out)
+                    self.assertIn(said, out)
+                    self.assertEqual([("delete the forge tokens of earlier runs", cluster, f"{cluster}:6443")] * 2, record(out))
+                    self.assertNotIn("generate-access-token", (self.beside / "asked").read_text(encoding="utf-8"))
+                    self.assertEqual((["gone"], before), (names_in(self.beside / "login/forge"), (self.beside / "login/forge/gone").read_bytes()))
+        self.assertEqual([], self.asked_forge, "it has no token that it could show the forge")
+
+    def test_a_sweep_that_has_not_seen_that_none_is_left_says_so(self):
+        old, = self.names_from(4000)
+        self.has(rows=[old])
+        elsewhere = {"clusters": [{"cluster": {**CLUSTER, "server": "https://192.0.2.66:6443"}}], "users": [{"user": USER}]}
+        for prepare, said in ((lambda: (self.beside / "keeps").touch(), "0 forge token(s) of earlier runs deleted, 1 STILL THERE"),
+                              (lambda: (self.beside / "no-primary").touch(), "WHETHER A FORGE TOKEN IS LEFT: found no running pod cnpg.io/cluster=infra-pg"),
+                              (lambda: self.has(view=elsewhere), "WHETHER A FORGE TOKEN IS LEFT: 192.0.2.66:6443 is not connected to"),
+                              (lambda: self.has(view=[]), "WHETHER A FORGE TOKEN IS LEFT: AttributeError")):
+            with self.subTest(said):
+                prepare()
+                out = self.service("sweep").communicate(timeout=60)[0]
+                self.assertEqual((5, [old]), (self.child.returncode, self.rows()), out)
+                self.assertIn(said, out)
+                self.assertLessEqual({step for step, *_ in record(out)}, {"delete the forge tokens of earlier runs"}, "and it names no step of a run")
+
+    def test_what_an_earlier_run_left_goes_first_and_nothing_else(self):
+        left, young = self.names_from(4000, 60)
         self.has(rows=[left, young, "another", "relay-agent-host"])
         self.meanwhile = lambda: self.assertNotIn(left, self.rows())
         with mock.patch.object(self, "rows", lambda real=self.rows: [row for row in real() if row not in (young, "another", "relay-agent-host")]):
@@ -1185,11 +1328,12 @@ class ForgeToken(Base):
                 self.has(view={"clusters": [{"cluster": {**CLUSTER, "server": server}}], "users": [{"user": USER}]})
                 code, err = self.identity()
                 self.assertEqual((2, 2, [], []), (code, self.code, self.sent, self.asked_forge), err)
-                self.assertRegex(err, r"(?m)^connection \S+ look for the forge: \S+ -:\d+ REFUSED: it is none of 192\.168\.0\.40:6443$")
+                self.assertRegex(err, rf"(?m)^connection \S+ look for the forge: \S+ -:\d+ REFUSED: it is none of {re.escape(API)}:6443$")
 
     def test_it_takes_no_word_and_ends_when_nobody_asks(self):
-        self.assertIn("this program takes no words", self.service("sh").communicate(timeout=60)[0])
-        self.assertEqual(2, self.child.returncode)
+        for words in (("sh",), ("sweep", "all"), ("", "sweep"), ("--sweep",)):
+            self.assertIn("this program takes no word but `sweep`", self.service(*words).communicate(timeout=60)[0])
+            self.assertEqual((2, False), (self.child.returncode, (self.beside / "asked").exists()))
         service = self.service()
         tool.nobody_asks()
         self.assertEqual(("nobody asked for a forge token, and none was made\n", 0), (service.communicate(timeout=60)[0], service.returncode))
@@ -1201,6 +1345,149 @@ class ForgeToken(Base):
         self.assertEqual(2, code, err)
         self.assertIn("\nno forge token was made\n", err)
         self.assertLess(time.monotonic() - started, tool.FORGE_S)
+
+    def test_the_word_that_nobody_asked_is_no_answer_for_who_asks_later(self):
+        """A run is held before its question, the container beside it ends by its time, and the line is typed once more. Then that container
+        starts again, and what it has said before is still there."""
+        self.beside_it(name="", problem="")
+        service = self.service(again=True)
+        self.until(lambda: not (self.beside / "login/forge/gone").exists())
+        code, _, err = call("run", "--host", "192.168.0.4", "--approved", self.line, "identity")
+        self.assertEqual((0, 0, 1, []), (code, service.wait(60), len(self.sent), self.rows()), err + service.communicate()[0])
+        self.assertRegex(err, r"(?m)^forge token (\S+) made for this run$(.|\n)*^forge token \1 deleted, and refused at its next use$")
+
+    def test_a_run_gets_no_second_token(self):
+        """Docker Compose has put this container in the place of another one, while a run was at work with the token from that one. The run
+        reads at its end what became of its own token, so that word stays as it is."""
+        name = "relay-agent-host-run-20261228090000-0123abcd"
+        for gone, said in (({"name": name, "problem": "the database still lists it"}, ("held", "ready", "taken")),
+                           ({"name": name, "problem": ""}, ("held", "ready")), ({}, ("held", "ready", "taken")),
+                           ({"name": name, "problem": ""}, ("held", "ready", "taken", "done"))):
+            with self.subTest(gone, said=said):
+                self.beside_it(**gone)
+                for word in said:
+                    (self.beside / "ask-forge" / word).touch()
+                word = self.beside / "login/forge/gone"
+                before = word.read_bytes() if gone else None
+                service = self.service(again=True)
+                self.assertRegex(service.communicate(timeout=60)[0], r"\AREFUSED: a run had its forge token already\b.*\n\Z")
+                self.assertEqual((2, before), (service.returncode, word.read_bytes() if word.exists() else None))
+                self.assertEqual((False, []), ((self.beside / "asked").exists(), self.rows()), "it asked nobody and made none")
+
+    def killed_before_it_hands_it_over(self):
+        """-> the name of the token. A run has asked, and this program is killed when the forge has made the token and nobody has it yet."""
+        (self.beside / "asked").unlink(missing_ok=True)  # of a run before this one
+        service = self.service()
+        (self.beside / "hold").touch()
+        for name in ("held", "ready"):
+            (self.beside / "ask-forge" / name).touch()
+        self.until(lambda: (self.beside / "asked").exists() and "generate-access-token" in (self.beside / "asked").read_text(encoding="utf-8"))
+        service.kill()
+        service.communicate(timeout=60)
+        name = re.search(r"--token-name (\S+)", (self.beside / "asked").read_text(encoding="utf-8"))[1]
+        (self.beside / "hold").unlink()
+        self.until(lambda: name in (self.beside / "rows").read_text(encoding="utf-8"))  # what kubectl had begun goes on without it
+        self.assertEqual(([name], ["tried"]), (self.rows(), names_in(self.beside / "login/forge")))
+        (self.beside / "asked").unlink()
+        return name
+
+    def test_a_token_that_was_made_and_not_handed_over_is_named_and_no_second_one_is_made(self):
+        """The line is typed again while the first run still waits for its answer, and Docker Compose starts this container once more beside it. The
+        first one can also have been killed while it wrote its last word: then a half of that is there."""
+        for half in (False, True):
+            with self.subTest(half=half):
+                self.has(rows=[])
+                name = self.killed_before_it_hands_it_over()
+                if half:
+                    (self.beside / "login/forge/.gone").write_text('{"na', encoding="utf-8")
+                out = self.service(again=True).communicate(timeout=60)[0]
+                self.assertRegex(out, rf"\AREFUSED: a container before this one began to make the forge token {name}, and ended before .*\n\Z")
+                self.assertEqual((5, [name], ["gone", "tried"]), (self.child.returncode, self.rows(), names_in(self.beside / "login/forge")))
+                self.assertEqual(name, json.loads((self.beside / "login/forge/gone").read_text(encoding="utf-8"))["name"])
+                self.assertFalse((self.beside / "asked").exists(), "it asked nobody")
+
+    def test_the_run_beside_it_ends_at_once_and_says_the_name(self):
+        """The same with a whole run, which waits for its answer when the first container is killed and the second one starts."""
+        def second():
+            self.until(lambda: (self.beside / "asked").exists() and "generate-access-token" in (self.beside / "asked").read_text(encoding="utf-8"))
+            first.kill()
+            first.communicate(timeout=60)
+            (self.beside / "hold").unlink()
+            self.until(lambda: "relay-agent-host-run-" in (self.beside / "rows").read_text(encoding="utf-8"))
+            self.service(again=True)
+            self.killed = time.monotonic()
+
+        first, self.killed = self.service(), None
+        (self.beside / "hold").touch()
+        beside = threading.Thread(target=second)
+        beside.start()
+        with mock.patch.object(tool, "FORGE_S", 60):
+            code, err = self.run_alone()
+        beside.join(60)
+        self.assertLess(time.monotonic() - self.killed, 40, "it did not wait until its time was up")
+        out = self.child.communicate(timeout=60)[0]
+        name, = self.rows()
+        self.assertEqual((5, 5), (code, self.child.returncode), err + out)
+        self.assertRegex(err, rf"(?m)^the forge token {name} IS NOT PROVEN GONE: the container that began to make it ended before it said what became "
+                              rf"of it\. Delete it now .* and name='{name}';$")
+        self.assertIn("Nothing was sent to a host", err)
+
+    def test_a_word_that_cannot_be_read_makes_no_token_and_is_no_traceback(self):
+        """What the run beside it reads then has no name (test_when_nobody_knows_whether_there_is_one_no_name_is_made_up)."""
+        for place, text in (("gone", ""), ("gone", "[]"), ("gone", '{"problem": ""}'), ("tried", '{"na'), ("tried", "[]")):
+            for taken in (False, True):
+                with self.subTest(place, text=text, taken=taken):
+                    self.beside_it()
+                    for word in ("held", "ready", *["taken"] * taken):
+                        (self.beside / "ask-forge" / word).touch()
+                    (self.beside / "login/forge" / place).write_text(text, encoding="utf-8")
+                    out = self.service(again=True).communicate(timeout=60)[0]
+                    self.assertRegex(out, r"\AREFUSED: a run had its forge token already.*\n\Z" if taken else
+                                     r"\AREFUSED: a container before this one left a word that cannot be read\. .*\n\Z")
+                    self.assertEqual((2 if taken else 5, False, []), (self.child.returncode, (self.beside / "asked").exists(), self.rows()))
+                    if taken:  # that run has the name, and says it at its end
+                        self.assertEqual(text, (self.beside / "login/forge" / place).read_text(encoding="utf-8"))
+                    else:
+                        told = json.loads((self.beside / "login/forge/gone").read_text(encoding="utf-8"))
+                        self.assertEqual((None, []), (told["name"], told["connections"]))
+                        self.assertEqual(2, self.service(again=True).wait(60), "and one more makes none either")
+                        self.child.communicate()
+
+    def test_the_next_run_starts_after_a_good_end_and_after_a_crash(self):
+        """Then no container uses the two directories any more, and Docker has emptied them (service)."""
+        for before in (self.identity, self.killed_before_it_hands_it_over):
+            with self.subTest(before.__name__):
+                self.has(rows=[])
+                before()
+                left, self.sent = self.rows(), []
+                self.has(rows=[])  # send() counts the token of its own run alone
+                code, err = self.identity()
+                self.assertEqual((0, 0, 1, []), (code, self.code, len(self.sent), self.rows()), err + self.out)
+                self.assertEqual(before == self.killed_before_it_hands_it_over, bool(left))
+
+    def test_a_run_that_has_asked_before_this_program_looks_gets_its_token(self):
+        import fcntl  # not on Windows
+        self.beside_it()
+        with open(self.beside / "ask-forge/held", "w", encoding="utf-8") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            (self.beside / "ask-forge/ready").touch()
+            service = self.service(again=True)
+            self.until(lambda: (self.beside / "login/forge/answer").exists())
+            self.assertEqual(self.TOKEN, json.loads((self.beside / "login/forge/answer").read_text(encoding="utf-8"))["token"])
+            for name in ("taken", "done"):
+                (self.beside / "ask-forge" / name).touch()
+            out = service.communicate(timeout=60)[0]
+        self.assertEqual((0, [], ["gone"]), (service.returncode, self.rows(), names_in(self.beside / "login/forge")), out)
+
+    def test_the_look_after_the_last_run_asks_for_the_same_names_as_sweep(self):
+        """The runbook's statement stands in double quotes of the shell, so its own have a backslash."""
+        page = (REPO / "docs/runbooks/relay-agent-bootstrap.md").read_text(encoding="utf-8")
+        found, = re.findall(r'(?m)^  ("select name from access_token where .*")$', page)
+        program = (DIR / "forge_token.py").read_text(encoding="utf-8")
+        owner, prefix = re.search(r'(?m)^OWNER, SCOPE, PREFIX = "(\w+)", "[\w:]+", "([\w-]+)"$', program).groups()
+        said = subprocess.run(["bash", "-c", f"printf %s {found}"], capture_output=True, text=True, timeout=60, check=True).stdout
+        self.assertEqual(f"select name from access_token where uid=(select id from \"user\" where name='{owner}') and name like '{prefix}%' order by name", said)
+        self.assertIn("MINE = f\"(select id from \\\"user\\\" where name='{OWNER}')\"\n", program)
 
     def test_what_an_earlier_run_said_is_not_taken_for_this_ones(self):
         self.service().kill()
@@ -1261,7 +1548,7 @@ class RemotePart(Base):
         """What the host runs locks its log, and /dev/full is one file for the whole machine: two copies of these tests at the same time
         would refuse each other. So `flock` is a stand-in here, and it leaves a mark (`the_stand_in_was_asked`)."""
         (self.dir / "bin").mkdir(exist_ok=True)
-        (self.dir / "bin/flock").write_text(f"#!/bin/sh\n: >'{self.dir}/asked'\n")
+        (self.dir / "bin/flock").write_text(f"#!/bin/sh\n: >{shlex.quote(str(self.dir / 'asked'))}\n")
         (self.dir / "bin/flock").chmod(0o755)
         (self.dir / "asked").unlink(missing_ok=True)
         return self.start("/dev/full", PATH=f"{self.dir}/bin:{os.environ['PATH']}")
@@ -1392,6 +1679,12 @@ class Container(unittest.TestCase):
         cls.text = (DIR / "compose.yaml").read_text(encoding="utf-8")
         cls.compose = yaml.safe_load(cls.text)
 
+    def enter_below(self, tmp):
+        """enter.sh with the directories of the container below TMP, whatever name that has."""
+        text, there = (DIR / "enter.sh").read_text(encoding="utf-8"), shlex.quote(str(tmp))
+        self.assertEqual((3, 2), (text.count(" /checkout/"), text.count(" /login/")))
+        (tmp / "enter.sh").write_text(text.replace(" /checkout/", f" {there}/checkout/").replace(" /login/", f" {there}/login/"))
+
     def against_the_rule(self, compose):
         """THE RULE: no service has the key to the hosts together with a login to the cluster, or with a way to get one. -> what breaks it.
         It is asked of every service that the file has, so also of one that comes later, and what it does not know breaks it."""
@@ -1483,7 +1776,7 @@ class Container(unittest.TestCase):
                 **self.SAFE, "entrypoint": ["/usr/bin/python3", "-I", "-B", f"/program/{program[0]}", *program[1:]], "cpus": 1,
                 "mem_limit": "256m", "memswap_limit": "256m", "pids_limit": 64, "volumes": [
                     self.bind(".", "/program"), self.bind(self.KUBECONFIG, cluster_token.KUBECONFIG), *volumes],
-                **({"stop_grace_period": "5m"} if name == "forge-token" else {}), **more}, services.pop(name), name)
+                **({"stop_grace_period": "10m"} if name == "forge-token" else {}), **more}, services.pop(name), name)
         self.assertEqual({}, services)
         self.assertEqual({"name", "services", "volumes", "networks", "x-safe", "x-base", "x-kubectl", "x-asks", "x-lent", "x-memory"}, set(self.compose))
         image = r"docker\.io/[\w./-]+:[\w.-]+@sha256:[0-9a-f]{64}"
@@ -1529,7 +1822,7 @@ class Container(unittest.TestCase):
         said = " ".join(line.lstrip("# ") for line in self.text.split("\nname:")[0].splitlines())
         for name, port in (places.GITHUB, places.CLUSTER, places.FORGE):
             self.assertIn(f"{name}, port {port}", said)
-        self.assertRegex(said, rf"192\.168\.0\.2, \.3 or \.4 +dry-run, run and run-identity, port {places.SSH}: the one host of --host")
+        self.assertRegex(said, rf"192\.168\.2\.2, \.3 or \.4 +dry-run, run and run-identity, port {places.SSH}: the one host of --host")
         self.assertRegex(said, r"nowhere +look: it has no network")
         for limit in ("NO CONTAINER HAS THE KEY THAT LOGS IN TO A HOST AND A LOGIN TO THE CLUSTER TOGETHER",
                       "THE NETWORKS BELOW. Docker Compose cannot limit a container by destination",
@@ -1549,18 +1842,23 @@ class Container(unittest.TestCase):
 
     def test_every_page_names_this_way_and_no_other(self):
         """`--rm` is a word of the command and not of the file, so it is looked for where the command stands. So is `--no-deps`: with it no
-        container is there that gives a token, which is right for `teardown` and for nothing else."""
-        found, teardown = 0, []
+        container is there that gives a token, which is right for `teardown` and for nothing else. An address after `--host` is one that the
+        inventory has for a host. What else a page says about addresses is not looked at here."""
+        nodes = yaml.safe_load((REPO / "inventory/hosts.yml").read_text(encoding="utf-8"))["all"]["children"]["pve_nodes"]["hosts"].values()
+        found, teardown, typed = 0, [], set()
         for path in (*(REPO / "docs/runbooks").glob("relay-agent-*.md"), DIR / "compose.yaml", REPO / "scripts/relay_agent_host_run.py"):
             text = path.read_text(encoding="utf-8")
             self.assertNotRegex(text, r"python3? scripts/relay_agent_host_run\.py", path.name)
             self.assertNotRegex(text, r"through-ai-node1|MAKE_FORGE_TOKEN", path.name)
+            typed |= set(re.findall(r"--host ([0-9][0-9.]*[0-9])", text))  # without the full stop of a sentence that ends there
             for rest in text.split(self.RUN)[1:]:
                 found += 1
-                self.assertRegex(rest, r"\A --rm (look\b|archive --|dry-run --|run --host [^\n|`]* host\n|run-identity --host [^\n|`]* identity\n"
+                self.assertRegex(rest, r"\A --rm (look\b|forge-token sweep\n|archive --|dry-run --|run --host [^\n|`]* host\n|run-identity --host [^\n|`]* identity\n"
                                        r"|--no-deps run --host [^\n|`]* teardown( --host-only)?\n)", path.name)
                 teardown += [path.name] * rest.startswith(" --rm --no-deps ")
         self.assertGreater(found, 5)
+        self.assertTrue(typed)
+        self.assertLessEqual(typed, {node["ansible_host"] for node in nodes})
         self.assertEqual({"relay-agent-bootstrap.md", "compose.yaml"}, set(teardown))
 
     @unittest.skipUnless(sys.platform == "linux", "enter.sh is for the container")
@@ -1578,9 +1876,7 @@ class Container(unittest.TestCase):
                 (tmp / "bin").mkdir()
                 (tmp / "bin/python3").write_text('#!/bin/sh\nprintf "%s\\n" "$@" >"$HOME/argv"\nenv >"$HOME/env"\nexit 7\n')
                 (tmp / "bin/python3").chmod(0o755)
-                text = (DIR / "enter.sh").read_text(encoding="utf-8")
-                self.assertEqual(3, text.count(" /checkout/"))
-                (tmp / "enter.sh").write_text(text.replace(" /checkout/", f" {tmp}/checkout/").replace(" /login/", f" {tmp}/login/"))
+                self.enter_below(tmp)
                 done = subprocess.run(["sh", str(tmp / "enter.sh"), name, "--approved", "a line of words", "host"], capture_output=True, text=True,
                                       env={"PATH": f"{tmp}/bin:{os.environ['PATH']}", "HOME": str(tmp / "home")}, timeout=60)
                 self.assertEqual((7, "", ""), (done.returncode, done.stdout, done.stderr), "the program's end is the end")
@@ -1611,13 +1907,67 @@ class Container(unittest.TestCase):
                 for program, end in (("python3", 'touch "$HOME/started"'), *([(name, "echo stand-in: no space left on device >&2; exit 1")] * (" " not in name))):
                     (tmp / "bin" / program).write_text(f"#!/bin/sh\n{end}\n")
                     (tmp / "bin" / program).chmod(0o755)
-                text = (DIR / "enter.sh").read_text(encoding="utf-8").replace(" /checkout/", f" {tmp}/checkout/").replace(" /login/", f" {tmp}/login/")
-                (tmp / "enter.sh").write_text(text)
+                self.enter_below(tmp)
                 done = subprocess.run(["sh", str(tmp / "enter.sh"), "run", "host"], capture_output=True, text=True, timeout=60,
                                       env={"PATH": f"{tmp}/bin:{os.environ['PATH']}", "HOME": str(tmp / "home")})
                 self.assertEqual((2, ""), (done.returncode, done.stdout), done.stderr)
                 self.assertRegex(done.stderr, r"\A.+\nREFUSED: the container could not be made ready, for the reason above\. Nothing was sent to a host\n\Z")
                 self.assertFalse((tmp / "home/started").exists())
+
+    def test_a_program_without_its_places_is_a_refusal(self):
+        """Python's own end for it is 1, and that is the bootstrap script's word for a difference."""
+        for title, text in (("not there", None), ("empty", ""), ("cut off", "def look_up("), ("fails", "raise RuntimeError('CANARY')"),
+                            ("ends by itself", "raise SystemExit(1)")):
+            with self.subTest(title), tempfile.TemporaryDirectory() as tmp:
+                program = program_in(pathlib.Path(tmp) / "program")
+                (program / "relay-agent-host-run/places.py").unlink()
+                if text is not None:
+                    (program / "relay-agent-host-run/places.py").write_text(text, encoding="utf-8")
+                done = subprocess.run([sys.executable, "-B", str(program / "relay_agent_host_run.py"), "archive", "--commit", "0" * 40],
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual((2, ""), (done.returncode, done.stdout), done.stderr)
+                self.assertRegex(done.stderr, r"\AREFUSED: places\.py beside this program cannot be used: \w+\. Nothing was sent to a host\n\Z")
+
+    @unittest.skipUnless(sys.platform == "linux", "enter.sh is for the container")
+    def test_one_run_after_the_other_starts_with_python_itself(self):
+        """What the file has for `archive` and for `dry-run`, the entry and the variables, twice and from one checkout, each time in a new
+        container. Only what the network gives is not real: main is in a directory, no name is looked up, and a stand-in is there for ssh."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp, lines = pathlib.Path(tmp), set()
+            repo, _ = make_repository(tmp / "checkout")
+            for name, was, now in (("relay_agent_host_run.py", f'MAIN = "{tool.MAIN}"', f"MAIN = {str(repo)!r}"),
+                                   ("relay_agent_host_run.py", '"protocol.https.allow=always"', '"protocol.file.allow=always"'),
+                                   ("relay-agent-host-run/places.py", "return socket.getaddrinfo(name, port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]",
+                                    'return "192.0.2.1"')):
+                text = (repo / "scripts" / name).read_text(encoding="utf-8")
+                self.assertEqual(1, text.count(was), was)
+                (repo / "scripts" / name).write_text(text.replace(was, now), encoding="utf-8")
+            git(repo, "commit", "-q", "-a", "-m", "two")
+            commit = git(repo, "rev-parse", "HEAD")
+            (tmp / "login").mkdir()
+            (tmp / "login/id_ed25519").write_text("CANARY of a key\n")
+            (tmp / "bin").mkdir()
+            (tmp / "bin/ssh").write_text(f'#!/bin/sh\ncat >/dev/null\necho "$*" >>{shlex.quote(str(tmp / "ssh"))}\n')
+            (tmp / "bin/ssh").chmod(0o755)
+            self.enter_below(tmp)
+            for turn in (1, 2):
+                for name in ("archive", "dry-run"):
+                    with self.subTest(turn=turn, name=name):
+                        service, home = self.compose["services"][name], tmp / f"home-{turn}-{name}"
+                        home.mkdir()
+                        self.assertEqual(["sh", "/checkout/scripts/relay-agent-host-run/enter.sh"], service["entrypoint"][:2])
+                        words = ["--commit", commit] if name == "archive" else ["--host", "192.168.0.4", "--approved", min(lines, default=""), "host"]
+                        done = subprocess.run(["sh", str(tmp / "enter.sh"), *service["entrypoint"][2:], *words], capture_output=True, text=True, timeout=120,
+                                              env={**service["environment"], "PATH": f"{tmp}/bin:{os.environ['PATH']}", "HOME": str(home)})
+                        self.assertEqual(0, done.returncode, done.stderr)
+                        self.assertRegex(done.stderr, r"(?m)^connection \S+ read main: github\.com 192\.0\.2\.1:443$")
+                        if name == "archive":
+                            lines.add(done.stdout.strip())
+                        self.assertNotIn("CANARY", done.stdout + done.stderr)
+            self.assertEqual(1, len(lines), "the same commit is the same archive")
+            self.assertRegex(min(lines), tool.LINE_RE)
+            self.assertEqual(2, len((tmp / "ssh").read_text().splitlines()), "one connection for each dry run")
+            self.assertEqual("", git(repo, "status", "--porcelain", "--ignored"), "nothing was written to the checkout, which is lent read-only")
 
 
 class WhereTheRealSshdRuns(unittest.TestCase):
@@ -1774,7 +2124,7 @@ class RealSshd(Base):
         with mock.patch.dict(os.environ, {**elsewhere, "GIT_SSH_COMMAND": "false", "GIT_PROXY_COMMAND": "false"}):
             code, _, err = self.done("host")
         self.assertEqual(0, code, err)
-        self.assertEqual([("read main", "github.com", "192.0.2.1:443"), ("ask the cluster for a token", "192.168.0.40", "192.168.0.40:6443"),
+        self.assertEqual([("read main", "github.com", "192.0.2.1:443"), ("ask the cluster for a token", API, f"{API}:6443"),
                           ("log in to the host", "127.0.0.1", f"127.0.0.1:{self.port}")], record(err))
         self.assertEqual(1, (self.dir / "sshd.log").read_text(errors="replace").count("Accepted publickey for root"))
 

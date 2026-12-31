@@ -65,7 +65,7 @@ class FakeForge:
     rows on a page than it is asked for, as a forge with a lower limit does. `refuse(method, path, body)`: whether it answers HTTP 500."""
 
     def __init__(self):
-        self.pulls, self.statuses, self.comments, self.calls = {}, [], [], []
+        self.pulls, self.statuses, self.comments, self.calls, self.clients = {}, [], [], [], set()
         self.labels, self.deaf, self.signs_with = [{"id": 3, "name": "other"}], False, None
         self.down, self.page_size, self.after = [], 30, lambda method, path: None
         self.refuse = lambda method, path, body: False
@@ -77,6 +77,7 @@ class FakeForge:
         method, path = request.get_method(), request.full_url.split("/repos/owner/name", 1)[1]
         body = json.loads(request.data) if request.data else None
         self.calls.append((method, path))
+        self.clients.add(request.get_header("User-agent"))
         if request.get_header("Authorization") != f"token {TOKEN}":
             raise urllib.error.HTTPError(request.full_url, 401, "no", {}, io.BytesIO(b"{}"))
         for start in self.down:
@@ -111,6 +112,7 @@ class FakeForge:
         elif method == "POST" and path.endswith("/labels"):
             pull = self.pulls[int(path.split("/")[2])]
             pull["labels"] = pull["labels"] + self.named(body["labels"])
+            answer = pull["labels"]
         elif method == "PATCH" and path.startswith("/pulls/"):
             self.pulls[int(path.rsplit("/", 1)[1])].update(body)
         elif method == "POST" and path.startswith("/statuses/"):
@@ -130,6 +132,12 @@ class FakeForge:
 
     def open_branches(self):
         return sorted(p["head"]["ref"] for p in self.pulls.values() if p["state"] == "open")
+
+
+#: What the forge does when it is asked to set a label on an open pull request, what the run says then, and how the stand-in does it.
+NOT_LABELLED = (("refused", "not brought up to date: the forge answered HTTP 500 for POST /issues/1/labels",
+                 {"refuse": lambda method, path, body: method == "POST" and path.endswith("/labels")}),
+                ("yes, and not set", "without no-automerge: closed", {"deaf": True}))
 
 
 class Pinned:
@@ -431,6 +439,8 @@ class PlanReview(Case):
                 self.forge = FakeForge()
                 code, out = self.run_main(bad, key=KEY, facts=FACTS)
                 self.assertEqual(self.forge.open_branches(), [review.FACTS_BRANCH, review.KEY_BRANCH], out)
+                self.assertEqual([[row["name"] for row in pull["labels"]] for pull in self.forge.pulls.values()], [[review.HOLD]] * 2,
+                                 "later steps trust both, so a person merges them")
                 self.assertEqual(code, 1, "what waits for approval is still not known, and the run says so")
         # Both stay open and unchanged, and one that main has is closed, also while the report is missing.
         path = self.root / review.KEY_FILE
@@ -738,6 +748,16 @@ class PlanReview(Case):
         self.run_main(self.report(self.row(POOL)))
         self.assertEqual([row["name"] for row in self.forge.pulls[2]["labels"]], [review.HOLD])
         self.assertEqual(len([row for row in self.forge.labels if row["name"] == review.HOLD]), 1)
+        # It is taken off again, and the forge refuses to set it, or says yes and does not.
+        for title, said, change in NOT_LABELLED:
+            with self.subTest(title):
+                self.forge = FakeForge()
+                self.assertEqual(self.run_main(self.report(self.row(POOL)))[0], 0)
+                self.forge.pulls[1]["labels"] = []
+                vars(self.forge).update(change)
+                code, out = self.run_main(self.report(self.row(POOL)))
+                self.assertEqual((code, self.forge.open_branches(), self.on_the_forge(f"relay-agent/approve-{POOL}")), (1, [], False), out)
+                self.assertIn(said, out)
 
     def on_the_forge(self, branch):
         return self.git("ls-remote", "origin", f"refs/heads/{branch}") != ""
@@ -799,17 +819,20 @@ class PlanReview(Case):
                 self.assertIn(f"{branch}: NOT closed: the forge answered HTTP 500", out)
                 self.assertFalse(self.on_the_forge(branch), "nothing is left to merge")
                 self.assertEqual((self.run_main(after)[0], self.forge.open_branches()), (0, []), "the next run closes it")
-        # An approval with another text: the list is not read when it is brought up to date, and not when it is withdrawn.
+        # An approval with another text. The list cannot be read before its new head is pushed, or right after; nor when it is withdrawn.
         approve, clear = f"relay-agent/approve-{TEMPLATE}", f"relay-agent/clear-{SDN}"
-        self.forge = FakeForge()
-        self.assertEqual((self.run_main(self.report(self.row(TEMPLATE)))[0], self.forge.open_branches()), (0, [approve]))
-        self.refuse_lists(2, 3)
-        code, out = self.run_main(self.report(self.row(TEMPLATE, text="OpenTofu will perform:\n  - another thing"), clear=[f"ns/{SDN}"]))
-        self.assertEqual(code, 1, out)
-        self.assertIn(f"{approve}: not brought up to date: the forge answered HTTP 500", out)
-        self.assertIn(f"{approve}: NOT closed: the forge answered HTTP 500", out)
-        self.assertEqual((self.on_the_forge(approve), self.on_the_forge(clear)), (False, True))
-        self.assertIn(clear, self.forge.open_branches(), "it holds up no other")
+        for numbers in ((2, 3), (3, 4)):
+            with self.subTest(refused=numbers):
+                self.forge = FakeForge()
+                self.assertEqual((self.run_main(self.report(self.row(TEMPLATE)))[0], self.forge.open_branches()), (0, [approve]))
+                self.refuse_lists(*numbers)
+                code, out = self.run_main(self.report(self.row(TEMPLATE, text="OpenTofu will perform:\n  - another thing"), clear=[f"ns/{SDN}"]))
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"{approve}: not brought up to date: the forge answered HTTP 500", out)
+                self.assertIn(f"{approve}: NOT closed: the forge answered HTTP 500", out)
+                self.assertEqual((self.on_the_forge(approve), self.on_the_forge(clear)), (False, True))
+                self.assertIn(clear, self.forge.open_branches(), "it holds up no other")
+                self.git("push", "-q", "origin", f":refs/heads/{clear}")
 
     def test_a_proposal_is_closed_too_when_git_does_not_reach_the_forge(self):
         """The API answers and the repository does not: the old text goes, and what is left of the branch is used again."""
@@ -1009,8 +1032,8 @@ class Image(Case):
         self.signed[tag] = review.release.encode_signature_message(document, "vault:v1:" + base64.b64encode(b"0" * 9).decode())
         return tag
 
-    def run_with(self, state=None, about=None, applied=None, *rows, **over):
-        code, out = self.run_main(self.report(*rows, image={"state": state, "release": about, "applied_sequence": applied},
+    def run_with(self, state=None, about=None, applied=None, *rows, ubuntu=None, **over):
+        code, out = self.run_main(self.report(*rows, image={"state": state, "release": about, "ubuntu": ubuntu, "applied_sequence": applied},
                                               **over), facts=FACTS, signatures=self.signed)
         self.assertEqual(code, 0, out)
         return self.forge.open_branches(), out
@@ -1025,6 +1048,10 @@ class Image(Case):
     def recorded(self):
         return host_facts.committed(self.root)["image_release_tag"], \
             yaml.safe_load((self.root / site.INPUTS).read_text(encoding="utf-8"))["template"]["protection"]
+
+    def ubuntu(self):
+        """The day of the Ubuntu image that main names, as the record of an image built from it says it."""
+        return site.job.image_day({"image_url": yaml.safe_load((self.root / site.INPUTS).read_text(encoding="utf-8"))["image"]["url"]})
 
     def built_from(self, sequence):
         """main as it is once a first image was built from that release."""
@@ -1111,6 +1138,94 @@ class Image(Case):
         self.merge(review.FACTS_BRANCH)
         self.assertEqual(self.recorded(), ("relay-agent-host-3", False))
 
+    def test_a_newer_cloud_image_builds_the_same_relay_release_again_by_requests_of_a_person(self):
+        """docs/runbooks/relay-agent-vm-image.md, "A new image of the same relay release". The automation proposes none for an
+        image that is only old. Nothing but `image` and the protection is typed, when the release that the image is built from has the
+        image role of main; when it has another one, the request is refused until it names a release that has it
+        (test_relay_agent_site.py)."""
+        approve, clear = f"relay-agent/approve-{TEMPLATE}", f"relay-agent/clear-{TEMPLATE}"
+
+        def planned():
+            """A plan of the template waits, is approved, applied and cleared. The protection waits for all of that, and nothing is red."""
+            branches, out = self.run_with(*there, 1, self.row(TEMPLATE), ubuntu=day)
+            self.assertEqual(branches, [approve])
+            self.assertIn("the template's protection comes back when no plan of it waits and no approval stands", out)
+            self.merge(approve)
+            self.assertEqual(self.run_with(*there, 1, ubuntu=day)[0], [], "approved, and being applied")
+            self.assertEqual(self.run_with(*there, 1, ubuntu=day, clear=[f"relay-agent-vm/{TEMPLATE}"])[0], [clear])
+            self.merge(clear)
+
+        def sources(change):
+            path = self.root / site.INPUTS
+            text, count = change(path.read_text(encoding="utf-8"))
+            self.assertEqual(count, 1)
+            path.write_bytes(text.encode())
+
+        def rendered():
+            return yaml.safe_load((self.root / site.SITE_VALUES).read_text(encoding="utf-8"))["data"]
+
+        self.built_from(1)
+        there, day = ("template", "relay-agent-host-1"), self.ubuntu()
+        # 1. the protection goes. The automation offers it back once that plan is cleared: this request waits for the new template
+        before = rendered()
+        sources(lambda text: review.PROTECTION.subn(r"\1false", text))
+        self.pull("a person takes the protection off")
+        self.assertEqual({key for key, value in rendered().items() if value != before[key]}, {"protection"})
+        planned()
+        self.assertEqual(self.run_with(*there, 1)[0], [review.PROTECTION_BRANCH], "a report that says no day yet")
+        self.assertEqual(self.run_with(*there, 1, ubuntu=day)[0], [review.PROTECTION_BRANCH])
+        # 2. the three lines of the Ubuntu image: an input of the build VM changes, and its release does not
+        before = rendered()
+        newer = {"url": "https://cloud-images.ubuntu.com/releases/noble/release-20270131/ubuntu-24.04-server-cloudimg-amd64.img",
+                 "sha256": "c" * 64, "file_name": "ubuntu-24.04-server-cloudimg-amd64-20270131.qcow2"}
+        for key, value in newer.items():
+            sources(lambda text: re.subn(rf"(?m)^(image:\n(?:(?:  .*)?\n)*?  {key}: ).*$", rf"\g<1>{value}", text))
+        self.pull("a person names a newer Ubuntu image")
+        self.assertEqual({key: value for key, value in rendered().items() if value != before[key]},
+                         {f"image_{key}": value for key, value in newer.items()})
+        self.assertEqual(site.stale(self.root, site.Behind(site.Git(self.root)))[1], [])
+        # The request that is open closes by itself, because its merge would change what the plan is approved for, and says why.
+        planned()
+        self.assertTrue([text for text in self.forge.comments
+                         if "or something else goes before it." in text and "protection comes back when no plan of it waits" in text])
+        # 3. nothing while it is built, also before a run has seen the new VM: the report still says `template`, with the old day
+        branches, out = self.run_with(*there, 1, ubuntu=day)
+        self.assertEqual(branches, [])
+        self.assertIn("image: main names the Ubuntu image of 2027-01-31, the last report is of a template with another one", out)
+        self.assertEqual(self.run_with("building", "relay-agent-host-1", 1, ubuntu=day)[0], [])
+        # Then the protection comes back by the automation's request.
+        self.assertEqual(self.ubuntu(), "2027-01-31")
+        self.assertEqual(self.run_with(*there, 1, ubuntu=self.ubuntu())[0], [review.PROTECTION_BRANCH])
+        self.merge(review.PROTECTION_BRANCH)
+        self.assertEqual(self.recorded(), ("relay-agent-host-1", True))
+
+    def test_a_request_for_a_newer_cloud_image_that_is_taken_back_brings_the_protection_back(self):
+        """Its plan waits, nobody approves it, and its merge is reverted: the request for the approval closes by itself, and the protection
+        is offered. With a release of its own in the request, and without one. The check that lets the revert through is in
+        test_relay_agent_site.py."""
+        self.built_from(1)
+        there, approve, path = ("template", "relay-agent-host-1"), f"relay-agent/approve-{TEMPLATE}", self.root / site.INPUTS
+        day = self.ubuntu()
+        path.write_bytes(review.PROTECTION.sub(r"\1false", path.read_text(encoding="utf-8")).encode())
+        self.pull("a person takes the protection off")
+        before = self.git("rev-parse", "HEAD")
+        for release in (None, 2):
+            with self.subTest(release=release):
+                if release:
+                    self.set_facts(**FACTS, image_release_tag=self.host_release(release))
+                line = re.compile(r"(?m)^(image:\n(?:(?:  .*)?\n)*?  url: .*/release-)[0-9]{8}/")
+                text, count = line.subn(r"\g<1>20270131/", path.read_text(encoding="utf-8"))
+                self.assertEqual((count, day != "2027-01-31"), (1, True))
+                path.write_bytes(text.encode())
+                self.pull("a person names a newer Ubuntu image")
+                branches, out = self.run_with(*there, release or 1, self.row(TEMPLATE), ubuntu=day)
+                self.assertEqual(branches, [approve])
+                self.assertIn("its build VM is awaited" if release else "protection comes back when no plan of it waits", out)
+                self.git("checkout", "-q", before, "--", ".")
+                self.pull("taken back")
+                self.assertEqual(self.git("diff", "--name-only", before), "")
+                self.assertEqual(self.run_with(*there, release or 1, ubuntu=day)[0], [review.PROTECTION_BRANCH])
+
     def test_what_is_not_known_proposes_nothing_and_closes_nothing(self):
         self.built_from(1)
         self.run_with("failed", "relay-agent-host-1", 1)
@@ -1196,6 +1311,24 @@ class ForgeHelper(Case):
         self.assertEqual(code, 1)
         self.assertIn("could not be reached: IncompleteRead", out)
 
+    def test_it_names_itself_and_says_when_the_public_address_refuses_it(self):
+        """The forge's public address refuses Python's default client name: HTTP 403, and this one line is the whole answer. A 403 of the
+        forge itself has another one, and nothing of that is repeated."""
+        words = "withdraw", "--branch", "relay-agent/a", "--reason", "r"
+        self.assertEqual(self.main(*words)[0], 0)
+        self.assertEqual(self.forge.clients, {"relay-agent-forge/1"})
+        for answer, said in ((b"error code: 1010", True), (b"error code: 1010\n", True), (b"error code: 1010 and more", False),
+                             (b"error code: 1020\n", False), (b'{"message": "error code: 1010"}', False), (b"", False)):
+            def refuse(request, timeout=None):
+                raise urllib.error.HTTPError(request.full_url, 403, "no", {}, io.BytesIO(answer))
+
+            with self.subTest(answer), mock.patch.object(self.forge, "open", refuse):
+                code, out = self.main(*words)
+                self.assertEqual(code, 1)
+                self.assertIn("the forge answered HTTP 403 for GET /pulls", out)
+                self.assertEqual(": error code: 1010, from the forge's public address and not from the forge\n" in out, said, out)
+                self.assertEqual(("1010" in out, "1020" in out), (said, False), out)
+
     def test_propose_refresh_and_withdraw(self):
         body = self.dir / "body.md"
         body.write_text("why\n", encoding="utf-8")
@@ -1207,6 +1340,7 @@ class ForgeHelper(Case):
             self.assertEqual(code, 0, out)
             self.assertIn(want, out)
         self.assertEqual(len(self.forge.pulls), 1)
+        self.assertEqual([path for _, path in self.forge.calls if "/labels" in path], [], "it is to have none, so none is asked for")
         self.assertEqual(self.git("show", "origin/relay-agent/site-values:file"), "two")
         self.assertEqual(self.main("withdraw", "--branch", "relay-agent/site-values", "--reason", "done")[0], 0)
         self.assertEqual((self.forge.open_branches(), self.forge.comments), ([], ["done"]))
@@ -1235,10 +1369,77 @@ class ForgeHelper(Case):
         self.assertEqual(code, 1, out)
         self.assertIn("git ls-remote failed", out)
 
-    def propose(self, text="one", branch="relay-agent/a"):
+    def propose(self, text="one", branch="relay-agent/a", *more):
         (self.dir / "body.md").write_text("why\n", encoding="utf-8")
         (self.root / "file").write_text(text, encoding="ascii")
-        return self.main("propose", "--branch", branch, "--title", "t", "--body-file", str(self.dir / "body.md"), "file")
+        return self.main("propose", "--branch", branch, "--title", "t", "--body-file", str(self.dir / "body.md"), *more, "file")
+
+    def test_what_the_render_job_proposes_is_open_with_its_label_or_not_at_all(self):
+        """relay-agent-site-render.yaml proposes the plan commit by the command line. The review bots never merge what has this label."""
+        branch = "relay-agent/site-values"
+
+        def propose(text):
+            code, out = self.propose(text, branch, "--label", review.HOLD)
+            pulls = [[row["name"] for row in pull["labels"]] for pull in self.forge.pulls.values() if pull["state"] == "open"]
+            self.assertEqual(bool(pulls), self.git("ls-remote", "origin", f"refs/heads/{branch}") != "", "a branch without one could be merged")
+            return code, pulls, out
+
+        code, pulls, out = propose("one")
+        self.assertEqual((code, pulls), (0, [[review.HOLD]]), out)
+        self.forge.calls = []
+        code, pulls, out = propose("one")
+        self.assertEqual((code, pulls), (0, [[review.HOLD]]), out)
+        self.assertIn("unchanged", out)
+        self.assertEqual({method for method, _ in self.forge.calls}, {"GET"}, "it is there, and nothing is sent again")
+        self.forge.pulls[1]["labels"] = []  # somebody took it off
+        code, pulls, out = propose("one")
+        self.assertEqual((code, pulls), (0, [[review.HOLD]]), out)
+        # Only the status of the commit was refused: the pull request is as it should be, and stays.
+        self.forge.refuse = lambda method, path, body: path.startswith("/statuses/")
+        code, pulls, out = propose("two")
+        self.assertEqual((code, pulls), (1, [[review.HOLD]]), out)
+        self.assertIn("its commit has no status", out)
+        for title, said, change in (*NOT_LABELLED, ("the labels cannot be read", "HTTP 500 for GET /labels", {
+                "refuse": lambda method, path, body: method == "GET" and path.startswith("/labels?")})):
+            with self.subTest(title):
+                self.forge = FakeForge()
+                self.assertEqual(propose("three")[:2], (0, [[review.HOLD]]))
+                self.forge.pulls[1]["labels"] = []
+                vars(self.forge).update(change)
+                code, pulls, out = propose("four")
+                self.assertEqual((code, pulls), (1, []), out)
+                self.assertIn(said, out)
+        # One that has its label needs none: it stays as it is when the labels cannot be read, and is brought up to date.
+        self.forge = FakeForge()
+        self.assertEqual(propose("five")[:2], (0, [[review.HOLD]]))
+        head = self.git("ls-remote", "origin", f"refs/heads/{branch}")
+        self.forge.calls, self.forge.refuse = [], lambda method, path, body: "/labels" in path
+        code, pulls, out = propose("five")
+        self.assertEqual((code, pulls, list(self.forge.pulls)), (0, [[review.HOLD]], [1]), out)
+        self.assertEqual(self.git("ls-remote", "origin", f"refs/heads/{branch}"), head)
+        code, pulls, out = propose("six")
+        self.assertEqual((code, pulls, list(self.forge.pulls)), (0, [[review.HOLD]], [1]), out)
+        self.assertEqual([path for _, path in self.forge.calls if "/labels" in path], [])
+        # A step that is needed closes it, and another run opens it again.
+        self.forge.refuse = lambda method, path, body: method == "PATCH" and "title" in body
+        code, pulls, out = propose("seven")
+        self.assertEqual((code, pulls), (1, []), out)
+        self.forge.refuse = lambda method, path, body: False
+        code, pulls, out = propose("seven")
+        self.assertEqual((code, pulls), (0, [[review.HOLD]]), out)
+
+        def after(method, path):  # somebody takes the label off when the open ones were read for the first time
+            if path.startswith("/pulls?") and path.endswith("&page=2"):
+                self.forge.pulls[2]["labels"], self.forge.after = [], lambda method, path: None
+
+        self.forge.after = after
+        code, pulls, out = propose("eight")
+        self.assertEqual((code, pulls), (0, [[review.HOLD]]), out)
+        self.forge = FakeForge()
+        self.forge.deaf = True
+        code, pulls, out = propose("five")
+        self.assertEqual((code, pulls), (1, []), out)
+        self.assertIn("without no-automerge", out)
 
     def test_a_status_that_was_lost_is_posted_by_the_next_run_and_once(self):
         self.forge.down = ["POST /statuses/"]

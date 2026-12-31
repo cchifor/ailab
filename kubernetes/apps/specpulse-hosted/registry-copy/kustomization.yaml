@@ -1,0 +1,17 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The nightly encrypted copy of the hosted site's registry off its volume (infrastructure issue #2843). Reconciled by
+# `specpulse-hosted-registry-copy` (clusters/ai/specpulse-hosted.yaml). Nothing depends on it, so a holder that cannot
+# start holds nothing back. docs/runbooks/specpulse-hosted.md, "Nightly copy of the registry".
+resources:
+  - networkpolicies.yaml
+  - cronjob.yaml # the copies' claim, the pod that Velero reads it through, and the CronJob
+configMapGenerator:
+  - name: sp-registry-copy-script # its name carries the hash of the program, so a changed program is a changed CronJob
+    namespace: specpulse-hosted
+    files:
+      - copy.py
+images: # the digest of ../app/deployment.yaml: change both in one commit, and a test keeps the two equal
+  - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
+    newName: registry.chifor.me/specpulse/specpulse
+    digest: sha256:c44c86b95d16cc17c2dd23ab745b6052567c08503845d077982539df20faa310

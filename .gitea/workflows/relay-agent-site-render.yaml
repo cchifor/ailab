@@ -1,7 +1,7 @@
 # DRAFT (relay VM-per-agent provider, relay issue 1051). This workflow has never run.
 #
-# EVERYTHING THAT IS GENERATED, produced by CI and not by hand, and by ONE job in ONE commit: two jobs that push to the
-# same branch refuse each other's push, and a fix-up commit starts no workflow that would do the other half. In this order:
+# EVERYTHING THAT IS GENERATED, produced by CI and not by hand, all of it by ONE job, so that one patch has it all. In this
+# order:
 #
 #   the lock files   kubernetes/infra/relay-agent-{sdn,firewall,template,pool}/.terraform.lock.hcl, when the pull request
 #                    changes a module. They pin the provider and its hashes for linux_amd64, the applier's runner. `tofu
@@ -22,40 +22,48 @@
 #                    (identity.yaml, vnets.yaml, site.yaml, the inventory); every copy of it, and the two commit ids
 #                    nobody should ever type, are written here.
 #
-# WHERE IT GOES:
+# TWO JOBS. Each event starts one of them, and the forge skips the other:
 #
-#   * on a pull request from a branch of THIS repository: when a generated file is stale, all of them are pushed
-#     to the branch as ONE fix-up commit, so the copies are reviewed in the same diff as their source;
-#   * on a pull request from a fork, and on one that carries the label `no-automerge`: a stale file fails the job, and nothing is
-#     pushed. A held pull request is approved at exactly its head, and a commit of this job would make that void. So whoever
-#     holds one sets the label when it is opened, or after this job was green. With a stale file they take it off, push once
-#     and set it again as soon as this job is green;
-#   * on main only the site files are looked at. The first three reach main in a reviewed merge or not at all, and a
+#   relay-agent-site-render   ON A PULL REQUEST. It can only read. What holds it to that is the right: the forge gives the token of
+#     the job what `permissions` names, and every other scope is none. The runner hands every step such a token by itself
+#     (ACTIONS_RUNTIME_TOKEN); this job passes none on, and its clone keeps none.
+#     When a generated file is stale it ends red and prints ONE patch with everything. Whoever holds the branch
+#     applies it and pushes (docs/runbooks/relay-agent-automation.md, "What is generated, and is never typed"), so the copies
+#     are reviewed in the same diff as their source, the checks of that push start by themselves, and no head changes under an
+#     approval;
+#   relay-agent-site-values   ON MAIN, after a merge. It has the write rights, and pushes to one branch only, its own.
+#     It looks at the site files only. The first three reach main in a reviewed merge or not at all, and a
 #     stale one fails relay-agent-sdn.yaml, relay-agent-outer-filter.yaml or relay-agent-guest-units.yaml there.
 #     `plan_commit` is BEHIND after every merge that changed what the workspaces plan, because a
-#     commit cannot name itself. This job renders the new pin and opens (or refreshes) ONE pull request from
-#     the branch relay-agent/site-values. Merging it is the decision "plan from this commit"; nothing here can
-#     merge. Any OTHER stale file on main means somebody merged past the check: the same pull request repairs
-#     it, and the run fails so that it is seen.
+#     commit cannot name itself. The job renders the new pin and opens (or refreshes) ONE pull request from
+#     the branch relay-agent/site-values. It has the label `no-automerge`, which the review bots never merge.
+#     Merging it is the decision "plan from this commit"; nothing here can merge. Any OTHER stale file on main
+#     means somebody merged past the check: the same pull request repairs it, and the run fails so that it is
+#     seen. A run is not cut off by the next one: between its push and its pull request nobody would know of
+#     the branch.
 #
 # A STANDING APPROVAL HOLDS THE PIN: while a plan is approved, a new pin would change what was approved
-# (scripts/relay_agent_approval.py refuses it). The job then proposes nothing, says so, and closes the pull request
+# (scripts/relay_agent_approval.py refuses it). Main's job then proposes nothing, says so, and closes the pull request
 # that it opened before the approval; the one that clears the approval is opened by relay-agent-plan-review.yaml, and
-# its merge starts this job again.
+# its merge starts it again.
 #
 # NO SECRET IS READ (scripts/tests/test_relay_agent_ci_workflows.py holds that) and nothing of the estate is
-# reached. The push and the pull request use the job's own token.
+# reached. The push and the pull request on main use the job's own token.
 #
 # A PUSH OR A PULL REQUEST OF THE JOB TOKEN STARTS NO WORKFLOW: Gitea ignores events whose doer is the Actions
-# user (services/actions/notifier_helper.go, read in its sources). So the checks run HERE, on the rendered tree,
-# before anything is pushed. A person's next push, or closing and reopening the pull request, starts the others.
+# user (services/actions/notifier_helper.go, read in its sources). So main's job runs the checks HERE, on the rendered
+# tree, before it pushes. Closing and reopening the pull request starts the others.
 #
-# ONE job, no `needs:`, no matrix, no `continue-on-error`, no `|| true`, and a timeout.
+# No `needs:`, no matrix, no `continue-on-error`, no `|| true`, and a timeout. The `if` of a job asks for its event and for
+# nothing else, so every event starts one of the two.
 #
 # UNPROVED until the first run: that the job token may push a branch and open a pull request on this forge
-# (`permissions` below). If it may not, the job fails and says which call was refused. And that the runner reaches
+# (`permissions` of main's job). If it may not, the job fails and says which call was refused. And that the runner reaches
 # registry.opentofu.org and github.com (the provider), the estate's registry, and that its Docker can pull the pinned
 # cosign image (scripts/relay-image-sign.py): the last two are asked only when a relay release is pinned.
+# READ AND NOT TRIED: that the forge refuses a write with the token of the pull request's job. Gitea 28.4.0 keeps `permissions`
+# with the job (services/actions/run.go, permission_parser.go) and asks for it at every call (models/actions/token_permissions.go,
+# models/perm/access/repo_permission.go).
 name: relay-agent-site-render
 
 on:
@@ -154,27 +162,19 @@ on:
       - "docs/keys/relay-image-signing-standby.pub"
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: relay-agent-site-render-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   relay-agent-site-render:
     name: relay-agent-site-render
+    if: ${{ github.event_name == 'pull_request' }}
     runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
     timeout-minutes: 30
     env:
-      # Event data reaches the script as environment variables only, never by interpolation into it.
-      EVENT_NAME: ${{ github.event_name }}
-      HEAD_REF: ${{ github.head_ref }}
-      HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-      BASE_REPOSITORY: ${{ github.repository }}
-      HELD: ${{ contains(github.event.pull_request.labels.*.name, 'no-automerge') }}
-      API_URL: ${{ github.api_url }}
-      BRANCH: relay-agent/site-values
       MODULES: >-
         kubernetes/infra/relay-agent-sdn
         kubernetes/infra/relay-agent-firewall
@@ -191,28 +191,24 @@ jobs:
         docs/keys/relay-image-signing.pub
         docs/keys/relay-image-signing-standby.pub
     steps:
-      # The pull request's head commit itself, with the whole history and the tags: the two commit ids come
-      # from them, and a shallow clone is refused by the generator.
+      # The pull request's head commit itself, with the whole history, every branch and the tags: main is compared with, the two
+      # commit ids come from there, and a shallow clone is refused by the generator. The clone keeps no token.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       # PIN: the action and the version of relay-agent-sdn.yaml, which validates with the result.
-      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1.0.8
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
-          tofu_version: "1.12.2"
+          tofu_version: "1.12.16"
           tofu_wrapper: false
 
       - name: The provider lock files of the modules this pull request changes (no backend, no credential)
         shell: bash
         run: |
           set -euo pipefail
-          git fetch --quiet --tags origin "+refs/heads/main:refs/remotes/origin/main"
-          if [ "${EVENT_NAME}" != "pull_request" ]; then
-            echo "Not a pull request: relay-agent-sdn.yaml holds the committed lock files."
-            exit 0
-          fi
           # Three dots: what the branch changed since it left main. git's own failure counts as a change.
           if git diff --quiet "refs/remotes/origin/main...HEAD" -- ${MODULES}; then
             echo "No module changes here."
@@ -237,10 +233,6 @@ jobs:
         run: |
           set -euo pipefail
           python3 -c 'import yaml'
-          if [ "${EVENT_NAME}" != "pull_request" ]; then
-            echo "Not a pull request: relay-agent-outer-filter.yaml holds the committed table."
-            exit 0
-          fi
           # Passes when the inputs are incomplete and there is no table, or when the table equals a fresh render.
           if python3 scripts/relay_agent_outer_filter.py check; then
             echo "Nothing to render, or the committed render is current."
@@ -255,10 +247,6 @@ jobs:
         run: |
           set -euo pipefail
           python3 -c 'import yaml, jinja2'
-          if [ "${EVENT_NAME}" != "pull_request" ]; then
-            echo "Not a pull request: relay-agent-guest-units.yaml verifies it for every commit of main."
-            exit 0
-          fi
           if git diff --quiet "refs/remotes/origin/main...HEAD" -- ${RELEASE_INPUTS}; then
             echo "Nothing of the relay release changes here."
             exit 0
@@ -287,79 +275,123 @@ jobs:
             python3 -m unittest "scripts.tests.test_${module}"
           done
 
-      - name: The site files, and everything that was stale becomes one fix-up commit, or a pull request on main
+      - name: The site files, and one patch of everything that is stale
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml'
+          CHECK=0
+          python3 scripts/relay_agent_site.py check || CHECK=$?
+          # Fails (and so does the job) when a source is malformed; it writes nothing then.
+          python3 scripts/relay_agent_site.py render
+          # A file that is not tracked yet counts as a difference: a first lock file, a first table, a site file that this branch
+          # deletes or does not have. No other is taken. Each list comes by a file: a failure inside `< <(...)` would not be seen.
+          python3 scripts/relay_agent_site.py files >"${RUNNER_TEMP}/files"
+          test -s "${RUNNER_TEMP}/files"
+          mapfile -t FILES <"${RUNNER_TEMP}/files"
+          git ls-files --others --exclude-standard -- "${FILES[@]}" 'kubernetes/infra/relay-agent-*/.terraform.lock.hcl' \
+            ansible/roles/relay_agent_outer_filter/files/generated >"${RUNNER_TEMP}/first"
+          mapfile -t FIRST <"${RUNNER_TEMP}/first"
+          [ "${#FIRST[@]}" -eq 0 ] || git add --intent-to-add -- "${FIRST[@]}"
+          if git diff --quiet; then
+            echo "Every generated file is current."
+            exit "${CHECK}"
+          fi
+          git --no-pager diff --stat
+          # A tree that these refuse gives no patch.
+          python3 scripts/relay_agent_site.py check
+          python3 scripts/relay_agent_identity.py check
+          python3 scripts/relay_agent_outer_filter.py check
+          APPROVAL=0
+          python3 scripts/relay_agent_approval.py check || APPROVAL=$?
+          if [ "${APPROVAL}" -ne 0 ]; then
+            echo "This change alters what a standing approval covers: clear the approval first."
+            exit 1
+          fi
+          echo "A generated file is stale, and this job pushes nothing. Apply the patch between the two lines on this branch, commit it and push."
+          echo "The command that takes it out of the log: docs/runbooks/relay-agent-automation.md, \"What is generated, and is never typed\"."
+          echo "----- BEGIN PATCH -----"
+          git --no-pager diff --no-color --no-ext-diff --full-index
+          echo "----- END PATCH -----"
+          exit 1
+
+  relay-agent-site-values:
+    name: relay-agent-site-values
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      # Event data reaches the script as environment variables only, never by interpolation into it.
+      REPOSITORY: ${{ github.repository }}
+      API_URL: ${{ github.api_url }}
+      BRANCH: relay-agent/site-values
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: The site files on main, and a pull request when one of them moved
         shell: bash
         env:
           FORGE_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 -c 'import yaml'
-          # Passes when nothing is stale, and on main also when only the pin is behind.
+          git fetch --quiet --tags origin "+refs/heads/main:refs/remotes/origin/main"
+          # Passes when nothing is stale, and also when only the pin is behind.
           CHECK=0
           python3 scripts/relay_agent_site.py check || CHECK=$?
           # Fails (and so does the job) when a source is malformed; it writes nothing then.
           python3 scripts/relay_agent_site.py render
-          # A file that is not tracked yet counts as a difference: a first lock file, a first table. No other is taken.
-          mapfile -t FIRST < <(git ls-files --others --exclude-standard -- 'kubernetes/infra/relay-agent-*/.terraform.lock.hcl' \
-            ansible/roles/relay_agent_outer_filter/files/generated)
+          # What the generator writes. One of them that is not tracked yet counts as a difference, too. Each list comes by a file: a
+          # failure inside `< <(...)` would not be seen, and the open pull request would be closed as if main were current.
+          python3 scripts/relay_agent_site.py files >"${RUNNER_TEMP}/files"
+          test -s "${RUNNER_TEMP}/files"
+          mapfile -t FILES <"${RUNNER_TEMP}/files"
+          git ls-files --others --exclude-standard -- "${FILES[@]}" >"${RUNNER_TEMP}/first"
+          mapfile -t FIRST <"${RUNNER_TEMP}/first"
           [ "${#FIRST[@]}" -eq 0 ] || git add --intent-to-add -- "${FIRST[@]}"
           if git diff --quiet; then
-            if [ "${EVENT_NAME}" = "push" ]; then
-              printf '%s\n' "$FORGE_TOKEN" | python3 scripts/relay_agent_forge.py withdraw --api "${API_URL}" \
-                --repo "${BASE_REPOSITORY}" --branch "${BRANCH}" --reason "Closed by the automation: main is current."
-            fi
+            printf '%s\n' "$FORGE_TOKEN" | python3 scripts/relay_agent_forge.py withdraw --api "${API_URL}" \
+              --repo "${REPOSITORY}" --branch "${BRANCH}" --reason "Closed by the automation: main is current."
             echo "Every generated file is current."
             exit "${CHECK}"
           fi
           git --no-pager diff --stat
+          # Only what the generator writes may leave this job.
+          OTHERS="$(git diff --name-only -- . "${FILES[@]/#/:(exclude)}")"
+          if [ -n "${OTHERS}" ]; then
+            echo "This run changed what the generator does not write, and nothing is pushed: ${OTHERS}"
+            exit 1
+          fi
           # The checks a person's push would start, on the rendered tree (see the header).
           python3 scripts/relay_agent_site.py check
           python3 scripts/relay_agent_identity.py check
           python3 scripts/relay_agent_outer_filter.py check
           APPROVAL=0
           python3 scripts/relay_agent_approval.py check || APPROVAL=$?
-          if [ "${EVENT_NAME}" = "push" ]; then
-            if [ "${APPROVAL}" -ne 0 ]; then
-              # One that is open since before the approval would merge cleanly and move the pin under it.
-              printf '%s\n' "$FORGE_TOKEN" | python3 scripts/relay_agent_forge.py withdraw --api "${API_URL}" \
-                --repo "${BASE_REPOSITORY}" --branch "${BRANCH}" --reason "Closed by the automation: a standing approval holds the pin."
-              echo "A standing approval holds the pin: nothing is proposed until it is cleared."
-              exit "${CHECK}"
-            fi
-            mapfile -t CHANGED < <(git diff --name-only)
-            {
-              echo "Generated by \`scripts/relay_agent_site.py render\` on main at \`$(git rev-parse HEAD)\`."
-              echo
-              echo "**Merging this makes the workspaces plan from the commit in \`plan_commit\`.** It applies nothing:"
-              echo "each plan is then proposed for approval in a pull request of its own."
-              echo
-              echo "Changed: ${CHANGED[*]}"
-            } >"${RUNNER_TEMP}/body.md"
-            printf '%s\n' "$FORGE_TOKEN" | python3 scripts/relay_agent_forge.py propose --api "${API_URL}" \
-              --repo "${BASE_REPOSITORY}" --branch "${BRANCH}" --body-file "${RUNNER_TEMP}/body.md" \
-              --title "chore(relay-agent): move the generated site values to main" "${CHANGED[@]}"
-            # Zero when only the pin was behind; anything else was merged stale, and is seen as a failed run.
+          if [ "${APPROVAL}" -ne 0 ]; then
+            # One that is open since before the approval would merge cleanly and move the pin under it.
+            printf '%s\n' "$FORGE_TOKEN" | python3 scripts/relay_agent_forge.py withdraw --api "${API_URL}" \
+              --repo "${REPOSITORY}" --branch "${BRANCH}" --reason "Closed by the automation: a standing approval holds the pin."
+            echo "A standing approval holds the pin: nothing is proposed until it is cleared."
             exit "${CHECK}"
           fi
-          if [ "${APPROVAL}" -ne 0 ]; then
-            echo "This change alters what a standing approval covers: clear the approval first."
-            exit 1
-          fi
-          if [ -z "${HEAD_REF}" ] || [ "${HEAD_REPOSITORY}" != "${BASE_REPOSITORY}" ]; then
-            echo "A generated file is stale, and this run may not push to a fork."
-            exit 1
-          fi
-          # Anything but a plain `false` counts as held: also a value that the forge did not fill in.
-          if [ "${HELD}" != "false" ]; then
-            echo "A generated file is stale, and a pull request that is held (no-automerge) is not pushed to."
-            echo "Whoever holds it takes the label off and pushes once: this job then writes all that is generated, in one commit."
-            echo "The label goes on again as soon as this job is green."
-            exit 1
-          fi
-          git config user.name "relay-agent-automation"
-          git config user.email "relay-agent-automation@noreply.invalid"
-          git add --update
-          git commit --quiet -m "fixup: everything generated of the relay agent VM automation (by CI)"
-          # No force: if the branch moved since this run started, the push is refused and the next run redoes it.
-          git push origin "HEAD:refs/heads/${HEAD_REF}"
-          echo "Pushed the render to ${HEAD_REF} as one fix-up commit. Read it in the pull request."
+          git diff --name-only >"${RUNNER_TEMP}/changed"
+          mapfile -t CHANGED <"${RUNNER_TEMP}/changed"
+          {
+            echo "Generated by \`scripts/relay_agent_site.py render\` on main at \`$(git rev-parse HEAD)\`."
+            echo
+            echo "**Merging this makes the workspaces plan from the commit in \`plan_commit\`.** It applies nothing:"
+            echo "each plan is then proposed for approval in a pull request of its own."
+            echo
+            echo "Changed: ${CHANGED[*]}"
+          } >"${RUNNER_TEMP}/body.md"
+          printf '%s\n' "$FORGE_TOKEN" | python3 scripts/relay_agent_forge.py propose --api "${API_URL}" \
+            --repo "${REPOSITORY}" --branch "${BRANCH}" --label no-automerge --body-file "${RUNNER_TEMP}/body.md" \
+            --title "chore(relay-agent): move the generated site values to main" "${CHANGED[@]}"
+          # Zero when only the pin was behind; anything else was merged stale, and is seen as a failed run.
+          exit "${CHECK}"

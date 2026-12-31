@@ -82,11 +82,13 @@ registry_zot_scoped_push_users:
   - user: "specpulse-ci"
     repositories: "specpulse/**"
   # The operator's Relay release image SIGNER (docs/runbooks/relay-image-signing.md): pushes cosign
-  # signatures (`sha256-<digest>.sig` tags) next to the signed images, from the workstation, and
+  # signatures (`sha256-<digest>.sig` tags) next to the signed images, by the operator's hand, and
   # nothing else. A LIST of exact repositories, not relay/**: the hub image and future Relay repos are
   # out of its reach. It is the UNION of every release line's set in scripts/relay-image-sign.py
-  # (SIGNED_REPOS_BY_LINE): v0.17's three, plus relay/worker-runtime-pi from v0.18.0, plus the guest
-  # artifact relay/vm-guest from v0.30.0 (relay#1051). Never handed to CI; the password stays in SOPS.
+  # (SIGNED_REPOS_BY_LINE), in the order the lines added them: v0.17's three, plus
+  # relay/worker-runtime-pi from v0.18.0, plus the guest artifact relay/vm-guest from v0.30.0
+  # (relay#1051), plus relay/vm-agent and relay/vm-agent-install from v0.31.0. Never handed to CI; the
+  # password stays in SOPS.
   - user: "relay-signer"
     repositories:
       - "relay/worker-runtime"
@@ -94,6 +96,8 @@ registry_zot_scoped_push_users:
       - "relay/egress-proxy"
       - "relay/worker-runtime-pi"
       - "relay/vm-guest"
+      - "relay/vm-agent"
+      - "relay/vm-agent-install"
 
 # Patterns where the shared `ci` user keeps read/create/update but LOSES delete. Relay release images
 # are signed (docs/runbooks/relay-image-signing.md), and the signature tags live next to them: with

@@ -68,7 +68,6 @@ EXPECTED_LOCAL_PATHS = frozenset(
         "./kubernetes/apps/backup",
         "./kubernetes/apps/infrastructure/cert-manager-config",
         "./kubernetes/apps/databases",
-        "./kubernetes/apps/edge-connector",
         "./kubernetes/apps/infrastructure/security/external-secrets",
         # ADR 0021 — the six per-worker Helm deploy namespaces. Added deliberately, which is the
         # point of this allowlist: a new locally-buildable Kustomization path is a review decision,
@@ -170,6 +169,9 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # 2026-12-25 - the nightly dump of its identity database, out of the identity layer so that nothing waits for
         # it. Added deliberately.
         "./kubernetes/apps/specpulse-hosted/identity-dump",
+        # 2026-12-28 - the nightly encrypted copy of its registry off its volume (infrastructure issue #2843): a layer of
+        # its own, which nothing waits for. Added deliberately.
+        "./kubernetes/apps/specpulse-hosted/registry-copy",
         # 2026-12-25 - the PostgreSQL server for its workspace data, with its nightly dump: a layer of its own, which
         # nothing waits for. Added deliberately.
         "./kubernetes/apps/specpulse-hosted/data",

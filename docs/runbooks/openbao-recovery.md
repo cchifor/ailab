@@ -168,17 +168,17 @@ naming this one. Two readers with one name need an entry each, as
   generated password.
 - **`openbao-tofu-controller-provision`** (`kubernetes/apps/tofu-controller-proof/openbao-provision-job.yaml`, ADR 0052) —
   owns policy and k8s-auth role `af-app-tofu-controller-state`, and creates `af/tofu-controller/state-encryption` once
-  with a generated passphrase. Breakglass token, `optional: false`. Its Flux unit is **suspended**, so it does not run
-  yet. After the first approved apply it never generates again: a wipe then loses the passphrase, and the last copy is
-  the rendered Secret in `tofu-controller-proof`.
+  with a generated passphrase. Breakglass token, `optional: false`. It runs since its Flux unit was switched on
+  (`docs/runbooks/tofu-controller.md`, step 3). After the first approved apply it never generates again: a wipe then
+  loses the passphrase, and the last copy is the rendered Secret in `tofu-controller-proof`.
 - **`openbao-relay-agent-iac-provision`** (`kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml`, ADR 0052) — owns
   the policies and k8s-auth roles of the Relay agent VM applier (`af-app-relay-agent-iac-sdn`, `af-app-relay-agent-iac-vm`,
   `af-app-relay-agent-vm-gate`), those of the host release's signer (`relay-agent-host-signer`) with its transit key, the
   policies `relay-agent-iac-bootstrap` and `relay-agent-release-key-read` (their two logins only for the hours of the
   bootstrap: `bootstrap_login.open_until` of `kubernetes/infra/relay-agent-identity/site.yaml` opens them, and the first run of
   the Job after that time takes them away), and the two state passphrases under `af/relay-agent-iac/`. Breakglass token,
-  `optional: false`. Its Flux unit is **suspended**, so it does not run yet. Once it has run, a wipe loses three things
-  that it does not make again:
+  `optional: false`. It runs since its Flux unit was switched on (`docs/runbooks/relay-agent-applier.md`, "First install, in
+  order", step 3). Once it has run, a wipe loses three things that it does not make again:
   the two passphrases (it generates none once generation is closed; the last copies are the rendered Secrets
   `relay-agent-iac-state-encryption` in `relay-agent-sdn` and `relay-agent-vm`, and the raft snapshot), the signing key
   (it cannot be exported, so only a raft snapshot has it; else a new one comes with a pull request that pins its public

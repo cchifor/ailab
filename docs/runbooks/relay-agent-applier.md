@@ -8,8 +8,8 @@ OpenBao. Nothing in this runbook is done from a workstation and nothing is appli
 which chose the controller, installs its CRD and proves it with a module that can touch nothing. That is a pull
 request of its own and this work depends on it: nothing here installs a second CRD, chart source or proof.
 
-**Status: draft. Nothing here has been installed, planned or applied.** The section
-[Not proved](#not-proved) lists what the first run has to show.
+**Status: switched on step by step** ([First install, in order](#first-install-in-order)). A unit is on when its file in
+`kubernetes/apps/clusters/ai/` says `suspend: false`. The section [Not proved](#not-proved) lists what the first run has to show.
 
 Index of the whole automation: `docs/runbooks/relay-agent-automation.md`.
 
@@ -35,7 +35,7 @@ name any runner label and read every repository and organisation secret. So:
 | `relay-agent-iac-sdn` (after `relay-agent-iac`) | `kubernetes/apps/relay-agent-iac/sdn` | The SDN workspace and its pinned source. Ready only while the workspace is |
 | `relay-agent-iac-vm` (after `relay-agent-iac-sdn`) | `kubernetes/apps/relay-agent-iac/vm` | The template and pool workspaces and their pinned source |
 
-All five units ship `suspend: true`. Merging creates nothing in the cluster.
+All five units were shipped with `suspend: true`, and a reviewed commit switches each one on. The two of the workspaces come last.
 
 | # | Terraform object | Module | Token | Workspace namespace | Its controller |
 | --- | --- | --- | --- | --- | --- |
@@ -84,6 +84,12 @@ A second file, `estate.yaml` beside it, has the rules for live parts of the esta
 - **Where all of it is read from**: a unit of ours reads the verified source and has no field that rewrites what the source
   says (no `patches`, no `postBuild`, no other identity). None has `force: true` either, so an object that a rule refuses
   stays in the cluster as it is. The source keeps its address, its branch, its check and its one key.
+- **A commit reaches all of these**: on a unit of ours, on `tofu-controller` and `tofu-controller-proof`, on the source and on the Secret
+  with its key, neither `kustomize.toolkit.fluxcd.io/reconcile` nor `kustomize.toolkit.fluxcd.io/ssa` is admitted, as a label or as
+  an annotation, whatever the value and whoever brings it, because Flux leaves an object with such a mark as it is. An object that
+  has a mark from before takes no other change of its metadata or its spec until a person takes the mark off. Its controller still
+  writes its `status`, so a source with a mark goes on fetching. A unit or the source with a mark can be deleted, but the removal does
+  not end before that, because the controller cannot take the finalizer off.
 - **A unit is known by a label** that kustomize-controller writes over whatever the manifest says. The one field that could
   forge it, `spec.commonMetadata` of a Flux Kustomization, is refused in the whole cluster, and so is a second unit with
   one of our names.
@@ -133,16 +139,19 @@ The limits of these rules are recorded with the owner and the operator.
   its own runbook names.
 - An image changes in Git only. The guards are applied before the workload that needs the new digest. In between, a pod
   that must be started again with the old digest is refused, for the minutes until Flux has applied both.
-- Everybody may suspend one of these units, `tofu-controller` and `tofu-controller-proof` included. Only a commit resumes it.
+- Everybody may suspend one of these units, `tofu-controller` and `tofu-controller-proof` included, and nobody can resume it by
+  hand. But where the unit's file says `suspend: false`, Flux itself resumes it within about ten minutes, because `flux-system`
+  applies that file again; only a unit whose file says `suspend: true` stays off. What lasts is a commit with `suspend: true`.
+  A suspended unit does not stop a controller that runs: that is [the emergency stop](#the-emergency-stop).
 - A guard, or another admission rule of this work, that a commit takes out of Git stays in the cluster
   (`prune: disabled`). Only stage 4 of the [teardown](#teardown) lets Flux delete it, and a guard that gets another name
   leaves the old one behind.
 - When a guard itself is wrong and holds up a repair, a cluster admin deletes its binding
   (`ValidatingAdmissionPolicyBinding`), and Flux puts it back at the next reconcile.
 
-**Measured** on 2026-12-27 against the API server of the cluster's version (v1.35.9), started alone on a workstation with
+**Measured** on 2026-12-28 against the API server of the cluster's version (v1.35.9), started alone on a workstation with
 `scripts/relay_agent_guards_measure.py`: every object of the five trees and every known writer was admitted, and every
-case above was refused by the guard that is meant for it (771 answers, none of them not as expected).
+case above was refused by the guard that is meant for it (948 answers, none of them not as expected).
 `.gitea/workflows/relay-agent-guards.yaml` repeats it on a change. The rules on live parts were also run once, on 2026-12-26,
 with the real controller manager of that version, kustomize-controller v1.8.5, helm-controller v1.5.5, Flux's committed
 manifest and the chart 2.7.0 of External Secrets. The controllers applied the guards and all seven Deployments, upgraded them,
@@ -156,26 +165,37 @@ a row below still says **Open** (`scripts/tests/test_relay_agent_automation_inde
 
 | # | Condition | Here |
 | --- | --- | --- |
-| 1 | The no-op proof has passed and its evidence is in `docs/runbooks/tofu-controller.md` | **Open**, the operator's |
+| 1 | The no-op proof has passed and its evidence is in `docs/runbooks/tofu-controller.md` | Met on 2026-12-28: [what the cluster showed](tofu-controller.md#on-the-cluster-2026-12-28) |
 | 2 | The runner's OpenTofu is recent enough, or why it is not exposed | Not exposed, below |
 | 3 | Its own pair of namespaces, controller, passphrase, admission and network rules | Met by the manifests. The guards were measured on a local API server ([above](#the-guards)); the cluster has not evaluated the rest |
-| 4 | The provider archive has a reviewed path into the runner | The committed `.terraform.lock.hcl` of each module names the archive by hash, `upgradeOnInit: false` keeps `tofu init` to it, and the runner reaches four exact names and nothing else on the internet. **Open** until `.gitea/workflows/relay-agent-site-render.yaml` has committed the lock files; a test refuses a pin without them |
-| 5 | The passphrases are recoverable before the first apply | **Open**, the owner's: `state_encryption.may_generate` of `site.yaml` ([below](#the-state-passphrases)) |
-| 6 | An approval, an unsuspend and a pin need the owner | **Open**, the owner's: act 32 of [the automation](relay-agent-automation.md#human-acts). Met when both reviewers report the digest of a `policy.json` that has the paths of this work |
-| 7 | Only Flux writes what decides an apply, and never `auto` | Met by `relay-agent-guard-objects` (who: `approvePlan`, `suspend`, the source, the pin and every other field of a Terraform object or a GitRepository) and by `relay-agent-iac-approval` and `relay-agent-iac-approval-pin` (what: also no `force`, and no destroy when an object is deleted), and measured: a cluster admin's `kubectl patch` that approves a plan is refused ([above](#the-guards)) |
-| 8 | The source is verified: the workspaces' own, and the one through which the pin and the approval arrive | **Open**: built, and not switched on. Met when the cluster has verified a merge: this row then names that commit and the key ([below](#condition-8-the-two-sources)), and a test compares the key |
-| 9 | The upstream artifacts are verified | **Open** until the registry was restarted: met by the green run of `.gitea/workflows/relay-agent-applier-upstream.yaml` on the pull request that sets `suspend: false` in `kubernetes/apps/clusters/ai/tofu-controller.yaml`. It asks the mirror for the three digests, verifies the signature of both images against upstream's release workflow, and compares the chart with upstream's sources at the tag, file by file. **The chart has no signature of upstream's.** In its place stand the pinned digest and that comparison, which trusts the tag as it is on that day |
-| 10 | The provision script has run against a real OpenBao | Met by `scripts/tests/test-openbao-relay-agent-iac-provision.sh`, a step of `.gitea/workflows/manifests.yaml`: under the Job's own image and user, without a network, for this work's script and for the controller's. Run on a workstation on 2026-12-26; CI has not run it yet |
+| 4 | The provider archive has a reviewed path into the runner | The committed `.terraform.lock.hcl` of each module names the archive by hash, `upgradeOnInit: false` keeps `tofu init` to it, and the runner reaches four exact names and nothing else on the internet. Met: the lock files of all three modules are committed, and a test refuses a pin without them |
+| 5 | The passphrases are recoverable before the first apply | Met on 2026-12-28, by the owner's act: `state_encryption.may_generate` of `site.yaml` is false ([below](#the-state-passphrases)). The snapshot and the escrow behind it are in `docs/runbooks/owner-escrow.md`, "History" |
+| 6 | An approval, an unsuspend and a pin need the owner | Met on 2026-12-28, by act 32 of [the automation](relay-agent-automation.md#human-acts): `policy.json` has the paths of this work, and both reviewers report the digest of the live `policy.json`, read at 14:02Z |
+| 7 | Only Flux writes what decides an apply, and never `auto` | Met by `relay-agent-guard-objects` (who: `approvePlan`, `suspend`, the source, the pin and every other field of a Terraform object or a GitRepository) and by `relay-agent-iac-approval` and `relay-agent-iac-approval-pin` (what: also no `force`, no destroy when an object is deleted, and neither of the two marks with which Flux leaves an object as it is), and measured: a cluster admin's `kubectl patch` that approves a plan is refused ([above](#the-guards)) |
+| 8 | The source is verified: the workspaces' own, and the one through which the pin and the approval arrive | Met on 2026-12-28: the cluster verified the commit `d40fa73d61db949b90f9840488cf28b8eed0eac6` of `main` with the key `E7B12D4FEF15BC47` ([below](#condition-8-the-two-sources)). A test compares the key |
+| 9 | The upstream artifacts are verified | Met on 2026-12-27 by the green run of `.gitea/workflows/relay-agent-applier-upstream.yaml` on the pull request that set `suspend: false` in `kubernetes/apps/clusters/ai/tofu-controller.yaml` (#2837), and on 2026-12-28 again by the one on `main`. It asks the mirror for the three digests, verifies the signature of both images against upstream's release workflow, and compares the chart with upstream's sources at the tag, file by file. **The chart has no signature of upstream's.** In its place stand the pinned digest and that comparison, which trusts the tag as it is on that day |
+| 10 | The provision script has run against a real OpenBao | Met by `scripts/tests/test-openbao-relay-agent-iac-provision.sh`, a step of `.gitea/workflows/manifests.yaml`: under the Job's own image and user, without a network, for this work's script and for the controller's. It is green in CI |
 | 11 | DNS is no way out | Met by `kubernetes/apps/relay-agent-iac/networkpolicy.yaml`: the runner looks up the four names of the provider and the cluster's own names, and nothing else. **Not proved**: no policy with names has run on this cluster |
 
-**Condition 2.** The runner of v0.17.0 bundles OpenTofu 1.12.1. Read on 2026-12-25 on the project's advisory page:
+**Condition 2.** The runner of v0.17.0 bundles OpenTofu 1.12.1. Read on 2026-12-25 on
+[the project's advisory page](https://github.com/opentofu/opentofu/security/advisories). GHSA-9jm2-7fph-28cr was
+published on 2026-12-28, the only one after that reading, and was read on 2026-12-31:
 
-- GHSA-6v8p-grxf-g7q5 (fixed in 1.12.14) and GHSA-3mc8-9hxh-qf8w (fixed in 1.12.15) need a module that `init`
-  installs from somewhere else. The three modules call no `module` at all, and the source is a commit of `main`;
-- GHSA-q7j3-v8qv-22vq (fixed in 1.12.3) reads a file through a crafted Git address of a module: there is none;
-- GHSA-fcgm-g35j-h6rw is in the SSH connection of provisioners: there is none;
-- GHSA-vxp5-g6gx-r4j2 and GHSA-22w5-2fxg-vrwx cost memory or time when `init` talks to a server an attacker controls. The
-  runner reaches the provider registry and the archive's hosts only.
+- [GHSA-6v8p-grxf-g7q5](https://github.com/opentofu/opentofu/security/advisories/GHSA-6v8p-grxf-g7q5) (fixed in
+  1.12.14), [GHSA-3mc8-9hxh-qf8w](https://github.com/opentofu/opentofu/security/advisories/GHSA-3mc8-9hxh-qf8w)
+  (fixed in 1.12.15) and
+  [GHSA-9jm2-7fph-28cr](https://github.com/opentofu/opentofu/security/advisories/GHSA-9jm2-7fph-28cr) (fixed in
+  1.12.16) need a module that `init` installs from somewhere else. The three modules call no `module` at all, and the
+  source is a commit of `main`;
+- [GHSA-q7j3-v8qv-22vq](https://github.com/opentofu/opentofu/security/advisories/GHSA-q7j3-v8qv-22vq) (fixed in
+  1.12.3) reads a file through a crafted Git address of a module: there is none;
+- [GHSA-fcgm-g35j-h6rw](https://github.com/opentofu/opentofu/security/advisories/GHSA-fcgm-g35j-h6rw) is in the SSH
+  connection of provisioners: there is none;
+- [GHSA-vxp5-g6gx-r4j2](https://github.com/opentofu/opentofu/security/advisories/GHSA-vxp5-g6gx-r4j2) and
+  [GHSA-22w5-2fxg-vrwx](https://github.com/opentofu/opentofu/security/advisories/GHSA-22w5-2fxg-vrwx) cost memory or
+  time when OpenTofu talks to a server an attacker controls, the second one also through the server of the Kubernetes
+  state backend. That server is this cluster's own API server. For the provider, the runner reaches the registry and
+  the archive's hosts only.
 
 A module that starts to call another one ends this reasoning. The next controller release with a fixed OpenTofu is
 taken by ADR 0052's own upgrade rule, and `render` carries it into the two instances.
@@ -230,7 +250,7 @@ answer on what stays open is recorded with the operator.
    with it. Look at it at once ([When the source stops](#when-the-source-stops)).
 3. The operator reads the condition, and the pull request that unsuspends `relay-agent-iac-sdn` puts the commit and the key's
    last 16 digits into row 8, each in backticks:
-   `kubectl -n flux-system get gitrepository relay-agent-verified -o jsonpath='{.status.conditions[?(@.type=="SourceVerified")].message}'`
+   `kubectl --context admin@ai -n flux-system get gitrepository relay-agent-verified -o jsonpath='{.status.conditions[?(@.type=="SourceVerified")].message}'`
 
 ### When the source stops
 
@@ -250,7 +270,11 @@ the next merge.
    says `merge key: NOT READY` or names the key (`docs/runbooks/gitea-merge-signing.md`).
 
 `RelayAgentSourceNotReady`: read the Ready condition of the object that the alert names. A suspended source raises it too and
-keeps its old Ready condition: look at `spec.suspend`. After a new key, it is the guard that refuses it: the next section.
+keeps its old Ready condition: look at `spec.suspend`. A suspension by hand ends when the unit `relay-agent-source` applies the file
+again, within ten minutes; a longer stop is a commit. The stop that needs no commit is [the emergency stop](#the-emergency-stop), and no
+guard refuses it: a controller of the applier stands still, and nothing new of its workspaces is planned or applied. Everything else
+goes on, the Jobs of `relay-agent-jobs` and the signer of host releases among it. The owner has allowed that stop for the one case that
+it names; in any other case the owner is asked first. After a new key, it is the guard that refuses it: the next section.
 `RelayAgentSourceNotChecked`: the object or its `spec.verify` is gone, or the metric's label is.
 
 ### Another key of the forge
@@ -271,7 +295,7 @@ A key that leaked is replaced in the same way, at once and through to step 4.
 
 ### The applier's own installation
 
-The controller comes from ADR 0052's change, which is on `main` and suspended. Its seven steps are in
+The controller comes from ADR 0052's change, which is on `main`. Its seven steps are in
 `docs/runbooks/tofu-controller.md`. This is who does each, and what could:
 
 | Step there | Today | What carries it |
@@ -316,26 +340,33 @@ replaces the Job and it runs at once.
 ## First install, in order
 
 1. ADR 0052's pull request is merged, its controller runs and its no-op proof has passed.
-2. This work is merged. Nothing happens: every unit is suspended.
-3. The forge's key is pinned and `relay-agent-source` unsuspended ([condition 8](#condition-8-the-two-sources)). Then a pull
-   request unsuspends `relay-agent-guards`, and then one `relay-agent-iac`, which waits for it. The provision Job
+2. This work is merged. Nothing happens: every unit is suspended at that time.
+3. The forge's key is pinned ([condition 8](#condition-8-the-two-sources)). Then one pull request unsuspends the four units that
+   the bootstrap needs: `relay-agent-source`, from which the other three are read, `relay-agent-guards`, and the two that wait for the
+   guards, `relay-agent-iac` and `relay-agent-release`. The provision Job
    creates, in OpenBao: the read policies and Kubernetes-auth roles (SDN, VM, and the R1 gate's,
    which reads the provider's test token only), the release signer's policy and Kubernetes-auth role,
    the two policies of the bootstrap, whose logins it makes later, for the hours of the bootstrap
-   (`docs/runbooks/relay-agent-bootstrap.md`, "The two logins"), the transit key, and the two state passphrases. At the end
-   of this step a pull request unsuspends `relay-agent-release`: it brings the two accounts that step 4 logs in with, and the
-   signer whose key step 4 pins.
+   (`docs/runbooks/relay-agent-bootstrap.md`, "The two logins"), the transit key, and the two state passphrases. The unit of
+   the release brings the two accounts that step 4 logs in with, and the signer whose key step 4 pins.
 4. The owner runs the one-time bootstrap (`docs/runbooks/relay-agent-bootstrap.md`), which writes T-sdn
    and T-vm to OpenBao. The two token ExternalSecrets become Ready.
 5. The owner records that the passphrases are recoverable ([below](#the-state-passphrases)).
-6. A pull request unsuspends `relay-agent-jobs`, whose change notice reports the waiting plans. Without it nothing is
-   offered for approval.
-7. A pull request unsuspends `relay-agent-iac-sdn`, with the conditions above recorded. The controller plans
-   workspace 1. From here on, each apply is one approval pull request.
-8. Once the SDN is applied, a pull request unsuspends `relay-agent-iac-vm`.
+6. One pull request unsuspends the other three units, with the conditions above recorded: `relay-agent-jobs`, whose change
+   notice reports the waiting plans, `relay-agent-iac-sdn` and `relay-agent-iac-vm`. Without that report nothing is offered
+   for approval.
+7. The controller plans workspace 1. From here on, each apply is one approval pull request.
+8. Once the SDN is applied, `relay-agent-iac-vm` follows without another commit. Until then its `dependsOn` holds it: it waits for
+   `relay-agent-iac-sdn` to be Ready, and the health check of that unit reads the Terraform object of the SDN, which is not Ready
+   while its plan waits or has failed. As long as the first plan waits, `kubectl --context admin@ai -n relay-agent-vm get terraform`
+   finds no object.
 
 Until step 4 the token ExternalSecrets are not-Ready and no runner pod can be handed a token. That is
 the honest state, not a fault.
+
+In step 3 the signer does not wait for the provision Job. It runs every five minutes, and a run that comes before the Job has made its
+role and the key fails at the login. That failed Job stays for up to a day, and `KubeJobFailed` reports it. It is right when the provision
+Job is complete and a later run of the signer has succeeded.
 
 ## The state passphrases
 
@@ -384,6 +415,19 @@ writes and opens it, with the plan in its description; what the reviewer sees an
 4. The controller plans once more and applies only if that plan carries the approved id.
 5. When no plan waits any more, the automation opens a second pull request that empties the approval and raises the number.
    **It must merge before the next interval plan of the object (six hours).**
+6. **After each clearing, read in the cluster that it has arrived.** For the network `NS` and `OBJECT` are `relay-agent-sdn`, and
+   `UNIT` is `relay-agent-iac-sdn`. For the template and the pool `NS` is `relay-agent-vm`, `OBJECT` is `relay-agent-template` or
+   `relay-agent-pool`, and `UNIT` is `relay-agent-iac-vm`.
+
+   ```bash
+   kubectl --context admin@ai -n $NS get terraform $OBJECT -o jsonpath='[{.spec.approvePlan}] {.metadata.annotations} {.metadata.labels}{"\n"}'
+   kubectl --context admin@ai -n flux-system get kustomization $UNIT -o jsonpath='[{.spec.suspend}] {.metadata.annotations} {.metadata.labels}{"\n"}'
+   ```
+
+   Right is `[]` in the first line and `[false]` in the second, and in neither of them `kustomize.toolkit.fluxcd.io/reconcile` or
+   `kustomize.toolkit.fluxcd.io/ssa`. Flux needs some minutes after the merge. As long as it is not right, the approval counts as
+   standing: the Ready condition of the unit says what holds it up, and a suspension by hand ends within ten minutes
+   ([The guards](#the-guards)).
 
 Why step 5 is not optional: every plan made at one pin has the same id, whatever it contains. An
 approval left in place approves the next drift plan, and the next plan after a site value changes,
@@ -402,7 +446,10 @@ with nobody reading it. Four things hold the line:
   another object, so a second rule of that file compares a new approval with the pin that the workspace's source has in the
   cluster. Then the unit reports the refusal until the approval is cleared; the clearing may bring the new spec, the
   controller plans it, and that plan is read. The first rule also refuses an approval that was used before
-  ([condition 8](#condition-8-the-two-sources)). It is measured with [the guards](#the-guards);
+  ([condition 8](#condition-8-the-two-sources)), and the two marks with which Flux leaves an object as it is,
+  `kustomize.toolkit.fluxcd.io/reconcile` and `kustomize.toolkit.fluxcd.io/ssa`, as a label or as an annotation: neither can
+  hold a clearing back. [The emergency stop](#the-emergency-stop) sets the first one on two other objects, and that stays
+  possible. It is measured with [the guards](#the-guards);
 - the change-notice CronJob lists an approval that outlived its plan in the ConfigMap
   `relay-agent-change-notice` (`approvals_to_clear`).
 
@@ -564,37 +611,38 @@ The first run has to show each of these; each fails closed if it is wrong.
 - `TF_ENCRYPTION` with `enforced = true` works through the controller: plan stored, shown readable,
   applied from the stored file; outputs and inventory read.
 - `spec.vars` string values convert to the modules' `number` and `bool` types.
-- The provision script against a real OpenBao. Its test uses a stand-in `bao`; the answers the script
-  parses (`sys/mounts`, role read-back) follow the sibling Jobs, which were measured on 2.6.x.
 - `bao kv put` by a token of the bootstrap policy (`create`, `update` on the data path only, no
   `default` policy): the CLI's mount preflight may need more. If it does, the bootstrap script writes
   the raw `af/data/...` path instead.
 - Flux's kustomize-controller builds the teardown overlay (files above the overlay's root).
 - The `ignore` rules of the modules' source leave the four module directories only in its artifact. That `ref.branch` with
   `ref.commit` fetches the pinned commit was measured, from a local mirror. A wrong reading fails closed: no artifact, no plan.
-- The verified source in this cluster: that the forge signs there, that the public mirror has the signature, and that the two
-  alerts reach somebody. It was measured on a workstation only.
+- That the two alerts of the verified source reach somebody. That the forge signs there and that the public mirror has the
+  signature is in row 8 of [the conditions](#conditions-before-a-credentialed-workspace).
 - The whole approval sequence, on a live controller: plan at the pin, approval commit, the second
   plan, the apply, the clearing commit, and that no plan is applied in between. It was derived from
-  the controller's source and has never run.
+  the controller's source. The no-op proof went through it once, with a controller of its own
+  ([what the cluster showed](tofu-controller.md#on-the-cluster-2026-12-28)); the two controllers here have not.
 
 ## Open items for the owner
 
-1. **The conditions of ADR 0052** marked open above.
-2. **Who may merge an approval.** The owner puts the paths of this work into `policy.json` of `chifor/reviewer-coord`
+1. **The conditions of ADR 0052** are recorded above, and none is open since the rule of condition 7 refuses
+   the two marks of Flux too. What the first run still has to show is in [Not proved](#not-proved).
+2. **Who may merge an approval.** The paths of this work are in `policy.json` of `chifor/reviewer-coord` since 2026-12-28
    (`docs/runbooks/relay-agent-automation.md`, "Who may approve"). That is condition 6 of ADR 0052 too, for these paths.
-   Unsuspend nothing before.
 3. **An approval must be cleared by a second merge** within the object's interval (six hours),
    see [Approving a plan](#approving-a-plan). The automation opens that pull request; the controller
    itself cannot write to Git. Unrelated commits to `main` no longer re-plan anything, because the source is pinned.
-4. **Velero.** Whether the schedules select `relay-agent-sdn` and `relay-agent-vm` (the state Secrets
-   should be in a backup) was not checked.
+4. **Velero.** Both nightly schedules take every namespace but those of a list, and `relay-agent-sdn` and
+   `relay-agent-vm` are not on it (`kubernetes/apps/backup/velero/helmrelease.yaml`). So the state Secrets go
+   into the backup. Not read yet: a backup that holds one.
 
 ## Teardown
 
 Reverse order, each step a merged pull request. The whole order, including the host tier and the
 owner's part, is in `docs/runbooks/relay-agent-automation.md`. Every destroy plan is offered, approved
-and cleared like an apply.
+and cleared like an apply. The units have to be on for all of it: Flux changes and deletes nothing of a suspended
+one, also not when the file of the unit goes.
 
 1. `test_vm.enabled: false` in `site.yaml`, approved and applied. The hub reports no agent VM.
 2. A commit points `path` of `kubernetes/apps/clusters/ai/relay-agent-iac-vm.yaml` at

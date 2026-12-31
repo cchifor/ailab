@@ -178,6 +178,20 @@ class MergeRule(unittest.TestCase):
                 self.assertEqual(self.ask("read", forge, token)[0], 2)
         self.assertEqual(self.ask("read", Forge({}))[0], 1, "a rule without its fields is an open one")
 
+    def test_it_names_itself_and_says_when_the_public_address_refuses_it(self):
+        """The forge's public address refuses Python's default client name: HTTP 403, and this one line is the whole answer. A 403 of the
+        forge itself has another one, and nothing of that is repeated."""
+        forge = Forge(dsh_status=404)
+        self.assertEqual(self.ask("read", forge)[0], 0)
+        self.assertEqual([headers["User-agent"] for _, _, headers in forge.requests], ["relay-agent-merge-rule/1"] * 4)
+        for answer, said in (("error code: 1010", True), ("error code: 1010\n", True), ("error code: 1010 and more", False),
+                             ("error code: 1020\n", False), ({"message": "error code: 1010"}, False), ("", False)):
+            with self.subTest(answer):
+                code, _, err = self.ask("read", Forge(answer, 403))
+                self.assertEqual((code, f"the forge answered 403 for {gate.RULE_URL}" in err), (2, True), err)
+                self.assertEqual(": error code: 1010, from the forge's public address and not from the forge\n" in err, said, err)
+                self.assertEqual(("1010" in err, "1020" in err), (said, False), err)
+
     @staticmethod
     def sent(forge, url, form="length", part=None):
         """FORGE, each answer as http.client's own. The one for URL says its end by its `length`, in `chunks` or, with `neither`, not at

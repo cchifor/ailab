@@ -32,7 +32,20 @@ case " $(state WantedBy systemd-networkd.service) " in
   *" multi-user.target "* | *" network-online.target "*) ok "the network file makes systemd-networkd part of the boot" ;;
   *) bad "nothing starts systemd-networkd: WantedBy is '$(state WantedBy systemd-networkd.service)'" ;;
 esac
-eq "the guest agent is wanted by the boot or by its device" loaded "$(state LoadState qemu-guest-agent.service)"
+# No link enables the guest agent, and a container has no channel for it, so WantedBy is empty here in a good image too. What can be
+# asked: its unit is there and not masked, and so is the udev rule of its package, which starts it when the channel appears.
+rule=60-qemu-guest-agent.rules
+eq "the guest agent's unit is there and not masked" loaded "$(state LoadState qemu-guest-agent.service)"
+eq "a udev rule starts it when its channel appears" "/usr/lib/udev/rules.d/$rule" \
+  "$(grep -lE '^[^#]*SYSTEMD_WANTS.*qemu-guest-agent\.service' "/usr/lib/udev/rules.d/$rule" 2>&1)"
+eq "and no file goes before that rule" "" "$(find /etc/udev/rules.d /run/udev/rules.d /usr/local/lib/udev/rules.d -name "$rule" 2> /dev/null)"
+
+# ---- and nothing upgrades the machine by itself ----
+off=$(python3 -c 'import json; print(*json.load(open("/usr/local/lib/relay-agent-vm/image-check.json"))["units_off"])')
+for unit in ${off:-the-list-is-empty}; do
+  eq "$unit is off" "masked inactive" "$(state LoadState "$unit") $(state ActiveState "$unit")"
+done
+echo "note: the timers that are on: $(systemctl list-timers --no-legend --plain | grep -oE '[^ ]+\.timer' | sort | paste -sd' ')"
 
 # ---- the directories that systemd-tmpfiles-setup makes ----
 eq "systemd-tmpfiles-setup.service is done" active "$(state ActiveState systemd-tmpfiles-setup.service)"

@@ -1258,11 +1258,12 @@ def capacity_problems(plan, state):
         if seen["available"] < wanted:
             problems.append(f"{plan['node']} has {seen['available'] // MIB} MiB of memory available; {need['guests']} "
                             f"guest(s) of {guest['memory_mib']} MiB and the reserve need {wanted // MIB} MiB")
-        # The template and the test VM or an agent VM, each at its full size: the pool is thin, so this is the worst case.
+        # The template, the test VM and `guests` more VMs of its size, each at its full size: the pool is thin, so this is the
+        # worst case. An agent VM has a larger workspace, and comes when the test VM is gone (relay-agent-bootstrap.md, "The store").
         full = guest["root_gib"] + (need["guests"] + 1) * (guest["root_gib"] + guest["workspace_gib"])
         if full > plan["store"]["pool_gib"]:
             problems.append(f"the store has {plan['store']['pool_gib']} GiB for VM disks; the template, the test VM and "
-                            f"{need['guests']} agent VM(s) can grow to {full} GiB")
+                            f"{need['guests']} more of the test VM's size can grow to {full} GiB")
     store, limit = plan["store"], need["source_pool_max_percent"]
     volume = state["store"]["lvs"].get((store["source_vg"], STORE_LV)) if state["store"] is not None else None
     # As if the store were full: what is used now, and what the store has not taken yet.
@@ -1695,7 +1696,6 @@ def verify(plan, state, now, rotated=None):
         for row in plan["acls"]:
             if row["token"] == token["name"]:
                 expected.setdefault(row["path"], set()).update(role_privs[row["role"]])
-        everything = set().union(*expected.values())
         spreading = [r["path"] for r in plan["acls"] if r["token"] == token["name"] and r["propagate"]]
         for path, privs in sorted(expected.items()):
             if effective.get(path, set()) != privs:
@@ -1706,11 +1706,13 @@ def verify(plan, state, now, rotated=None):
             if path in expected or not privs:
                 continue
             # A propagating row shows below its own path, and a pool grant on the pool's members, which are guests of
-            # the plan. Anything else, or a privilege that row or token does not carry, is a finding.
+            # the plan. Anything else, or a privilege that the row or the token's row on that guest's pool does not carry, is a
+            # finding.
             if any(path.startswith(parent + "/") and privs <= expected[parent] for parent in spreading):
                 continue
             guest = re.fullmatch(r"/vms/([0-9]{1,9})", path)
-            if guest is None or planned_pool(plan, int(guest[1])) is None or not privs <= everything:
+            pool = planned_pool(plan, int(guest[1])) if guest else None
+            if pool is None or not privs <= expected.get(f"/pool/{pool}", set()):
                 problems.append(f"token {token_full_id(token)} holds {sorted(privs)} on {path}, outside the plan")
     if plan["next_id"] is not None and state["next_id"] != plan["next_id"]:
         problems.append(f"next-id is {state['next_id']}, the plan says {plan['next_id']}")

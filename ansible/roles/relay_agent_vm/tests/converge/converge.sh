@@ -8,8 +8,10 @@
 #
 # What it shows: the role applies to a bare Ubuntu 24.04; a second run changes nothing; a run after one that ended in the
 # middle of an install finishes it and leaves none of its downloads; the excluded packages and units are gone even though the
-# machine started with an SSH server and cloud-init; the image check and the manifest check both report "0 failed"; the image
-# check fails when a key or an excluded package is put back, and the role when the launcher would start another fd.
+# machine started with an SSH server and cloud-init, and so is what a first boot of cloud-init made (first-boot.sh); Ubuntu's own
+# upgrades are off, also after their packages were installed once more; the image check and the manifest check both report "0 failed";
+# the image check fails when a key, an excluded package or one of those upgrades is put back, and the role when the launcher would
+# start another fd.
 # Plan D13, each item asserted below: zram configured at half of memory and no disk swap; no cache disk by
 # default, so no mount unit and nothing Docker waits for, and with relay_agent_vm_cache_disk the mount unit by
 # label, enabled, with Docker requiring it; no OpenBao client and no `cred` helper; cloud-init purged, its leftovers gone and its two off switches in place.
@@ -50,14 +52,23 @@ pkg_state() { dpkg-query -W -f='${db:Status-Status}' "$1" 2> /dev/null || echo n
 # ---- a build machine in miniature: Ubuntu 24.04 with an SSH server, its host keys and cloud-init, as the cloud
 # ---- image has, and what cloud-init leaves on a machine it has configured ----
 apt-get update -q > /dev/null && apt-get install -y -q --no-install-recommends \
-  ca-certificates python3 python3-yaml systemd systemd-sysv dbus openssh-server cloud-init > /tmp/seed.log 2>&1 || { echo "seed install failed"; tail -20 /tmp/seed.log; exit 1; }
+  ca-certificates python3 python3-yaml systemd systemd-sysv dbus openssh-server cloud-init unattended-upgrades > /tmp/seed.log 2>&1 || { echo "seed install failed"; tail -20 /tmp/seed.log; exit 1; }
 ssh-keygen -A > /dev/null 2>&1
 eq "precondition: the machine starts with an SSH server" installed "$(pkg_state openssh-server)"
 [ -n "$(ls /etc/ssh/ssh_host_* 2> /dev/null)" ] && ok "precondition: SSH host keys are there" || bad "no SSH host keys to remove"
 eq "precondition: the machine starts with cloud-init" installed "$(pkg_state cloud-init)"
-mkdir -p /etc/netplan /var/lib/cloud/instance
-printf 'network:\n  version: 2\n  ethernets:\n    ens18:\n      match: {macaddress: "52:54:00:00:00:01"}\n      dhcp4: true\n' > /etc/netplan/50-cloud-init.yaml
-echo stand-in > /var/lib/cloud/instance/user-data.txt
+eq "precondition: the machine starts with Ubuntu's own upgrades on" "enabled enabled enabled" \
+  "$(systemctl is-enabled apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service 2>&1 | paste -sd' ')"
+# cloud-init's own first boot, with the build VM's user-data. Nobody gave it a key, and it makes the files for one all the same.
+bash /t/first-boot.sh || { echo "cloud-init's first boot could not be made"; tail -20 /tmp/first-boot.log; exit 1; }
+keyfiles() { stat -c '%n %s' /root/.ssh/authorized_keys /home/ubuntu/.ssh/authorized_keys 2> /dev/null | paste -sd' '; }
+eq "precondition: cloud-init made an empty authorized_keys, for root and for its default user" \
+  "/root/.ssh/authorized_keys 0 /home/ubuntu/.ssh/authorized_keys 0" "$(keyfiles)"
+eq "precondition: cloud-init made its default user, with a sudo rule" "/home/ubuntu 1" \
+  "$(getent passwd ubuntu | cut -d: -f6) $(grep -c '^ubuntu ' /etc/sudoers.d/90-cloud-init-users 2> /dev/null)"
+eq "precondition: cloud-init's network file and state directory" "present present" "$(exists /etc/netplan/50-cloud-init.yaml) $(exists /var/lib/cloud/instance)"
+eq "precondition: nothing says that systemd runs in this container" absent "$(exists /run/systemd/system)"
+[ "$fail" -eq 0 ] || tail -40 /tmp/first-boot.log
 # Ubuntu's own ansible-core, as the build VM installs it (the build seed's packages); another version on request.
 if [ -z "${ANSIBLE_CORE:-}" ]; then
   apt-get install -y -q --no-install-recommends ansible-core > /tmp/seed-ansible.log 2>&1 || { echo "ansible install failed"; tail -20 /tmp/seed-ansible.log; exit 1; }
@@ -169,6 +180,13 @@ done
 for c in sshd ttyd caddy cloudflared cloud-init cloud-id bao openbao vault cred; do
   command -v "$c" > /dev/null 2>&1 && bad "excluded command $c is on PATH" || ok "no command $c"
 done
+# Ubuntu's own upgrades: systemd's own answer for each unit, and the same one after their packages were installed once more.
+OFF=$(role_list relay_agent_vm_units_off)
+off() { systemctl is-enabled $OFF 2>&1 | sort -u | paste -sd' '; }
+eq "every unit of Ubuntu's own upgrades is masked" "5 masked" "$(wc -w <<< "$OFF") $(off)"
+apt-get install -y -q --reinstall --no-install-recommends apt unattended-upgrades > /tmp/upgrades.log 2>&1
+eq "their packages can still be installed" 0 $?
+eq "and that leaves the masks" masked "$(off)"
 
 # ---- plan D13 ----
 # cloud-init: purged (above), what it generated is gone, and the two switches that keep it off if it comes back.
@@ -177,6 +195,11 @@ eq "cloud-init's state directory is gone" absent "$(exists /var/lib/cloud)"
 eq "cloud-init's generator is gone" "absent absent" "$(exists /usr/lib/systemd/system-generators/cloud-init-generator) $(exists /lib/systemd/system-generators/cloud-init-generator)"
 eq "cloud-init's marker file" present "$(exists /etc/cloud/cloud-init.disabled)"
 eq "cloud-init's datasource list is None alone" 1 "$(grep -c '^datasource_list: \[ None \]$' /etc/cloud/cloud.cfg.d/99-relay-agent-vm.cfg 2> /dev/null)"
+eq "cloud-init's default user is gone, with its home and its sudo rule" " absent absent" \
+  "$(getent passwd ubuntu) $(exists /home/ubuntu) $(exists /etc/sudoers.d/90-cloud-init-users)"
+eq "and nothing else names it" "" "$(grep -lE '(^|[:,])ubuntu([:,]|$)' /etc/passwd /etc/group /etc/subuid /etc/subgid; find /var/mail /var/spool/cron /var/lib/systemd/linger -name ubuntu 2> /dev/null)"
+eq "cloud-init's setting for the SSH server is gone" absent "$(exists /etc/ssh/sshd_config.d/50-cloud-init.conf)"
+eq "no authorized_keys is left" "" "$(keyfiles)"
 # The network without cloud-init: the role's own file, DHCP, no address.
 eq "the network file is the only one" "60-relay-agent-vm.yaml" "$(ls /etc/netplan 2> /dev/null | tr '\n' ' ' | sed 's/ $//')"
 eq "the network file: DHCP and no address" "True False" \
@@ -226,7 +249,9 @@ eq "the build guard is gone" absent "$(exists /usr/sbin/policy-rc.d)"
 for u in sysinit.target.wants/relay-identity-reset.service multi-user.target.wants/workspace.mount multi-user.target.wants/relay-bootstrap.path multi-user.target.wants/docker.service multi-user.target.wants/relay-agent-vm-probe.path; do
   eq "enabled: $u" present "$(exists "/etc/systemd/system/$u")"
 done
-eq "the bwrap profile parses" 0 "$(apparmor_parser --skip-kernel-load -Q /etc/apparmor.d/bwrap-userns > /dev/null 2>&1; echo $?)"
+for profile in bwrap-userns relay-agent-chromium; do
+  eq "the profile $profile parses" 0 "$(apparmor_parser --skip-kernel-load -Q "/etc/apparmor.d/$profile" > /dev/null 2>&1; echo $?)"
+done
 # The relay release, from its own list.
 while read -r kind path mode what; do
   case "$kind" in
@@ -357,6 +382,12 @@ cp -p /usr/lib/systemd/system/relay-bootstrap.service /tmp/bootstrap.keep
 sed -i 's|^\[Service\]$|&\nExecStartPre=+/usr/bin/install -d /run/relay/nowhere\nReadWritePaths=/run/relay/nowhere|' /usr/lib/systemd/system/relay-bootstrap.service
 check_fails "a sandbox path that nothing makes" "relay-bootstrap.service: the paths of its sandbox are there before it starts: nothing makes /run/relay/nowhere"
 cat /tmp/bootstrap.keep > /usr/lib/systemd/system/relay-bootstrap.service
+# Ubuntu's own upgrades on again, one unit at a time.
+for u in $OFF; do
+  rm -f "/etc/systemd/system/$u"
+  check_fails "$u on again" "unit $u is off: /usr/lib/systemd/system/$u is no link to /dev/null"
+  ln -s /dev/null "/etc/systemd/system/$u"
+done
 # Units in an ordering cycle: the role itself refuses the image.
 mkdir -p /etc/systemd/system/relay-bootstrap.path.d
 printf '[Unit]\nBefore=sysinit.target\n' > /etc/systemd/system/relay-bootstrap.path.d/cycle.conf
@@ -382,6 +413,28 @@ apt-get install -y -q --no-install-recommends cloud-init > /dev/null 2>&1
 check_fails "cloud-init back" "no package cloud-init"
 run healci -t relay_agent_vm_exclusions,relay_agent_vm_checks || { bad "the role did not purge cloud-init again"; show healci; }
 eq "and the role purges it again" not-installed "$(pkg_state cloud-init)"
+# What cloud-init makes for a login: without a key the role removes it (above); with one, or with somebody's file beside it, the role
+# leaves it and the build fails.
+LOGIN_TAGS=relay_agent_vm_exclusions,relay_agent_vm_checks
+mkdir -p -m 0700 /root/.ssh && echo 'ssh-ed25519 AAAA stand-in' > /root/.ssh/authorized_keys
+run rootkey -t "$LOGIN_TAGS" && bad "an image with a key for root was accepted" || ok "an image with a key for root is refused"
+says rootkey 'no user key or credential file: /root/.ssh/authorized_keys' && ok "and it names the file" || { bad "refused for another reason"; show rootkey; }
+eq "and the key is where it was" 1 "$(grep -c stand-in /root/.ssh/authorized_keys)"
+printf '# no key\n\n' > /root/.ssh/authorized_keys
+useradd -m -s /bin/bash ubuntu && mkdir -p /home/ubuntu/.ssh && cp /root/.ssh/authorized_keys /home/ubuntu/.ssh/ && : > /home/ubuntu/notes
+run somebody -t "$LOGIN_TAGS" && bad "an image with a home in use was accepted" || ok "an image with a home in use is refused"
+says somebody 'no user ubuntu' && ok "and it says why" || { bad "refused for another reason"; show somebody; }
+eq "the file without a key is gone, and somebody's file is not" " present" "$(keyfiles) $(exists /home/ubuntu/notes)"
+rm -f /home/ubuntu/notes
+# A key and nothing beside it: a search of the home that passes over .ssh would find nothing, and the key would go with the user.
+echo 'ssh-ed25519 AAAA stand-in' > /home/ubuntu/.ssh/authorized_keys
+run userkey -t "$LOGIN_TAGS" && bad "an image with a key for ubuntu was accepted" || ok "an image with a key for ubuntu is refused"
+says userkey 'no user ubuntu' && ok "and it says why" || { bad "refused for another reason"; show userkey; }
+eq "and the key is where it was" 1 "$(grep -c stand-in /home/ubuntu/.ssh/authorized_keys)"
+rm -f /home/ubuntu/.ssh/authorized_keys
+run nologin -t "$LOGIN_TAGS" || { bad "the role did not remove the user again"; show nologin; }
+eq "and the role removes the user again" " absent" "$(getent passwd ubuntu) $(exists /home/ubuntu)"
+rmdir /root/.ssh
 for c in bao cred; do
   printf '#!/bin/sh\n' > "/usr/local/bin/$c"
   check_fails "a $c command" "no command $c"

@@ -105,10 +105,10 @@ class CommittedTable(unittest.TestCase):
         self.assertEqual(sorted(r["node"] for r in rows(COMMITTED, "vnet-gateway")), NODES)
 
     def test_every_edge_row_is_the_vip_on_tcp_443(self):
-        self.assertEqual(COMMITTED["edge_vip"], "192.168.0.51")
-        self.assertEqual(REGISTRY["vip"], "192.168.0.51")
+        self.assertEqual(COMMITTED["edge_vip"], "192.168.2.51")
+        self.assertEqual(REGISTRY["vip"], "192.168.2.51")
         for row in rows(COMMITTED, "edge"):
-            self.assertEqual(row["address"], "192.168.0.51")
+            self.assertEqual(row["address"], "192.168.2.51")
             self.assertEqual(row["edge_tier"], "agent")
             self.assertEqual([(s["proto"], s["port"]) for s in row["services"]], [("tcp", 443)])
 
@@ -145,15 +145,21 @@ class CommittedTable(unittest.TestCase):
 class DeniedAddresses(unittest.TestCase):
     """S20a: no row is a control-plane, node, NAS or hypervisor address, or on the S25a negative list."""
 
+    # The cloudlab hosts are in no inventory of this repository. They were on Home until 2026-12-31.
+    CLOUDLAB = ("192.168.2.20", "192.168.2.21", "192.168.2.22")
+    CLOUDLAB_FORMER = ("192.168.0.20", "192.168.0.21", "192.168.0.22")
+
     # Plan S25a "Negative", the entries that are addresses (ports and names are covered by the closed schema).
     S25A = [
-        "192.168.0.40", "192.168.0.41", "192.168.0.42", "192.168.0.43",  # API VIP and control planes
-        "192.168.0.2", "192.168.0.3", "192.168.0.4",  # hypervisors
+        "192.168.2.40", "192.168.2.41", "192.168.2.42", "192.168.2.43",  # API VIP and control planes
+        "192.168.2.2", "192.168.2.3", "192.168.2.4",  # hypervisors
         "192.168.1.225", "192.168.1.152", "10.55.0.254", "10.55.1.254",  # NAS, Cloud Key, NAS links
         "10.96.0.1", "10.96.0.10", "10.244.0.5",  # API service, cluster DNS, a pod
-        "192.168.0.47", "192.168.0.48", "192.168.0.49", "192.168.0.52",  # Kubernetes nodes
-        "192.168.0.36", "192.168.0.20", "192.168.0.21", "192.168.0.22",  # registry LXC, cloudlab hosts
-        "192.168.2.10", "192.168.50.10", "192.168.99.10",  # Lab, Trusted, Mgmt
+        "192.168.2.47", "192.168.2.48", "192.168.2.49", "192.168.0.52",  # Kubernetes nodes
+        "192.168.2.36", *CLOUDLAB,  # registry LXC, cloudlab hosts
+        "192.168.0.2", "192.168.0.36", "192.168.0.40", "192.168.0.41", "192.168.0.51",  # Home, where some of them were
+        *CLOUDLAB_FORMER,
+        "192.168.2.10", "192.168.3.10", "192.168.50.10", "192.168.99.10",  # Infra, Lab, Trusted, Mgmt
         "192.168.20.10", "192.168.25.10", "192.168.30.10", "192.168.40.10", "192.168.60.10",  # the other VLANs
         "192.168.0.1", "100.64.0.1", "169.254.169.254",
     ]
@@ -166,11 +172,26 @@ class DeniedAddresses(unittest.TestCase):
         # Control planes and nodes from the edge registry; hypervisors, the NAS and its links from the inventory.
         # No extra_denied here: the validator's own constants must already cover them.
         named = estate_addresses()
-        for want in ("192.168.0.41", "192.168.0.47", "192.168.0.52", "192.168.0.2", "192.168.1.225",
+        for want in ("192.168.2.41", "192.168.2.47", "192.168.0.52", "192.168.2.2", "192.168.1.225",
                      "10.55.0.254"):
             self.assertIn(want, named)
         for addr, why in named.items():
             self.assertIsNotNone(agent_pins.denied_reason(ipaddress.ip_address(addr)), f"{addr} ({why})")
+
+    def test_a_host_a_node_and_the_registry_are_refused_by_name_where_they_are(self):
+        """Their network is refused as a whole as well. The name is for whoever reads the refusal."""
+        children = INVENTORY["all"]["children"]
+        there = {host["ansible_host"] for group in ("pve_nodes", "registry") for host in children[group]["hosts"].values()}
+        there |= {addr for addr in estate_addresses() if addr.startswith("192.168.2.")}
+        self.assertGreaterEqual(len(there), 10, "three hosts, six nodes, the registry")
+        there |= set(self.CLOUDLAB)
+        self.assertEqual(there - set(agent_pins.DENIED_ADDRESSES), set())
+        for addr in sorted(there):
+            self.assertEqual(agent_pins.denied_reason(ipaddress.ip_address(addr)), agent_pins.DENIED_ADDRESSES[addr], addr)
+        for addr in self.CLOUDLAB:
+            self.assertIn("cloudlab host", agent_pins.denied_reason(ipaddress.ip_address(addr)), addr)
+        for addr in self.CLOUDLAB_FORMER:
+            self.assertIn("inside 192.168.0.0/23", agent_pins.denied_reason(ipaddress.ip_address(addr)), addr)
 
     def test_a_denied_address_is_refused_in_every_row(self):
         for addr in sorted(set(self.S25A) | set(estate_addresses())):
@@ -190,14 +211,27 @@ class DeniedAddresses(unittest.TestCase):
 
     def test_the_edge_vip_itself_may_not_be_a_denied_address(self):
         t = complete_table()
-        t["edge_vip"] = "192.168.0.41"
-        registry = {**REGISTRY, "vip": "192.168.0.41"}
-        self.assertTrue(any("edge_vip 192.168.0.41 is denied" in e for e in errors(t, registry=registry)))
+        t["edge_vip"] = "192.168.2.41"
+        registry = {**REGISTRY, "vip": "192.168.2.41"}
+        self.assertTrue(any("edge_vip 192.168.2.41 is denied" in e for e in errors(t, registry=registry)))
 
-    def test_edge_vip_must_be_the_registrys(self):
-        t = complete_table()
-        t["edge_vip"] = "192.168.0.53"
-        self.assertTrue(any("not the registry's vip" in e for e in errors(t)))
+    def test_edge_vip_is_the_registrys_and_no_other(self):
+        def found(pinned, registered, rowed=None):
+            """The errors of a table that pins one address, against a registry with another."""
+            t = complete_table()
+            t["edge_vip"] = pinned
+            for row in rows(t, "edge"):
+                row["address"] = rowed or pinned
+            return errors(t, registry={**REGISTRY, "vip": registered}, extra_denied=estate_addresses())
+
+        vip = COMMITTED["edge_vip"]
+        self.assertEqual(found(vip, vip), [])
+        for other in ("192.168.0.51", "192.168.2.53", "192.168.3.51", "192.0.2.51", None):  # the first has the same last number
+            with self.subTest(other):
+                self.assertEqual(found(vip, other), [f"edge_vip {vip} is not the registry's vip ({other})"])
+                if other:
+                    self.assertEqual(found(other, vip), [f"edge_vip {other} is not the registry's vip ({vip})"])
+                    self.assertEqual(sum("an edge row is the edge VIP" in e for e in found(vip, vip, rowed=other)), 3)
 
     def test_ipv6_a_prefix_and_a_name_are_refused(self):
         for bad in ("fe80::1", "fd00::51", "192.168.0.51/32", "0.0.0.0/0", "relay.chifor.me", "192.168.000.051", 51):
@@ -257,7 +291,7 @@ class OpenBao(unittest.TestCase):
     def test_an_openbao_edge_row_is_refused(self):
         t = complete_table()
         t["pins"].append({"id": "edge-openbao", "kind": "edge", "host": "openbao", "endpoint": "secrets",
-                          "address": "192.168.0.51", "edge_tier": "agent",
+                          "address": "192.168.2.51", "edge_tier": "agent",
                           "services": [{"name": "https", "proto": "tcp", "port": 443,
                                         "via": "security-group-rule"}]})
         found = errors(t)
@@ -419,8 +453,8 @@ class ClosedSchema(unittest.TestCase):
         t = complete_table()
         t["pins"][1]["id"] = t["pins"][0]["id"]
         self.assertTrue(any("duplicate id" in e for e in errors(t)))
-        for bad in (None, [], {"version": 1}, {"version": 2, "edge_vip": "192.168.0.51", "pins": COMMITTED["pins"]},
-                    {"version": 1, "edge_vip": "192.168.0.51", "pins": []}):
+        for bad in (None, [], {"version": 1}, {"version": 2, "edge_vip": "192.168.2.51", "pins": COMMITTED["pins"]},
+                    {"version": 1, "edge_vip": "192.168.2.51", "pins": []}):
             self.assertNotEqual(errors(bad), [], bad)
 
 
@@ -428,7 +462,7 @@ class Views(unittest.TestCase):
     def test_group_allows_in_the_order_of_a5(self):
         t = complete_table()
         self.assertEqual(agent_pins.group_allows(t, "ai-node3"), [
-            ("192.168.0.51", "tcp", 443),  # policy content 2: the estate pin, once for the three hosts
+            ("192.168.2.51", "tcp", 443),  # policy content 2: the estate pin, once for the three hosts
             ("172.31.253.1", "udp", 53),   # policy content 3: DNS to this host's VNet gateway only
             ("172.31.253.1", "tcp", 53),
         ])

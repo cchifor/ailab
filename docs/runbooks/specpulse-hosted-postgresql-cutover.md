@@ -25,12 +25,12 @@ kubectl --context admin@ai -n flux-system get kustomizations.kustomize.toolkit.f
 `specpulse-hosted-app` is the site; the Jobs' layer, `specpulse-hosted-move`, comes after it by its `dependsOn`; `apps`
 holds the edge's maintenance page. The site's layer waits for its pod, up to 20 minutes (`timeout: 20m` in
 `kubernetes/apps/clusters/ai/specpulse-hosted.yaml`): a merge that arrives while it still waits for an earlier revision
-is applied only when that wait has ended, a way back included. Two more layers stand before the Jobs while they are in
-Git, `specpulse-hosted-move-gate` from GATE until SWITCH and `specpulse-hosted-move-copy` from COPY OFF until RESUME:
-read them with the same command and their names. **Merge only when Ready. The two exceptions are the first steps of
+is applied only when that wait has ended, a way back included. One more layer stands before the Jobs while it is in
+Git, `specpulse-hosted-move-copy` from COPY OFF until RESUME:
+read it with the same command and its name. **Merge only when Ready. The two exceptions are the first steps of
 the ways back**, whose gate lines hold what was read. BACK BEFORE SWITCH, step 1, is merged when `specpulse-hosted-app`
-is Ready at MOVE's commit, which is the site at 0 replicas, whatever the Jobs' layer and the two layers before it show:
-a backup or a gate that failed keeps all three not Ready, and this step takes those two layers out. BACK AFTER SWITCH,
+is Ready at MOVE's commit, which is the site at 0 replicas, whatever the Jobs' layer and the layer before it show:
+a backup that failed keeps both not Ready, and this step takes that layer out. BACK AFTER SWITCH,
 step 1, is also the way on when the pod never becomes Ready after SWITCH (the private runbook, "When COMPARE or RESUME
 fails", its first row): it sets 0 replicas, and it is applied when that wait has ended.
 
@@ -89,11 +89,10 @@ requests, in order" and "When MOVE fails"), and it holds here for the same reaso
 | 2a | REHEARSAL | the trial copy restored into the namespace `specpulse-hosted-restore`, and `specpulse-hosted-restore-check-r1`, which reads it | at once after the trial | `RESTORE_OK`; its last line is kept |
 | 2b | REHEARSAL AWAY | that namespace, its volume and the restore go, whether it passed or not | at once after it | the volume is gone: "The rehearsal" |
 | 2c | TRIAL AWAY | the trial's file goes; else Flux makes the backup again when it has expired | within 72 h of the trial | the layer `specpulse-hosted-move-copy` is gone |
-| - | the offline set | no pull request: the usual procedure | under 24 h before the window | the set is **uploaded** |
-| 3 | GATE | the record of the rehearsal; the check of that set, `specpulse-hosted-offline-set-r1`, and `specpulse-hosted-preflight-r2` | about T-75 min, 30 min before COPY OFF | `OFFLINE_SET_OK` and `PREFLIGHT_OK` |
+| 3 | GATE | the record of the rehearsal, and `specpulse-hosted-preflight-r2` | about T-75 min, 30 min before COPY OFF | `PREFLIGHT_OK` |
 | 4 | COPY OFF | the backup under the name that counts, `specpulse-hosted-before-postgresql-m1` | T-45 min or earlier: the trial's time and 15 min | the backup passes, and is not too old |
 | 6 | MOVE | the edge answers with the maintenance page, the site to 0 replicas, and `specpulse-hosted-move-r1` | T0 | the marker is on every edge proxy, and `MOVE_OK id=m1 sha256=<copy>` |
-| 7 | SWITCH | the site on PostgreSQL, 1 replica, work still stopped; `specpulse-hosted-compare-r1`. The gate goes | after `MOVE_OK` | `COMPARE_OK`, and **the owner's word** |
+| 7 | SWITCH | the site on PostgreSQL, 1 replica, work still stopped; `specpulse-hosted-compare-r1` | after `MOVE_OK` | `COMPARE_OK`, and **the owner's word** |
 | 8 | RESUME | `specpulse-hosted-resume-r1`; the backup's file goes, the backup stays its 7 days | after the word | `RESUME_OK`: the running site writes |
 | 9 | MAINTENANCE OFF | the edge lets everybody in again | after `RESUME_OK`. Each way back has its own, as its step 3 | the marker is gone from every edge proxy |
 | 10 | TIDY | the other Jobs go; `specpulse-hosted-tidy-r1` checks the old file and its copy once more | days later, after "After the move", 1 to 3 | `TIDY_OK` |
@@ -109,7 +108,7 @@ gate lines, read by the operator before each merge, are the guard for the order*
 the step before it. This set stops more by itself than the private one. What a merge against its gate line does here,
 and the way out:
 
-- **MOVE before its gate** does not run: Flux makes no Job of the move before the gate has passed and the backup of
+- **MOVE before its gate** does not run: Flux makes no Job of the move before the backup of
   COPY OFF is `Completed` (`dependsOn` of `specpulse-hosted-move` in
   `kubernetes/apps/clusters/ai/specpulse-hosted-move.yaml`). The site goes down all the same. BACK BEFORE SWITCH.
   **Not stopped:** a backup that is `Completed` and empty, or older than `COPY_MAX_AGE` ("The copy off the volume").
@@ -268,7 +267,6 @@ other.
 k() { kubectl --context admin@ai -n specpulse-hosted "$@"; }
 k get jobs -l app.kubernetes.io/part-of=specpulse-hosted
 k logs job/specpulse-hosted-move-r1 --tail=60
-kubectl --context admin@ai -n backup-offsite logs job/specpulse-hosted-offline-set-r1
 ```
 
 The last line is `<MODE>_OK ..` or `<MODE>_FAILED step=<name> exit=<n>`. A Job tries once. The Jobs that read pages
@@ -296,43 +294,32 @@ line go with it. The pod then stays, as Failed, and its last line is `<MODE>_FAI
 `note:` that it ended itself. If a pod started more than two minutes after its Job was made, the deadline comes first
 all the same: `k get job` then shows `DeadlineExceeded`, and there is no pod and no log. Read that as a Job without a
 last line: a failure of the step that began last, and for RESUME the row of `step=resume` in "When COMPARE or RESUME
-fails" of the private runbook: the next number, at once. The check of the offline set and the check of the restored
-copy have scripts of their own and no such end.
+fails" of the private runbook: the next number, at once. The check of the restored
+copy has a script of its own and no such end.
 
-## The gate: the offline set
+## No offline set for this move
 
-No Job of the window is applied before the newest offline set is found fresh enough.
-`specpulse-hosted-offline-set-r1` lists the bucket `specpulse-backups` with the read-only key of the off-site copy.
-A set is a directory named by the time at which its capture began. It counts when it holds `COMPLETE`, which is
-uploaded last, and its four parts, none empty. **The newest such set must have been captured not more than 24 hours
-before `WINDOW_START`**, which makes about 27 hours before the move begins (below). The Job also refuses a
-`WINDOW_START` that is over three hours old.
+**The owner decided on 2026-12-27 that this move is made without an offline set**, the matched copy of Keycloak's
+database, `control` and `customers` that `docs/runbooks/specpulse-hosted.md` describes ("Offline backup"). An earlier
+form of this set had a Job at GATE that refused the window without a set of the day before. It is gone, with its layer.
 
-**What it proves:** a complete set was captured and uploaded within the bound. **The bound is about 27 hours**, and not
-24: the set may be 24 hours older than `WINDOW_START`, and the move may begin up to three hours after that. A further
-try of the move that has its copy already does not ask at all.
+- **Why:** no set exists, because none was ever captured: the bucket `specpulse-backups` is empty. A first capture needs
+  its own stop of the site, and a set is unverified until it was read back and a drill has passed. Neither fits before
+  this window.
+- **What stands in its place for the workspace's data:** the trial's copy of the whole volume `customers`, restored and
+  read by the product ("The rehearsal"; `restore-rehearsal.txt` holds its last line), which must be off site before
+  MOVE; the copy off the volume in the window; and the old file, which the move sets aside and no Job deletes.
+- **What is given up:** a matched copy of Keycloak's database and of the volume `control`, the registry, from the day
+  before. The move changes neither. Keycloak's nightly dump goes on; `control` has no copy off its volume.
+- **Afterwards:** the offline backup refuses the workspace once it has moved ("After the move"), so the first set is
+  made with a tool that knows the data server. That is work for after the move.
 
-**What it does not prove:** that the set can be restored. A set is unverified until it was read back from the Drive and a
-drill has passed ("Offline backup" in `docs/runbooks/specpulse-hosted.md`), and there is no time for both in a day. The
-rehearsal above shows that a copy of the volume restores, and says nothing about this set. Nor
-does it prove that the set has left the NAS: the off-site copy of 04:00 UTC does that.
-
-- `OFFLINE_SET_OK set=<time> window=<time>`: go on.
-- `OFFLINE_SET_FAILED <why>`: no set, too old, or the bucket cannot be read. The Kustomization
-  `specpulse-hosted-move-gate` is then not Ready, and Flux applies nothing in `specpulse-hosted-move`, not even the
-  preflight. The site runs on. Make a set, or correct `WINDOW_START`, and merge the Job under the next number.
-- A set that is captured but not uploaded is not seen. `docs/runbooks/specpulse-hosted.md` has the upload.
-
-**The set is made with no Job of the move in the namespace.** The offline backup refuses any pod that it does not
-know, an ended one too. That is why COPY TRIAL takes the preflight away. Flux removes it only once the trial's
-backup is `Completed`: until then the Jobs' layer waits for the copy's layer, and applies and removes nothing. After
-a trial that did not pass, the preflight stays until TRIAL AWAY. The set needs its own stop of the site.
+GATE is the record of the rehearsal and `specpulse-hosted-preflight-r2`, which still stands before every other Job of
+the window: the operator reads `PREFLIGHT_OK` before COPY OFF is merged.
 
 **If the window slips before MOVE: no MOVE in this window.** The site runs, and nothing has to be undone. The move's
 Job refuses to begin more than three hours after its `WINDOW_START`. A new start is a new reviewed pull request, and it
-is not prepared: `WINDOW_START` in the gate alone, whose Job runs again as `-r2`, and after `OFFLINE_SET_OK` with the
-new time MOVE with the same time; a test keeps the two equal. Never both in one pull request: it would stop the site
-while the gate still asks, and may refuse.
+is not prepared: MOVE with the new time.
 
 ## The copy off the volume
 
@@ -461,7 +448,7 @@ back.
 
 | When | What | Way back |
 |---|---|---|
-| T-75 min, or 30 min before COPY OFF | GATE. Two last lines: `OFFLINE_SET_OK`, `PREFLIGHT_OK` | none needed |
+| T-75 min, or 30 min before COPY OFF | GATE. Its last line: `PREFLIGHT_OK` | none needed |
 | T-45 min, or the trial's time and 15 min before T0 | COPY OFF; read it | none needed |
 | T0 | MOVE, with the maintenance page. `WINDOW_START` is this hour. After the merge the marker is read on every edge proxy ("Maintenance scale-down" in `docs/runbooks/specpulse-hosted.md`); up to five minutes. The page and the stop come through two layers, so the site can be down before the page is everywhere: nothing is lost by that. The login monitor pages after five minutes: say so in the notice | BACK BEFORE SWITCH |
 | `MOVE_OK` | SWITCH | BACK AFTER SWITCH |
@@ -511,7 +498,7 @@ Four things of this move are met on the cluster for the first time in it. Each i
 meets it. **Every command here only reads.** The reviewer runs them. The worker who holds the pull requests watches the
 pull request and fills in what the reviewer read. The operator merges, as everywhere here.
 **Nobody runs anything by hand that changes the cluster**: another answer than the good one never means a repair by
-hand, it means the step that the last column names. `k` is the function of "Read a Job". The trial of the copy, its restore and the gate are not in
+hand, it means the step that the last column names. `k` is the function of "Read a Job". The trial of the copy and its restore are not in
 this table: each of them is a step of its own that is read where it stands.
 
 | # | What was not tried | When, and who | The good answer | Another answer |
@@ -617,7 +604,7 @@ It ends with `LOSS 0` and `BACK_OK`.
 | Another answer | What it means | Way on |
 |---|---|---|
 | `1` under `ACTIVE` | the move runs | wait: the script ends itself 108 minutes after its start, and the Job's deadline is at `START` and 110 minutes. That is the rule |
-| no Job of that name | Flux has not made it: the backup of COPY OFF is not `Completed`, or the gate did not pass | nothing of the move ran. BACK BEFORE SWITCH may be merged: the site is at 0 replicas and its file was not touched |
+| no Job of that name | Flux has not made it: the backup of COPY OFF is not `Completed` | nothing of the move ran. BACK BEFORE SWITCH may be merged: the site is at 0 replicas and its file was not touched |
 | nothing under `ACTIVE`, and no last line | the pod was killed from outside, or the Job met its deadline first, which deletes the pod | a failure of the step that began last: step 1 may be merged |
 | the owner will not wait, and step 1 is merged while `ACTIVE` is `1` | Flux removes the move Job, and its pod gets SIGTERM and 30 seconds. `specpulse-hosted-back-r1` waits up to 120 seconds for the lock that the move holds (`kubernetes/apps/specpulse-hosted-move/move.sh:227`) | with the lock it goes on as after any kill. Without it its log has `error: another Job of the move is at work` and `BACK_FAILED`, and it has changed nothing: the same Job with the next number, in a reviewed pull request |
 | `BACK_FAILED step=loss exit=3` | PostgreSQL holds writes, or with `LOSS unknown` it did not say whether it does | "What to merge when", its rows for each |
@@ -666,7 +653,7 @@ too slow for the emptying. The one rule: BACK BEFORE SWITCH, and the figure goes
 
 | What you see | Merge |
 |---|---|
-| `OFFLINE_SET_FAILED`, `PREFLIGHT_FAILED`, or the backup does not pass | nothing further: the site runs. Correct it, with the next number |
+| `PREFLIGHT_FAILED`, or the backup does not pass | nothing further: the site runs. Correct it, with the next number |
 | `MOVE_OK` | SWITCH |
 | `MOVE_FAILED`, whatever the step | BACK BEFORE SWITCH: step 1, after `BACK_OK` step 2, then step 3. "When MOVE fails" of the private runbook has the rule, and what each last line means for the search afterwards |
 | `MOVE_FAILED step=preflight`, "the window .. is over" | the same. A new start is a new pull request, in a new window |
@@ -682,13 +669,13 @@ too slow for the emptying. The one rule: BACK BEFORE SWITCH, and the figure goes
 
 | | From | Step 1, the file | Step 2, the site | Step 3 |
 |---|---|---|---|---|
-| **BACK BEFORE SWITCH** | every point between MOVE and SWITCH: `MOVE_FAILED` at any step, a comparison that differs, the stop rule | the site is on SQLite at 0 replicas already. `specpulse-hosted-back-r1` takes the place of the Jobs of the move; the gate and the layer of the copy go | 1 replica | maintenance off |
+| **BACK BEFORE SWITCH** | every point between MOVE and SWITCH: `MOVE_FAILED` at any step, a comparison that differs, the stop rule | the site is on SQLite at 0 replicas already. `specpulse-hosted-back-r1` takes the place of the Jobs of the move; the layer of the copy goes | 1 replica | maintenance off |
 | **BACK AFTER SWITCH** | after SWITCH and before RESUME: `COMPARE_FAILED`, the owner's no | the site on SQLite again, at 0 replicas, and `specpulse-hosted-back-r1` in place of the Jobs of the move | 1 replica | maintenance off |
 
 Each step of the one leaves the same files as that step of the other. Only the state they start from differs.
 
 **Step 1** leaves the site at 0 replicas and puts the old file back to `app.db`, if the move had set it aside; it does
-not wait for the gate. Merge it once the move Job has ended. The script's test takes this way back after each command
+not wait for the copy's layer. Merge it once the move Job has ended. The script's test takes this way back after each command
 of the move that fails, after each comparison that differs, and after the deadline or a kill in each step.
 **Step 2** starts the site on it. **Never before `BACK_OK`. Merged earlier, the pod can keep the back Job from ever
 running; the way out is a reviewed pull request that sets 0 replicas again.** Why: the site's pod takes the claim
@@ -751,10 +738,19 @@ which step 2 follows.
    `rclone-offsite` in `backup-offsite` that began after the backup's `COMPLETED`, and it must have succeeded. Its time
    goes into TIDY. Until then nobody deletes the old volume or its PV, or gives the volume free for something else. No
    pull request of this set does either, at any step, and a test keeps it so.
-4. TIDY, after 1 to 3. Its Job only reads. **From MOVE until TIDY has taken the Jobs of the move out of Git, the image
-   pin, `move.sh` and `checks.py` are not changed**: the image and the name of the generated ConfigMap are in every
-   Job's template, and Flux runs a Job again whose template has changed. "A pin during the move" of the private
+4. TIDY, after 1 to 3. Its Job only reads. **From MOVE on, while a Job of the move is in the list that Flux applies,
+   the image pin, `move.sh` and `checks.py` are not changed**: the image and the name of the generated ConfigMap are in
+   every Job's template, and Flux runs a Job again whose template has changed. "A pin during the move" of the private
    runbook has the rule, and what a second run of each Job does: after its good end it changes nothing.
+   **No Job is listed since the pin of application #263 (2026-12-28), which could not wait for TIDY.** The move had
+   ended that day with `MOVE_OK`, `COMPARE_OK` and `RESUME_OK`, and those lines are on the record of the move. As
+   that rule asks, the pin's own pull request first took the four finished Jobs out of
+   `kubernetes/apps/specpulse-hosted-move/kustomization.yaml`: the preflight, the move, the comparison and the
+   resume. Flux prunes their objects, with their pods and logs. Their files stay in Git until TIDY. So that pin ran
+   no Job, and neither does a later pin or a re-pin of an earlier digest. Two tests keep the list without a Job:
+   `test_no_job_is_listed` in `scripts/tests/test_specpulse_hosted_move.py`, and
+   `scripts/tests/test-specpulse-hosted-move-render.sh` on what kustomize builds. A pull request that lists a Job
+   again, as TIDY does, changes them, and the image pin is held again for as long as its Job is listed.
 5. **Last**, a pull request takes away `kubernetes/apps/specpulse-hosted-move/`, its Flux file, its tests and their
    step, and its entry in `test_manifest_paths.py`. Whichever of the two sets goes last takes
    `scripts/tests/test-specpulse-move.sh` with it: the step of each needs it.
@@ -773,8 +769,8 @@ moved one, so there is no hurry.
 **What must be true first:** the move above is tidied up. The nightly dump is encrypted, or somebody has decided
 that a second customer's data may be in the readable one; a test in the data layer stops the second database until
 then. The server has room and connections for both (80 for the application's role, together). The offline set can no
-longer be made once a workspace has moved, so **the gate has to ask for something else**: decide which backup of the
-registry and of the files counts before this is planned. And the copy off the volume takes the whole of `customers`, so
+longer be made once a workspace has moved: **decide which backup of the
+registry and of the files counts** before this is planned. And the copy off the volume takes the whole of `customers`, so
 **it holds the files of every workspace**, not only of the one that moves.
 
 **What changes in the pull requests:**

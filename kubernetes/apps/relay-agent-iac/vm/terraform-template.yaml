@@ -34,9 +34,9 @@ metadata:
     # approvePlan is. Written and checked by scripts/relay_agent_approval.py, never by hand.
     relay-agent-iac/approved-spec-sha256: ""
     # Goes up by one with every approval and every clearing, so that an older commit brings none back. The same script.
-    relay-agent-iac/approval-serial: "0"
+    relay-agent-iac/approval-serial: "8"
     # The same number for the spec as committed; GENERATED (scripts/relay_agent_site.py), never by hand.
-    relay-agent-iac/spec-sha256: "399ac664b091d19d0d27dcc5c4db20ffd98d1b857ccf72abeaf1ce1625963f4d"
+    relay-agent-iac/spec-sha256: "d5af08c113f74244d2c9ece5f1099ae39cebbaf99de95725cc210a81276ca2fe"
 spec:
   interval: 6h
   retryInterval: 5m

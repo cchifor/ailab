@@ -11,7 +11,7 @@ the build VM does; nobody has to. It needs no credential.
     python3 scripts/relay_agent_guest_units.py render    --artifact DIR       write what follows from the digest
     python3 scripts/relay_agent_guest_units.py show      --artifact DIR       what is in it, for a review
     python3 scripts/relay_agent_guest_units.py unpack    --from FILE --into DIR   its files, for the image role
-    python3 scripts/relay_agent_guest_units.py named     --commit ID      that commit pins a release; exit 1 when not
+    python3 scripts/relay_agent_guest_units.py named     --commit ID --tag TAG    the release tag on that commit may be published
 
 THE RULE IT HOLDS: one value is decided, by a reviewed pull request: `relay_agent_vm_build.relay_artifact` of
 ansible/relay-agent-vm-image-inputs.yml, the digest of the release's guest artifact. It is in the release's receipt
@@ -97,7 +97,7 @@ PROBE = "/opt/relay/guest/fleet-parity-probe.mjs"
 # The version of a harness program: npm would take a range or a tag as well, and an image is built from neither.
 EXACT = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-BY_CI = ("CI writes this on the pull request that changes relay_artifact "
+BY_CI = ("CI renders this on the pull request that changes relay_artifact and prints the patch "
          "(.gitea/workflows/relay-agent-site-render.yaml): do not edit it by hand")
 
 # ---- where a release may put something, and what a guest does not come up without ----
@@ -453,14 +453,25 @@ def images_before(root, commit, tag):
     signature counts too: it still names its commit when the release tag beside it was deleted or moved. A new prefix in
     `tag_pattern` is not looked at, because the hosts keep the pattern that the owner bootstrap wrote on them. The answer
     rests on the tags of this clone: a release whose tag and signature tag are both gone is not seen. Only the owner can
-    delete a release tag, and the runbook leaves tags alone."""
-    pattern = re.compile(str((committed(root, commit, IDENTITY).get("host_pull") or {}).get("tag_pattern")))
+    delete a release tag, and the runbook leaves tags alone. Each release is named once, by its own tag where that says it."""
+    text = (committed(root, commit, IDENTITY).get("host_pull") or {}).get("tag_pattern")
+    try:
+        pattern = re.compile(text) if isinstance(text, str) else None
+    except re.error:
+        pattern = None
+    if pattern is None or pattern.groups != 1:
+        raise Problem(f"host_pull.tag_pattern of {IDENTITY} at commit {commit} is no regular expression with exactly one group, "
+                      "the number of the release")
     releases = [(int(match[1]), name) for name in git(root, "tag", "--list").stdout.decode("utf-8").split()
                 for match in [pattern.fullmatch(name.removesuffix(".sig"))] if match]
     own = next((number for number, name in releases if name == tag), None)
     if own is None:
         raise Problem(f"{tag} is no release tag of this clone")
-    return [name for number, name in sorted(releases) if number < own and named(root, f"refs/tags/{name}") is not None]
+    had = {}
+    for number, name in sorted(releases):  # the signature's name sorts behind the release's
+        if number < own and number not in had and named(root, f"refs/tags/{name}") is not None:
+            had[number] = name
+    return list(had.values())
 
 
 def pinned(root):
@@ -518,12 +529,13 @@ def split(root):
         text = path.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as error:
         raise Problem(f"{INPUTS} cannot be read: {type(error).__name__}") from None
-    if text.count(BEGIN + "\n") != 1 or text.count("\n" + END + "\n") != 1:
-        raise Problem(f"{INPUTS}: the GENERATED markers are missing or not there exactly once")
-    before, rest = text.split(BEGIN + "\n")
-    if END + "\n" not in rest:
+    # Two END lines one after the other are two, and the words at the end of another line are no marker.
+    begin, end = ([found.start() for found in re.finditer(re.escape(mark + "\n"), text)] for mark in (BEGIN, END))
+    if len(begin) != 1 or len(end) != 1 or any(at and text[at - 1] != "\n" for at in begin + end):
+        raise Problem(f"{INPUTS}: the GENERATED markers are missing or not there exactly once, each on a line of its own")
+    if end < begin:
         raise Problem(f"{INPUTS}: the END marker is above the BEGIN marker")
-    inside, after = rest.split(END + "\n")
+    before, inside, after = text[:begin[0]], text[begin[0] + len(BEGIN) + 1:end[0]], text[end[0] + len(END) + 1:]
     # Read as YAML and not by a pattern: a key in quotes, or with a blank before its colon, is the same key.
     try:
         outside = yaml.safe_load(before + after)
@@ -729,6 +741,12 @@ def main(argv=None, root=ROOT):
     try:
         if args.command == "named":
             digest = named(root, args.commit)
+            on, asked = (git(root, "rev-parse", "--verify", "--quiet", f"{name}^{{commit}}").stdout.decode("utf-8").strip()
+                         for name in (f"refs/tags/{args.tag}", args.commit))
+            if not on:
+                raise Problem(f"{args.tag} is no release tag of this clone")
+            if on != asked:
+                raise Problem(f"{args.tag} is on commit {on}, not on {asked}")
             if digest is None:
                 against = what_can_run(root, args.commit)
                 against += [f"{name} had an image" for name in images_before(root, args.commit, args.tag)]

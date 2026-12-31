@@ -30,17 +30,17 @@ spec:
     # Also enables the chart's etcd alert group (etcdHighFsyncDurations & co.).
     kubeEtcd:
       enabled: true
-      endpoints: ["192.168.0.41", "192.168.0.42", "192.168.0.43"]
+      endpoints: ["192.168.2.41", "192.168.2.42", "192.168.2.43"]
       service: { enabled: true, port: 2381, targetPort: 2381 }
       serviceMonitor: { scheme: http }
     kubeControllerManager:
       enabled: true
-      endpoints: ["192.168.0.41", "192.168.0.42", "192.168.0.43"]
+      endpoints: ["192.168.2.41", "192.168.2.42", "192.168.2.43"]
       service: { enabled: true, port: 10257, targetPort: 10257 }
       serviceMonitor: { https: true, insecureSkipVerify: true }
     kubeScheduler:
       enabled: true
-      endpoints: ["192.168.0.41", "192.168.0.42", "192.168.0.43"]
+      endpoints: ["192.168.2.41", "192.168.2.42", "192.168.2.43"]
       service: { enabled: true, port: 10259, targetPort: 10259 }
       serviceMonitor: { https: true, insecureSkipVerify: true }
     # The chart's apiserver error-budget SLO ruleset is OFF here (ailab#330). Both keys must stay
@@ -521,10 +521,12 @@ spec:
       # SDN plan is ever offered for approval: the notice Job waits until Prometheus says the alert fires.
       # image-state and image-release: what the VM image's ConfigMap says about its build (relay_agent_vm_job.py). The
       # notice Job puts them into its report; without them no replacement of a failed build is ever proposed.
+      # image-ubuntu and image-age: the day of the Ubuntu image in it, and whether that is `fresh`, `old` or `unknown`, for the two
+      # alerts of relay-agent-image-rules.yaml. Without them the one on an unknown age fires.
       # r0-passed: the checksum of the record of a passed network probe. The gate of the first release reads it here.
       metricLabelsAllowlist:
         - secrets=[velero.io/exclude-from-backup]
-        - configmaps=[relay-agent-jobs/change-before,relay-agent-jobs/change-after,relay-agent-jobs/image-state,relay-agent-jobs/image-release,relay-agent-jobs/r0-passed]
+        - configmaps=[relay-agent-jobs/change-before,relay-agent-jobs/change-after,relay-agent-jobs/image-state,relay-agent-jobs/image-release,relay-agent-jobs/image-ubuntu,relay-agent-jobs/image-age,relay-agent-jobs/r0-passed]
       rbac:
         extraRules:
           - apiGroups: ["kustomize.toolkit.fluxcd.io"]

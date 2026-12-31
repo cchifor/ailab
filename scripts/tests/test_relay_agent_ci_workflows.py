@@ -1,17 +1,20 @@
 """The CI workflows that replace a hand step of the Relay agent VM automation (relay issue 1051):
 
   .gitea/workflows/relay-agent-offline-check.yaml          runs scripts/relay-agent-offline-check.sh, tofu required
-  .gitea/workflows/relay-agent-site-render.yaml            writes everything generated as one fix-up commit, and moves the pin
+  .gitea/workflows/relay-agent-site-render.yaml            prints one patch of everything generated, and on main moves the pin
   .gitea/workflows/relay-agent-plan-review.yaml            shows every waiting plan as a pull request
   .gitea/workflows/relay-agent-applier-upstream.yaml       verifies the applier's images and chart (ADR 0052, condition 9)
   .gitea/workflows/relay-agent-path-of-merges.yaml         runs every test after every merge of the path
 
 (relay-agent-host-release.yaml: scripts/tests/test_relay_agent_host_sign.py.) What is held: none reads a secret,
 plans, applies or holds a credential of the estate; none can pass by skipping; event data never reaches a script
-by interpolation; a render is pushed only to a branch of this repository, never forced, and fails anywhere else;
-nothing merges. Read from the files; the steps of the render job are also run, against a repository made here.
+by interpolation; no job that a pull request can start may write; nothing merges. Read from the files; the steps of the
+render's two jobs are also run, against a repository made here.
 """
 import ast
+import concurrent.futures
+import contextlib
+import io
 import os
 import re
 import shutil
@@ -20,6 +23,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -31,6 +35,9 @@ import relay_agent_path_of_merges as path_of_merges  # noqa: E402
 WORKFLOWS = ROOT / ".gitea/workflows"
 NAMES = ("relay-agent-offline-check", "relay-agent-site-render", "relay-agent-plan-review", "relay-agent-applier-upstream")
 PATH_OF_MERGES = "relay-agent-path-of-merges"
+# The one workflow with a job for each of its two events: the one of a pull request may only read.
+ONLY_ON = "${{{{ github.event_name == '{}' }}}}"
+BY_EVENT = {"relay-agent-site-render": ONLY_ON.format("pull_request"), "relay-agent-site-values": ONLY_ON.format("push")}
 
 
 def active(text):
@@ -62,10 +69,11 @@ class Workflows(unittest.TestCase):
         for name in (*NAMES, PATH_OF_MERGES):
             body = active(self.text[name])
             jobs = self.doc[name]["jobs"]
-            self.assertEqual(list(jobs), [name] if name != PATH_OF_MERGES else [f"{name}-{part}" for part in range(1, len(jobs) + 1)])
-            for job in jobs.values():
+            self.assertEqual(list(jobs), {PATH_OF_MERGES: [f"{name}-{part}" for part in range(1, len(jobs) + 1)],
+                                          "relay-agent-site-render": list(BY_EVENT)}.get(name, [name]))
+            for key, job in jobs.items():
                 self.assertIsInstance(job["timeout-minutes"], int)
-                self.assertNotIn("if", job)
+                self.assertEqual(job.get("if"), BY_EVENT.get(key))
                 for step in job["steps"]:
                     self.assertNotIn("if", step, step.get("name"))
                     self.assertNotIn("${{", step.get("run", ""), "event data never reaches a script by interpolation")
@@ -127,25 +135,50 @@ class Workflows(unittest.TestCase):
         for name in path_of_merges.NEIGHBOURS:
             self.assertIn(f"scripts/tests/{name}.py", paths)
 
-    def test_one_job_alone_pushes_to_the_branch_of_a_pull_request(self):
-        """Two jobs that push to one branch refuse each other, and a fix-up commit starts no other job."""
-        pushing = [path.name for path in sorted(WORKFLOWS.glob("relay-agent-*.yaml"))
-                   if re.search(r"git push .*HEAD_REF", active(path.read_text(encoding="utf-8")))]
-        self.assertEqual(pushing, ["relay-agent-site-render.yaml"])
-        # The merge of the owner knows such a commit by its author, and starts the checks that the push did not start.
-        name, address = forge.AUTHOR
-        self.assertIn(f'git config user.name "{name}"\n', self.text["relay-agent-site-render"])
-        self.assertIn(f'git config user.email "{address}"\n', self.text["relay-agent-site-render"])
-        self.assertIn(f'\nAUTOMATION = "{address}"\n', (ROOT / "scripts/gitea-owner-merge.sh").read_text(encoding="utf-8"))
+    def test_every_part_of_the_path_can_read_what_changed(self):
+        """`short_way` asks git for the merge base with main and for a tree without a change. Where a checkout does not have main, or a
+        step before leaves a file, every pull request is tested whole. That is safe, and nobody would notice it."""
+        for name, job in self.doc[PATH_OF_MERGES]["jobs"].items():
+            with self.subTest(name):
+                self.assertEqual([set(step) for step in job["steps"]], [{"uses", "with"}, {"name", "shell", "run"}])
+                self.assertEqual(job["steps"][0]["uses"].split("@")[0], "actions/checkout")
+                self.assertEqual(job["steps"][0]["with"], {"fetch-depth": 0}, "all of the history, with every branch")
+
+    def test_no_job_that_a_pull_request_can_start_may_write(self):
+        """Its label, its branch and its head can change while the job runs, so it changes nothing. Every workflow of this work. What holds
+        a job to that is the right: the forge gives its token what `permissions` names and nothing else, and the runner hands every step
+        such a token. That the forge does so was read in its sources (the header of relay-agent-site-render.yaml) and is not tried here."""
+        reading = []
+        for path in (*sorted(WORKFLOWS.glob("relay-agent-*.y*ml")), WORKFLOWS / "manifests.yaml"):
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+            events = set(doc.get("on", doc.get(True)))
+            self.assertLessEqual(events, {"pull_request", "push", "schedule", "workflow_dispatch"}, path.name)
+            for name, job in doc["jobs"].items():
+                if "pull_request" not in events or job.get("if") == ONLY_ON.format("push"):
+                    continue
+                with self.subTest(job=name):
+                    self.assertEqual(job.get("permissions", doc.get("permissions")), {"contents": "read"})
+                    self.assertNotRegex(yaml.safe_dump([doc.get("env"), job]), r"github\.token|GITHUB_TOKEN|GITEA_TOKEN|\bsecrets\b *[.\[)]")
+                    reading.append(name)
+        self.assertLessEqual({"relay-agent-site-render", "relay-agent-sdn", "relay-agent-guards", "manifests"}, set(reading))
+        # The render runs what the branch brings, for as long as it likes: its clone keeps no token at all.
+        doc = self.doc["relay-agent-site-render"]
+        self.assertEqual(doc["jobs"]["relay-agent-site-render"]["steps"][0]["with"],
+                         {"ref": "${{ github.event.pull_request.head.sha }}", "fetch-depth": 0, "persist-credentials": False})
+        self.assertEqual(set(doc["jobs"]["relay-agent-site-render"]["env"]), {"MODULES", "RELEASE_INPUTS"})
+        # Main's job has one branch, and only the forge tool pushes: it takes no other name than relay-agent/<name>. A run that is
+        # cut off between its push and its pull request leaves a branch that nobody knows of.
+        self.assertEqual(doc["jobs"]["relay-agent-site-values"]["env"]["BRANCH"], "relay-agent/site-values")
+        self.assertNotIn("git push", active(self.text["relay-agent-site-render"]))
+        self.assertEqual(doc["concurrency"]["cancel-in-progress"], ONLY_ON.format("pull_request"))
+        # The merge of the owner knows a commit of the forge tool by its author, and starts the checks that its push did not start.
+        self.assertIn(f'\nAUTOMATION = "{forge.AUTHOR[1]}"\n', (ROOT / "scripts/gitea-owner-merge.sh").read_text(encoding="utf-8"))
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("git") and os.name != "nt", "bash and git, not on Windows")
-    def test_everything_generated_becomes_one_fix_up_commit(self):
+    def test_everything_generated_comes_as_one_patch_that_applies(self):
         """Every step of the render job, one after the other, as the runner does it. `python3` and `tofu` are stand-ins: a
         render writes the file it writes in reality, once."""
         job = self.doc["relay-agent-site-render"]["jobs"]["relay-agent-site-render"]
-        self.assertEqual(job["steps"][0]["with"], {"ref": "${{ github.event.pull_request.head.sha || github.sha }}", "fetch-depth": 0})
-        self.assertEqual(job["env"]["HEAD_REPOSITORY"], "${{ github.event.pull_request.head.repo.full_name }}")
-        self.assertEqual(job["env"]["BASE_REPOSITORY"], "${{ github.repository }}")
         inputs, table = "ansible/relay-agent-vm-image-inputs.yml", "ansible/roles/relay_agent_outer_filter/files/generated/table.nft"
         values = "kubernetes/apps/relay-agent-iac/site/site-values.yaml"
         modules = job["env"]["MODULES"].split()
@@ -160,6 +193,7 @@ case "$1 $2" in
   "scripts/relay_agent_guest_units.py render") echo block >>{inputs} ;;
   "scripts/relay_agent_site.py check") grep -q new {values} ;;
   "scripts/relay_agent_site.py render") echo new >{values} ;;
+  "scripts/relay_agent_site.py files") echo {values} ;;
 esac
 """
         tofu = """#!/bin/sh
@@ -167,14 +201,11 @@ echo "tofu $*" >>"$CALLS"
 case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.terraform.lock.hcl"; mkdir -p "${1#-chdir=}/.terraform" ;; esac
 """
         everything = {*locks, inputs, table, values}
-        # event, head repository, what the pull request changes -> (the job's end, what the one commit holds)
-        self.assertEqual(job["env"]["HELD"], "${{ contains(github.event.pull_request.labels.*.name, 'no-automerge') }}")
-        for event, head, change, wanted in (
-                ("pull_request", "o/r", [f"{modules[0]}/main.tf", inputs], (0, everything)),
-                ("pull_request", "o/r", ["inventory/hosts.yml"], (0, {table, values})),
-                ("pull_request", "fork/r", [f"{modules[0]}/main.tf", inputs], (1, None)),
-                ("push", "", [inputs], (1, None))):
-            with self.subTest(event=event, head=head, change=change), tempfile.TemporaryDirectory() as tmp:
+        page = (ROOT / "docs/runbooks/relay-agent-automation.md").read_text(encoding="utf-8")
+        (command,) = re.findall(r"(?m)^sed -nE .* job\.log \| git apply --index$", page)
+        # what the pull request changes -> what the patch holds
+        for change, wanted in (([f"{modules[0]}/main.tf", inputs], everything), (["inventory/hosts.yml"], {table, values})):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
                 tmp = Path(tmp)
 
                 def git(*args, at="work"):
@@ -208,33 +239,42 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
                     (tmp / "bin" / name).chmod(0o755)
                 env = {**{key: value for key, value in job["env"].items() if "${{" not in str(value)},
                        "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "HOME": str(tmp), "TMPDIR": str(tmp / "tmp"),
-                       "CALLS": str(tmp / "calls"), "RUNNER_TEMP": str(tmp), "EVENT_NAME": event, "FORGE_TOKEN": "CANARYtoken",
-                       "HEAD_REF": "topic" if event == "pull_request" else "", "HEAD_REPOSITORY": head, "BASE_REPOSITORY": "o/r",
-                       "HELD": "false", "API_URL": "https://forge.invalid/api/v1"}
+                       "CALLS": str(tmp / "calls"), "RUNNER_TEMP": str(tmp)}
+
+                def run(where):
+                    """All steps in the clone WHERE until one fails, as the runner does it: (its end, what it said)."""
+                    said = ""
+                    for step in job["steps"]:
+                        if "run" in step:
+                            done = subprocess.run(["bash", "-c", step["run"]], cwd=where, env=env, capture_output=True, text=True, timeout=60)
+                            said += done.stdout + done.stderr
+                            if done.returncode:
+                                return done.returncode, said
+                    return 0, said
+
                 where = subprocess.run(["bash", "-c", "command -v python3 tofu"], env=env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(where.stdout.split(), [str(tmp / "bin/python3"), str(tmp / "bin/tofu")], "the stand-ins must be first")
-                before, code, said = git("rev-parse", "topic", at="origin"), 0, ""
-                for step in job["steps"]:
-                    if "run" in step and code == 0:
-                        done = subprocess.run(["bash", "-c", step["run"]], cwd=tmp / "work", env=env, capture_output=True, text=True, timeout=60)
-                        code, said = done.returncode, said + done.stdout + done.stderr
-                after = git("rev-parse", "topic", at="origin")
-                self.assertEqual(code, wanted[0], said)
-                if wanted[1] is None:
-                    self.assertEqual(after, before, "nothing is pushed")
-                else:
-                    self.assertEqual(git("rev-parse", "topic~1", at="origin"), before, "one commit, on top of the branch")
-                    self.assertEqual(set(git("diff", "--name-only", before, after, at="origin").split()), wanted[1])
+                before = git("for-each-ref", at="origin")
+                code, said = run(tmp / "work")
+                self.assertEqual((code, git("for-each-ref", at="origin")), (1, before), said)
                 calls = (tmp / "calls").read_text(encoding="utf-8")
-                self.assertEqual("tofu " in calls, wanted[1] == everything or head == "fork/r", calls)
-                if event == "push":
-                    self.assertNotIn("guest_units", calls)
-                    self.assertNotIn("outer_filter.py render", calls)
-                elif inputs in change:
+                self.assertEqual("tofu " in calls, wanted == everything, calls)
+                if inputs in change:
                     order = [calls.index(f"guest_units.py {verb}") for verb in ("fetch", "signature", "check", "render", "show")]
                     self.assertEqual(order, sorted(order), "the signature is judged before anything is written")
                     self.assertIn("-m unittest scripts.tests.test_relay_agent_vm_image", calls)
                 self.assertEqual(list((tmp / "tmp").iterdir()), [], "nothing of the release stays behind")
+                # What the page tells whoever holds the branch, with the log as the forge gives it: a time before each line.
+                git("clone", "-q", "-b", "topic", str(tmp / "origin"), "../held")
+                (tmp / "held/job.log").write_text("".join(f"2026-12-27T13:20:00.{number:07}Z {line}\n" for number, line in
+                                                          enumerate(said.splitlines())), encoding="utf-8")
+                done = subprocess.run(["bash", "-c", command], cwd=tmp / "held", env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(set(git("diff", "--cached", "--name-only", at="held").split()), wanted)
+                git("commit", "-q", "-m", "everything generated", at="held")
+                code, said = run(tmp / "held")
+                self.assertEqual(code, 0, said)
+                self.assertIn("Every generated file is current.\n", said)
 
     def test_every_source_and_every_generated_file_starts_the_site_render(self):
         import fnmatch
@@ -252,14 +292,22 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
                     guest_units.SIGNER, *guest_units.PUBLIC_KEYS, "scripts/relay_agent_outer_filter.py",
                     "ansible/roles/relay_agent_outer_filter/files/generated/rule-sets.md"):
             self.assertTrue(any(fnmatch.fnmatch(rel, pattern) for pattern in paths), rel)
+        # What main's job may push is what the generator says it writes.
+        done = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/relay_agent_site.py"), "files"], capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout.split()), (0, list(site.GENERATED)), done.stderr)
+        # The forge cuts a line of a log at 64 KiB, and a patch that is cut does not apply.
+        for path in (*(ROOT / rel for rel in (*site.GENERATED, guest_units.INPUTS)),
+                     *(ROOT / "ansible/roles/relay_agent_outer_filter/files/generated").iterdir()):
+            self.assertLess(max(map(len, path.read_bytes().splitlines()), default=0), 60 * 1024, path.name)
 
     def test_the_two_that_open_pull_requests_can_do_no_more_than_that(self):
-        for name in ("relay-agent-site-render", "relay-agent-plan-review"):
-            self.assertEqual(self.doc[name]["permissions"], {"contents": "write", "pull-requests": "write"})
+        for name, job in (("relay-agent-site-render", "relay-agent-site-values"), ("relay-agent-plan-review", "relay-agent-plan-review")):
+            job = self.doc[name]["jobs"][job]
+            self.assertEqual(job.get("permissions", self.doc[name]["permissions"]), {"contents": "write", "pull-requests": "write"})
             body = active(self.text[name])
             for word in ("--force", "+HEAD", "git merge", "/merge", "refs/heads/main\"", "set -x"):
                 self.assertNotIn(word, body, f"{name}: {word}")
-            step = self.doc[name]["jobs"][name]["steps"][-1]
+            step = job["steps"][-1]
             self.assertEqual(step["env"], {"FORGE_TOKEN": "${{ github.token }}"}, "the job's own token")
             for line in step["run"].splitlines():
                 if "$FORGE_TOKEN" in line:
@@ -296,7 +344,7 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
         self.assertEqual(by_tag, [])
 
     def test_the_same_opentofu_comes_from_the_same_action_everywhere(self):
-        """What relay-agent-site-render.yaml writes is validated in relay-agent-sdn.yaml. The first names the action by commit
+        """What relay-agent-site-render.yaml renders is validated in relay-agent-sdn.yaml. The first names the action by commit
         (above), so all do."""
         found = {}
         for path in sorted(WORKFLOWS.glob("relay-agent-*.y*ml")):
@@ -319,44 +367,49 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
     def test_whoever_proposes_has_the_whole_history(self):
         """`still_stands` (scripts/relay_agent_forge.py) asks for the merge base of the proposal and main. A shallow clone does
         not have it, and the proposal then gets a new head, without checks and reviews, after each move of main."""
-        proposing = [path for path in sorted(WORKFLOWS.glob("relay-agent-*.yaml"))
-                     if (yaml.safe_load(path.read_text(encoding="utf-8")).get("permissions") or {}).get("pull-requests") == "write"]
-        self.assertLessEqual({f"{name}.yaml" for name in ("relay-agent-site-render", "relay-agent-plan-review")}, {p.name for p in proposing})
-        for path in proposing:
-            for job in yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"].values():
-                self.assertEqual([step["with"].get("fetch-depth") for step in job["steps"] if "actions/checkout" in step.get("uses", "")],
-                                 [0], path.name)
+        proposing = {}
+        for path in sorted(WORKFLOWS.glob("relay-agent-*.yaml")):
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+            proposing |= {name: job for name, job in doc["jobs"].items()
+                          if (job.get("permissions", doc.get("permissions")) or {}).get("pull-requests") == "write"}
+        self.assertLessEqual({"relay-agent-site-values", "relay-agent-plan-review"}, set(proposing))
+        for name, job in proposing.items():
+            self.assertEqual([step["with"].get("fetch-depth") for step in job["steps"] if "actions/checkout" in step.get("uses", "")],
+                             [0], name)
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("git") and os.name != "nt", "bash and git, not on Windows")
-    def test_the_site_render_step(self):
-        """The step itself. `python3` is a stand-in that answers for the generator, the checks and the forge tool."""
-        name = "relay-agent-site-render"
-        script = self.doc[name]["jobs"][name]["steps"][-1]["run"]
+    def test_the_last_step_of_the_render_and_the_step_of_main(self):
+        """The steps themselves. `python3` is a stand-in that answers for the generator, the checks and the forge tool."""
+        jobs = self.doc["relay-agent-site-render"]["jobs"]
         stub = """#!/bin/sh
 echo "$*" >>"$CALLS"
 case "$2 $3" in " "*) exit 0 ;; esac
 case "$1 $2" in
   "scripts/relay_agent_site.py check") if [ -e "$TMPDIR/rendered" ]; then exit 0; fi; exit "$WANT_SITE" ;;
-  "scripts/relay_agent_site.py render") : >"$TMPDIR/rendered"; [ -z "$STALE" ] || echo new >generated ;;
+  "scripts/relay_agent_site.py render") : >"$TMPDIR/rendered"
+    case "$STALE" in "" | "no list" | "empty list") ;; missing) echo new >missing ;; *) echo new >generated ;; esac
+    [ "$STALE" != another ] || echo new >reviewed ;;
+  "scripts/relay_agent_site.py files") case "$STALE" in unnamed | "no list") exit 1 ;; "empty list") exit 0 ;; esac; echo generated; echo missing ;;
   "scripts/relay_agent_approval.py check") exit "$WANT_APPROVAL" ;;
   "scripts/relay_agent_forge.py propose" | "scripts/relay_agent_forge.py withdraw") cat >"$TMPDIR/token" ;;
 esac
 """
-        # event, head repository, pin or file stale, `check` before the render, `approval check`, held -> exit, what happens
-        for event, head, stale, site, approval, held, code, wanted in (
-                ("push", "", "", 0, 0, "false", 0, "withdraw"), ("push", "", "1", 0, 0, "false", 0, "propose"),
-                ("push", "", "1", 1, 0, "false", 1, "propose"),
+        render, main = "relay-agent-site-render", "relay-agent-site-values"
+        # job, pin or file stale, `check` before the render, `approval check` -> exit, what happens
+        for job, stale, site, approval, code, wanted in (
+                (main, "", 0, 0, 0, "withdraw"), (main, "1", 0, 0, 0, "propose"), (main, "1", 1, 0, 1, "propose"),
                 # A standing approval holds the pin: a pull request that would move it is open since before, and is closed.
-                ("push", "", "1", 0, 1, "false", 0, "withdraw"), ("push", "", "1", 1, 1, "false", 1, "withdraw"),
-                ("pull_request", "o/r", "", 0, 0, "false", 0, None), ("pull_request", "o/r", "1", 1, 0, "false", 0, "pushed"),
-                ("pull_request", "o/r", "1", 1, 1, "false", 1, None), ("pull_request", "fork/r", "1", 1, 0, "false", 1, None),
-                ("pull_request", "o/r", "", 1, 0, "false", 1, None),
-                # A held pull request keeps its head: current it passes, stale it fails. An empty value counts as held.
-                ("pull_request", "o/r", "", 0, 0, "true", 0, None), ("pull_request", "o/r", "1", 1, 0, "true", 1, None),
-                ("pull_request", "o/r", "1", 1, 0, "", 1, None)):
-            with self.subTest(event=event, head=head, stale=stale, site=site, approval=approval, held=held), \
-                    tempfile.TemporaryDirectory() as tmp:
-                tmp = Path(tmp)
+                (main, "1", 0, 1, 0, "withdraw"), (main, "1", 1, 1, 1, "withdraw"),
+                # Another file changed: nothing leaves the job.
+                (main, "another", 0, 0, 1, None),
+                # The generator does not name its own files, whether one of them is stale or none: that is a fault, and no "main is current".
+                (main, "unnamed", 0, 0, 1, None), (render, "unnamed", 1, 0, 1, None),
+                *((job, stale, 0, 0, 1, None) for job in (main, render) for stale in ("no list", "empty list")),
+                # A file of the generator that the commit does not have: git shows it as untracked, and not as a difference.
+                (main, "missing", 1, 0, 1, "propose"), (render, "missing", 1, 0, 1, "patch"),
+                (render, "", 0, 0, 0, None), (render, "", 1, 0, 1, None), (render, "1", 1, 0, 1, "patch"), (render, "1", 1, 1, 1, None)):
+            with self.subTest(job=job, stale=stale, site=site, approval=approval), tempfile.TemporaryDirectory() as tmp:
+                tmp, script = Path(tmp), jobs[job]["steps"][-1]["run"]
 
                 def git(*args, at="work"):
                     done = subprocess.run(["git", "-C", str(tmp / at), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
@@ -368,7 +421,8 @@ esac
                     (tmp / directory).mkdir()
                 git("init", "-q", "--bare", at="origin")
                 git("init", "-q", "-b", "main")
-                (tmp / "work/generated").write_text("old\n", encoding="ascii")
+                for file in ("generated", "reviewed"):
+                    (tmp / "work" / file).write_text("old\n", encoding="ascii")
                 git("add", "-A")
                 git("commit", "-q", "-m", "x")
                 git("remote", "add", "origin", str(tmp / "origin"))
@@ -376,10 +430,11 @@ esac
                 (tmp / "bin/python3").write_text(stub, encoding="ascii")
                 (tmp / "bin/python3").chmod(0o755)
                 env = {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "HOME": str(tmp), "TMPDIR": str(tmp), "CALLS": str(tmp / "calls"),
-                       "WANT_SITE": str(site), "WANT_APPROVAL": str(approval), "STALE": stale, "EVENT_NAME": event,
-                       "HEAD_REF": "topic" if event == "pull_request" else "", "HEAD_REPOSITORY": head, "BASE_REPOSITORY": "o/r",
-                       "HELD": held, "API_URL": "https://forge.invalid/api/v1", "BRANCH": "relay-agent/site-values", "RUNNER_TEMP": str(tmp),
-                       "FORGE_TOKEN": "CANARYtoken"}
+                       "WANT_SITE": str(site), "WANT_APPROVAL": str(approval), "STALE": stale, "RUNNER_TEMP": str(tmp)}
+                if job == main:  # the other one gets none of it, and `set -u` would say so
+                    env |= {"REPOSITORY": "o/r", "API_URL": "https://forge.invalid/api/v1", "BRANCH": "relay-agent/site-values",
+                            "FORGE_TOKEN": "CANARYtoken"}
+                before = git("for-each-ref", at="origin")
                 where = subprocess.run(["bash", "-c", "command -v python3"], env=env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(where.stdout.strip(), str(tmp / "bin/python3"), "the stand-in must be first on PATH")
                 done = subprocess.run(["bash", "-c", script], cwd=tmp / "work", env=env, capture_output=True, text=True, timeout=60)
@@ -388,18 +443,16 @@ esac
                 self.assertNotIn("CANARYtoken", calls + done.stdout + done.stderr, "never an argument, never printed")
                 for verb in ("propose", "withdraw"):
                     self.assertEqual(f"relay_agent_forge.py {verb}" in calls, wanted == verb, calls)
-                moved = git("rev-parse", "topic", at="origin") != git("rev-parse", "main", at="origin")
-                self.assertEqual(moved, wanted == "pushed")
+                self.assertEqual(git("for-each-ref", at="origin"), before, "the steps push nothing themselves")
                 if wanted == "propose":
-                    self.assertRegex(calls, r"propose .* generated\n", "exactly the changed file")
+                    changed = "missing" if stale == "missing" else "generated"
+                    self.assertRegex(calls, rf"propose .* to main {changed}\n", "exactly the changed file")
+                    self.assertIn(" --label no-automerge ", calls, "the review bots merge none that has it")
                     self.assertEqual((tmp / "token").read_text(encoding="ascii"), "CANARYtoken\n")
-                # The way for a held one goes through this job: commands by hand leave out what the steps before this one write.
-                way = ["takes the label off and pushes once", "The label goes on again as soon as this job is green"]
-                self.assertEqual([words for words in way if words in done.stdout], way if stale and held != "false" else [], done.stdout)
-                self.assertNotIn(".py render", done.stdout)
-        page = " ".join((ROOT / "docs/runbooks/relay-agent-automation.md").read_text(encoding="utf-8").split())
-        self.assertIn("a stale file on a pull request from a fork, on one that is held (`no-automerge`), or on `main`, fails it. "
-                      "**For a held one, whoever holds it takes the label off, pushes once, and sets the label again", page)
+                for line in ("----- BEGIN PATCH -----", "----- END PATCH -----", "+new"):
+                    self.assertEqual(done.stdout.splitlines().count(line), wanted == "patch", done.stdout)
+                self.assertEqual("changed what the generator does not write, and nothing is pushed: reviewed\n" in done.stdout,
+                                 stale == "another", done.stdout)
 
     def test_what_is_skipped_without_kustomize_runs_in_a_required_check(self):
         """script-tests and the path of merges have none, and a skip is green there. `manifests` runs each of these tests with the image
@@ -436,8 +489,8 @@ esac
         self.assertGreater(seen, 30)
 
     def test_the_image_check_in_a_container_is_started_by_hand(self):
-        """It holds a runner for up to an hour, downloads from ten hosts and boots a container with CAP_SYS_ADMIN and no
-        AppArmor profile. Its two triggers come back in a pull request of their own, after the operator's word (its header)."""
+        """The merge rule of main waits for every check that reports on a pull request. This one needs what other hosts serve on that
+        day, and boots a container with CAP_SYS_ADMIN and no AppArmor profile. So no request starts it by itself (its header)."""
         doc = yaml.safe_load((WORKFLOWS / "relay-agent-vm-image.yaml").read_text(encoding="utf-8"))
         self.assertEqual(doc.get("on", doc.get(True)), {"workflow_dispatch": None})
 
@@ -447,7 +500,408 @@ esac
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         code, _ = module.check()
-        self.assertEqual(code, 0, "run python3 scripts/relay_agent_outer_filter.py render (CI does, as a fix-up commit)")
+        self.assertEqual(code, 0, "run python3 scripts/relay_agent_outer_filter.py render (CI does, and prints the patch)")
+
+
+@unittest.skipUnless(shutil.which("git"), "git")
+class ShortWay(unittest.TestCase):
+    """Which change is tested after the last merge of the path alone (`short_way`): one that touches no line with the name of this
+    work in it, in what it stands under or in what stands under it. A repository made here, with the real filter of the workflow."""
+    HOST = "ansible/host_vars/ai-node3.yml"
+    WORKFLOW = path_of_merges.WORKFLOW
+    UNNAMED = "at no line with relay_agent in it, above it or under it"
+    BEFORE = {
+        "inventory/hosts.yml": "all:\n  a-runner: 192.0.2.1\n", "ansible/site.yml": "- hosts: all\n",
+        "ansible/roles/pr_reviewer/defaults/main.yml": "paths:\n  - scripts/relay_agent_site.py\n  - scripts/another.py\n",
+        "justfile": "another:\n    true\n\nrelay-agent-check:\n    python scripts/edge/agent_pins.py check\n",
+        HOST: ("swap: 1\nrelay_agent_host_outer_filter_state: \"present\"\nrelay_agent_host_paths:\n  - /mnt/a\n  - /mnt/b\n"
+               "zfs: 1\narc: 1\n"),
+        "scripts/relay_agent_site.py": "1\n", "docs/another.md": "1\n"}
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="relay-agent-short-way-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.git("init", "--quiet", "--initial-branch", "main")
+        for key, value in (("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false"),
+                           ("core.autocrlf", "false")):
+            self.git("config", key, value)
+        self.commit({**self.BEFORE, self.WORKFLOW: (ROOT / self.WORKFLOW).read_text(encoding="utf-8")})
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def git(self, *args):
+        return path_of_merges.command(self.root, "git", *args)
+
+    def write(self, files):
+        for rel, text in files.items():
+            if text is None:
+                (self.root / rel).unlink()
+            else:
+                (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (self.root / rel).write_bytes(text.encode("utf-8"))
+
+    def commit(self, files):
+        self.write(files)
+        self.git("add", "--all")
+        self.git("commit", "--quiet", "--message", "a change")
+
+    def edited(self, rel, old, new):
+        self.assertEqual(self.BEFORE[rel].count(old), 1)
+        return {rel: self.BEFORE[rel].replace(old, new)}
+
+    def way(self, files):
+        """What is said of a pull request with FILES, cut from main."""
+        self.git("checkout", "--quiet", "--force", "-B", "change", "refs/remotes/origin/main")
+        self.commit(files)
+        return path_of_merges.short_way(self.root)
+
+    def on_main(self, files):
+        self.git("checkout", "--quiet", "--force", "-B", "before", "refs/remotes/origin/main")
+        self.commit(files)
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def assertNamed(self, files, rel, line):
+        """The change is tested whole, for LINE of REL."""
+        self.assertEqual(self.way(files), (False, f"{rel} is changed at a line with relay_agent in it, above it or under it: {line}"))
+
+    def test_a_common_file_alone_is_short_and_the_log_names_it(self):
+        inventory = self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2")
+        self.assertEqual(self.way(inventory), (True, f"only inventory/hosts.yml changed, {self.UNNAMED}"))
+        for files in (self.edited("ansible/site.yml", "all", "some"), self.edited("justfile", "true", "false"),
+                      self.edited(self.HOST, "swap: 1", "swap: 2"), self.edited(self.HOST, "arc: 1", "arc: 2"),
+                      self.edited(self.HOST, "zfs: 1", "zfs: 2"),  # right below a key of this work, and not under it
+                      # An entry of the list that does not have the name, whoever it is for.
+                      self.edited("ansible/roles/pr_reviewer/defaults/main.yml", "  - scripts/another.py\n", ""),
+                      {**inventory, **self.edited("justfile", "true", "false")}):
+            with self.subTest(files=files):
+                self.assertEqual(self.way(files), (True, f"only {', '.join(sorted(files))} changed, {self.UNNAMED}"))
+
+    def test_a_file_that_does_not_start_the_check_changes_nothing(self):
+        inventory = self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2")
+        self.assertEqual(self.way({**inventory, "docs/another.md": "2\n", "scripts/new.py": "2\n"}),
+                         (True, f"only inventory/hosts.yml changed, {self.UNNAMED}"))
+        self.assertEqual(self.way({"docs/another.md": "2\n"}), (False, "no changed file is one that starts this check"))
+
+    def test_a_file_in_a_folder_below_the_shared_ones_is_tested_whole(self):
+        """The forge's `*` ends at a `/`, so such a file does not start the check. Beside a shared one that does, it is not passed over,
+        whether it has a line with the name or not."""
+        inventory = self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2")
+        for rel in ("ansible/host_vars/ai-node3/a.yml", "ansible/host_vars/ai-node/b/c.yml"):
+            with self.subTest(rel):
+                self.on_main({rel: "swap: 1\n"})
+                for files in ({rel: "swap: 2\n"}, {rel: "swap: 2\n", **inventory}, {rel: None, **inventory}):
+                    self.assertEqual(self.way(files), (False, f"{rel} is in a folder below the shared files, and the forge's filter does "
+                                                              "not find it"))
+
+    def test_a_line_with_the_name_in_a_common_file_is_tested_whole(self):
+        reviewers = "ansible/roles/pr_reviewer/defaults/main.yml"
+        for name, files, rel, line in (
+                ("added", self.edited("ansible/site.yml", "all\n", "all\n  roles: [relay_agent_vnet_dns]\n"), "ansible/site.yml",
+                 "+  roles: [relay_agent_vnet_dns]"),
+                ("removed", self.edited(reviewers, "  - scripts/relay_agent_site.py\n", ""), reviewers, "-  - scripts/relay_agent_site.py"),
+                ("removed with the whole file", {"justfile": None}, "justfile", "-relay-agent-check:"),
+                ("changed", self.edited(self.HOST, '"present"', '"off"'), self.HOST, '-relay_agent_host_outer_filter_state: "present"'),
+                ("with a hyphen", self.edited("justfile", "relay-agent-check:", "relay-agent-look:"), "justfile", "-relay-agent-check:"),
+                ("in a comment", self.edited("justfile", "another:", "# no relay-agent\nanother:"), "justfile", "+# no relay-agent"),
+                # These lines do not have the name in them, but stand under it.
+                ("under our key", self.edited(self.HOST, "  - /mnt/b\n", ""), self.HOST, "-  - /mnt/b"),
+                ("under our recipe", self.edited("justfile", "    python scripts/edge/agent_pins.py check\n", "    true\n"), "justfile",
+                 "-    python scripts/edge/agent_pins.py check"),
+                ("beside a change of another", {**self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2"),
+                                                **self.edited(self.HOST, '"present"', '"absent"')}, self.HOST,
+                 '-relay_agent_host_outer_filter_state: "present"')):
+            with self.subTest(name):
+                self.assertNamed(files, rel, line)
+
+    def test_a_line_stands_under_every_key_above_it_that_is_less_indented(self):
+        """No file has such a key today. Whoever writes the first one has it right from the start."""
+        rel = "inventory/hosts.yml"
+        ours = ("all:\n  children:\n    relay_agent_hosts:\n      hosts:\n# a comment in the first column\n\n        ai-node3: {}\n"
+                "    others:\n      hosts:\n        a-runner: {}\n  vars:\n    relay_agent_paths:\n    - /mnt/a\n\n    # of others\n"
+                "    paths:\n    - /mnt/c\n    more: 1\n"
+                "  plays:\n  - name: relay_agent_play\n    tags: a\n  - name: another\n    tags: b\n")
+        self.on_main({rel: ours})
+        for name, old, new, line in (
+                ("added below it", "ai-node3: {}\n", "ai-node3: {}\n        ai-node2: {}\n", "+        ai-node2: {}"),
+                ("taken away below it", "        ai-node3: {}\n", "", "-        ai-node3: {}"),
+                ("moved out of it", "        ai-node3: {}\n    others:\n      hosts:\n",
+                 "    others:\n      hosts:\n        ai-node3: {}\n", "-        ai-node3: {}"),
+                ("moved into it", "    others:\n      hosts:\n        a-runner: {}\n", "        a-runner: {}\n    others:\n      hosts:\n",
+                 "+        a-runner: {}"),
+                ("an entry as far in as its key", "    - /mnt/a\n", "    - /mnt/b\n", "-    - /mnt/a"),
+                ("in the same entry of a list", "tags: a", "tags: c", "-    tags: a"),
+                ("an empty line", "column\n\n", "column\n", "-"),
+                ("a comment", "# a comment in", "# this is in", "-# a comment in the first column"),
+                # The changed line is one of others, and the next one, which did not change, gets another key by it.
+                ("a line that stayed comes under it", "    paths:\n", "", "=    - /mnt/c"),
+                ("a line that stayed goes out of it", "    - /mnt/a\n", "    these:\n    - /mnt/a\n", "=    - /mnt/a")):
+            with self.subTest(name):
+                self.assertEqual(ours.count(old), 1)
+                self.assertNamed({rel: ours.replace(old, new)}, rel, line)
+        for name, old, new in (("under the next key", "a-runner: {}", "b-runner: {}"), ("the next key", "more: 1", "more: 2"),
+                               ("in the next entry of a list", "tags: b", "tags: c"),
+                               ("a new key after it, before an empty line and a comment", "- /mnt/a\n", "- /mnt/a\n    less: 1\n")):
+            with self.subTest(name):
+                self.assertEqual(ours.count(old), 1)
+                self.assertEqual(self.way({rel: ours.replace(old, new)}), (True, f"only {rel} changed, {self.UNNAMED}"))
+
+    def test_a_line_that_a_line_with_the_name_stands_under_is_tested_whole(self):
+        """In the old file or in the new one. A line beside one with the name is one of others: that is meant (`named_line`)."""
+        rel = "ansible/site.yml"
+        ours = ("- hosts: all\n  tags: a\n  vars:\n    b: 1\n  roles:\n    - role: another\n      tags: c\n    - role: more\n      vars:\n"
+                "        relay_agent_a: 1\n  tasks:\n    # relay_agent_vnet_dns is not here\n    - ping: d\n"
+                "- hosts: some\n  tags: e\n\n  # relay-agent: nothing here\n")
+        self.on_main({rel: ours})
+        for name, old, new, line in (
+                ("the entry of a list that all of it is", "- hosts: all\n", "- hosts: few\n", "-- hosts: all"),
+                ("a key", "  roles:\n", "  pre_roles:\n", "-  roles:"),
+                ("the entry right above", "    - role: more\n", "    - role: less\n", "-    - role: more"),
+                ("a key that comes between", "      vars:\n", "      vars:\n       with:\n", "+       with:"),
+                ("a key that goes away", "    - role: more\n      vars:\n", "    - role: more\n", "-      vars:"),
+                ("a key over a comment with the name", "  tasks:\n", "  post_tasks:\n", "-  tasks:"),
+                ("the entry over a comment at its end", "- hosts: some\n", "- hosts: none\n", "-- hosts: some")):
+            with self.subTest(name):
+                self.assertEqual(ours.count(old), 1)
+                self.assertNamed({rel: ours.replace(old, new)}, rel, line)
+        for name, old, new in (("beside the key that has it", "tags: a", "tags: f"), ("a key beside it, with what is under it",
+                               "  vars:\n    b: 1\n", ""), ("the entry before", "- role: another", "- role: others"),
+                               ("in the entry before", "tags: c", "tags: f"), ("the entry after a comment", "- ping: d", "- ping: f"),
+                               ("a comment stands under what is less far in, and not under what is before it", "tags: e", "tags: f")):
+            with self.subTest(name):
+                self.assertEqual(ours.count(old), 1)
+                self.assertEqual(self.way({rel: ours.replace(old, new)}), (True, f"only {rel} changed, {self.UNNAMED}"))
+        recipes = "another *args:\n    true\n    bash scripts/relay-agent-store.sh\n\n# relay-agent-check: not that one\nmore:\n    true\n"
+        self.on_main({"justfile": recipes})
+        self.assertNamed({"justfile": recipes.replace("another *args", "another")}, "justfile", "-another *args:")
+        self.assertEqual(self.way({"justfile": recipes.replace("    true\n    bash", "    false\n    bash")})[0], True)
+        self.assertEqual(self.way({"justfile": recipes.replace("more:", "less:")})[0], True)
+
+    def test_what_goes_on_in_the_next_lines_wherever_they_stand_is_tested_whole(self):
+        """YAML does not look at how far in a line stands inside of a bracket or a quote, and just does not inside of a bracket, a string of
+        three quotes or a command, or after a backslash. No file has this below the name today."""
+        rel, said = self.HOST, "what changed cannot be read: ValueError: a line with relay_agent in it or above it goes on in the next one"
+        for name, ours, old, new in (
+                ("a list", "relay_agent_a: [\n/mnt/a,\n/mnt/b\n]\n", "/mnt/b", "/mnt/c"),
+                ("a mapping", "relay_agent_a: {\nx: 1,\ny: 2\n}\n", "y: 2", "y: 3"),
+                ("under a key with the name", "relay_agent_a:\n  b: [\n/mnt/a,\n/mnt/b\n]\n", "/mnt/b", "/mnt/c"),
+                ("with a comment behind it", "relay_agent_a: [  # not ]\n/mnt/a,\n/mnt/b\n]\n", "/mnt/b", "/mnt/c"),
+                ("with a bracket in a string", "relay_agent_a: [\"]\",\n/mnt/a,\n/mnt/b\n]\n", "/mnt/b", "/mnt/c"),
+                ("with an apostrophe in a word", "relay_agent_a: [it's, [b's],\nc,\nd\n]\n", "d\n", "e\n"),
+                ("a string", "relay_agent_a: \"a\nb\nc\"\n", "c\"", "d\""),
+                ("a string in single quotes", "relay_agent_a: 'a\nb\nc'\n", "c'", "d'"),
+                ("a string with a quote and a # in it", "relay_agent_a: \"a\\\" # b\nc\nd\"\n", "d\"", "e\""),
+                # What looks like a comment is a line of the string.
+                ("a block string", "relay_agent_a: |\n  a\nother: |\n  # b\n", "other: |\n", ""),
+                ("a folded one", "relay_agent_a: >-  # folded\n  a\nother: |\n  # b\n", "other: |\n", "")):
+            with self.subTest(name):
+                before = "swap: 1\n" + ours
+                after = before.replace(old, new)
+                self.assertEqual(before.count(old), 1)
+                self.assertNotEqual(yaml.safe_load(before)["relay_agent_a"], yaml.safe_load(after)["relay_agent_a"])
+                self.on_main({rel: before})
+                self.assertEqual(self.way({rel: after}), (False, said))
+        for name, value in (  # in the justfile, each with a line that is no more than "b"
+                ("a bracket", "(\n'a' + '''\nb\n''')"), ("a backslash", "'a' + \\\nb\n"), ("a backslash and a comment", "a + \\ # c\nb\n"),
+                ("a command", "`echo a\nb\n`"), ("a command in three backticks", "```\necho a\nb\n```"),
+                ("with a command of one backtick in it", "```echo `date`\nb\n```"),
+                ("a string in three quotes", "'''it's\nb\n'''"), ("the same with a letter before it", "x'''\nb\n'''"),
+                ("a string in three double quotes", "\"\"\"say \"a\nb\n\"\"\""),
+                ("the same with an escaped quote before two more", "\"\"\"say \\\"\"\"\nb\n\"\"\""),
+                ("a second one", "\"\"\"a\"\"\" + \"\"\"\nb\n\"\"\""), ("a second one in single quotes", "'''a''' + '''\nb\n'''")):
+            with self.subTest(name):
+                before = f"relay-agent-args := {value}\n"
+                self.assertEqual(before.count("\nb\n"), 1)
+                self.on_main({"justfile": before})
+                self.assertEqual(self.way({"justfile": before.replace("\nb\n", "\nc\n")}), (False, said))
+        # Not open, and yet it counts as open: the program does not say of these what they are.
+        for name, ours in (("an apostrophe in a word", "relay_agent_a: it's\n"), ("a # in a string", "relay_agent_a: \"disk # 2\"\n")):
+            with self.subTest(name):
+                self.on_main({rel: "swap: 1\n" + ours})
+                self.assertEqual(self.way({rel: "swap: 2\n" + ours}), (False, said))
+        # A line of a recipe that ends in a backslash: the next one is a line of the recipe too, so it stands under the name.
+        before = ("a := 'a' + \\\n'b'\nrelay-agent-a := '''it's \\''' + `echo \"a` + ```echo `date` | wc``` # it is not \\\n"
+                  "relay-agent-b := \"\"\"it is \"a\" now\"\"\"\nrelay-agent-c := \"\"\"it is \\\"a\\\"\"\"\"\n"
+                  "relay-agent-look:\n    bash look.sh \\\n      --all\n\nanother:\n    true\n")
+        self.on_main({"justfile": before})
+        self.assertEqual(self.way({"justfile": before.replace("true", "false")}), (True, f"only justfile changed, {self.UNNAMED}"))
+        self.assertNamed({"justfile": before.replace("--all", "--one")}, "justfile", "-      --all")
+        # What ends on its own line, and what others have over several.
+        before = ("swap: 1\npaths: [\n/mnt/c\n]\n"
+                  "relay_agent_a: \"{{ relay_agent_b == 'present' }}\"\nrelay_agent_b: \"present\" # the host's (one\n"
+                  "# it's a comment [\nrelay_agent_c: [/mnt/a]\nrelay_agent_d:\n  - {a: 'b', c: \"d\"}\n  - a > b\nzfs: 1\n")
+        self.on_main({rel: before})
+        for old, new in (("swap: 1", "swap: 2"), ("zfs: 1", "zfs: 2")):
+            self.assertEqual(self.way({rel: before.replace(old, new)}), (True, f"only {rel} changed, {self.UNNAMED}"))
+
+    def test_a_common_file_that_git_does_not_show_as_text_is_read_all_the_same(self):
+        rel, state = self.HOST, '-relay_agent_host_outer_filter_state: "present"'
+        off, swap = self.edited(rel, '"present"', '"off"'), self.edited(rel, "swap: 1", "swap: 2")
+        self.on_main({".gitattributes": f"{rel} -diff\n"})
+        self.assertNamed(off, rel, state)
+        self.assertEqual(self.way(swap), (True, f"only {rel} changed, {self.UNNAMED}"))
+        self.on_main({".gitattributes": None, rel: self.BEFORE[rel] + "nul: \"\0\"\n"})
+        self.assertNamed({rel: off[rel] + "nul: \"\0\"\n"}, rel, state)
+        self.assertEqual(self.way({rel: swap[rel] + "nul: \"\0\"\n"}), (True, f"only {rel} changed, {self.UNNAMED}"))
+
+    def test_a_change_of_how_git_reads_the_files_is_tested_whole(self):
+        inventory = self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2")
+        for rel in (".gitattributes", "ansible/.gitattributes"):
+            for files in ({}, inventory):
+                with self.subTest(rel=rel, files=files):
+                    self.assertFalse(self.way({rel: "*.yml -diff\n", **files})[0])
+            self.assertEqual(self.way({rel: "*.yml -diff\n", **inventory}), (False, f"{rel} says how git shows a file and checks it out"))
+
+    def test_a_file_of_this_work_is_tested_whole(self):
+        """Every entry of the real filter that is not one of the common files, alone and beside one of them."""
+        inventory = self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2")
+        paths = yaml.safe_load((ROOT / self.WORKFLOW).read_text(encoding="utf-8"))[True]["pull_request"]["paths"]
+        own = [path for path in paths if path not in path_of_merges.COMMON]
+        self.assertEqual(len(own), len(paths) - len(path_of_merges.COMMON))
+        for path in own:
+            rel = path.replace("**", "a/b").replace("*", "x")
+            with self.subTest(rel):
+                self.assertEqual(self.way({rel: "3\n"}), (False, f"{rel} is a file of this work"))
+                self.assertEqual(self.way({rel: "3\n", **inventory}), (False, f"{rel} is a file of this work"))
+        self.assertEqual(self.way({"scripts/relay_agent_site.py": None, "scripts/relay_agent_new.py": "1\n"}),
+                         (False, "scripts/relay_agent_new.py is a file of this work, and 1 more are"))
+        # Moved out of the filter: the place it left counts. And a change of the filter does not decide about itself.
+        self.assertFalse(self.way({"scripts/relay_agent_site.py": None, "scripts/site.py": "1\n", **inventory})[0])
+        text = (ROOT / self.WORKFLOW).read_text(encoding="utf-8")
+        for line in ('      - ".gitea/workflows/relay-agent-*.yaml"\n', '      - "scripts/relay_agent_*.py"\n'):
+            self.assertEqual(text.count(line), 2)
+            text = text.replace(line, "")
+        self.assertEqual(self.way({self.WORKFLOW: text, "scripts/relay_agent_site.py": "2\n", **inventory})[0], False)
+
+    def test_an_entry_of_the_filter_that_the_forge_may_read_in_another_way_is_tested_whole(self):
+        """Why: for the forge `**/` can be no directory too, so docs/another.md belongs to the first one, and fnmatch does not find it."""
+        files = {**self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2"), "docs/another.md": "2\n"}
+        text, last = (ROOT / self.WORKFLOW).read_text(encoding="utf-8"), '      - "justfile"\n'
+        for entry in ("docs/**/another.md", "**/another.md", "!docs/another.md", "docs/anotherx?.md", "docs/an+other.md", "docs/[a-z]*.md",
+                      "docs/another\\\\.md"):
+            with self.subTest(entry):
+                self.on_main({self.WORKFLOW: text.replace(last, f'{last}      - "{entry}"\n', 1)})
+                self.assertEqual(self.way(files), (False, "what changed cannot be read: ValueError: the filter has " + entry.replace(
+                    "\\\\", "\\") + ", which the forge may read in another way"))
+        self.on_main({self.WORKFLOW: text.replace(last, f'{last}      - "docs/*/**"\n', 1)})
+        self.assertEqual(self.way(files), (True, f"only inventory/hosts.yml changed, {self.UNNAMED}"))
+
+    def test_a_commit_of_main_is_tested_whole(self):
+        inventory = self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2")
+        self.assertTrue(self.way(inventory)[0])
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        on_main = (False, "nothing is changed against main: this is a commit of main")
+        self.assertEqual(path_of_merges.short_way(self.root), on_main)
+        self.commit({"docs/another.md": "3\n"})  # and main has gone on since
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git("checkout", "--quiet", "HEAD~1")
+        self.assertEqual(path_of_merges.short_way(self.root), on_main)
+
+    def test_what_main_got_meanwhile_is_not_the_change(self):
+        inventory = self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2")
+        self.git("checkout", "--quiet", "-B", "later", "refs/remotes/origin/main")
+        self.commit({"scripts/relay_agent_site.py": "2\n"})
+        later = self.git("rev-parse", "HEAD")
+        self.assertTrue(self.way(inventory)[0])
+        self.git("update-ref", "refs/remotes/origin/main", later)
+        self.assertTrue(path_of_merges.short_way(self.root)[0])
+        self.git("merge", "--quiet", "--no-edit", later)
+        self.assertTrue(path_of_merges.short_way(self.root)[0], "main merged into the branch")
+
+    def test_what_cannot_be_read_is_tested_whole(self):
+        inventory = self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2")
+
+        def no_main():
+            self.git("update-ref", "-d", "refs/remotes/origin/main")
+
+        def no_shared_history():
+            self.git("checkout", "--quiet", "--orphan", "alone")
+            self.git("commit", "--quiet", "--message", "alone")
+
+        def no_filter(text):
+            def on_main():
+                self.git("checkout", "--quiet", "-B", "odd", "refs/remotes/origin/main")
+                self.commit({self.WORKFLOW: text})
+                self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+                self.commit(inventory)
+            return on_main
+
+        def the_mode_alone():
+            self.git("update-index", "--chmod=+x", "justfile")
+            self.git("commit", "--quiet", "--message", "a mode")
+            self.git("checkout", "--quiet", "--force")
+
+        def a_line_without_a_sign():  # a carriage return in the middle of it
+            self.commit({"ansible/site.yml": "- hosts: all\n  tags: a\r  roles: [relay_agent_vnet_dns]\n"})
+
+        unread, uncommitted = "what changed cannot be read: ", "there is a change that no commit holds"
+        for name, spoil, said in (
+                ("the mode of a file alone", the_mode_alone, unread), ("a line without a sign", a_line_without_a_sign, unread),
+                ("no origin/main", no_main, unread), ("no shared history", no_shared_history, unread),
+                ("no workflow on main", no_filter(None), unread), ("a filter that is no YAML", no_filter("on: [\n"), unread),
+                ("a workflow without a filter", no_filter("on:\n  pull_request:\n"), unread),
+                ("no repository", lambda: shutil.rmtree(self.root / ".git"), unread),
+                ("a changed file", lambda: self.write({"docs/another.md": "9\n"}), uncommitted),
+                ("a new file", lambda: self.write({"docs/new.md": "9\n"}), uncommitted)):
+            with self.subTest(name):
+                self.setUp()  # another repository
+                self.assertTrue(self.way(inventory)[0])
+                spoil()
+                short, why = path_of_merges.short_way(self.root)
+                self.assertFalse(short, why)
+                self.assertTrue(why.startswith(said), why)
+
+    def test_the_offline_check_tests_the_tree_as_it_is_for_the_same_change(self):
+        # Another one here is a decision: a change of it is then tested after one merge of the path and no other.
+        self.assertEqual(path_of_merges.COMMON, ("ansible/host_vars/ai-node*.yml", "ansible/roles/pr_reviewer/defaults/main.yml",
+                                                 "ansible/site.yml", "inventory/hosts.yml", "justfile"))
+        for name in ("relay-agent-offline-check", PATH_OF_MERGES):
+            events = yaml.safe_load((WORKFLOWS / f"{name}.yaml").read_text(encoding="utf-8"))[True]
+            for event in ("pull_request", "push"):
+                self.assertLessEqual(set(path_of_merges.COMMON), set(events[event]["paths"]), (name, event))
+
+    def test_each_part_runs_its_own_tests_and_says_what_it_leaves_out(self):
+        """The parts decide each for itself, and main can move between two of them. So none hands its tests to another."""
+        steps = [("nothing is switched on", "c0"), ("a merge", "c1"), ("the last merge", "c2")]
+        suite = {name: ("true",) for name in ("test_a", "test_b", "test_c", "test_d", "test_e", "test_f")}
+        asked = []
+
+        class Tests:
+            def __init__(self, estate, directory, jobs, wanted):
+                self.wanted = wanted
+
+            def along(self, commits):
+                asked.append((sorted(self.wanted), commits))
+                done = concurrent.futures.Future()
+                done.set_result(None)
+                return [{name: done for name in self.wanted} for _ in commits]
+
+        def run(short, *arguments):
+            asked.clear()
+            said = io.StringIO()
+            with mock.patch.multiple(path_of_merges, Estate=lambda directory: mock.Mock(root=directory), walk=lambda estate: iter(steps),
+                                     suite=lambda root: suite, Tests=Tests, short_way=lambda root: short), contextlib.redirect_stdout(said):
+                self.assertEqual(path_of_merges.main(list(arguments)), 0)
+            (one,) = asked
+            return (*one, said.getvalue())
+
+        for short, commits in (((True, f"only inventory/hosts.yml changed, {self.UNNAMED}"), ["c2"]),
+                               ((False, "scripts/relay_agent_site.py is a file of this work"), ["c0", "c1", "c2"])):
+            tested = []
+            for part in range(1, 6):
+                names, on, said = run(short, "--part", f"{part}/5")
+                tested += names
+                self.assertTrue(names)
+                self.assertEqual(on, commits)
+                self.assertIn(f"path-of-merges: {'SHORT' if short[0] else 'whole'}: {short[1]}\n", said)
+                self.assertEqual(f"this part runs its {len(names)} tests on the last commit alone. LEFT OUT: these tests on the 2 commits "
+                                 "before it." in said, short[0], said)
+                self.assertEqual("NOT TESTED after the others" in said, short[0], said)
+                self.assertIn("  2 the last merge: ", said)
+                self.assertEqual("  0 nothing is switched on: " in said, not short[0], said)
+            self.assertEqual(sorted(tested), sorted(suite))
+        # By hand, without --part, nothing is left out.
+        names, on, said = run((True, "not asked"))
+        self.assertEqual((names, on), (sorted(suite), ["c0", "c1", "c2"]))
+        self.assertIn("path-of-merges: whole: no --part was given\n", said)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,137 @@
+---
+# dev_operator: the operator VM (inventory group `operators`, host dev-operator; docs/runbooks/dev-workers.md,
+# "The operator VM"). It gets the dev-worker tool set by importing dev_worker's task files one by one
+# (tasks/main.yml), plus the operator-only tools and the admin set from OpenBao. It is NOT a dev-worker slot
+# and gets none of the fleet features: no web terminal, no tunnel, no Relay connector, no dev-worker policy.
+dev_operator_enabled: false # opt-in; group_vars/operators.yml flips it
+
+# The one interactive user. cloud-init creates it (sudoer, SSH key). The imported dev_worker task files use
+# dev_worker_admin_user, which defaults to the same c4.
+dev_operator_admin_user: c4
+dev_operator_admin_home: "/home/{{ dev_operator_admin_user }}"
+# Home only: no guest of the Lab VLAN 192.168.3.0/24 (C1, 2026-12-29) is admitted to this VM
+# (scripts/tests/test_guest_firewall_sources.py).
+dev_operator_lan_cidr: "192.168.0.0/24"
+
+# ---- operator-only tools: files/operator-tool-manifest.json (bump THERE) ----
+# The lookup resolves the file in this role's files/ because only this role's tasks use these variables.
+dev_operator_tool_manifest: "{{ lookup('ansible.builtin.file', 'operator-tool-manifest.json') | from_json }}"
+dev_operator_tools: "{{ dev_operator_tool_manifest.tools }}"
+dev_operator_tool_root: /usr/local/lib/dev-operator
+# Ansible for the admin user (tasks/admin_tools.yml, pipx): the CI converge venv's pin.
+dev_operator_ansible_version: "14.0.0"
+# Distro packages the repo's operator scripts import, on top of dev_worker's base packages (tasks/admin_tools.yml,
+# from the Ubuntu archive): python3-paramiko for scripts/node-ssh.py, root SSH to the Proxmox hosts with the
+# rendered key (dev_operator_pve_ssh_key_path, linked as ~/.ssh/id_ed25519).
+dev_operator_apt_packages:
+  - python3-paramiko
+
+# ---- the admin set from OpenBao (tasks/openbao.yml) ----
+# The AppRole pair comes from this file, entry dev_worker_openbao_credentials.<inventory_hostname> ONLY
+# (tasks/openbao.yml reads that one entry, on the controller). Empty here on purpose: the role refuses to
+# deploy an agent without a pair.
+dev_operator_secrets_file: "{{ playbook_dir }}/secrets/dev-worker.sops.yaml"
+dev_operator_openbao_credentials: {}
+dev_operator_openbao_addr: "https://openbao.lan.chifor.me:30820" # openbao-lan NodePort (SAN on openbao-tls)
+
+# The operator's own document, the ONLY path the dev-operator policy grants (`read`, devworker-provision-job.yaml).
+# It holds exactly the fields rendered below, no more: nothing is read from af/estate/* (a grant is per path, and
+# af/estate/proxmox also holds root_password). Written by hand: docs/runbooks/openbao-dev-workers.md, "The
+# operator VM (dev-operator)".
+dev_operator_kv_doc: "af/data/operator-hosts/{{ inventory_hostname }}"
+# The Gitea login rendered into the admin directory's git-credentials, which ~/.git-credentials links to
+# (owner decision 2026-12-28).
+dev_operator_gitea_user: workstation-bot
+
+# FIXED, not a knob: templates/openbao-agent.hcl.j2 writes into this directory by literal path, and
+# tasks/admin_paths.yml refuses any other value. Outside every home: root:<admin user> 2750 under root-owned
+# parents, so the admin user can read the files and cannot create, rename or replace anything there. A render
+# into a home directory could be sent elsewhere later by a symlink, or land in a `git init`ed tree.
+dev_operator_admin_dir: /var/lib/ailab-admin
+dev_operator_pve_ssh_key_path: "{{ dev_operator_admin_dir }}/pve-ssh-key"
+
+# What the bao agent renders, one entry per file. path + field = the KV-v2 read; template = the .ctmpl
+# source in templates/; ctmpl = its name in /etc/openbao-agent; dest = the file, which openbao-agent.hcl.j2
+# names literally (0640, owner root, group the admin user's; tasks/admin_paths.yml holds every dest to a file
+# directly in the admin directory); check = how tasks/openbao.yml proves the render without printing it.
+# Every path must be granted by the dev-operator policy, every field of the document rendered, and every
+# source and dest be the agent template's (scripts/tests/test_dev_operator_role.py).
+dev_operator_admin_renders:
+  - what: "workstation-bot's Gitea login (git, scripts/gitea-api.sh)"
+    template: git-credentials.ctmpl.j2
+    ctmpl: git-credentials.ctmpl
+    path: "{{ dev_operator_kv_doc }}"
+    field: gitea_pat
+    dest: "{{ dev_operator_admin_dir }}/git-credentials"
+    check: git-credentials
+  - what: "the cluster kubeconfig (context admin@ai)"
+    template: admin-field.ctmpl.j2
+    ctmpl: admin-kubeconfig.ctmpl
+    path: "{{ dev_operator_kv_doc }}"
+    field: kubeconfig
+    dest: "{{ dev_operator_admin_dir }}/kubeconfig"
+    check: kubeconfig
+  - what: "the Talos client configuration"
+    template: admin-field.ctmpl.j2
+    ctmpl: admin-talosconfig.ctmpl
+    path: "{{ dev_operator_kv_doc }}"
+    field: talosconfig
+    dest: "{{ dev_operator_admin_dir }}/talosconfig"
+    check: talosconfig
+  - what: "the SOPS age identity (the repo's .sops.yaml recipient)"
+    template: admin-field.ctmpl.j2
+    ctmpl: admin-age-key.ctmpl
+    path: "{{ dev_operator_kv_doc }}"
+    field: sops_age_key
+    dest: "{{ dev_operator_admin_dir }}/age.agekey"
+    check: age-key
+  - what: "the SSH key the bpg provider (pve_ssh_key_path) and node-ssh.py use for root on the Proxmox hosts"
+    template: admin-field.ctmpl.j2
+    ctmpl: admin-pve-ssh-key.ctmpl
+    path: "{{ dev_operator_kv_doc }}"
+    field: pve_ssh_private_key
+    dest: "{{ dev_operator_pve_ssh_key_path }}"
+    check: ssh-key
+  - what: "the Proxmox API token of the VM tofu modules (a copy of af/estate/proxmox api_token)"
+    template: pve-credentials.auto.tfvars.ctmpl.j2
+    ctmpl: admin-pve-tfvars.ctmpl
+    path: "{{ dev_operator_kv_doc }}"
+    field: pve_api_token
+    dest: "{{ dev_operator_admin_dir }}/pve-credentials.auto.tfvars"
+    check: tfvars
+  - what: "the Cloudflare API token of the cloudflare tofu module (CLOUDFLARE_API_TOKEN; a copy of af/estate/cloudflare api_token)"
+    template: admin-token.ctmpl.j2
+    ctmpl: admin-cloudflare-token.ctmpl
+    path: "{{ dev_operator_kv_doc }}"
+    field: cloudflare_api_token
+    dest: "{{ dev_operator_admin_dir }}/cloudflare-api-token"
+    check: token
+  # Owner, 2026-12-29: the VM reaches the models through the LLM router with its own key, as the dev workers do.
+  # group_vars/operators.yml points dev_worker_codex_router_key_file (the helper codex's provider runs) at this dest.
+  - what: "this VM's LLM-router key (codex's llm-router provider, through /usr/local/bin/codex-router-key)"
+    template: admin-token.ctmpl.j2
+    ctmpl: admin-llm-router-key.ctmpl
+    path: "{{ dev_operator_kv_doc }}"
+    field: llm_router_codex_key
+    dest: "{{ dev_operator_admin_dir }}/llm-router-key"
+    check: token
+
+# ---- where the tools look for the admin set (tasks/admin_links.yml) ----
+# ailab checkouts on this VM. For each one that exists (has .git), kubernetes/infra/_out/ gets links to the
+# admin files and to the pinned talosctl, and each module below gets zz-pve-credentials.auto.tfvars. A path
+# that does not exist is reported and left alone (never created: that would block a later `git clone`).
+dev_operator_ailab_checkouts: []
+# The tofu modules that declare BOTH pve_api_token and pve_ssh_key_path. Never the relay-agent-* modules:
+# their tokens are never in a file (their variables.tf). Not kubernetes/infra/registry-lxc either: it logs
+# in as root@pam with pve_password (typed in, af/estate/proxmox root_password), not with the token.
+dev_operator_pve_tofu_modules:
+  - tofu
+  - kubernetes/infra
+  - kubernetes/infra/runners
+  - kubernetes/infra/dev-workers
+  - kubernetes/infra/agent-nodes
+  - kubernetes/infra/reviewers
+
+# Global git commit identity of the admin user; nothing is set while either is empty.
+dev_operator_git_user_name: ""
+dev_operator_git_user_email: ""

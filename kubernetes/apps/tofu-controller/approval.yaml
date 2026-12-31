@@ -1,0 +1,67 @@
+# Only Flux decides an apply (ADR 0052, condition 7). What may stand in a Terraform object of the workspace namespace, and who
+# writes it:
+#   1. Flux alone creates one or changes its spec, so the approval, the path, the source and the runner come from a commit.
+#      Everybody else may write an object whose spec stays as it is: the controller its finalizer, a person the annotation that
+#      asks for a new plan. And everybody may stop it, `suspend: true`. Nobody but Flux starts it again, and Flux does so at its
+#      next pass: the stop that lasts is a commit (docs/runbooks/tofu-controller.md, "Stop it"). `status` is another resource
+#      and is not matched, and neither is a deletion.
+#   2. `approvePlan` is empty or the whole id of one plan. The controller would also take `auto`, and any prefix of an id.
+#   3. No object is made with an approval in it: nobody can have read a plan of an object that was not there.
+#   4. Nothing is applied without an approval, and the source is one of this namespace. The other fields that can name a namespace
+#      (`dependsOn`, `cliConfigSecretRef`) the controller holds to its own: `allowCrossNamespaceRefs: false` in helmrelease.yaml.
+# An error denies (failurePolicy: Fail). A policy does not bind whoever may delete it (the ADR, same condition).
+#
+# A file of its own, because scripts/relay_agent_site.py copies the rules of admission.yaml for the second applier. That one has
+# its own rules for this (kubernetes/apps/relay-agent-iac/approval-admission.yaml, kubernetes/apps/relay-agent-guards).
+# Measured against a real API server: scripts/relay_agent_guards_measure.py.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tofu-controller-proof-approval
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: tofu-controller-proof
+    resourceRules:
+      - apiGroups: [infra.contrib.fluxcd.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [terraforms]
+  variables:
+    # The same spec as before, or the same but suspended (as kubernetes/apps/relay-agent-guards/guards.yaml has it for a unit).
+    # All lines begin in the same column: kustomize writes a folded text with an indented line back with other line ends.
+    - name: same
+      expression: >-
+        request.operation == 'UPDATE' &&
+        object.spec.all(k, (k in oldObject.spec && object.spec[k] == oldObject.spec[k]) ||
+        (k == 'suspend' && object.spec[k] == true)) &&
+        oldObject.spec.all(k, k in object.spec || (k == 'suspend' && oldObject.spec[k] == false))
+  validations:
+    - expression: "request.userInfo.username == 'system:serviceaccount:flux-system:kustomize-controller' || variables.same"
+      message: "Only Flux creates a Terraform object here or changes its spec, from a reviewed commit. By hand only suspend: true."
+    - expression: "!has(object.spec.approvePlan) || object.spec.approvePlan.matches('^(|plan-main-[0-9a-f]{10})$')"
+      message: "approvePlan must be empty or the id of one plan, plan-main-<10 hex>; never auto."
+    - expression: "request.operation == 'UPDATE' || !has(object.spec.approvePlan) || object.spec.approvePlan == ''"
+      message: "No Terraform object is made with an approval in it: its plan comes first."
+    - expression: >-
+        (!has(object.spec.force) || object.spec.force == false) &&
+        (!has(object.spec.destroyResourcesOnDeletion) || object.spec.destroyResourcesOnDeletion == false)
+      message: "Nothing is applied without an approval: no force, and no destroy when the object is deleted."
+    - expression: "!has(object.spec.breakTheGlass) || object.spec.breakTheGlass == false"
+      message: "No interactive runner."
+    - expression: "!has(object.spec.sourceRef.namespace) || object.spec.sourceRef.namespace == object.metadata.namespace"
+      message: "sourceRef may not leave the namespace."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tofu-controller-proof-approval
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  policyName: tofu-controller-proof-approval
+  validationActions: [Deny]

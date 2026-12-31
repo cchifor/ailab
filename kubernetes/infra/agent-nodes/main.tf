@@ -50,8 +50,11 @@ resource "proxmox_virtual_environment_vm" "agent" {
     discard      = "on"
   }
 
+  # vlan_id null (no agent_nodes[*].vlan_id) = bpg's default 0 = untagged, as in state today: no change.
+  # A tag change is NOT hidden by ignore_changes: it plans as an in-place update of this block.
   network_device {
-    bridge = var.bridge
+    bridge  = var.bridge
+    vlan_id = each.value.vlan_id
   }
 
   # Static IP on first boot via nocloud cloud-init (Talos nocloud reads this); the machine-config
@@ -60,8 +63,13 @@ resource "proxmox_virtual_environment_vm" "agent" {
     datastore_id = var.vm_datastore
     ip_config {
       ipv4 {
-        address = "${each.value.ip}/${var.network_prefix}"
-        gateway = var.gateway
+        # Per-node gateway / prefix override, else the module-wide value; talos.tf renders the same
+        # effective values into the machine config, which is what a running node uses. initialization
+        # is in ignore_changes, so a re-address also needs `qm set <vmid> --ipconfig0 ip=<ip>/<prefix>,gw=<gw>
+        # --name talos-<key>` + `qm cloudinit update <vmid>` (CLAUDE.md, "Renumbering a guest takes THREE
+        # edits"), and the new ip in kubernetes/edge/hostnames.yaml trusted_sources.exclude.
+        address = "${each.value.ip}/${coalesce(each.value.network_prefix, var.network_prefix)}"
+        gateway = coalesce(each.value.gateway, var.gateway)
       }
     }
   }

@@ -23,6 +23,11 @@
 # higher one, and no object is made with an approval in it. What was approved once needs a new commit to be approved again.
 # The number is on the object alone, so the three workspaces say `prune: disabled` as well: a commit that drops one leaves it.
 #
+# AND A COMMIT REACHES THE OBJECT. Flux leaves an object as it is while it has `kustomize.toolkit.fluxcd.io/reconcile: disabled` or
+# `kustomize.toolkit.fluxcd.io/ssa: Ignore`, as a label or as an annotation, and its unit says Ready all the same. A clearing is a
+# commit, so neither key is admitted here, whatever its value and whoever brings it. For these objects alone: the emergency stop sets
+# the first one on the HelmRelease and the chart of a controller (docs/runbooks/relay-agent-applier.md), and that stays possible.
+#
 # `prune: disabled`, like the guards (relay-agent-guards/guards.yaml): a line that goes out of Git takes no rule out of the
 # cluster while the workspaces exist. Stage 4 of the teardown changes the word.
 #
@@ -48,6 +53,8 @@ spec:
       expression: "has(object.spec.approvePlan) ? object.spec.approvePlan : ''"
     - name: notes
       expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: labels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
     - name: approved
       expression: "'relay-agent-iac/approved-spec-sha256' in variables.notes ? variables.notes['relay-agent-iac/approved-spec-sha256'] : ''"
     - name: committed
@@ -97,6 +104,10 @@ spec:
         (!has(object.spec.force) || object.spec.force == false) &&
         (!has(object.spec.destroyResourcesOnDeletion) || object.spec.destroyResourcesOnDeletion == false)
       message: "nothing is applied without an approval: no force, and no destroy when the object is deleted (ADR 0052)"
+    - expression: >-
+        !['kustomize.toolkit.fluxcd.io/reconcile', 'kustomize.toolkit.fluxcd.io/ssa'].exists(k,
+        k in variables.notes || k in variables.labels)
+      message: "a commit has to reach this object: neither kustomize.toolkit.fluxcd.io/reconcile nor /ssa on it, as a label or as an annotation"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

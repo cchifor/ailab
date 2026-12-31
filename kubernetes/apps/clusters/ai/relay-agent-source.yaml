@@ -8,8 +8,8 @@
 #
 # `wait: true`: Ready means that the head of main has a good signature of the forge.
 #
-# SHIPPED SUSPENDED. Before it is switched on, the forge signs its merges (docs/runbooks/gitea-merge-signing.md) and the pull
-# request relay-agent/forge-key is merged; a test refuses it without the key.
+# SHIPPED SUSPENDED, and on since the forge signs its merges (docs/runbooks/gitea-merge-signing.md) and the pull request
+# relay-agent/forge-key is merged. A test refuses it without the key.
 #
 # TEARDOWN: the last of the units to go, after relay-agent-guards.
 apiVersion: kustomize.toolkit.fluxcd.io/v1
@@ -29,4 +29,4 @@ spec:
   path: ./kubernetes/apps/relay-agent-source
   prune: true
   wait: true
-  suspend: true
+  suspend: false

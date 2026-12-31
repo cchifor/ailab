@@ -9,6 +9,12 @@ kind: Kustomization
 # Every difference between the two is recorded in script-differences.txt, or a test fails. A Job is run again when its
 # template changes, and the name of the generated ConfigMap and the image are in it: neither is edited while a Job that has
 # run is listed.
+#
+# NO JOB IS LISTED since the pin of application #263: the image is in every Job's template, so the new digest would have
+# run each finished Job again (the private runbook, "A pin during the move"). The move ended with MOVE_OK, COMPARE_OK and
+# RESUME_OK on 2026-12-28; Flux prunes the four Job objects (preflight, move, compare, resume). Their files stay beside
+# this one until the tidying. A test keeps the list without a Job; a pull request that lists one again changes that
+# test, and holds the pin for as long as it is listed.
 resources:
   - networkpolicies.yaml
 configMapGenerator:
@@ -20,4 +26,4 @@ configMapGenerator:
 images: # the digest of specpulse-hosted/app/deployment.yaml, and a test keeps the two equal
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:586cfeb35be0996349ad933df0e8043f9227c177ca920da7dad7c6b33318a255
+    digest: sha256:c44c86b95d16cc17c2dd23ab745b6052567c08503845d077982539df20faa310

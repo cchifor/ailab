@@ -234,11 +234,12 @@ variable "dev_worker_nodes" {
   }
   validation {
     # Slot names are load-bearing (the slot gate, OpenBao roles, Gitea logins): a dev entry is
-    # dev-worker-N, an operator entry is operator-N, and the hostname equals the key.
+    # dev-worker-N, an operator entry is dev-operator (operator-N is still accepted), and the hostname
+    # equals the key. The operator VM was created as operator-1 and renamed dev-operator on 2026-12-28.
     condition = alltrue([for k, v in var.dev_worker_nodes :
-      v.hostname == k && can(regex(v.role == "dev" ? "^dev-worker-[0-9]+$" : "^operator-[0-9]+$", k))
+      v.hostname == k && can(regex(v.role == "dev" ? "^dev-worker-[0-9]+$" : "^(dev-operator|operator-[0-9]+)$", k))
     ])
-    error_message = "Each dev_worker_nodes key must equal its hostname and be dev-worker-N (role dev) or operator-N (role operator)."
+    error_message = "Each dev_worker_nodes key must equal its hostname and be dev-worker-N (role dev) or dev-operator / operator-N (role operator)."
   }
   validation {
     # Two entries on one vmid or one address would only fail at apply (vmid) or not at all (address).
@@ -249,6 +250,12 @@ variable "dev_worker_nodes" {
     error_message = "dev_worker_nodes: every entry needs its own vm_id and its own ip."
   }
   default = {
+    # C1 (owner decision 2026-12-29): dev-worker-1..6 move from Home (192.168.0.N, untagged) to the Lab VLAN (VLAN 3,
+    # 192.168.3.0/24, gateway 192.168.3.1), same host number (docs/network-plan.md, the Lab table), one at a time.
+    # dev-operator is placed on Infra the same way in C2 (infra_vlan_guests, infra-vlan.tf). The entries keep their Home values (ip = "192.168.0.N", no tag): a
+    # worker is on Lab only once its name is in lab_vlan_guests (lab-vlan.tf), which derives its Lab address from this
+    # ip. So the tree matches the VMs at every moment, and a plan changes no worker's network until its own move adds
+    # its name (then `just dev-workers-plan <name>` and `just dev-workers-apply <name>`, docs/runbooks/dev-workers.md).
     # dev-worker-1's floor was raised to 16 GiB by hand outside tofu and codified on 2026-10-09 (operator
     # decision, found by the W6 root-disk plan: plans/2026-10-09-dev-worker-disk-hardening-plan.md).
     "dev-worker-1" = { node_name = "ai-node1", vm_id = 4201, ip = "192.168.0.8", hostname = "dev-worker-1", memory_floating_mib = 16384 }
@@ -279,13 +286,14 @@ variable "dev_worker_nodes" {
     # `qm set 4205 --balloon 6144` + monitor-inflate during recovery; codified so every apply keeps
     # it. Shrink back to the uniform floor only after node2's budget has real balloon headroom.
     "dev-worker-4" = { node_name = "ai-node2", vm_id = 4205, ip = "192.168.0.11", hostname = "dev-worker-4", memory_floating_mib = 6144 }
-    # operator-1 (2026-12-27, owner decision): the VM the operator session moves to from the owner's
+    # dev-operator (created 2026-12-27 as operator-1; renamed 2026-12-28, owner decision, by the moved block
+    # in moved.tf, so the VM stays): the VM the operator session moves to from the owner's
     # workstation. Same base image and disks as a dev worker; NOT a dev-worker slot: the slot gate counts
     # only dev-worker-N keys, and Ansible keeps it out of the dev_workers group (the dev_worker role
     # refuses any other hostname), so it gets none of the fleet features (web terminal, platform access,
     # helmtest, dev-worker OpenBao policy). ai-node2 because it has the most balloon-floor room (floors
     # summed 92 of 125 GiB on 2026-12-27; ai-node1 104 and pinned at its floors, ai-node3 116 and hot).
-    # With this VM, dev-worker-8 (8 GiB floor) and ci-runner-10's retirement (10 GiB) all applied,
+    # With this VM, dev-worker-6 (8 GiB floor; created as dev-worker-8) and ci-runner-10's retirement (10 GiB) all applied,
     # ai-node2's floors sum to 102 of 125 GiB.
     # Floor 12 GiB: on a host at the 80% balloon target the floor is the working memory, and the floors
     # below that are what swapped dw1 (2026-08-11) and dw4 (2026-09-01) to death. 6 vCPU with a CPU
@@ -298,13 +306,13 @@ variable "dev_worker_nodes" {
     # cloudlab's cloud-ci-9 (vmid 6109), quarantined since 2026-11-17 and retired 2026-12-27. This VM was
     # created at 12:08Z that day, with 6109 stopped and nothing answering ARP for .13, and cloudlab
     # destroyed 6109 at 13:08Z (docs/network-plan.md).
-    "operator-1" = { node_name = "ai-node2", vm_id = 4210, ip = "192.168.0.13", hostname = "operator-1", role = "operator", cores = 6, cpu_units = 400, memory_floating_mib = 12288 }
+    "dev-operator" = { node_name = "ai-node2", vm_id = 4210, ip = "192.168.0.13", hostname = "dev-operator", role = "operator", cores = 6, cpu_units = 400, memory_floating_mib = 12288 }
     # Slot 3's ORIGINAL VM (vm_id 4203, .10, ai-node3) RETIRED 2026-09-23 (PR-C2, gate G3a-2) once the
     # operator declared its work done: the last dev-worker on node3, 16.3 GiB measured, retired to fund
     # a second testpool env node there (never built, ADR 0037). Its 2026-09-11 starvation story (pinned at the 4 GiB floor
     # with 145 MiB free and 46.5M major faults when ~69 GiB of new guests landed on node3; the fix was
     # a hand-applied 12 GiB floor) went with it — the new slot 3 sits on node1 with node1's floor.
-    # dev-worker-6 (vm_id 4206, .13, ai-node3) RETIRED 2026-09-21 (PR-C1, gate G3a-1) for the same
+    # The FIRST dev-worker-6 (vm_id 4206, .13, ai-node3) RETIRED 2026-09-21 (PR-C1, gate G3a-1) for the same
     # reason: the parent plan's margin test needs ai-node3 to keep 43 GiB available with the qwen3.8
     # model idle and the node had 25.2 GiB; dw6 held a MEASURED 3.7 GiB RSS (idle: 7-day CPU 1.7 %,
     # load 0.01). Operator decision 2026-09-21: retire both, keep four workers, close the numbering
@@ -313,20 +321,22 @@ variable "dev_worker_nodes" {
     # with the VM: its finding is that the ceiling was never the constraint — dw6 idled at
     # 3.7 GiB RSS — so the fleet-wide reduction it was meant to justify is decided from the
     # survivors' measured working sets, not from this POC.
-    # dev-worker-7 and dev-worker-8 (2026-12-27, owner decision: two more development workers). Slots 5
-    # and 6 stay RETIRED (devworker-provision-job.yaml RETIRED_SLOTS keeps their identities revoked, and
-    # its test pins that path), so the new slots are 7 and 8, on vmids 4207/4208. Addresses .45/.46:
+    # dev-worker-5 and dev-worker-6 (2026-12-27, owner decision: two more development workers), on vmids
+    # 4207/4208. Created as dev-worker-7/8 while slots 5 and 6 were still retired; renamed to slots 5 and 6 on
+    # 2026-12-28 (owner decision) by the moved blocks in moved.tf, so the VMs stay. Slots 7 and 8 moved to
+    # RETIRED_SLOTS in devworker-provision-job.yaml; the identities of the first slots 5 and 6 (retired
+    # 2026-09-21/23) had been purged there daily since, so the reused names start clean. Addresses .45/.46:
     # ADR 0044's rollback window ended on the owner's word on 2026-12-27 (docs/network-plan.md).
-    # dev-worker-8's floor is 8 GiB (dw2's), not the uniform 4: the fleet's 7-day working sets averaged 3-4 GiB
+    # dev-worker-6's floor is 8 GiB (dw2's), not the uniform 4: the fleet's 7-day working sets averaged 3-4 GiB
     # and peaked at 9-12 GiB (2026-12-27), and 4/6 GiB floors are what swapped dw1 and dw4 to death.
-    # dev-worker-7 keeps the uniform 4 GiB floor (no override; owner decision 2026-12-27): ai-node1 processes
+    # dev-worker-5 keeps the uniform 4 GiB floor (no override; owner decision 2026-12-27): ai-node1 processes
     # data with a dead fan, and its floors would reach 112 of 125 GiB at 8 GiB; at 4 GiB they reach 108. A
     # floor raise for it needs room on ai-node1 first.
-    # dev-worker-7 on ai-node1: its thin pool had the most room (56% used vs node2's 74%; the alert is at
-    # 85%), and dev workers fill /workspace (76-163 GB in use on dw1-dw4). dev-worker-8 on ai-node2 once
+    # dev-worker-5 on ai-node1: its thin pool had the most room (56% used vs node2's 74%; the alert is at
+    # 85%), and dev workers fill /workspace (76-163 GB in use on dw1-dw4). dev-worker-6 on ai-node2 once
     # ci-runner-10 (floor 10 GiB, a 320 GB disk) is retired there (owner decision 2026-12-27): apply it
     # only after that destroy. ai-node3 gets neither (the hottest host, floors 116 of 125 GiB).
-    "dev-worker-7" = { node_name = "ai-node1", vm_id = 4207, ip = "192.168.0.45", hostname = "dev-worker-7" }
-    "dev-worker-8" = { node_name = "ai-node2", vm_id = 4208, ip = "192.168.0.46", hostname = "dev-worker-8", memory_floating_mib = 8192 }
+    "dev-worker-5" = { node_name = "ai-node1", vm_id = 4207, ip = "192.168.0.45", hostname = "dev-worker-5" }
+    "dev-worker-6" = { node_name = "ai-node2", vm_id = 4208, ip = "192.168.0.46", hostname = "dev-worker-6", memory_floating_mib = 8192 }
   }
 }

@@ -2,8 +2,10 @@
 """reviewer-policy-edit.py write|undo [--execute] | verify - one decided change of the review bots' policy.json.
 
 The policy is private (`main` of chifor/reviewer-coord). This file holds only the change:
-  - dsh leaves the merge authors (two repositories) and the unattended authors;
-  - the paths in OWNER_PATHS need the owner's approval in cchifor/ailab; one that has it already stays as it is.
+  - NEW_PATHS join the paths of cchifor/ailab that need the owner's approval, as the last entries (the role's
+    pr_reviewer_owner_approval_paths_by_repo names them too); a file that has one already, in this or another spelling, is refused.
+The change before it is live and part of `before`: relay-agent-image-rules.yaml is one of those paths. A reviewed pull request
+gives this file each new start and change.
 It knows two files: `before`, the one the operator read (BEFORE_BLOB), and `after`, the same with the change. It gets the
 first from the forge's git repository, which keeps it, and makes the second itself. While any other policy.json is live, it
 refuses to do anything.
@@ -30,6 +32,7 @@ import hashlib
 import itertools
 import json
 import os
+import posixpath
 import re
 import shutil
 import signal
@@ -39,18 +42,15 @@ import tempfile
 from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# `before`, as the operator read it on 2026-12-26: `git rev-parse main`, then `git rev-parse main:policy.json`. The first is the
-# id of the COMMIT, the second that of the FILE. They look the same, and neither is accepted in the other's place.
-BEFORE_COMMIT = "e3a4009e3614a6afbf66158b1b94d515add364dd"
-BEFORE_BLOB = "398c8563b98b218106c7a106939363bf763e08de"
-BEFORE_SHA256 = "6e3fbb61cec95f2d54fce8b476ec5e856e5ac97a4830d658f1a6678d0c1ec4d6"
-OWNER_PATHS = [  # the six of ADR 0052, condition 6, and the role that installs the review bots
-    "kubernetes/apps/tofu-controller/", "kubernetes/apps/tofu-controller-proof/",
-    "kubernetes/apps/clusters/ai/tofu-controller.yaml", "kubernetes/apps/clusters/ai/tofu-controller-proof.yaml",
-    "kubernetes/infra/tofu-controller-proof/", "scripts/tests/test_tofu_controller.py",
-    "ansible/roles/pr_reviewer/",
-]
-MESSAGE = "dsh leaves; the applier's paths and the reviewers' role need the owner in cchifor/ailab"
+# `before`, as the operator read it: `git rev-parse main`, then `git rev-parse main:policy.json`. The first is the id of the
+# COMMIT, the second that of the FILE. They look the same, and neither is accepted in the other's place.
+BEFORE_COMMIT = "181d80b8abdaa85abce0fdf7e485baa9cdfdcb31"
+BEFORE_BLOB = "e5796ed696cdbdfd38673e7721ca5a62a245dccc"
+BEFORE_SHA256 = "2d7f620f80ccdf61d7ce96ca54e2df600a1bcacb4d7a1d43d391b6543b603a71"
+# Two more paths. The role's list of the repository names them too.
+LISTS, PATHS_OF = "owner_approval_paths_by_repo", "cchifor/ailab"
+NEW_PATHS = ["scripts/relay-operator.py", "scripts/relay-admin-call.py"]
+MESSAGE = f"{' and '.join(NEW_PATHS)} join the owner's paths of {PATHS_OF}"
 REPOSITORY = "/data/git/gitea-repositories/chifor/reviewer-coord.git"  # in the forge's pod
 STOPS = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)]
 STOP_BOUND = 400  # seconds: the longest call and the deletion, with every call at the time limit it has in gitea-owner-op.sh
@@ -66,20 +66,24 @@ def need(ok, why):
 
 
 # -- the change ----------------------------------------------------------------------------------------------
-def dsh_leaves(policy):
-    grants = policy["merge_authors_by_repo"]
-    for repo in ("cchifor/ailab", "cchifor/dsh-team-conductor"):
-        need(grants.get(repo) == ["dsh"], f"merge_authors_by_repo[{repo}] is not exactly [dsh]")
-        del grants[repo]  # this takes a right from dsh and gives nobody one: an entry only adds to the global merge_authors
-    need(policy["unattended_authors"] == ["dsh"], "unattended_authors is not exactly [dsh]")
-    policy["unattended_authors"] = []  # the reader takes an empty list, as it does for pin_authors
-    left = [key for key, value in policy.items() if '"dsh"' in json.dumps(value).lower()]
-    need(not left, f"dsh would still be named in {', '.join(left)}")
+def plain(path):
+    """One spelling for all of a path: lower case, no white space or / at its ends, no ./ and no doubled / in it."""
+    return posixpath.normpath(path.strip()).strip("/").lower()
 
 
-def owner_paths(policy):
-    paths = policy["owner_approval_paths_by_repo"].setdefault("cchifor/ailab", [])
-    paths.extend([path for path in OWNER_PATHS if path not in paths])
+def paths_join(policy):
+    lists = policy[LISTS]
+    need(isinstance(lists, dict) and lists, f"{LISTS} does not name repositories")
+    paths = lists[PATHS_OF]
+    need(isinstance(paths, list) and all(isinstance(p, str) for p in paths), f"the entry of {PATHS_OF} is not a list of paths")
+    # Only an exact entry counts as there. Another spelling is refused, neither taken as done nor added beside: such a file is
+    # not the one this change was decided on, and a person looks at it.
+    variants = [p for p in paths if p not in NEW_PATHS and plain(p) in {plain(new) for new in NEW_PATHS}]
+    need(not variants, f"the list of {PATHS_OF} holds {json.dumps(variants)}, another spelling: decide that file by hand")
+    there = [new for new in NEW_PATHS if new in paths]
+    need(there != NEW_PATHS, f"{' and '.join(there)} are in the list of {PATHS_OF} already: there is nothing to change")
+    need(not there, f"{' and '.join(there)} is in the list of {PATHS_OF} already, and not the rest: decide that file by hand")
+    paths.extend(NEW_PATHS)
 
 
 def parse(raw):
@@ -94,14 +98,19 @@ def changed(raw):
     old = parse(raw)
     new = copy.deepcopy(old)
     try:
-        dsh_leaves(new)
-        owner_paths(new)
+        paths_join(new)
     except KeyError as e:
         raise Refused(f"the file has no {e}") from e
     # `epoch` above all: another value stops both reviewers until each is restarted. `v` and the rest stay as well.
-    allowed = {"merge_authors_by_repo", "unattended_authors", "owner_approval_paths_by_repo"}
+    allowed = {LISTS}
     other = {key for key in old.keys() | new.keys() if old.get(key) != new.get(key)} - allowed
     need(not other, f"the change would also touch {', '.join(sorted(other))}")
+    # The one key that may change holds the lists of all repositories: one of them gets the new entries, at its end.
+    need(isinstance(new.get(LISTS), dict) and new[LISTS], f"{LISTS} would not name repositories any more")
+    was, now = dict(old[LISTS]), dict(new[LISTS])
+    wanted, got = [*was.pop(PATHS_OF), *NEW_PATHS], now.pop(PATHS_OF, None)
+    need(now == was, "the change would also touch the list of another repository")
+    need(got == wanted, f"the list of {PATHS_OF} would not be the former one with {' and '.join(NEW_PATHS)} at its end")
     return (json.dumps(new, indent=2) + "\n").encode()  # the layout the reviewer's own command writes
 
 

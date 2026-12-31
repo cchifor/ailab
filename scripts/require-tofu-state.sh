@@ -9,7 +9,7 @@
 # next to a `STATE-MOVED-TO-DEV-WORKER-4.txt` note. A plan in a checkout without the state starts from nothing,
 # and an apply would try to create every VM of the module again (it fails only on the taken vmids, after it has
 # started). The renamed copy predates that day's applies: renamed or copied back, it would plan operator-1,
-# dev-worker-7 and dev-worker-8 as creates. So a `terraform.tfstate.moved-to-*` file or a `STATE-MOVED-TO-*` note
+# dev-worker-7 and dev-worker-8 (dev-operator, dev-worker-5 and dev-worker-6 since 2026-12-28) as creates. So a `terraform.tfstate.moved-to-*` file or a `STATE-MOVED-TO-*` note
 # in the directory is a refusal. The note survives a rename back. See docs/runbooks/dev-workers.md, "State and
 # known plan lines".
 #
@@ -70,7 +70,7 @@ require-tofu-state: refusing to run tofu in $dir: $state $why.
 A plan here could start from no state or an old one, and an apply would try to create VMs that exist.
 Since 2026-12-27 the dev-workers and runners states (and cloudlab's ci-runners state) live on dev-worker-4,
 in ~/vm-apply-20261227/{ailab,cloudlab}/kubernetes/infra/<module>/terraform.tfstate. That copy is the one to
-plan and apply from; operator-1's ~/tofu-state-20261227/ is a backup of it. Run tofu where the state is. To
+plan and apply from; dev-operator's ~/tofu-state-20261227/ is a backup of it. Run tofu where the state is. To
 bring it here instead, copy the CURRENT state from dev-worker-4, compare its serial and sha256 with the
 source, and only then move the terraform.tfstate.moved-to-* file and the STATE-MOVED-TO-* note out of this
 directory. Never rename or copy a moved-to file back: it predates the 2026-12-27 applies.

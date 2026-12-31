@@ -1,8 +1,9 @@
 """The admission guards of the Relay agent VM applier (kubernetes/apps/relay-agent-guards).
 
-Offline, in five parts:
+Offline, in six parts:
   Guards      the policies fail closed, deny, and see every namespace, Flux unit, workload and account of the four trees;
   Order       no namespace, credential store or token role of this work comes before the guards;
+  Measured    a change of a file that the measurement reads starts it;
   Source      everything of this work but its source is read from a commit with the forge's signature (ADR 0052, condition 8);
   Elsewhere   no manifest of the rest of the repository names one of these namespaces, builds from these trees or takes
               the name of one of these units; none runs as an account the guards trust, names our documents in OpenBao or,
@@ -17,7 +18,10 @@ the expressions is measured with scripts/relay_agent_guards_measure.py; a file c
 Run: python -m unittest scripts.tests.test_relay_agent_guards
 """
 import base64
+import contextlib
+import copy
 import functools
+import io
 import os
 import posixpath
 import re
@@ -143,6 +147,26 @@ class Guards(unittest.TestCase):
         self.assertEqual(rest, " || (k == 'force' && object.spec[k] == false)")
         for name in self.words(self.variable("units", "ours")) - {"flux-system"}:
             self.assertNotIn("force", yaml.safe_load(read(f"{CLUSTER}{name}.yaml"))["spec"], name)
+
+    def test_no_mark_keeps_a_commit_from_a_unit_or_from_the_source(self):
+        """With one of the two keys on an object in the cluster Flux leaves it as it is, and says Ready. What the API server answers:
+        relay_agent_guards_measure.py."""
+        import relay_agent_guards_measure as measure
+        listed = "['{}', '{}'].exists(k, ".format(*measure.MARKS)
+        noted = "(has(object.metadata.annotations) && k in object.metadata.annotations)"
+        rules = {name: [" ".join(v["expression"].split()) for v in self.policies[name]["validations"]] for name in ("units", "source")}
+        self.assertIn("!variables.ours || !variables.marked", rules["units"])
+        self.assertEqual(" ".join(self.variable("units", "marked").split()), f"{listed}k in variables.labels || {noted})")
+        self.assertEqual(self.variable("units", "labels"), "has(object.metadata.labels) ? object.metadata.labels : {}")
+        self.assertIn(f"!{listed}(has(object.metadata.labels) && k in object.metadata.labels) || {noted})", rules["source"])
+        # What is committed is admitted, and says `suspend` itself: a stop by hand ends when Flux applies the file again.
+        ours = self.words(self.variable("units", "ours")) - {"flux-system"}
+        committed = [yaml.safe_load(read(f"{CLUSTER}{name}.yaml")) for name in sorted(ours)] + [yaml.safe_load(read(f"{SOURCE_TREE}/source.yaml"))]
+        self.assertEqual(len(committed), 11)
+        for doc in committed:
+            metadata = doc["metadata"]
+            self.assertFalse({*metadata.get("labels", {}), *metadata.get("annotations", {})} & set(measure.MARKS), metadata["name"])
+            self.assertIn(doc["spec"].get("suspend"), (True, False), metadata["name"])
 
     def test_the_known_workloads_are_the_manifests_own(self):
         self.assertEqual(guards.text(read), read(guards.GUARDS), "run `python3 scripts/relay_agent_site.py render`")
@@ -349,6 +373,146 @@ class Order(unittest.TestCase):
                                          "scripts/relay_agent_built.py", "scripts/tests/test_relay_agent_guards.py"}), [])
 
 
+class Measured(unittest.TestCase):
+    """What starts .gitea/workflows/relay-agent-guards.yaml, which runs the measurement."""
+
+    WORKFLOW = ".gitea/workflows/relay-agent-guards.yaml"
+
+    class Server:
+        """In the place of the API server: it says yes to everything, so the measurement goes through to its end."""
+        def __init__(self, *_):
+            pass
+
+        def call(self, method, *_, **__):
+            return 201 if method == "POST" else 200, {"metadata": {"uid": "x"}}
+
+        def stop(self):
+            pass
+
+    def setUp(self):
+        doc = yaml.safe_load(read(self.WORKFLOW))
+        events = doc.get("on", doc.get(True))  # YAML 1.1 reads `on` as a boolean
+        self.paths = events["pull_request"]["paths"]
+        self.assertEqual(self.paths, events["push"]["paths"])
+
+    def starts(self, rel):
+        """As the forge reads a path filter: `*` ends at a slash, `**` does not."""
+        return any(re.fullmatch(re.escape(pattern).replace(r"\*\*", ".*").replace(r"\*", "[^/]*"), rel) for pattern in self.paths)
+
+    def test_a_star_ends_at_a_slash(self):
+        self.assertTrue(self.starts("kubernetes/apps/relay-agent-iac/sdn/source.yaml"))
+        self.assertFalse(self.starts("kubernetes/apps/apps/x/bootstrap.yaml"))
+
+    def test_every_file_that_the_measurement_reads_starts_it(self):
+        """All but the ExternalSecrets elsewhere: a new one must not hold up its application (the workflow's first lines)."""
+        import relay_agent_guards_measure as measure
+        others, found, read_text = measure.of_others(), set(), Path.read_text
+
+        def reading(path, *args, **kwargs):
+            if path.is_relative_to(REPO):
+                found.add(path.relative_to(REPO).as_posix())
+            return read_text(path, *args, **kwargs)
+
+        with mock.patch.object(measure, "of_others", lambda: others), mock.patch.object(measure, "Server", self.Server), \
+                mock.patch.object(measure, "every", functools.cache(measure.every)), mock.patch.object(measure.time, "sleep"), \
+                mock.patch.object(sys, "argv", ["measure", "--bin", "."]), mock.patch.object(Path, "read_text", reading), \
+                contextlib.redirect_stdout(io.StringIO()) as said:
+            measure.main()
+        self.assertIn("RESULT ", said.getvalue(), "it went through to its end")
+        self.assertLess({guards.GUARDS, guards.ESTATE, measure.GOTK, f"{CLUSTER}tofu-controller.yaml"}, found)
+        found |= {Path(module.__file__).relative_to(REPO).as_posix() for module in (measure, measure.guards, measure.guards.source)}
+        self.assertEqual([rel for rel in sorted({*found, self.WORKFLOW}) if not self.starts(rel)], [])
+
+    def test_an_approval_in_the_tree_is_measured_as_an_update_of_a_workspace_that_waits(self):
+        """No object is made with an approval, whichever workspace holds one. The approval comes once, as the file has it, to the
+        workspace as it was before, and while the one source of its namespace has the pin of the tree. Without an approval there is no
+        such case."""
+        import relay_agent_guards_measure as measure
+        base, pin, spec = "kubernetes/apps/relay-agent-iac/", "ab" * 20, "c" * 64
+        others, every = measure.of_others(), functools.cache(measure.every)
+
+        def measured(approved):
+            files, sent = {base + "site/site-values.yaml": {"data": {"plan_commit": pin}}}, []
+            for rel in approval.WORKSPACES.values():
+                files[base + rel] = doc = yaml.safe_load(read(base + rel))
+                doc["spec"]["approvePlan"] = f"plan-main-{pin[:10]}" if approved else ""
+                doc["metadata"]["annotations"].update({
+                    approval.ANNOTATION: spec if approved else "", approval.SPEC_ANNOTATION: spec, approval.SERIAL: "7" if approved else "6"})
+
+            class Server(self.Server):
+                def call(self, method, path, body=None, *_, **__):
+                    if "dryRun" not in path:
+                        sent.append((method, path.partition("?")[0], copy.deepcopy(body)))
+                    return super().call(method)
+
+            with mock.patch.object(measure, "of_others", lambda: others), mock.patch.object(measure, "Server", Server), \
+                    mock.patch.object(measure, "every", every), mock.patch.object(measure.time, "sleep"), \
+                    mock.patch.object(measure, "read", lambda rel: yaml.safe_dump(files[rel]) if rel in files else read(rel)), \
+                    mock.patch.object(sys, "argv", ["measure", "--bin", "."]), contextlib.redirect_stdout(io.StringIO()) as said:
+                measure.main()
+            return [files[base + rel] for rel in approval.WORKSPACES.values()], sent, int(re.search(r"RESULT (\d+)", said.getvalue())[1])
+
+        waiting, sent, without = measured(False)
+        self.assertNotIn(f"plan-main-{pin[:10]}", str(sent))
+        approving, sent, answers = measured(True)
+        made = [body for method, path, body in sent if method == "POST" and re.search(r"/relay-agent-[a-z]+/terraforms$", path)]
+        self.assertEqual({(body["spec"]["approvePlan"], body["metadata"]["annotations"][approval.ANNOTATION],
+                           body["metadata"]["annotations"][approval.SERIAL]) for body in made}, {("", "", "6")})
+
+        def at(verb, end, holds=lambda body: True):
+            """The places in SENT where VERB went to a path with that END."""
+            return [i for i, (method, path, body) in enumerate(sent) if method == verb and path.endswith(end) and holds(body)]
+
+        for before, after in zip(waiting, approving):
+            name, namespace = (after["metadata"][key] for key in ("name", "namespace"))
+            with self.subTest(name):
+                given, = at("PATCH", f"/{namespace}/terraforms/{name}",
+                            lambda body: body.get("spec", {}).get("approvePlan") == after["spec"]["approvePlan"])
+                self.assertEqual({key: sent[given][2]["metadata"]["annotations"][key] for key in after["metadata"]["annotations"]},
+                                 after["metadata"]["annotations"])
+                self.assertEqual(sent[given][2]["spec"], after["spec"])
+                was = at("POST", f"/{namespace}/terraforms", lambda body: body["metadata"]["name"] == name)[0]
+                self.assertEqual((sent[was][2]["spec"], sent[was][2]["metadata"]["annotations"]),
+                                 (before["spec"], before["metadata"]["annotations"]))
+                brought = at("POST", f"/{namespace}/gitrepositories", lambda body: body["spec"]["ref"].get("commit") == pin)
+                self.assertEqual(len(brought), 1, "one source for the workspaces of a namespace")
+                gone = at("DELETE", f"/{namespace}/gitrepositories/{sent[brought[0]][2]['metadata']['name']}")[0]
+                self.assertLess(max(was, brought[0]), given)
+                self.assertLess(given, gone)
+        self.assertEqual(answers, without + 3 * len(approving) + len({doc["metadata"]["namespace"] for doc in approving}))
+
+    def test_the_gates_job_is_measured_with_its_run_and_its_image(self):
+        """As Flux gets it from kustomize, whatever run is named: its file has neither, and the list of known workloads has both. The list
+        and the measurement have them from one function, so that one is compared with what kustomize is told to write."""
+        import relay_agent_guards_measure as measure
+        tree, job = "kubernetes/apps/relay-agent-jobs", {"kind": "Job", "name": guards.GATE_JOB}
+        written = [(one["source"]["name"], one["source"]["fieldPath"], path, target.get("options"))
+                   for one in yaml.safe_load(read(f"{tree}/kustomization.yaml"))["replacements"] for target in one["targets"]
+                   if all(job.get(key, value) == value for key, value in target["select"].items())
+                   for path in target["fieldPaths"] if ".env." not in path]
+        self.assertEqual(written, [
+            ("relay-agent-jobs-site", "data.gate_image", "spec.template.spec.containers.[name=gate].image", None),
+            ("relay-agent-jobs-site", "data.gate_run", "metadata.name", {"delimiter": "-", "index": guards.GATE_JOB.count("-")})])
+        image = "registry.invalid/a-cli@sha256:" + "ab" * 32
+        site, runs = re.subn(r"(?m)^  gate_run: .+$", '  gate_run: "r1-9"', read(guards.SITE))
+        site, images = re.subn(r"(?m)^  gate_image: .+$", f'  gate_image: "{image}"', site)
+        self.assertEqual((runs, images), (1, 1))
+        with mock.patch.object(measure, "read", lambda rel: site if rel == guards.SITE else read(rel)):
+            job, = [doc for doc in measure.documents(tree) if doc["kind"] == "Job"]
+            names, known = guards.table(measure.read)
+        pod, namespace = guards.pod_of(job), job["metadata"]["namespace"]
+        self.assertEqual(job["metadata"]["name"], "relay-agent-vm-gate-r1-r1-9")
+        self.assertEqual([job["metadata"]["name"]], names[namespace])
+        used = {one["image"] for one in (*pod["initContainers"], *pod["containers"])}
+        self.assertIn(image, used)
+        self.assertEqual(sorted(used), known[namespace][pod["serviceAccountName"]])
+
+    def test_the_external_secrets_of_other_applications_are_named(self):
+        """Those of one day, by their files. None is asked for here that comes later, moves or goes."""
+        there = [rel for rel in self.paths if (REPO / rel).is_file() and re.search(r"(?m)^apiVersion: external-secrets\.io/", read(rel))]
+        self.assertTrue(there)
+
+
 class Source(unittest.TestCase):
     """ADR 0052, condition 8. What the API server makes of the rules is measured (scripts/relay_agent_guards_measure.py); what
     source-controller makes of a commit without the signature is in docs/runbooks/relay-agent-applier.md, "Condition 8"."""
@@ -364,7 +528,8 @@ class Source(unittest.TestCase):
         parent, = [d["spec"] for d in yaml.safe_load_all(read(CLUSTER + "flux-system/gotk-sync.yaml")) if d["kind"] == "GitRepository"]
         self.assertEqual({k: self.object["metadata"][k] for k in ("name", "namespace")},
                          {"name": VERIFIED["name"], "namespace": "flux-system"})
-        self.assertEqual(self.object["spec"], {
+        # `suspend` may be either: a stop that has to last is a commit of that one line. That the file says it is asked above.
+        self.assertEqual({k: v for k, v in self.object["spec"].items() if k != "suspend"}, {
             "interval": "1m", "timeout": "60s", "url": parent["url"], "ref": {"branch": "main"},
             "verify": {"mode": "HEAD", "secretRef": {"name": "relay-agent-forge-key"}}})
         modules = yaml.safe_load(read("kubernetes/apps/relay-agent-iac/source/source.yaml"))["spec"]

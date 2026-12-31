@@ -219,6 +219,8 @@ cat >"$T/play.yml" <<EOF
       ansible.builtin.include_role: {name: dev_worker, tasks_from: git_identity}
     - name: Gitea credential switch
       ansible.builtin.include_role: {name: dev_worker, tasks_from: openbao_switch}
+    - name: GitHub login for git, and its removal where it is off
+      ansible.builtin.include_role: {name: dev_worker, tasks_from: github_credential}
 EOF
 
 # ---- helpers ---------------------------------------------------------------------------------------
@@ -419,6 +421,101 @@ play false -e dev_worker_agent_inputs_changed=true
 expect_rc "11b: converges" 0
 [ "$(cat "$T/agent/restarts")" -gt "$before" ] && ok "11c: the agent was restarted" || bad "11c: the agent was restarted"
 expect_login "11d" dev-worker-bot "$SHARED"
+
+echo "[14] the GitHub login: rendered through the switch and verified, idempotent, re-rendered, removed when the field goes or the login is off"
+play false
+expect_rc "14a: converged" 0
+printf 'stale\n' >"$ETC/github-hosts.ctmpl"   # every host gets the template; only a host that renders it restarts
+before="$(cat "$T/agent/restarts")"
+play false
+expect_rc "14a2: converges" 0
+[ "$(cat "$T/agent/restarts")" = "$before" ] && ! grep -q stale "$ETC/github-hosts.ctmpl" \
+  && ok "14a3: a changed GitHub template is laid down without restarting an agent that does not render it" \
+  || bad "14a3: a changed GitHub template is laid down without restarting an agent that does not render it"
+# tasks/openbao.yml makes ~/.config/gh and sets the fact after its probe; neither is in this play. gh: a stub
+# where the helper task looks for it (git never runs it here).
+mkdir -p "$T/home-a/.config/gh" "$T/home-b/.config/gh"
+printf '#!/bin/sh\nexit 0\n' >"$T/stubs/gh"
+chmod +x "$T/stubs/gh"
+GHBIN=(-e "dev_worker_github_gh_bin=$T/stubs/gh")
+GH=(-e dev_worker_github_token_from_openbao=true -e dev_worker_github_token_present=true "${GHBIN[@]}")
+GHPAIR="$(printf '\n%s' "!$T/stubs/gh auth git-credential")"
+REC="$ETC/github-hosts.rendered"
+ghpair() { git -C / config --file "$1/.gitconfig" --get-all credential.https://github.com.helper; }
+rendered_ok() { # both users' hosts.yml rendered: non-empty, 0600, naming cchifor
+  local h f
+  for h in "$T/home-a" "$T/home-b"; do
+    f="$h/.config/gh/hosts.yml"
+    [ -s "$f" ] && [ "$(stat -c %a "$f")" = 600 ] && grep -qx '    user: cchifor' "$f" || return 1
+  done
+}
+play false "${GH[@]}"
+expect_rc "14b: converges with the login on" 0
+good=1
+rendered_ok || good=0
+for h in "$T/home-a" "$T/home-b"; do
+  [ "$(ghpair "$h")" = "$GHPAIR" ] && [ "$(pin "$h")" = dev-worker-bot ] || good=0
+done
+[ "$good" = 1 ] && ok "14c: both users get hosts.yml (0600, naming cchifor) and git's github.com pair; the git.chifor.me pin stays" \
+  || bad "14c: both users get hosts.yml and git's github.com pair" "$(tail -n 30 "$T/log")"
+grep -q 'github-hosts.ctmpl' "$ETC/agent.hcl.last-good" && cmp -s "$ETC/github-hosts.ctmpl" "$ETC/github-hosts.ctmpl.last-good" \
+  && [ -s "$REC" ] && ok "14d: the stanza and its template are the last verified versions; the switch keeps its record" \
+  || bad "14d: the stanza and its template are the last verified versions; the switch keeps its record"
+expect_login "14e" dev-worker-bot "$SHARED"
+play false "${GH[@]}"
+expect_changed0 "14f: idempotent"
+printf 'stale\n' >"$ETC/github-hosts.ctmpl"
+before="$(cat "$T/agent/restarts")"
+play false "${GH[@]}"
+expect_rc "14f2: converges" 0
+[ "$(cat "$T/agent/restarts")" -gt "$before" ] && ok "14f3: ...and with the agent rendering it, a changed template restarts it" \
+  || bad "14f3: ...and with the agent rendering it, a changed template restarts it"
+rm -f "$T/home-a/.config/gh/hosts.yml"   # what `gh auth logout` does
+play false "${GH[@]}"
+expect_rc "14g: converges" 0
+[ -s "$T/home-a/.config/gh/hosts.yml" ] && ok "14h: a deleted hosts.yml forces the restart that renders it again" \
+  || bad "14h: a deleted hosts.yml forces the restart that renders it again"
+# What gh may make of a rendered file: another account (`gh auth login`, `switch`), another mode.
+printf 'github.com:\n    user: someone\n' >"$T/home-b/.config/gh/hosts.yml"
+chmod 644 "$T/home-a/.config/gh/hosts.yml"
+play false "${GH[@]}"
+expect_rc "14h2: converges" 0
+rendered_ok && ok "14h3: a hosts.yml naming another account, or with another mode, is rendered again (no rollback)" \
+  || bad "14h3: a hosts.yml naming another account, or with another mode, is rendered again (no rollback)" \
+    "$(grep -E 'fatal|FAILED|msg' "$T/log" | tail -n 8)"
+# The field goes from the vault while the login stays on: the probe makes the fact false.
+play false -e dev_worker_github_token_from_openbao=true -e dev_worker_github_token_present=false "${GHBIN[@]}"
+expect_rc "14o: converges with the field gone" 0
+! grep -q 'github-hosts' "$ETC/agent.hcl" && [ ! -e "$T/home-a/.config/gh/hosts.yml" ] && [ ! -e "$T/home-b/.config/gh/hosts.yml" ] \
+  && [ ! -e "$REC" ] && [ "$(ghpair "$T/home-a")" = "$GHPAIR" ] \
+  && ok "14p: the stanza, both rendered logins and the record go; git's pair is left alone" \
+  || bad "14p: the stanza, both rendered logins and the record go; git's pair is left alone"
+# On again. Then gh rewrites one file without the marker line, another names someone else, and the login is
+# turned off.
+play false "${GH[@]}"
+expect_rc "14q: on again" 0
+sed -i 1d "$T/home-a/.config/gh/hosts.yml"
+printf 'github.com:\n    user: someone\n' >"$T/home-b/.config/gh/hosts.yml"
+play false
+expect_rc "14i: converges with the login off" 0
+grep -q 'github-hosts' "$ETC/agent.hcl" && bad "14j: the stanza is gone from agent.hcl" || ok "14j: the stanza is gone from agent.hcl"
+[ ! -e "$T/home-a/.config/gh/hosts.yml" ] && [ ! -e "$T/home-b/.config/gh/hosts.yml" ] && [ ! -e "$REC" ] \
+  && ok "14k: with the record, every hosts.yml goes (the marker-less one too), then the record" \
+  || bad "14k: with the record, every hosts.yml goes (the marker-less one too), then the record"
+[ "$(ghpair "$T/home-a")" = "$GHPAIR" ] && ok "14l: git's github.com pair is left alone" || bad "14l: git's github.com pair is left alone"
+expect_login "14m" dev-worker-bot "$SHARED"
+# No record now: a login made by hand stays, a stray file that carries the marker goes.
+printf 'github.com:\n    user: someone\n' >"$T/home-b/.config/gh/hosts.yml"
+{ head -n 1 "$ETC/github-hosts.ctmpl"; printf 'github.com:\n'; } >"$T/home-a/.config/gh/hosts.yml"
+play false
+expect_rc "14r: converges" 0
+[ ! -e "$T/home-a/.config/gh/hosts.yml" ] && [ -s "$T/home-b/.config/gh/hosts.yml" ] \
+  && ok "14s: without the record, a hand-made login is kept and only a file carrying the marker goes" \
+  || bad "14s: without the record, a hand-made login is kept and only a file carrying the marker goes"
+play false
+expect_changed0 "14n: idempotent with the login off"
+rm -f "$T/home-b/.config/gh/hosts.yml"
+for h in a b; do git -C / config --file "$T/home-$h/.gitconfig" --unset-all credential.https://github.com.helper; done
 
 fresh() { # a rebuilt slot: the agent never ran, nothing in /etc/openbao-agent, no credential, no pin
   rm -rf "$ETC"; mkdir -p "$ETC"

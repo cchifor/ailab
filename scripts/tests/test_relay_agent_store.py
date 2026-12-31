@@ -58,6 +58,23 @@ class StoreAlert(unittest.TestCase):
                          if r.get("alert") == "ProxmoxThinPoolDataHigh")
         self.assertLess(self.spec["capacity"]["source_pool_max_percent"], int(pool_high["expr"].rsplit("> ", 1)[1]))
 
+    def test_the_vms_of_each_step_fit_at_their_full_size(self):
+        site = load(ROOT / "kubernetes/infra/relay-agent-identity/site.yaml")
+        guests, room, template = self.spec["capacity"]["guests"], identity.store_pool_gib(self.store), site["template"]["root_disk_gb"]
+        test_vm, agent = (template + site[of]["workspace_disk_gb"] for of in ("test_vm", "relay"))
+        # What the preflight counts, and 2 GiB for what it does not: the cloud-init drive and the release's disk of the build VM.
+        self.assertLessEqual(template + (guests + 1) * test_vm + 2, room)
+        # An agent has a workspace of its own size, and comes when the test VM is gone.
+        self.assertLessEqual(template + guests * agent, room)
+
+    def test_the_pages_name_the_committed_sizes(self):
+        size, image, room = self.store["size_gib"], self.store["image_gib"], identity.store_pool_gib(self.store)
+        runbooks = ROOT / "docs/runbooks"
+        text = (runbooks / "relay-agent-bootstrap.md").read_text(encoding="utf-8")
+        for said in (f"size_gib ({size} GiB)", f"thin pool, {room} GiB,", f" {image} GiB, ext4,", f"into the {room} GiB for VM disks"):
+            self.assertIn(said, text)
+        self.assertIn(f"which is a hard cap | {size} GiB (", (runbooks / "relay-agent-vm-proxmox-identity.md").read_text(encoding="utf-8"))
+
     def test_the_exporter_on_the_node_already_reads_the_pool_the_store_is_cut_from(self):
         defaults = load(ROOT / "ansible/roles/pve_base/defaults/main.yml")
         node = load(ROOT / f"ansible/host_vars/{self.spec['node']}.yml")

@@ -49,9 +49,9 @@ Mount `af` (KV v2), prefix `estate/`, one path per system:
 
 | Path | Fields | Where the value came from | Other live homes (rotation must touch ALL) |
 |---|---|---|---|
-| `af/estate/proxmox` | `root_password`, `api_token` | `.env` `NODE_ROOT_PASSWORD`; `pve_api_token` in `terraform.tfvars` | root password: `.env` + typed into the registry-lxc tfvars (root@pam gate; the ai-lxc module that used it was retired 2026-12-08, ADR 0044); api_token: **five** gitignored tfvars files (`tofu/`, `kubernetes/infra{,/agent-nodes,/dev-workers,/runners}`) |
+| `af/estate/proxmox` | `root_password`, `api_token` | `.env` `NODE_ROOT_PASSWORD`; `pve_api_token` in `terraform.tfvars` | root password: `.env` + typed into the registry-lxc tfvars (root@pam gate; the ai-lxc module that used it was retired 2026-12-08, ADR 0044); api_token: **five** gitignored tfvars files (`tofu/`, `kubernetes/infra{,/agent-nodes,/dev-workers,/runners}`), and the operator VM's copy, field `pve_api_token` of `af/operator-hosts/dev-operator` (its bao agent renders it; [openbao-dev-workers.md, "The operator VM (dev-operator)"](openbao-dev-workers.md#the-operator-vm-dev-operator)) |
 | `af/estate/qnap` | `admin_user`, `admin_password` | `.env` `QNAP_SSH_USER` / `QNAP_ADMIN_PASSWORD` | `.env`; possibly the same account as Trident's `kubernetes/apps/qnap-storage/backend-secret.sops.yaml` — VERIFY before rotating, Trident breaks on the next PVC op otherwise |
-| `af/estate/cloudflare` | `api_token` | `.env` `CLOUDFLARE_API_TOKEN` (verified identical to `cloudflare_dns_api_token` in `ansible/secrets/registry.sops.yaml`) | `.env` (tofu provider reads env only); `ansible/secrets/registry.sops.yaml` (certbot on the registry LXC); `kubernetes/apps/infrastructure/cert-manager/cloudflare-api-token.sops.yaml` (DNS-01) — **three consumers, one token** |
+| `af/estate/cloudflare` | `api_token` | `.env` `CLOUDFLARE_API_TOKEN` (verified identical to `cloudflare_dns_api_token` in `ansible/secrets/registry.sops.yaml`) | `.env` (tofu provider reads env only); `ansible/secrets/registry.sops.yaml` (certbot on the registry LXC); `kubernetes/apps/infrastructure/cert-manager/cloudflare-api-token.sops.yaml` (DNS-01) — **three consumers, one token**; and the operator VM's copy, field `cloudflare_api_token` of `af/operator-hosts/dev-operator` (same page as the line above) |
 | `af/estate/registry` | `ci_password`, `oidc_client_secret`, `pull_password`, `trueswarm_ci_password`, `workbricks_ci_password` | `ansible/secrets/registry.sops.yaml` | same SOPS file (zot htpasswd + OIDC); the OIDC secret's pbkdf2 **hash** is separately committed in `kubernetes/apps/apps/auth/authelia-config.yaml`; `pull_password` (read-only user `pull`) is also projected to dev-workers as `af/dev-workers/common` `registry_pull_password` — rotate both; `trueswarm_ci_password` (zot user `trueswarm-ci`, push to `trueswarm/**` only) has a second home, the `cchifor/trueswarm` Gitea Actions secret `REGISTRY_PASSWORD` — rotate both; `workbricks_ci_password` (zot user `workbricks-ci`, push to `workbricks/**` only) likewise lives in the `cchifor/workbricks` Actions secret `REGISTRY_PASSWORD` — rotate both |
 | `af/estate/gitea` | `runner_registration_token` | `ansible/secrets/gitea-runner.sops.yaml` | same SOPS file (5 VM act_runners); the KEDA pool uses its own `operator/ci/runner-registration` |
 | `af/estate/github` | `app_private_key` | `ansible/secrets/github-runner.sops.yaml` | same SOPS file (`github_runner` role → runner VMs) |
@@ -247,7 +247,7 @@ The same login by hand, on a host with the `bao` CLI (the name is not in the LAN
 address is an IP and the TLS name is set; `jwt=-` reads the token from stdin):
 
 ```bash
-export BAO_ADDR=https://192.168.0.41:30820 BAO_TLS_SERVER_NAME=openbao.lan.chifor.me \
+export BAO_ADDR=https://192.168.2.41:30820 BAO_TLS_SERVER_NAME=openbao.lan.chifor.me \
   BAO_CACERT=ansible/roles/openbao_agent/files/ailab-root-ca.crt
 BAO_TOKEN="$(kubectl --context admin@ai -n openbao-clients create token home-net-unifi \
     --duration=10m --audience=openbao-home-net-unifi \
@@ -351,7 +351,7 @@ it.
   token via the vault provider, scripts via a helper) is the second half of this work.
 - The Proxmox api_token exists in five tfvars copies; collapsing those to one sourced location
   would shrink the rotation surface from six edits to two.
-- The pve/cloud GPU cluster (cloud1–3, 192.168.0.20–.22) has no credential here — it is outside the
+- The pve/cloud GPU cluster (cloud1–3, 192.168.2.20–.22 on Infra since 2026-12-31) has no credential here — it is outside the
   estate's IaC entirely (no tofu root, no ansible group); onboarding it is its own task.
 - `.env` `SSO_PASSWORD` has zero consumers in the repo and is not in `.env.example` — confirm and
   delete rather than escrow.

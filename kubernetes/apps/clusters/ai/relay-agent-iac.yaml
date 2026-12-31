@@ -7,11 +7,11 @@
 #   relay-agent-iac-sdn   the SDN workspace (relay-agent-iac-sdn.yaml)
 #   relay-agent-iac-vm    the template and pool workspaces (relay-agent-iac-vm.yaml)
 #
-# SHIPPED SUSPENDED, like the controller it follows: merging creates nothing in the cluster. Unsuspend by a reviewed
-# change, after `tofu-controller` runs and its no-op proof has passed and is recorded (docs/runbooks/tofu-controller.md,
-# ADR 0052's conditions; relay-agent-applier.md, "Conditions before a credentialed workspace").
+# SHIPPED SUSPENDED, like the controller it follows, and switched on by a reviewed change after `tofu-controller` runs and its
+# no-op proof has passed (docs/runbooks/tofu-controller.md). The conditions of ADR 0052 are asked before the first workspace, not
+# here (relay-agent-applier.md, "Conditions before a credentialed workspace").
 #
-# NOTHING IS APPLIED TO PROXMOX BY UNSUSPENDING IT EITHER. No workspace is in this unit, and every workspace has
+# NOTHING IS APPLIED TO PROXMOX BY THIS UNIT. No workspace is in it, and every workspace has
 # `approvePlan: ""`: the controller plans, stores the readable plan, and waits for a commit that names that plan and the
 # spec it was made from (scripts/relay_agent_approval.py). While an input is unset:
 #   * site/site-values.yaml is GENERATED (scripts/relay_agent_site.py); an empty Proxmox CIDR is refused by the API
@@ -53,4 +53,4 @@ spec:
   path: ./kubernetes/apps/relay-agent-iac
   prune: true
   wait: false
-  suspend: true
+  suspend: false

@@ -31,7 +31,7 @@ data:
     # without it and, from the git history, any later `yes`. A state exists under this passphrase from then on. If the
     # document is missing then, the vault was wiped, and a new passphrase would replace the last copy of the old one in
     # the cluster at the next ExternalSecret refresh.
-    MAY_GENERATE=yes
+    MAY_GENERATE=no
     bao token lookup >/dev/null
 
     # Drift guard: a policy changed outside git stops the Job before anything is written. On a policy change here,

@@ -285,7 +285,7 @@ of the 2026-12-26 amendment above ("cloud-ci-9 stays quarantined"). It had been
 quarantined since 2026-11-17: cloud2's bad RAM corrupted layers it had just built (platform #2810), and the
 VM stayed stopped with onboot off (cloudlab `started = false`). Its entry leaves cloudlab's
 `kubernetes/infra/ci-runners/variables.tf`, so the next apply destroys the VM and its disk, and its Gitea
-registration is deleted. Its address `.13` goes to ailab's operator VM `operator-1` (`docs/network-plan.md`).
+registration is deleted. Its address `.13` goes to ailab's operator VM `operator-1`, renamed `dev-operator` on 2026-12-28 (`docs/network-plan.md`).
 cloud2 keeps cloud-ci-10/11 and cloud-ci-16/17/18 (cloudlab #75). A runner on cloud2 after a clean host memory
 test takes a new name and a new address.
 

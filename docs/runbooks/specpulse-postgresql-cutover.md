@@ -938,9 +938,40 @@ SWITCH the way back is BACK BEFORE SWITCH, never a revert.
 ## A pin during the move
 
 **The image pin, `move.sh` and `checks.py` are frozen from the merge of MOVE until the Jobs of the move are out of
-Git, and the pull request that takes them out comes before any pin.** That pull request is the last one of "The days
-after", or step 1 of a way back; if a pin cannot wait for it, the pin's own pull request takes the finished Jobs out of
-`kubernetes/apps/specpulse-move/kustomization.yaml` first.
+the list that Flux applies, and the pull request that takes them out comes before any pin.** That pull request is the
+last one of "The days after", or step 1 of a way back; if a pin cannot wait for it, the pin's own pull request takes
+the finished Jobs out of `kubernetes/apps/specpulse-move/kustomization.yaml` first.
+
+**No Job is listed since the pin of application #263 (2026-12-28), which could not wait.** The move had ended on
+2026-12-27 with `MOVE_OK`, `COMPARE_OK` and `RESUME_OK`, and those lines are on the record of the move. The pin's pull
+request took the five finished Jobs out of the list: the preflight, the look at the file, the move, the comparison and
+the resume. Flux prunes their objects, with their pods and logs. Their files stay in Git until the tidying, and
+`backup.yaml` stays in the list ("The days after", 3). So that pin ran no Job, and neither does a later pin or a
+re-pin of an earlier digest. Two tests keep the list without a Job: `test_no_job_is_listed` in
+`scripts/tests/test_specpulse_move.py`, and `scripts/tests/test-specpulse-move-render.sh` on what kustomize builds. A
+pull request that lists a Job again, as TIDY and a way back do, changes them, and the freeze holds again for as long
+as its Job is listed.
+
+**A Job that is listed again runs under the image that is pinned at that time**, not under the one it was rehearsed
+with. So before the pull request that lists it is merged, two things are required:
+
+1. The render test (`scripts/tests/test-specpulse-move-render.sh`) and the contract tests
+   (`scripts/tests/test_specpulse_move.py`) with that pin. Neither of them runs the image.
+2. **A rehearsal under that pin**, because no test shows what the image's commands do: the Job's mode of `move.sh`,
+   run with the pinned image against a throwaway PostgreSQL server with TLS and a copy of the data, never against the
+   site's database. There is no step-by-step procedure for it here; the run of 2026-12-26 under "The window"
+   (`Measured on 2026-12-26`) is the form to follow. "The restore rehearsal" is something else: it proves dump and
+   restore with the server's image, and runs none of the application's commands.
+
+- Since application #262, which the image of the #263 pin has, `specpulse db <subcommand>` and
+  `migrate --for-import` refuse a PostgreSQL server on another host unless the environment has `PGSSLMODE=verify-full`.
+  Every Job file in `kubernetes/apps/specpulse-move/` that names the server already sets `PGSSLMODE` to `verify-full`
+  and sets `PGSSLROOTCERT`: `preflight-job.yaml`, `move-job.yaml`, `compare-job.yaml` and `resume-job.yaml`.
+  `source-job.yaml` names no server. `test_every_job_keeps_the_contract` in `scripts/tests/test_specpulse_move.py`
+  holds the environment of each of the five files, listed or not, to exactly what its mode needs, these two included.
+- The prepared way-back pull requests were written while the site ran the image of the move (digest prefix
+  `c77f6d23`), and they no longer merge cleanly. Whoever takes up one that is still open rebases it and runs the same
+  tests first.
 
 Why: Flux replaces a Job whose template has changed, and a replaced Job runs again
 (`kustomize.toolkit.fluxcd.io/force: enabled`, the repository's guard for every Job that Flux applies). The image is

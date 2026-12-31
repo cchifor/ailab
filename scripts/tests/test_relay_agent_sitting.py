@@ -140,7 +140,7 @@ class Sitting(unittest.TestCase):
     def test_the_page_of_the_hosts_has_the_line_the_order_and_the_conditions(self):
         words = " ".join(run("C")[1].split())
         for said in ("archive --commit", '--approved "<the line>" host', '--approved "<the line>" identity', "`--dry-run`", "`Quorate: Yes`",
-                     "etcd has all three members healthy", "until it is approved that the forge token of this run is made for it"):
+                     "etcd has all three members healthy", "The forge token that it needs is made for this run and deleted after it"):
             self.assertIn(said, words)
         act = words[words.index("act 12, "):words.index("act 13, ")]
         self.assertRegex(act, r"The order: `ai-node3`.* `ai-node1`.* `ai-node2`.*[Bb]efore each of the last two.*etcd.*Quorate")

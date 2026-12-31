@@ -18,6 +18,7 @@
       '{{ inventory_hostname }}' is in the inventory group(s) {{ group_names | join(', ') }}. relay_agent_vm is
       applied to a throwaway image build machine only (docs/runbooks/relay-agent-vm-image.md).
 
+# The home is directly below /home, because that is where the image check looks for keys and logins (`homes`).
 - name: Check the user, path and kernel-panic settings
   ansible.builtin.assert:
     that:
@@ -25,7 +26,7 @@
       - relay_agent_vm_group is match('^[a-z_][a-z0-9_-]{0,30}$')
       - relay_agent_vm_uid | int >= 1000
       - relay_agent_vm_gid | int >= 1000
-      - relay_agent_vm_home is match('^/[A-Za-z0-9/._-]+$')
+      - relay_agent_vm_home is match('^/home/[A-Za-z0-9_][A-Za-z0-9._-]*$')
       - relay_agent_vm_npm_dir is match('^[A-Za-z0-9._-]+$')
       - relay_agent_vm_workspace_mount is match('^/[A-Za-z0-9/._-]+$')
       - relay_agent_vm_pi_root is match('^/[A-Za-z0-9/._-]+$')
@@ -33,7 +34,8 @@
       - relay_agent_vm_kernel_panic_on_oops | int in [0, 1]
     fail_msg: >-
       relay_agent_vm_user, _group, _uid, _gid, _home, _npm_dir, _workspace_mount, _pi_root or the
-      kernel-panic settings are malformed (defaults/main.yml says what each is).
+      kernel-panic settings are malformed (defaults/main.yml says what each is), or the home is not a directory
+      directly below /home.
     quiet: true
 
 # The mount point's shape is what makes the unit's name (vars/main.yml, relay_agent_vm_cache_mount_unit) need

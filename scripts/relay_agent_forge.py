@@ -5,7 +5,7 @@ VM-per-agent provider (relay issue 1051). Used by .gitea/workflows/relay-agent-s
 scripts/relay_agent_plan_review.py, by .gitea/workflows/relay-agent-plan-review.yaml.
 
     printf '%s\\n' "$FORGE_TOKEN" | python scripts/relay_agent_forge.py propose --api URL --repo OWNER/NAME \\
-        --branch relay-agent/NAME --title TEXT --body-file FILE PATH...
+        --branch relay-agent/NAME --title TEXT --body-file FILE [--label NAME] PATH...
     printf '%s\\n' "$FORGE_TOKEN" | python scripts/relay_agent_forge.py withdraw --api ... --branch relay-agent/NAME \\
         --reason TEXT
 
@@ -55,6 +55,7 @@ CHECK_CONTEXT = "relay-agent-automation / checks run before this commit was prop
 AUTHOR = ("relay-agent-automation", "relay-agent-automation@noreply.invalid")
 MAX_BODY = 240 * 1024
 PAGE = 50  # rows of a list in one answer; the forge gives no more than 50 either (`max_response_items` of its /settings/api)
+USER_AGENT = "relay-agent-forge/1"  # the forge's public address refuses Python's default client name
 
 
 class Problem(Exception):
@@ -68,6 +69,17 @@ class NotMarked(Problem):
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
+
+
+def of_the_address(error):
+    """What to say of a 403 that comes from the forge's public address, or "". Its whole answer is the documented
+    `error code: 1010`. Every other answer, also one with another code, is not taken for it, and nothing of that is repeated.
+    This function stands in three programs on purpose, because each of them runs alone."""
+    try:
+        said = re.fullmatch(rb"error code: 1010\r?\n?", error.read(64)) if error.code == 403 else None
+    except (OSError, http.client.HTTPException):
+        said = None
+    return ": error code: 1010, from the forge's public address and not from the forge" if said else ""
 
 
 class Forge:
@@ -89,10 +101,13 @@ class Forge:
                                          data=None if body is None else json.dumps(body).encode("utf-8"))
         request.add_header("Authorization", f"token {self.token}")
         request.add_header("Content-Type", "application/json")
+        request.add_header("User-Agent", USER_AGENT)
         try:
             with self.opener.open(request, timeout=30) as response:
                 return response.status, response.read()
         except urllib.error.HTTPError as error:
+            if said := of_the_address(error):
+                raise Problem(f"the forge answered HTTP {error.code} for {method} {path.split('?')[0]}{said}") from None
             return error.code, b""
         except (OSError, http.client.HTTPException) as error:  # the last is an answer that breaks off
             raise Problem(f"the forge could not be reached: {type(error).__name__}") from None
@@ -212,7 +227,9 @@ def propose(forge, root, branch, title, body, paths, push=None, labels=(), about
     on the pull request from its first moment: a label that says "no automatic merge" may not arrive after one. ABOUT is
     what the reader decides on and the diff does not show (the text of a plan): with another one it is another proposal."""
     check_branch(branch)
-    label_ids = forge.label_ids(labels) if labels else []
+    # Asked for before anything is pushed, and only when they are needed: a fault there says nothing about a pull request that
+    # is open with its labels.
+    label_ids = [] if has_labels(forge.open_pulls().get(branch) if labels else None, labels) else forge.label_ids(labels)
     if len(body.encode("utf-8")) > MAX_BODY:
         raise Problem("the pull request's text is too long to be read in one piece: not proposed")
     git(root, "add", "--", *paths)
@@ -232,6 +249,8 @@ def propose(forge, root, branch, title, body, paths, push=None, labels=(), about
         lease = f"--force-with-lease=refs/heads/{branch}:{remote[0] if remote else ''}"
         (push or git)(root, "push", "--quiet", lease, "origin", f"{head}:refs/heads/{branch}")
     pull = forge.open_pulls().get(branch)
+    if not label_ids and not has_labels(pull, labels):
+        label_ids = forge.label_ids(labels)  # it was open with them at the first look
     if pull is None:
         opened = {"base": "main", "head": branch, "title": title, "body": body}
         if label_ids:
@@ -243,7 +262,10 @@ def propose(forge, root, branch, title, body, paths, push=None, labels=(), about
             withdraw(forge, root, branch, "Closed by the automation: the forge did not set its labels.", push)
             raise Problem(f"the forge opened the pull request of {branch} without {', '.join(labels)}: closed again")
     elif not has_labels(pull, labels):
-        forge.call("POST", f"/issues/{int(pull['number'])}/labels", {"labels": label_ids})
+        # The forge answers with all the labels that the pull request has then.
+        if not has_labels({"labels": forge.call("POST", f"/issues/{int(pull['number'])}/labels", {"labels": label_ids})}, labels):
+            withdraw(forge, root, branch, "Closed by the automation: the forge did not set its labels.", push)
+            raise Problem(f"the forge left the pull request of {branch} without {', '.join(labels)}: closed")
         forge.call("PATCH", f"/pulls/{int(pull['number'])}", {"title": title, "body": body})
         done = "updated"
     elif same and pull.get("title") == title and (pull.get("body") or "") == body:
@@ -302,6 +324,7 @@ def main(argv=None, stdin=None, opener=None, root=ROOT):
         if verb == "propose":
             one.add_argument("--title", required=True)
             one.add_argument("--body-file", required=True)
+            one.add_argument("--label", action="append", default=[], help="is on the pull request while that is open")
             one.add_argument("paths", nargs="+")
         else:
             one.add_argument("--reason", required=True)
@@ -310,8 +333,19 @@ def main(argv=None, stdin=None, opener=None, root=ROOT):
         forge = Forge(args.api, args.repo, (stdin or sys.stdin).readline().rstrip("\r\n"), opener)
         if args.command == "propose":
             body = pathlib.Path(args.body_file).read_text(encoding="utf-8")
-            print(f"relay_agent_forge: {args.branch}: "
-                  f"{propose(forge, root, args.branch, args.title, body, args.paths)}")
+            try:
+                done = propose(forge, root, args.branch, args.title, body, args.paths, labels=args.label)
+            except Problem as error:
+                if not args.label or isinstance(error, NotMarked):
+                    raise
+                # What could not be brought up to date is closed: `carry_out` of relay_agent_plan_review.py does so, too.
+                # Only a status that was not written leaves it open.
+                print(f"relay_agent_forge: {args.branch}: not brought up to date: {error}", file=sys.stderr)
+                closed = withdraw(forge, root, args.branch, "Closed by the automation: it could not be brought up to date with its label. "
+                                                            "It opens again when that works.")
+                print(f"relay_agent_forge: {args.branch}: {'closed' if closed else 'no open pull request'}", file=sys.stderr)
+                return 1
+            print(f"relay_agent_forge: {args.branch}: {done}")
         else:
             print(f"relay_agent_forge: {args.branch}: "
                   + ("closed" if withdraw(forge, root, args.branch, args.reason) else "no open pull request"))

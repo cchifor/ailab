@@ -21,10 +21,17 @@
   tags: [always]
 
 # FIRST change on the machine: no package installed below may start its service during the build (dockerd
-# would start with its built-in configuration before daemon.json exists). Removed again by checks.yml.
+# would start with its built-in configuration before daemon.json exists). Removed again by checks.yml. Both on every
+# tag: more task files than packages.yml and docker.yml install packages.
 - name: Keep package installs from starting services during the build
   ansible.builtin.import_tasks: build_guard.yml
-  tags: [relay_agent_vm_packages, relay_agent_vm_docker]
+  tags: [always]
+
+# Before the first install, on every tag: an upgrade that begins by itself takes apt's lock from the installs below. The guard above
+# does not keep systemd's timers from starting one.
+- name: Ubuntu's own upgrades are off, in this build and in every clone
+  ansible.builtin.import_tasks: own_upgrades.yml
+  tags: [always]
 
 - name: Base packages, yq, qemu-guest-agent
   ansible.builtin.import_tasks: packages.yml
@@ -53,8 +60,8 @@
   ansible.builtin.import_tasks: kernel_panic.yml
   tags: [relay_agent_vm_kernel_panic]
 
-# Needs user.yml: bubblewrap is exercised as the relay user.
-- name: Codex sandbox prerequisites (bubblewrap and the bwrap-userns AppArmor profile)
+# Needs user.yml: bubblewrap and the right to a user namespace are exercised as the relay user.
+- name: Sandbox prerequisites (bubblewrap for Codex, the AppArmor profiles of bubblewrap and of Playwright's Chromium)
   ansible.builtin.import_tasks: sandbox.yml
   tags: [relay_agent_vm_sandbox]
 

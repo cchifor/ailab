@@ -1,11 +1,12 @@
 """Pins the contract of the Jobs that move the one hosted workspace (specpulse.ai) from SQLite to PostgreSQL
 (kubernetes/apps/specpulse-hosted-move, application issue #168; docs/runbooks/specpulse-hosted-postgresql-cutover.md), at
-every step of the move: the same tests run on the preflight, the move, the switch, the resume, the tidying and the way back.
+every step of the move: the same tests run on the preflight, the move, the switch, the resume, the tidying and the way back,
+and on the list without a Job that a pin leaves once the move has ended.
 
 What each Job may mount and reach, that nothing names the private key of the database's CA or puts the workspace's key into
-an argument, that the Jobs and the site have one image, name one workspace and one database, that the gate and a completed
-copy off the volume stand before the move, that the copy leaves the registry's volume out, and which Job may stand beside
-which form of the site. The gate's script runs here against listings. The script of the move differs from the private site's
+an argument, that the Jobs and the site have one image, name one workspace and one database, that a completed copy off
+the volume stands before the move, that the copy leaves the registry's volume out, and which Job may stand beside which
+form of the site. The script of the move differs from the private site's
 copy only as script-differences.txt records. Its behaviour is in test-specpulse-move.sh (`app.db`), the rendered manifests
 are in test-specpulse-hosted-move-render.sh.
 """
@@ -19,7 +20,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 import yaml
@@ -29,10 +29,10 @@ import test_specpulse_hosted_identity as base  # noqa: E402  (its TestCases are 
 
 REPO, load = base.REPO, base.load
 MOVE = REPO / "kubernetes/apps/specpulse-hosted-move"
-GATE, COPY = MOVE / "gate", MOVE / "copy"  # each has a Flux Kustomization of its own, before the move's
+COPY = MOVE / "copy"  # it has a Flux Kustomization of its own, before the move's
 RESTORE, CHECK = MOVE / "restore", MOVE / "restore-check"  # the rehearsal: the trial copy restored, and read
-RECORD = MOVE / "restore-rehearsal.txt"  # its last line, from the gate on
-EVERYWHERE = (MOVE, GATE, COPY, RESTORE, CHECK)
+RECORD = MOVE / "restore-rehearsal.txt"  # its last line, from GATE on
+EVERYWHERE = (MOVE, COPY, RESTORE, CHECK)
 PRIVATE = REPO / "kubernetes/apps/specpulse-move"  # the private site's move: its copy of the script is the other one
 DIFFERENCES = MOVE / "script-differences.txt"
 APP = REPO / "kubernetes/apps/specpulse-hosted/app"
@@ -99,6 +99,13 @@ def objects(directory):
 
 def jobs():
     return {doc["metadata"]["name"]: doc for doc in objects(MOVE) if doc["kind"] == "Job"}
+
+
+def kept():
+    """Every Job that has a file here, listed or not, and every listed one: a pin takes the finished Jobs out of the
+    list and their files stay until the tidying, so a pull request can list one again as it stands."""
+    filed = [doc for path in sorted(MOVE.glob("*-job.yaml")) for doc in load(path) if doc["kind"] == "Job"]
+    return {doc["metadata"]["name"]: doc for doc in filed} | jobs()
 
 
 def pod(doc):
@@ -326,8 +333,8 @@ def problems(job):
     return found
 
 
-def step_problems(names, replicas, backend, *, copied, gated, maintenance):
-    """Whether these Jobs, the copy off the volume, the gate and the edge's marker may stand beside this form of the site."""
+def step_problems(names, replicas, backend, *, copied, maintenance):
+    """Whether these Jobs, the copy off the volume and the edge's marker may stand beside this form of the site."""
     kinds = [name.split("-")[2] for name in names]
     found = [f"two Jobs of {kind}" for kind in set(kinds) if kinds.count(kind) > 1]
     if replicas == 0 and not maintenance:
@@ -335,23 +342,21 @@ def step_problems(names, replicas, backend, *, copied, gated, maintenance):
     if "move" in kinds and backend == "sqlite":
         if replicas != 0:
             found.append("the move stands with the site at 0 replicas only")
-        if not gated:
-            found.append("a move without the gate before it")
         if not copied:
             found.append("a move without a copy off the volume before it")
         if set(kinds) - {"preflight", "move"}:
             found.append("another Job beside the move")
     if backend == "sqlite" and set(kinds) & {"compare", "resume", "tidy"}:
         found.append("a Job of the time after the switch, and the workspace is on its file")
-    if "back" in kinds and (backend != "sqlite" or gated or copied):
-        found.append("the way back has the site on its file, and waits for no gate")
+    if "back" in kinds and (backend != "sqlite" or copied):
+        found.append("the way back has the site on its file, and waits for no copy")
     if backend == "postgresql":
         if copied and "resume" in kinds:
             found.append("the copy's file goes with the resume, or Flux makes the copy again when it has expired")
         if not copied and "compare" in kinds and "resume" not in kinds:
             found.append("a switch without a copy off the volume before it")
-        if replicas != 1 or gated:
-            found.append("the site on PostgreSQL has one replica and no gate")
+        if replicas != 1:
+            found.append("the site on PostgreSQL has one replica")
         if "tidy" in kinds and (set(kinds) != {"tidy"} or copied or maintenance):
             found.append("the tidying stands alone")
         if "resume" in kinds and not {"move", "compare"} <= set(kinds):
@@ -384,7 +389,7 @@ def ca_problems(docs):
 
 class Jobs(unittest.TestCase):
     def test_every_job_keeps_the_contract(self):
-        for name, job in jobs().items():
+        for name, job in kept().items():  # the files too: a Job that is out of the list keeps the contract
             with self.subTest(name):
                 self.assertEqual(problems(job), [])
 
@@ -399,7 +404,7 @@ class Jobs(unittest.TestCase):
             self.assertTrue(ca_problems([{"kind": "Job", "metadata": {"name": "x"}, "spec": bad}]), bad)
 
     def test_the_contract_sees_what_is_wrong(self):
-        for good in jobs().values():
+        for good in kept().values():
             def broken(change):
                 job = copy.deepcopy(good)
                 change(job, pod(job), pod(job)["containers"][0])
@@ -448,37 +453,37 @@ class Steps(unittest.TestCase):
         layers = {doc["metadata"]["name"] for doc in load(FLUX)}
         copied = objects(COPY) if "specpulse-hosted-move-copy" in layers else []
         self.assertEqual(COPY.exists(), bool(copied), "a copy that Flux does not apply")
-        gated = "specpulse-hosted-move-gate" in layers
-        return copied, gated, "specpulse-ai" in load(MAINTENANCE)[0]["data"]
+        return copied, "specpulse-ai" in load(MAINTENANCE)[0]["data"]
 
     def test_the_jobs_fit_the_form_of_the_site(self):
-        copied, gated, maintenance = self.state()
+        copied, maintenance = self.state()
         self.assertEqual(step_problems(list(jobs()), deployment()["spec"]["replicas"], backend(), copied=bool(copied),
-                                       gated=gated, maintenance=maintenance), [])  # fmt: skip
+                                       maintenance=maintenance), [])  # fmt: skip
 
     def test_every_step_of_the_runbook_and_no_other(self):
         def names(*kinds):
             return [f"specpulse-hosted-{kind}-r1" for kind in kinds]
 
         on, off = True, False
-        for kinds, replicas, form, copied, gated, maintenance in (
-            (["preflight"], 1, "sqlite", off, off, off), ([], 1, "sqlite", on, off, off), ([], 1, "sqlite", off, off, off),
-            (["preflight"], 1, "sqlite", off, on, off), (["preflight"], 1, "sqlite", on, on, off),
-            (["preflight"], 1, "sqlite", on, on, on), (["preflight", "move"], 0, "sqlite", on, on, on), ([], 0, "sqlite", on, on, on),
-            (["move", "compare"], 1, "postgresql", on, off, on), (["move", "compare", "resume"], 1, "postgresql", off, off, on),
-            (["move", "compare", "resume"], 1, "postgresql", off, off, off), (["tidy"], 1, "postgresql", off, off, off),
-            (["back"], 0, "sqlite", off, off, on), (["back"], 1, "sqlite", off, off, off),
+        for kinds, replicas, form, copied, maintenance in (
+            (["preflight"], 1, "sqlite", off, off), ([], 1, "sqlite", on, off), ([], 1, "sqlite", off, off),
+            (["preflight"], 1, "sqlite", on, off), (["preflight"], 1, "sqlite", on, on),
+            (["preflight", "move"], 0, "sqlite", on, on), ([], 0, "sqlite", on, on),
+            (["move", "compare"], 1, "postgresql", on, on), (["move", "compare", "resume"], 1, "postgresql", off, on),
+            (["move", "compare", "resume"], 1, "postgresql", off, off), (["tidy"], 1, "postgresql", off, off),
+            (["back"], 0, "sqlite", off, on), (["back"], 1, "sqlite", off, off),
+            ([], 1, "postgresql", off, off),  # after the resume, a pin took the finished Jobs out of the list
         ):  # fmt: skip
-            self.assertEqual(step_problems(names(*kinds), replicas, form, copied=copied, gated=gated, maintenance=maintenance), [], kinds)
-        for kinds, replicas, form, copied, gated, maintenance in (
-            (["move"], 1, "sqlite", on, on, on), (["move"], 0, "sqlite", on, off, on), (["move"], 0, "sqlite", off, on, on),
-            (["move"], 0, "sqlite", on, on, off), (["move", "back"], 0, "sqlite", on, on, on), (["back"], 0, "sqlite", off, on, on),
-            (["move", "compare"], 1, "postgresql", on, off, off), (["move", "resume"], 1, "postgresql", on, off, on),
-            (["compare"], 0, "postgresql", on, off, on), (["compare", "tidy"], 1, "postgresql", off, off, off),
-            (["move", "compare", "resume"], 1, "postgresql", on, off, on), (["move", "compare"], 1, "postgresql", off, off, on),
-            (["resume"], 1, "sqlite", on, off, on), (["back"], 1, "postgresql", off, off, off),
+            self.assertEqual(step_problems(names(*kinds), replicas, form, copied=copied, maintenance=maintenance), [], kinds)
+        for kinds, replicas, form, copied, maintenance in (
+            (["move"], 1, "sqlite", on, on), (["move"], 0, "sqlite", off, on), (["move"], 0, "sqlite", on, off),
+            (["move", "back"], 0, "sqlite", on, on), (["back"], 0, "sqlite", on, on),
+            (["move", "compare"], 1, "postgresql", on, off), (["move", "resume"], 1, "postgresql", on, on),
+            (["compare"], 0, "postgresql", on, on), (["compare", "tidy"], 1, "postgresql", off, off),
+            (["move", "compare", "resume"], 1, "postgresql", on, on), (["move", "compare"], 1, "postgresql", off, on),
+            (["resume"], 1, "sqlite", on, on), (["back"], 1, "postgresql", off, off), ([], 0, "postgresql", off, on),
         ):  # fmt: skip
-            self.assertTrue(step_problems(names(*kinds), replicas, form, copied=copied, gated=gated, maintenance=maintenance), kinds)
+            self.assertTrue(step_problems(names(*kinds), replicas, form, copied=copied, maintenance=maintenance), kinds)
 
     def test_one_move_of_one_workspace_into_one_database(self):
         texts = "".join(path.read_text(encoding="utf-8")
@@ -502,15 +507,8 @@ class Steps(unittest.TestCase):
             self.assertNotRegex(path.read_text(encoding="utf-8"), r"sp-[0-9a-f]{32}", path.name)
         self.assertEqual([one for one in web()["env"] if "valueFrom" in one], [{"name": "SP_WORKSPACE_A", "valueFrom": WORKSPACE}])
 
-    def test_the_move_and_the_gate_have_one_start_of_the_window(self):
-        starts = {environment(pod(job)["containers"][0])["WINDOW_START"] for name, job in jobs().items() if "-move-" in name}
-        if self.state()[1]:
-            [gate] = objects(GATE)
-            starts.add(environment(pod(gate)["containers"][0])["WINDOW_START"])
-        self.assertLessEqual(len(starts), 1, starts)
-
     def test_the_copy_off_the_volume(self):
-        copied, _, _ = self.state()
+        copied, _ = self.state()
         self.assertLessEqual(len(copied), 1)
         text = RUNBOOK.read_text(encoding="utf-8")
         self.assertEqual(len(re.findall(r"`COPY_MAX_AGE` is [0-9]+ hours?", text)), 1, "how old it may be, in one place")
@@ -566,7 +564,7 @@ class Steps(unittest.TestCase):
     def test_the_copy_is_completed_before_the_move_is_made(self):
         """The move's Kustomization, which makes every Job of the window, waits for the copy's, and Flux
         calls that one Ready for one phase of the Backup alone. The resume takes the layer away."""
-        copied, _, _ = self.state()
+        copied, _ = self.state()
         if any("-move-" in name for name in jobs()) and not any("-resume-" in name for name in jobs()):
             self.assertEqual(len(copied), 1)
         if not copied:
@@ -600,7 +598,7 @@ class Steps(unittest.TestCase):
             self.assertEqual(claims[name]["spec"]["storageClassName"], "qnap-iscsi")
         used = {one["persistentVolumeClaim"]["claimName"] for one in pod(deployment())["volumes"] if "persistentVolumeClaim" in one}
         self.assertEqual(used, set(claims))
-        for path in [*MOVE.glob("*.yaml"), *GATE.glob("*.yaml"), *COPY.glob("*.yaml"), FLUX]:
+        for path in [*MOVE.glob("*.yaml"), *COPY.glob("*.yaml"), FLUX]:
             for doc in load(path):
                 self.assertNotIn(doc["kind"], ("PersistentVolume", "PersistentVolumeClaim", "Restore", "DeleteBackupRequest"), path.name)
         text = " ".join(RUNBOOK.read_text(encoding="utf-8").split())
@@ -624,7 +622,6 @@ class Rehearsal(unittest.TestCase):
         self.assertIn("-trial", backup["metadata"]["name"])
         self.assertEqual(restore["spec"]["backupName"], backup["metadata"]["name"])
         self.assertEqual((jobs(), backend(), deployment()["spec"]["replicas"]), ({}, "sqlite", 1))
-        self.assertNotIn("specpulse-hosted-move-gate", self.layers)
 
     def test_everything_is_in_the_scratch_namespace_and_goes_with_it(self):
         docs = objects(RESTORE) + objects(CHECK)
@@ -810,6 +807,14 @@ class Around(unittest.TestCase):
         self.assertEqual({f"{pin['newName']}@{pin['digest']}"}, used)
         self.assertEqual(pin["name"], IMAGE_NAME)
 
+    def test_no_job_is_listed(self):
+        """The image is in every Job's template, and Flux runs a Job again whose template has changed. The move has
+        ended, and the pin of application #263 took its finished Jobs out of the list, so that this pin and every
+        later one runs none of them again. A pull request that lists a Job again (the tidying, a way back) changes
+        this test on purpose, and no pin is merged while its Job is listed: "A pin during the move" of the private
+        site's runbook, and "After the move", 4, of this one."""
+        self.assertEqual(sorted(jobs()), [], "a pin of the site would run it again")
+
     def test_the_script_is_this_set_s_own_copy(self):
         found = kustomization(MOVE)
         [made] = found["configMapGenerator"]
@@ -893,20 +898,12 @@ class Around(unittest.TestCase):
 
     def test_flux(self):
         docs = {doc["metadata"]["name"]: doc["spec"] for doc in load(FLUX)}
-        gate = docs.pop("specpulse-hosted-move-gate", None)
         copied = docs.pop("specpulse-hosted-move-copy", None)
         restored = [docs.pop(f"specpulse-hosted-move-{name}", None) for name in ("restore", "restore-check")]
         [spec] = docs.values()
         self.assertEqual(spec["path"], "./kubernetes/apps/specpulse-hosted-move")
         self.assertEqual((spec["prune"], spec["wait"]), (True, False))
         wanted = ["specpulse-hosted-app"]
-        if gate:
-            wanted.append("specpulse-hosted-move-gate")
-            self.assertEqual((gate["path"], gate["prune"], gate["wait"]),
-                             ("./kubernetes/apps/specpulse-hosted-move/gate", True, True))  # fmt: skip
-            self.assertNotIn("dependsOn", gate)  # not the backup layer: the gate is asked before the copy is taken
-            [job] = objects(GATE)
-            self.assertGreaterEqual(int(gate["timeout"][:-1]) * 60, job["spec"]["activeDeadlineSeconds"] + 60)
         wanted += ["specpulse-hosted-move-copy"] if copied else []
         wanted += ["specpulse-hosted-move-restore-check"] if all(restored) else []
         self.assertEqual([one["name"] for one in spec["dependsOn"]], wanted)
@@ -944,90 +941,9 @@ class Around(unittest.TestCase):
     def test_the_runbook_types_no_command_into_a_pod_or_a_database(self):
         text = RUNBOOK.read_text(encoding="utf-8")
         self.assertNotRegex(text, r"(?i)drop\s+database|dropdb|create job|kubectl[^\n]* exec|\bk exec")
-        for needed in ("specpulse-hosted-before-postgresql-m1", "OFFLINE_SET_OK", "PREFLIGHT_OK", "MOVE_OK", "COMPARE_OK",
-                       "RESUME_OK", "BACK_OK", "TIDY_OK", "7,859,871,744", "11,789,807,616", "80Gi", "27 hours"):  # fmt: skip
+        for needed in ("specpulse-hosted-before-postgresql-m1", "PREFLIGHT_OK", "MOVE_OK", "COMPARE_OK",
+                       "RESUME_OK", "BACK_OK", "TIDY_OK", "7,859,871,744", "11,789,807,616", "80Gi"):  # fmt: skip
             self.assertIn(needed, text)
-
-
-class Gate(unittest.TestCase):
-    NOW = 1_790_000_000  # 2026-09-21T14:13:20Z
-
-    def stamp(self, seconds):
-        return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(seconds))
-
-    def whole(self, seconds, *, without=(), empty=()):
-        return "".join(f"{self.stamp(seconds)}/{name};{0 if name in empty else 33}\n"
-                       for name in ("COMPLETE", "control.age", "customers.age", "manifest.age", "pg.age") if name not in without)  # fmt: skip
-
-    def ask(self, listing, start, code=0):
-        with tempfile.TemporaryDirectory() as work:
-            root = pathlib.Path(work)
-            (root / "listing").write_text(listing)
-            for name, text in (("rclone", f'echo "$*" > {work}/asked; cat {work}/listing; exit {code}'),
-                               ("date", f'echo {self.NOW}')):  # fmt: skip
-                (root / name).write_text(f"#!/bin/sh\n{text}\n")
-                (root / name).chmod(0o755)
-            for name in ("access_key_id", "secret_access_key"):
-                (root / name).write_text(f"word-of-{name}\n")
-            done = subprocess.run(["sh", str(GATE / "offline-set.sh")], capture_output=True, text=True, env={
-                "PATH": f"{work}:{os.environ['PATH']}", "TMP": work, "SP_READER": work, "WINDOW_START": start,
-                "SP_TERMINATION": f"{work}/end"})  # fmt: skip
-            last = done.stdout.strip().splitlines()[-1]
-            self.assertEqual((root / "end").read_text().strip(), last)
-            self.assertNotIn("word-of-", done.stdout + done.stderr + ((root / "asked").read_text() if (root / "asked").exists() else ""))
-            self.assertEqual(done.returncode, 0 if last.startswith("OFFLINE_SET_OK") else 1)
-            return last
-
-    def test_the_newest_complete_set_decides(self):
-        start = self.NOW + 7200
-        day = 86400
-        for listing, wanted in (
-            (self.whole(start - day), "OFFLINE_SET_OK"), (self.whole(self.NOW - 60), "OFFLINE_SET_OK"),
-            (self.whole(start - 9 * day) + self.whole(start - 3600 * 20), "OFFLINE_SET_OK"),
-            (self.whole(start - day - 1), "was captured"), ("", "there is no complete"),
-            # a set that is not whole does not count, and an older whole one is too old
-            (self.whole(start - 3600 * 20, without=("COMPLETE",)), "there is no complete"),
-            (self.whole(start - 3600 * 20, without=("pg.age",)), "there is no complete"),
-            (self.whole(start - 3600 * 20, empty=("customers.age",)), "there is no complete"),
-            (self.whole(start - 2 * day) + self.whole(start - 3600, without=("COMPLETE",)), "was captured"),
-            (self.whole(start + day), "in the future"), ("other/COMPLETE;3\nCOMPLETE;3\n", "there is no complete"),
-        ):  # fmt: skip
-            self.assertIn(wanted, self.ask(listing, self.stamp(start)), listing)
-        self.assertIn("cannot be listed", self.ask(self.whole(self.NOW), self.stamp(start), code=3))
-
-    def test_the_window_is_a_time_and_not_an_old_one(self):
-        good = self.whole(self.NOW - 60)
-        for start in ("WINDOW_START_PLACEHOLDER", "", "20261321T100000Z", "2026-09-21T10:00:00Z"):
-            self.assertIn("is not a time", self.ask(good, start), start)
-        self.assertIn("is over", self.ask(good, self.stamp(self.NOW - 10801)))
-        self.assertIn("OFFLINE_SET_OK", self.ask(good, self.stamp(self.NOW - 10800)))
-
-    def test_the_script_counts_the_days_as_everybody_does(self):
-        for moment in (1_772_236_799, 1_772_323_200, 1_798_761_599, 1_798_761_600, 1_835_395_200):  # month and year ends, a leap day
-            self.NOW = moment
-            self.assertIn("OFFLINE_SET_OK", self.ask(self.whole(moment - 86400), self.stamp(moment)))
-            self.assertIn("was captured", self.ask(self.whole(moment - 86401), self.stamp(moment)))
-
-    def test_the_job(self):
-        """The reader's key of the bucket, as the job has it that copies a set off site, and nothing else."""
-        [job], [made] = objects(GATE), kustomization(GATE)["configMapGenerator"]
-        self.assertEqual((made["name"], made["namespace"], made["files"]),
-                         ("specpulse-hosted-offline-set", "backup-offsite", ["offline-set.sh"]))  # fmt: skip
-        spec, [box] = pod(job), pod(job)["containers"]
-        self.assertEqual((job["metadata"]["namespace"], job["spec"]["backoffLimit"]), ("backup-offsite", 0))
-        self.assertIs(spec["automountServiceAccountToken"], False)
-        [other] = load(REPO / "kubernetes/apps/backup/backup-offsite/rclone-specpulse-cronjob.yaml")
-        copier = other["spec"]["jobTemplate"]["spec"]["template"]["spec"]
-        self.assertEqual(box["image"], copier["containers"][0]["image"])
-        secret = next(one["secret"] for one in copier["volumes"] if one["name"] == "reader")
-        self.assertEqual([one["secret"] for one in spec["volumes"] if "secret" in one], [{**secret, "defaultMode": 0o440}])
-        self.assertEqual(set(environment(box)), {"HOME", "WINDOW_START"})
-        self.assertEqual([one["name"] for one in box["volumeMounts"] if not one.get("readOnly")], ["tmp"])
-        [tmp] = [one["emptyDir"] for one in spec["volumes"] if one["name"] == "tmp"]
-        self.assertEqual(tmp["medium"], "Memory")
-        text = (GATE / "offline-set.sh").read_text(encoding="utf-8")
-        self.assertIn("endpoint = https://192.168.1.225:7070", text)
-        self.assertEqual(re.findall(r"(?m)^ *rclone (\S+)", text), ["lsf"])  # it lists, and nothing else
 
 
 class LiveChecks(unittest.TestCase):
@@ -1092,8 +1008,6 @@ class Placeholders(unittest.TestCase):
 
     def text(self):  # not shown by a failure: it is long
         paths = [*MOVE.glob("*.yaml"), *RESTORE.glob("*.yaml"), *CHECK.glob("*.yaml"), APP / "deployment.yaml"]
-        if "gate" in FLUX.read_text(encoding="utf-8"):
-            paths += GATE.glob("*.yaml")
         return "".join(path.read_text(encoding="utf-8") for path in paths)
 
     def test_the_image_is_set(self):
@@ -1107,15 +1021,14 @@ class Placeholders(unittest.TestCase):
         self.assertEqual(len(base64.b64decode(value[1])), len("sp-") + 32)
 
     def test_the_window_is_set(self):
-        self.assertFalse("WINDOW_START_PLACEHOLDER" in self.text(), "as 20260101T200000Z, in the gate and in the move")
+        self.assertFalse("WINDOW_START_PLACEHOLDER" in self.text(), "as 20260101T200000Z, in the move")
 
     def test_the_rehearsal_is_recorded(self):
-        """No gate, no copy that counts and no later step without the record that a copy was restored and read, with the image
-        that the site has now. The trial and the rehearsal's own steps need none."""
-        layers = {doc["metadata"]["name"] for doc in load(FLUX)}
+        """No second preflight, no copy that counts and no later step without the record that a copy was restored and read,
+        with the image that the site has now. The trial and the rehearsal's own steps need none."""
         copies = [doc["metadata"]["name"] for doc in (objects(COPY) if COPY.exists() else [])]
-        if not ("specpulse-hosted-move-gate" in layers or any("-trial" not in name for name in copies)
-                or any("-preflight-" not in name for name in jobs())):  # fmt: skip
+        if not (any("-trial" not in name for name in copies)
+                or any(name != "specpulse-hosted-preflight-r1" for name in jobs())):  # fmt: skip
             return
         self.assertTrue(RECORD.exists(), "no restore-rehearsal.txt")
         [line] = [line for line in RECORD.read_text(encoding="utf-8").splitlines() if line and not line.startswith("#")]

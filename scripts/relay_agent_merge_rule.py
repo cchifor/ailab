@@ -50,6 +50,7 @@ FACTS = ("required_approvals", "enable_approvals_whitelist", "approvals_whitelis
          "push_whitelist_teams", "push_whitelist_deploy_keys", "enable_force_push", "enable_bypass_allowlist",
          "block_on_official_review_requests", "block_admin_merge_override", "protected_file_patterns")
 MOST = 4 * 1024 * 1024  # bytes of one answer: a longer one is refused, not cut
+USER_AGENT = "relay-agent-merge-rule/1"  # the forge's public address refuses Python's default client name
 OWNER, REVIEWERS = "chifor", ("reviewer-claude", "reviewer-codex")
 APPROVALS = 1  # as the runbook names it: with 0 the list of who may approve proves nothing
 
@@ -180,6 +181,17 @@ def required_contexts(root=ROOT):
     return sorted(line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#"))
 
 
+def of_the_address(error):
+    """What to say of a 403 that comes from the forge's public address, or "". Its whole answer is the documented
+    `error code: 1010`. Every other answer, also one with another code, is not taken for it, and nothing of that is repeated.
+    This function stands in three programs on purpose, because each of them runs alone."""
+    try:
+        said = re.fullmatch(rb"error code: 1010\r?\n?", error.read(64)) if error.code == 403 else None
+    except (OSError, http.client.HTTPException):
+        said = None
+    return ": error code: 1010, from the forge's public address and not from the forge" if said else ""
+
+
 def read_forge(url, token, opener=None, shape=dict):
     """The forge's answer, of the type SHAPE: JSON, or for `str` a file as it is."""
     if not TOKEN.fullmatch(token):
@@ -187,7 +199,7 @@ def read_forge(url, token, opener=None, shape=dict):
     if opener is None:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect,
                                              urllib.request.HTTPSHandler(context=ssl.create_default_context())).open
-    request = urllib.request.Request(url, headers={"Authorization": "token " + token, "Accept": "application/json"})
+    request = urllib.request.Request(url, headers={"Authorization": "token " + token, "Accept": "application/json", "User-Agent": USER_AGENT})
     try:
         with opener(request, timeout=30) as response:
             # One byte more than the limit, so that a longer answer is seen and not held. With an amount http.client says nothing
@@ -202,7 +214,8 @@ def read_forge(url, token, opener=None, shape=dict):
             answer = answer.decode("utf-8") if shape is str else json.loads(answer)
     except urllib.error.HTTPError as error:
         with error:
-            raise (NotThere if error.code == 404 else Problem)(f"the forge answered {error.code} for {url}") from None
+            raise (NotThere if error.code == 404 else Problem)(
+                f"the forge answered {error.code} for {url}{of_the_address(error)}") from None
     except (OSError, ValueError, http.client.HTTPException) as error:  # the last is an answer that breaks off
         raise Problem(f"{url} could not be read: {type(error).__name__}") from None
     if not isinstance(answer, shape):

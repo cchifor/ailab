@@ -14,7 +14,12 @@
 #     the generated ConfigMap with the script byte for byte, and checks the server's certificate as the nightly dump;
 #   * the claim can be mounted by a Job beside the site's pod (it is not ReadWriteOncePod), which the comparison and
 #     the resume need; the copy off the volume is an object of the namespace that Velero watches;
-#   * the site on SQLite does not start on a volume without its data file.
+#   * the site on SQLite does not start on a volume without its data file;
+#   * no Job is built since the pin of application #263: the move has ended, and a pin would run a listed Job again.
+# While no Job is listed, what is said above of each Job (the site's image, the mounted script) and the other checks
+# that go over the listed Jobs run over nothing: they apply only when a Job is listed again, and the line that asserts
+# that none is built changes then. Meanwhile `kept()` in test_specpulse_move.py holds the retained Job files to the
+# contract.
 # Whether the image is a real digest is test_specpulse_move.py's. Requires docker.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -58,7 +63,11 @@ def boxes(doc):
 
 deployment = named(site, "Deployment", "specpulse")
 jobs = [doc for doc in move if doc["kind"] == "Job"]
-assert jobs, "no Job is rendered"
+# The image is in every Job's template, and Flux runs a Job again whose template has changed. The move has ended, and
+# the pin of application #263 took its finished Jobs out of the list, so that a pin of the site runs none of them again.
+# A pull request that lists a Job again (the tidying, a way back) changes this line on purpose; what follows holds its
+# Job to the site's image and to the script, as it held the Jobs of the move.
+assert not jobs, f"a pin of the site would run a Job again: {[job['metadata']['name'] for job in jobs]}"
 images = {box["image"] for doc in (deployment, *jobs) for box in boxes(doc)}
 assert len(images) == 1, f"the site and the Jobs differ in their image: {sorted(images)}"
 assert next(iter(images)).startswith("registry.chifor.me/specpulse/specpulse@sha256:"), images

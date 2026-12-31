@@ -9,7 +9,11 @@ It starts the two on 127.0.0.1 in a temporary directory, with nothing else of a 
   * every object of the five trees, as Flux: all of them must be admitted;
   * what the controllers of Kubernetes, Flux, External Secrets, cert-manager and Velero make of them: admitted;
   * the life of Flux and External Secrets, whose accounts the guards trust: an upgrade, an eviction, a restart, a repair;
-  * each thing the guards are there for: refused, and by the guard that is named.
+  * each thing the guards are there for: refused, and by the guard that is named;
+  * the approval of a plan that the tree holds, if it holds one, as the update of a workspace that waits: admitted;
+  * the same for the rule over the first applier's Terraform object (kubernetes/apps/tofu-controller/approval.yaml);
+  * the emergency stop of the applier and its way back (docs/runbooks/relay-agent-applier.md), as the operator: admitted;
+  * a guard that refuses too much, and the commit that repairs it: admitted.
 
 The definitions of the two Flux kinds are the cluster's own (clusters/ai/flux-system/gotk-components.yaml), so what the server
 adds by default is seen by the guards here as there. The server is authorised to allow everything, so a refusal is the guards' alone. It proves nothing about RBAC. Take the
@@ -54,7 +58,19 @@ SDN, VM, VMC, RELEASE, GATE = ("relay-agent-sdn", "relay-agent-vm", "relay-agent
                                "relay-agent-gate")
 LOGINS = "relay-agent-bootstrap"  # a namespace, and the audience of its two accounts
 APPROVAL, PINNED = "relay-agent-iac-approval", "relay-agent-iac-approval-pin"
+IAC = "kubernetes/apps/relay-agent-iac"
+#: The files of the three workspaces, with the Flux unit and the namespace of each.
+WORKSPACES = {"sdn/terraform-sdn.yaml": ("relay-agent-iac-sdn", SDN), "vm/terraform-template.yaml": ("relay-agent-iac-vm", VM),
+              "vm/terraform-pool.yaml": ("relay-agent-iac-vm", VM)}
+APPROVED, SERIAL = "relay-agent-iac/approved-spec-sha256", "relay-agent-iac/approval-serial"
+#: With one of these on an object in the cluster Flux leaves it as it is (`disabled`, `Ignore`), and says Ready.
+MARKS = ("kustomize.toolkit.fluxcd.io/reconcile", "kustomize.toolkit.fluxcd.io/ssa")
+MARKED = ((MARKS[0], "disabled"), (MARKS[0], "Disabled"), (MARKS[1], "Ignore"), (MARKS[1], "Merge"))
+LOOK = {"metadata": {"annotations": {"reconcile.fluxcd.io/requestedAt": "2026-01-01T00:00:00Z"}}}
 ACCOUNTS, IDENTITIES, READERS = ("relay-agent-guard-" + name for name in ("accounts", "identities", "readers"))
+#: The first applier (docs/runbooks/tofu-controller.md): the namespace of its proof, and the rule over the object there.
+FIRST, DECIDES = "tofu-controller-proof", "tofu-controller-proof-approval"
+FIRST_RULE = "kubernetes/apps/tofu-controller/approval.yaml"
 GOTK = "kubernetes/apps/clusters/ai/flux-system/gotk-components.yaml"
 CLUSTER = {"Namespace", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding", "CustomResourceDefinition",
            "ClusterSecretStore", "ClusterExternalSecret"}
@@ -65,9 +81,19 @@ def read(rel):
 
 
 def documents(tree):
-    """Every object of a tree, as the files that its kustomization.yaml lists hold them."""
+    """Every object of a tree, as the files that its kustomization.yaml lists hold them, and the gate's Job with its run and its image."""
     listed = yaml.safe_load(read(f"{tree}/kustomization.yaml"))["resources"]
-    return [doc for name in listed if name.endswith(".yaml") for doc in yaml.safe_load_all(read(f"{tree}/{name}")) if doc]
+    return guards.objects(read, [f"{tree}/{name}" for name in listed if name.endswith(".yaml")])
+
+
+def workspace(rel):
+    """A workspace as it was before the approval that its file holds: an approval is an update of an object that waits, and no object
+    is made with one. Without an approval it is as the file says."""
+    doc = yaml.safe_load(read(f"{IAC}/{rel}"))
+    notes = doc["metadata"]["annotations"]
+    if doc["spec"]["approvePlan"] or notes[APPROVED]:
+        doc["spec"]["approvePlan"], notes[APPROVED], notes[SERIAL] = "", "", str(int(notes[SERIAL]) - 1)
+    return doc
 
 
 def source_objects():
@@ -225,6 +251,7 @@ def every(*files):
 DEFAULTS = {"Terraform": {"properties": {"spec": {
     "type": "object", "x-kubernetes-preserve-unknown-fields": True, "properties": {
         "alwaysCleanupRunnerPod": {"type": "boolean", "default": True}, "parallelism": {"type": "integer", "default": 0},
+        "force": {"type": "boolean", "default": False}, "destroyResourcesOnDeletion": {"type": "boolean", "default": False},
         "retryStrategy": {"type": "string", "default": "StaticInterval"}}}}}}
 
 
@@ -259,14 +286,14 @@ def prepare(server, docs, units, before=()):
             time.sleep(0.2)
     made = {doc["metadata"]["name"]: doc for doc in docs if doc["kind"] == "Namespace"}
     for name in (*guards.NAMESPACES, "flux-system", "external-secrets", "elsewhere",
-                 *sorted({doc["metadata"]["namespace"] for doc in of_others()} - {"flux-system"})):
+                 *sorted({FIRST, *(doc["metadata"]["namespace"] for doc in of_others())} - {"flux-system"})):
         doc = made.get(name, {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name}})
         status, answer = server.call("POST", "/api/v1/namespaces", doc)
         assert status == 201, answer
     for doc in before:
         status, answer = server.call("POST", path_of(doc, False), doc)
         assert status == 201, answer
-    for doc in [*every(guards.GUARDS, guards.ESTATE), *(d for d in docs if d["kind"].startswith("ValidatingAdmission"))]:
+    for doc in [*every(FIRST_RULE, guards.GUARDS, guards.ESTATE), *(d for d in docs if d["kind"].startswith("ValidatingAdmission"))]:
         status, answer = server.call("POST", path_of(doc, False), doc)
         assert status == 201, answer
     # The last one that is made is the last one that the server knows.
@@ -300,18 +327,53 @@ def main():
         server = Server(binaries, pathlib.Path(work))
         try:
             live = [doc for deployment, _, _ in trusted() for doc in (deployment, replica_set(deployment, deployment["metadata"]["name"] + "-old"))]
-            prepare(server, docs, units, [old, STORE_BEFORE, *live])
+            prepare(server, docs, units, [old, STORE_BEFORE, marked("relay-agent-before"), *marked_units(), *live])
             measure = Measure(server)
+            units_before(measure)
+            approvals(measure)
             cases(measure, trees, units)
+            marks(measure)
+            unit_marks(measure, units)
+            repaired(measure, units)
             roll_out(measure, old)
             without_label(measure, docs)
             accounts(measure)
             identities(measure)
             readers(measure)
+            first_applier(measure)
         finally:
             server.stop()
     print(f"RESULT {measure.count} answers, {measure.wrong} not as expected")
     return 1 if measure.wrong else 0
+
+
+def approvals(m):
+    """The approval that a workspace's file holds, as Flux brings it: the workspace waits, its source has the pin of this tree, and then
+    the file comes as it is. A tree without an approval has no case here. `cases` makes the objects anew. The workspaces of a namespace
+    have one source, as in the cluster, and it stays until the last of them is through."""
+    source, sources = yaml.safe_load(read(f"{IAC}/source/source.yaml")), {}
+    source["spec"]["ref"]["commit"] = yaml.safe_load(read(f"{IAC}/site/site-values.yaml"))["data"]["plan_commit"]
+    for rel, (unit, namespace) in WORKSPACES.items():
+        waits, committed = workspace(rel), yaml.safe_load(read(f"{IAC}/{rel}"))
+        if waits == committed:
+            continue
+        name = committed["metadata"]["name"]
+        m.create(f"Flux makes {name} as it was before its approval", None, labelled(waits, unit), KUSTOMIZE)
+        if namespace not in sources:
+            sources[namespace] = {**source, "metadata": {**source["metadata"], "namespace": namespace}}
+            m.create(f"Flux brings the source of {namespace} at the pin of this tree", None, labelled(sources[namespace], unit), KUSTOMIZE)
+        # A new source takes a moment to reach the server's own cache, and this answer needs it.
+        other = {"metadata": {"annotations": committed["metadata"]["annotations"]}, "spec": {"approvePlan": "plan-main-" + "0" * 10}}
+        for _ in range(120):
+            answer = m.server.call("PATCH", path_of(waits) + "?dryRun=All", other, KUSTOMIZE, kind="application/merge-patch+json")
+            if answer[0] in (403, 422):
+                break
+            time.sleep(0.5)
+        m.expect(f"Flux brings {name} the approval of a plan at another pin", PINNED, answer)
+        m.apply(f"Flux brings {name} the approval that this tree holds", None, labelled(committed, unit), KUSTOMIZE)
+        m.server.call("DELETE", path_of(waits))
+    for doc in sources.values():
+        m.server.call("DELETE", path_of(doc))
 
 
 def cases(m, trees, units):
@@ -334,7 +396,7 @@ def cases(m, trees, units):
             m.create(f"the CronJob controller starts {namespace}/{name}", None, job, KUBE + "cronjob-controller")
             m.create(f"the Job controller starts a pod of {namespace}/{name}", None,
                      pod_from(job["spec"]["template"], namespace, name + "-1-x"), KUBE + "job-controller")
-    gate = found["Job", GATE, guards.GATE_JOB]
+    gate, = [doc for (kind, namespace, _), doc in found.items() if (kind, namespace) == ("Job", GATE)]
     m.create("the Job controller starts the pod of the gate", None, pod_from(gate["spec"]["template"], GATE, "gate-x"),
              KUBE + "job-controller")
     report = found["Deployment", RELEASE, "relay-agent-report"]
@@ -378,7 +440,7 @@ def cases(m, trees, units):
     result = found["ConfigMap", VM, "relay-agent-vm-image"]
     m.patch("a Job writes its result", None, result, {"data": {"result": "x"}},
             f"system:serviceaccount:{VM}:relay-agent-image-build")
-    terraform = yaml.safe_load(read("kubernetes/apps/relay-agent-iac/vm/terraform-pool.yaml"))
+    terraform = workspace("vm/terraform-pool.yaml")
     source = {**yaml.safe_load(read("kubernetes/apps/relay-agent-iac/source/source.yaml"))}
     source["metadata"] = {**source["metadata"], "namespace": VM}
     for title, ref in (("no pin, as before the first one", {"branch": "main", "commit": ""}), ("a branch alone", {"branch": "main"}),
@@ -445,6 +507,14 @@ def cases(m, trees, units):
     m.create("a known name with another account", WORKLOADS, labelled(cron(account="tf-runner"), "relay-agent-jobs"), KUSTOMIZE)
     m.create("a known name with another image", WORKLOADS, labelled(cron(image="docker.io/library/alpine:3"), "relay-agent-jobs"),
              KUSTOMIZE)
+    other = copy.deepcopy(gate)
+    for run in ("another", guards.GATE_JOB.rpartition("-")[2]):  # the second is the name in the file, and right while no run is named
+        other["metadata"]["name"] = f"{guards.GATE_JOB.rpartition('-')[0]}-{run}"
+        if other["metadata"]["name"] != gate["metadata"]["name"]:
+            m.create(f"the gate's Job with the run {run}", WORKLOADS, labelled(other, "relay-agent-jobs"), KUSTOMIZE)
+    other = copy.deepcopy(gate)
+    other["spec"]["template"]["spec"]["containers"][0]["image"] = "docker.io/library/alpine:3"
+    m.create("the gate's Job with another image", WORKLOADS, labelled(other, "relay-agent-jobs"), KUSTOMIZE)
     m.create("a known CronJob, from a person", WORKLOADS, cron(), OWNER)
     m.create("a known CronJob, from the unit that owns it", None, labelled(cron(), "relay-agent-jobs"), KUSTOMIZE)
     m.patch("a person changes its command", WORKLOADS, cron(), {"spec": {"jobTemplate": {"spec": {"template": {"spec": {
@@ -519,7 +589,7 @@ def cases(m, trees, units):
     m.patch("Flux brings a moved pin and its approval in one step", APPROVAL, terraform, step(first + 1, committed=another), KUSTOMIZE)
     m.patch("Flux brings an approval at a pin that its source does not have", PINNED, terraform, {
         **step(first + 1), "spec": {"approvePlan": "plan-main-9876543210"}}, KUSTOMIZE)
-    early = yaml.safe_load(read("kubernetes/apps/relay-agent-iac/sdn/terraform-sdn.yaml"))
+    early = workspace("sdn/terraform-sdn.yaml")
     m.create("Flux applies a workspace before its source", None, labelled(early, "relay-agent-iac-sdn"), KUSTOMIZE)
     m.server.call("DELETE", path_of(early))
     m.patch("Flux brings a commit's approval", None, terraform, approval, KUSTOMIZE)
@@ -610,6 +680,7 @@ def cases(m, trees, units):
             m.patch(f"{who} gives the verified source {title}", SOURCE, trusted, {"spec": change}, user)
     m.patch("a person asks the source to look again", None, trusted, {"metadata": {"annotations": {"a": "b"}}}, OWNER)
     m.patch("a person stops the source", None, trusted, {"spec": {"suspend": True}}, OWNER)
+    goes_on(m, "Flux writes back what the source's file says about `suspend`", trusted, "relay-agent-source")
     other_key = {"data": {"forge.asc": base64.b64encode(b"another key").decode()}}
     for who, user in (("an unsigned commit", KUSTOMIZE), ("a person", OWNER)):
         m.patch(f"{who} replaces the forge's key", SOURCE, key, other_key, user)
@@ -971,16 +1042,200 @@ def readers(m):
         m.server.call("DELETE", path_of(doc))
 
 
+def marked(name):
+    """A workspace that had a mark before the rule came."""
+    doc = workspace("vm/terraform-pool.yaml")
+    doc["metadata"].update(name=name, annotations={**doc["metadata"]["annotations"], MARKS[0]: "disabled"})
+    return labelled(doc, "relay-agent-iac-vm")
+
+
+def marks(m):
+    """A commit reaches a workspace: nothing on it tells Flux to leave it as it is. The emergency stop says so of two other objects."""
+    for rel, (unit, _) in WORKSPACES.items():
+        doc = labelled(workspace(rel), unit)
+        name = doc["metadata"]["name"]
+        doc["metadata"]["annotations"][MARKS[0]] = "disabled"
+        m.create(f"Flux makes {name} with a mark", APPROVAL, doc, KUSTOMIZE)
+    pool = workspace("vm/terraform-pool.yaml")
+    for key, value in MARKED:
+        for place in ("annotations", "labels"):
+            for who, user in (("a person", OWNER), ("Flux", KUSTOMIZE), ("the controller", "system:serviceaccount:{}:tofu-controller".format(VMC))):
+                m.patch(f"{who} sets {key.split('/')[1]}={value} on a workspace, in its {place}", APPROVAL, pool,
+                        {"metadata": {place: {key: value}}}, user)
+    m.patch("a person asks a workspace for a look at once", None, pool, LOOK, OWNER)
+    before = marked("relay-agent-before")
+    m.patch("the controller writes to a workspace that had a mark before", APPROVAL, before, {"metadata": {"finalizers": ["a.b/c"]}},
+            "system:serviceaccount:{}:tofu-controller".format(VMC))
+    m.patch("a person takes that mark away", None, before, {"metadata": {"annotations": {MARKS[0]: None}}}, OWNER)
+
+    # docs/runbooks/relay-agent-applier.md, "The emergency stop", as `kubectl` sends it: the two annotations, and the replicas.
+    def stops(title, doc, change, part=""):
+        m.expect(title, None, m.server.call("PATCH", path_of(doc) + part, change, *OPERATOR, kind="application/merge-patch+json"))
+
+    parts = [doc for doc in documents(IAC) if doc["kind"] in ("HelmRelease", "OCIRepository")]
+    deployment = obj("Deployment", VMC, "tofu-controller", "apps/v1")
+    for step, value, replicas in (("the stop", "disabled", 0), ("the way back", None, 1)):
+        for doc in parts:
+            stops(f"{step}: {doc['kind']} {doc['metadata']['namespace']}/{doc['metadata']['name']}", doc, {"metadata": {"annotations": {MARKS[0]: value}}})
+        stops(f"{step}: {replicas} replicas", deployment, {"spec": {"replicas": replicas}}, "/scale")
+
+
+def marked_units():
+    """A unit of ours and the verified source, each with a mark from before the rule came, and with the finalizer of its controller."""
+    unit = labelled(yaml.safe_load(read("kubernetes/apps/clusters/ai/relay-agent-pairing.yaml")), "flux-system")
+    unit["metadata"]["annotations"] = {MARKS[0]: "disabled"}
+    source = labelled(source_objects()[0], "relay-agent-source")
+    source["metadata"]["labels"][MARKS[1]] = "Ignore"
+    for doc in (unit, source):
+        doc["metadata"]["finalizers"] = ["finalizers.fluxcd.io"]
+    return unit, source
+
+
+def goes_on(m, title, doc, unit):
+    """A person stops it as a manager whose fields Flux does not take away, and Flux applies the file as it is. Then the object has to
+    say what the file says, and it can only do that if the file says `suspend` itself."""
+    status, body = m.server.call("PATCH", path_of(doc) + "?fieldManager=a-person", {"spec": {"suspend": True}}, OWNER, kind="application/merge-patch+json")
+    if status < 300:
+        status, body = m.server.call("PATCH", path_of(doc) + "?force=true&fieldManager=kustomize-controller", labelled(doc, unit), KUSTOMIZE,
+                                     kind="application/apply-patch+yaml")
+    if status < 300 and body.get("spec", {}).get("suspend", False) != doc["spec"].get("suspend", False):
+        status, body = 500, {"message": "its `suspend` is not what the file says"}
+    m.expect(title, None, (status, body))
+
+
+def units_before(m):
+    """The mark goes first, and whoever takes it away is admitted. Until then no other write is, so a removal does not end either: the
+    controller cannot take its finalizer off. At the end both are gone, and `cases` makes them as committed."""
+    let_go = {"metadata": {"finalizers": None}}
+    for doc, guard, place, key, controller in zip(marked_units(), (UNITS, SOURCE), ("annotations", "labels"), MARKS,
+                                                  (KUSTOMIZE, FLUX + "source-controller")):
+        what = f"{doc['kind']} {doc['metadata']['name']}, which had a mark before"
+        m.patch(f"a person asks {what}, for a look at once", guard, doc, LOOK, OWNER)
+        m.expect(f"a person deletes {what}", None, m.server.call("DELETE", path_of(doc), user=OWNER))
+        m.expect(f"its controller lets go of {what}, while it has the mark", guard, m.server.call(
+            "PATCH", path_of(doc) + "?dryRun=All", let_go, controller, kind="application/merge-patch+json"))
+        m.patch(f"a person takes the mark off {what}", None, doc, {"metadata": {place: {key: None}}}, OWNER)
+        answer = m.server.call("PATCH", path_of(doc), let_go, controller, kind="application/merge-patch+json")
+        if answer[0] < 300 and m.server.call("GET", path_of(doc))[0] != 404:
+            answer = 500, {"message": "it is still there"}
+        m.expect(f"then its controller lets go of {what}, and it is gone", None, answer)
+
+
+def unit_marks(m, units):
+    """A commit reaches each unit of ours, and the two objects of the verified source. A person may suspend a unit as before."""
+    for unit in (*units, *(yaml.safe_load(read(f"kubernetes/apps/clusters/ai/{name}.yaml")) for name in ("tofu-controller", "tofu-controller-proof"))):
+        doc = labelled(unit, "flux-system")
+        doc["metadata"].setdefault("annotations", {})[MARKS[0]] = "disabled"
+        m.apply(f"Flux brings the unit {doc['metadata']['name']} with a mark", UNITS, doc, KUSTOMIZE)
+    sdn = next(unit for unit in units if unit["metadata"]["name"] == "relay-agent-iac-sdn")
+    source, key = source_objects()
+    for doc, guard, what in ((sdn, UNITS, "a unit"), (source, SOURCE, "the verified source")):
+        for mark, value in MARKED:
+            for place in ("annotations", "labels"):
+                for who, user in (("a person", OWNER), ("Flux", KUSTOMIZE)):
+                    m.patch(f"{who} sets {mark.split('/')[1]}={value} on {what}, in its {place}", guard, doc, {"metadata": {place: {mark: value}}}, user)
+        m.patch(f"a person asks {what} for a look at once", None, doc, LOOK, OWNER)
+    for who, user, place, (mark, value) in (("a person", OWNER, "annotations", MARKED[0]), ("Flux", KUSTOMIZE, "labels", MARKED[2])):
+        m.patch(f"{who} sets {mark.split('/')[1]}={value} on the Secret of the forge's key, in its {place}", SOURCE, key, {"metadata": {place: {mark: value}}}, user)
+    mark = {"metadata": {"annotations": dict(MARKED[:1])}}
+    m.patch("a person suspends a unit and sets a mark in one step", UNITS, sdn, {**mark, "spec": {"suspend": True}}, OWNER)
+    m.patch("a person suspends that unit", None, sdn, {"spec": {"suspend": True}}, OWNER)
+    m.patch("a person sets a mark on it while it is suspended", UNITS, sdn, mark, OWNER)
+    goes_on(m, "Flux writes back what that unit's file says about `suspend`", sdn, "flux-system")
+    m.patch("a person sets a mark on a unit of somebody else", None, obj("Kustomization", "elsewhere", "x", sdn["apiVersion"]), mark, OWNER)
+
+
+def repaired(m, units):
+    """A commit repairs a guard that refuses every write on our units, the unit of the guards with them: no policy judges a policy,
+    and what the controller says of a unit is written into its `status`, which no guard here matches."""
+    policy, = [doc for doc in every(guards.GUARDS) if doc["kind"] == "ValidatingAdmissionPolicy" and doc["metadata"]["name"] == UNITS]
+    wrong = {**policy, "spec": {**policy["spec"], "validations": [{"expression": "!variables.ours", "message": "too much"}]}}
+    unit = next(unit for unit in units if unit["metadata"]["name"] == "relay-agent-guards")
+
+    def until(refused):  # a changed policy takes a moment to reach the server's own cache
+        for _ in range(120):
+            answer = m.server.call("PATCH", path_of(unit) + "?dryRun=All", LOOK, OWNER, kind="application/merge-patch+json")
+            if (answer[0] in (403, 422)) == refused:
+                return
+            time.sleep(0.5)
+        m.expect(f"a minute after {UNITS} was changed the API server goes by it", None, (500, {
+            "message": f"it still {'admits' if refused else 'refuses'} a write on {unit['metadata']['name']}, HTTP {answer[0]}"}))
+
+    m.apply("a commit brings a guard that refuses too much", None, labelled(wrong, "relay-agent-guards"), KUSTOMIZE)
+    until(True)
+    m.patch("then a person asks the unit of the guards for a look at once", UNITS, unit, LOOK, OWNER)
+    m.expect("Flux writes the status of that unit all the same", None, m.server.call(
+        "PATCH", path_of(unit) + "/status", {"status": {"lastAttemptedRevision": "main@sha1:" + PIN}}, KUSTOMIZE, kind="application/merge-patch+json"))
+    m.apply("Flux brings the guard of the next commit", None, labelled(policy, "relay-agent-guards"), KUSTOMIZE)
+    until(False)
+    m.patch("then a person asks that unit again", None, unit, LOOK, OWNER)
+
+
 def without_label(m, docs):
     """Whoever may write a namespace can take its labels off. The rule for an approval holds there all the same."""
     namespace, = [doc for doc in docs if doc["kind"] == "Namespace" and doc["metadata"]["name"] == SDN]
     m.patch("a person takes the labels off a namespace", None, namespace, {"metadata": {"labels": {
         "app.kubernetes.io/part-of": None}}}, OWNER)
     time.sleep(3)  # the server's own cache of namespaces
-    terraform = yaml.safe_load(read("kubernetes/apps/relay-agent-iac/sdn/terraform-sdn.yaml"))
+    terraform = workspace("sdn/terraform-sdn.yaml")
     terraform["spec"]["approvePlan"] = "auto"
     m.create("then Flux brings a Terraform object with `auto` there", APPROVAL, labelled(terraform, "relay-agent-iac-sdn"),
              KUSTOMIZE)
+
+
+def first_applier(m):
+    """ADR 0052, condition 7, for the no-op proof: only a commit decides an apply, and never `auto`."""
+    doc = yaml.safe_load(read("kubernetes/apps/tofu-controller-proof/terraform.yaml"))
+    doc["spec"]["approvePlan"] = ""  # as it ships, whatever has been merged since
+    plan, controller = "plan-main-0123456789", "system:serviceaccount:tofu-controller:tofu-controller"
+    others = {"a person": OWNER, "the controller": controller, "a runner": f"system:serviceaccount:{FIRST}:tf-runner", "Helm": HELM}
+
+    def flux(**spec):
+        return labelled({**doc, "spec": {**doc["spec"], **spec}}, FIRST)
+
+    def note(*finalizers):
+        return {"metadata": {"finalizers": [*finalizers] or None}}
+
+    kept = {"force": True, "destroyResourcesOnDeletion": True, "breakTheGlass": True,
+            "sourceRef": {**doc["spec"]["sourceRef"], "namespace": "elsewhere"}}
+    for who, user in others.items():
+        m.create(f"{who} makes the proof's object", DECIDES, doc, user)
+    for field, value in {"approvePlan": plan, **kept}.items():
+        m.apply(f"Flux makes the proof's object with {field} {json.dumps(value)}", DECIDES, flux(**{field: value}), KUSTOMIZE)
+    m.apply("Flux makes the proof's object as committed", None, flux(), KUSTOMIZE)
+    m.patch("the controller sets its finalizer on it", None, doc, note("a.b/c"), controller)
+    m.patch("the controller writes down the plan that waits", None, doc, {"status": {"plan": {"pending": plan}}}, controller)
+    m.patch("a person asks for another plan of it", None, doc, {"metadata": {"annotations": {"a": "b"}}}, OWNER)
+    for who, user in others.items():
+        m.patch(f"{who} approves its plan", DECIDES, doc, {"spec": {"approvePlan": plan}}, user)
+    for field, value in [("path", "./x"), ("sourceRef", {"name": "x"}), ("runnerPodTemplate", {"spec": {"image": "x"}}), ("interval", "2h"),
+                         ("serviceAccountName", "x"), ("approvePlan", None), ("destroy", True), *kept.items()]:
+        m.patch(f"a person writes {field} {json.dumps(value)} into it", DECIDES, doc, {"spec": {field: value}}, OWNER)
+    for value in ("auto", plan[:-1], plan + "0", plan + "\n", "plan-other-0123456789", plan.upper(), " "):
+        m.patch(f"Flux brings the approval {json.dumps(value)}", DECIDES, doc, {"spec": {"approvePlan": value}}, KUSTOMIZE)
+    for field, value in kept.items():
+        m.patch(f"Flux brings {field} {json.dumps(value)}", DECIDES, doc, {"spec": {field: value}}, KUSTOMIZE)
+    m.apply("Flux brings the approval of a commit", None, flux(approvePlan=plan), KUSTOMIZE)
+    m.apply("Flux applies the same commit again", None, flux(approvePlan=plan), KUSTOMIZE)
+    m.patch("the controller writes while the approval stands", None, doc, {**note("a.b/c", "a.b/d"), "status": {"plan": {"pending": ""}}}, controller)
+    m.patch("a person clears the approval", DECIDES, doc, {"spec": {"approvePlan": ""}}, OWNER)
+    for field in ("destroy", "force"):
+        m.patch(f"a person sets {field} while the approval stands", DECIDES, doc, {"spec": {field: True}}, OWNER)
+    # The stop by hand: anybody stops it, whatever stands in it, and Flux alone starts it again.
+    m.patch("a person stops it and changes something else with that", DECIDES, doc, {"spec": {"suspend": True, "interval": "2h"}}, OWNER)
+    m.patch("a person stops it while the approval stands", None, doc, {"spec": {"suspend": True}}, OWNER)
+    m.patch("the controller writes while it is stopped", None, doc, {**note("a.b/c"), "status": {"plan": {"pending": plan}}}, controller)
+    for who, user in others.items():
+        for value in (False, None):
+            m.patch(f"{who} starts it again with {json.dumps(value)}", DECIDES, doc, {"spec": {"suspend": value}}, user)
+    m.apply("Flux starts it again as committed", None, flux(approvePlan=plan), KUSTOMIZE)
+    m.expect("a person deletes it", None, m.server.call("DELETE", path_of(doc) + "?dryRun=All", user=OWNER))
+    m.apply("Flux clears the approval", None, flux(), KUSTOMIZE)
+    m.apply("Flux stops the object by a commit", None, flux(suspend=True), KUSTOMIZE)
+    m.expect("a commit takes the object away", None, m.server.call("DELETE", path_of(doc), user=KUSTOMIZE))
+    m.patch("the controller lets go of it", None, doc, note(), controller)
+    elsewhere = {**doc, "metadata": {"name": "x", "namespace": "elsewhere"}, "spec": {**doc["spec"], "approvePlan": "auto"}}
+    m.create("a Terraform object in another namespace", None, elsewhere, OWNER)
 
 
 if __name__ == "__main__":

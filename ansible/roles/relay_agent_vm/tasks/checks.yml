@@ -58,7 +58,9 @@
     relay_agent_vm_image_check_settings:
       excluded_packages: "{{ relay_agent_vm_excluded_packages }}"
       excluded_units: "{{ relay_agent_vm_excluded_units }}"
+      units_off: "{{ relay_agent_vm_units_off }}"
       excluded_commands: "{{ relay_agent_vm_excluded_commands }}"
+      excluded_users: "{{ relay_agent_vm_excluded_users }}"
       excluded_home_paths: "{{ relay_agent_vm_excluded_home_paths }}"
       excluded_system_paths: "{{ relay_agent_vm_excluded_system_paths }}"
       absent_paths: "{{ relay_agent_vm_absent_paths }}"
@@ -91,14 +93,17 @@
       harness_programs: "{{ relay_agent_vm_harness_programs + (relay_agent_vm_search_programs | map(attribute='name') | list) }}"
       search_programs: "{{ relay_agent_vm_search_programs }}"
       harness_program_dirs: "{{ relay_agent_vm_harness_program_dirs }}"
+      browser_dirs: "{{ relay_agent_vm_browser_dirs }}"
 
 # Before the checks: the build is over, so the guard that kept package installs from starting services goes.
-# The image check fails on an image that still has it (no service would start from a later package install).
+# The image check fails on an image that still has it (no service would start from a later package install). On every
+# tag, because the guard is laid down on every tag (main.yml).
 - name: Remove the build's service-start guard
   ansible.builtin.file:
     path: /usr/sbin/policy-rc.d
     state: absent
   changed_when: false
+  tags: [always]
 
 # systemd breaks an ordering cycle by dropping one of its jobs, which can be any unit of the boot: a workspace.mount
 # without `nofail` cost systemd-tmpfiles-setup.service, and with it every directory below /run/relay. The boot itself

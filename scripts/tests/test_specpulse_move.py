@@ -1,6 +1,7 @@
 """Pins the contract of the Jobs that move specpulse.chifor.me from SQLite to PostgreSQL (kubernetes/apps/specpulse-move,
 application issue #168; docs/runbooks/specpulse-postgresql-cutover.md), at every step of the move: the same tests run on
-the preflight, the move, the switch, the resume, the tidying, a second try and the way back.
+the preflight, the move, the switch, the resume, the tidying, a second try and the way back, and on the list without a
+Job that a pin leaves once the move has ended.
 
 What each Job may mount and reach, that no Job names the private key of the database's CA, that the Jobs and the site have
 one image and that it is set, and which Job may stand beside which form of the site. The script's behaviour is in
@@ -86,6 +87,13 @@ def objects(directory):
 
 def jobs():
     return {doc["metadata"]["name"]: doc for doc in objects(MOVE) if doc["kind"] == "Job"}
+
+
+def kept():
+    """Every Job that has a file here, listed or not, and every listed one: a pin takes the finished Jobs out of the
+    list and their files stay until the tidying, so a pull request can list one again as it stands."""
+    filed = [doc for path in sorted(MOVE.glob("*-job.yaml")) for doc in load(path) if doc["kind"] == "Job"]
+    return {doc["metadata"]["name"]: doc for doc in filed} | jobs()
 
 
 def pod(job):
@@ -262,11 +270,14 @@ def copy_problems(backups, names, replicas, backend, move_ids):
         found.append("a move without a copy off the volume before it")
     if backups and kinds & {"back", "tidy"}:
         found.append("the file of the backup is still listed after the move or the way back")
-    if backups and backend == "postgresql" and "move" not in kinds:
+    # After the resume a pin takes the finished Jobs out of the list. The backup of that move stays listed alone until
+    # the tidying takes its file: nothing but its own 30 days ends it.
+    alone = backend == "postgresql" and not kinds
+    if backups and backend == "postgresql" and "move" not in kinds and not alone:
         found.append("a backup of a site that has moved")
     for doc in backups:
         named = BACKUP.fullmatch(doc["metadata"]["name"])
-        if not named or ("move" in kinds and ({named[1]} != set(move_ids) or named[2] == "-trial")):
+        if not named or (("move" in kinds or alone) and ({named[1]} != set(move_ids) or named[2] == "-trial")):
             found.append("the name of the backup is not that of this move")
         if (doc["apiVersion"], doc["metadata"]["namespace"]) != ("velero.io/v1", "velero"):
             found.append("it is not where Velero looks")
@@ -293,8 +304,8 @@ def agents_let_in():
 
 class Jobs(unittest.TestCase):
     def test_every_job_keeps_the_contract(self):
-        self.assertTrue(jobs())
-        for name, job in jobs().items():
+        self.assertTrue(kept())  # the files too: a Job that is out of the list keeps the contract until its file goes
+        for name, job in kept().items():
             with self.subTest(name):
                 self.assertEqual(problems(job), [])
 
@@ -303,7 +314,7 @@ class Jobs(unittest.TestCase):
         for path in sorted(MOVE.glob("*.yaml")):
             for doc in load(path):
                 self.assertFalse([text for text in texts(doc) if "ca.key" in text], path.name)
-        for name, job in jobs().items():
+        for name, job in kept().items():
             for volume in pod(job)["volumes"]:
                 if volume.get("secret", {}).get("secretName") == "specpulse-pg-ca":
                     self.assertEqual(volume["secret"]["items"], [{"key": "ca.crt", "path": "ca.crt"}], name)
@@ -368,7 +379,8 @@ class Steps(unittest.TestCase):
         self.assertEqual(step_problems(list(jobs()), counts.get("specpulse", 1), backend), [])
         self.assertTrue(agents_let_in())
         # One move at a time: a comparison of another window's digests would say nothing.
-        ids = {entry["value"] for job in jobs().values() for entry in pod(job)["containers"][0]["env"]
+        # With no Job in the list the move is the one that the files name: the backup that stays listed is that move's.
+        ids = {entry["value"] for job in (jobs() or kept()).values() for entry in pod(job)["containers"][0]["env"]
                if entry["name"] == "MOVE_ID"}  # fmt: skip
         self.assertLessEqual(len(ids), 1, ids)
         self.assertEqual(copy_problems(copies(), list(jobs()), counts.get("specpulse", 1), backend, ids), [])
@@ -407,6 +419,7 @@ class Steps(unittest.TestCase):
             ([first, again, move, compare], 1, "postgresql"), ([first, again, move, compare, resume], 1, "postgresql"),
             (["specpulse-tidy-r1"], 1, "postgresql"), ([first, again, "specpulse-back-r1"], 1, "sqlite"),
             ([first, again], 0, "sqlite"), ([first, again, "specpulse-back-r1"], 0, "sqlite"),  # the stopped move; back 1
+            ([], 1, "postgresql"),  # after the resume, a pin took the finished Jobs out of the list
         ):  # fmt: skip
             self.assertEqual(step_problems(names, replicas, backend), [], names)
         for names, replicas, backend in (
@@ -415,7 +428,7 @@ class Steps(unittest.TestCase):
             ([first, file, again, move], 0, "sqlite"),  # the second look replaces the first
             ([first, again, move, "specpulse-back-r1"], 0, "sqlite"), ([first, again, move, "specpulse-move-r2"], 0, "sqlite"),
             ([first, again, move, compare], 0, "postgresql"), ([move, compare, "specpulse-back-r1"], 1, "postgresql"),
-            ([first, resume], 1, "postgresql"), ([move, "specpulse-tidy-r1"], 1, "postgresql"),
+            ([first, resume], 1, "postgresql"), ([move, "specpulse-tidy-r1"], 1, "postgresql"), ([], 0, "postgresql"),
         ):  # fmt: skip
             self.assertTrue(step_problems(names, replicas, backend), names)
 
@@ -437,11 +450,15 @@ class Steps(unittest.TestCase):
             ([], *before), (trial, *before), (one(), *before), (one(), *during), (again, *during), (one(), *after),
             (one(), [first], 0, "sqlite", set()), ([], ["specpulse-tidy-r1"], 1, "postgresql", {"m1"}),
             ([], [first, "specpulse-back-r1"], 0, "sqlite", {"m1"}),
+            (one(), [], 1, "postgresql", {"m1"}), ([], [], 1, "postgresql", {"m1"}),  # no Job is listed: after a pin
         ):  # fmt: skip
             self.assertEqual(copy_problems(backups, *rest), [])
         for backups, *rest in (
             ([], *during), ([], *after), (trial, *during), (one(), [move], 0, "sqlite", {"m2"}), (one() + again, *during),
             (one(), ["specpulse-tidy-r1"], 1, "postgresql", {"m1"}), (one(), ["specpulse-back-r1"], 0, "sqlite", {"m1"}),
+            (one(), [first, compare], 1, "postgresql", {"m1"}),  # a backup of a site that has moved, beside a Job
+            (trial, [], 1, "postgresql", {"m1"}), (one(), [], 1, "postgresql", {"m2"}),
+            (one(), [], 1, "postgresql", set()), (one() + again, [], 1, "postgresql", {"m1"}),
             (one(lambda doc: doc["spec"].update(includedNamespaces=["*"])), *during),
             (one(lambda doc: doc["spec"].pop("labelSelector")), *during),
             (one(lambda doc: doc["spec"].pop("resourcePolicy")), *during),
@@ -509,6 +526,21 @@ class Steps(unittest.TestCase):
             self.assertNotRegex((MOVE / name).read_text(encoding="utf-8"), r"(?i)drop\s+(database|schema|role)|dropdb")
         text = (REPO / "docs/runbooks/specpulse-postgresql-cutover.md").read_text(encoding="utf-8")
         self.assertNotRegex(text, r"(?i)drop\s+database|dropdb|create job|kubectl[^\n]* exec|\bk exec")
+
+    def test_the_lines_that_the_runbook_quotes_for_a_second_run_are_the_scripts(self):
+        """An operator greps a Job's log for them: each stands on one line of the pin's entry, as the script has it."""
+        script = (MOVE / "move.sh").read_text(encoding="utf-8")
+        text = (REPO / "docs/runbooks/specpulse.md").read_text(encoding="utf-8")
+        for line in (
+            "the target is not empty",
+            "$LIVE is missing",
+            'the move $MOVE_ID has ended already with: $(cat "$D/move.ok"). Nothing was changed',
+            "the target is $STATE already: this step is not run again",
+            "work goes on already: a resume has ended here before. Nothing was changed",
+            "work was stopped by somebody after a resume, not by the move. Nothing was changed: it is theirs to resume",
+        ):
+            self.assertIn(line, script)
+            self.assertIn(f"`{line}`", text)
 
 
 class LiveChecks(unittest.TestCase):
@@ -585,6 +617,13 @@ class Image(unittest.TestCase):
             self.assertEqual(paths, {IMAGE.parent}, directory)
             self.assertNotIn("images", found)
         self.assertNotIn("patches", kustomization(MOVE))  # what the tests read here is what is applied
+
+    def test_no_job_is_listed(self):
+        """The image is in every Job's template, and Flux runs a Job again whose template has changed. The move has
+        ended, and the pin of application #263 took its finished Jobs out of the list, so that this pin and every
+        later one runs none of them again. A pull request that lists a Job again (the tidying, a way back) changes
+        this test on purpose, and no pin is merged while its Job is listed: the runbook, "A pin during the move"."""
+        self.assertEqual(sorted(jobs()), [], "a pin of the site would run it again")
 
 
 class Around(unittest.TestCase):
@@ -1107,7 +1146,7 @@ class Source(unittest.TestCase):
 
     def test_the_job_that_looks_at_the_file(self):
         """Beside the site, the volume read-only, no Secret and no network: the contract's row, on the Job as it is."""
-        found = [job for name, job in jobs().items() if name.split("-")[1] == "source"]
+        found = [job for name, job in kept().items() if name.split("-")[1] == "source"]
         for job in found:
             self.assertEqual(problems(job), [])
             box = pod(job)["containers"][0]

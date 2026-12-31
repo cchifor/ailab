@@ -33,8 +33,15 @@ dev_worker_gitea_users:
   - dev-worker-2-bot
   - dev-worker-3-bot
   - dev-worker-4-bot
-  - dev-worker-7-bot
-  - dev-worker-8-bot
+  - dev-worker-5-bot
+  - dev-worker-6-bot
+# dev-worker-7-bot and dev-worker-8-bot were never created (the slots were renamed 5 and 6 before their
+# enrolment; GET /users/<login> answered 404 for both on 2026-12-28), so there is no account to disable.
+# dev-worker-5-bot and dev-worker-6-bot do not exist yet either: GET /users/<login> answered 404 for both
+# on 2026-12-28 at 10:29Z, before their enrolment. The first slots 5 and 6 (retired in September 2026)
+# predate the per-slot accounts, which were created on 2026-10-11 for slots 1-4 only, so no old 5/6
+# account or PAT exists to revoke. The only shared account, dev-worker-bot, belongs to slots 1-4 and is
+# untouched by this change.
 
 # Web terminal gate (roles/dev_worker/tasks/web_gate.yml): each worker's Cloudflare Access app AUD tag,
 # which dw-access-verify requires in the tunnel JWT. Not secret (every JWT carries it). Source of

@@ -655,7 +655,7 @@ class TerraformObjects(unittest.TestCase):
         missing = [w[1][2:] for w in WORKSPACES.values() if not (REPO / w[1] / ".terraform.lock.hcl").is_file()]
         if site_values()["data"]["plan_commit"] == "":
             return  # nothing is planned from anywhere
-        self.assertEqual(missing, [], "run .gitea/workflows/relay-agent-site-render.yaml: it commits them")
+        self.assertEqual(missing, [], "run .gitea/workflows/relay-agent-site-render.yaml: it prints them as a patch")
 
     def test_no_workspace_can_be_handed_the_other_namespaces_token(self):
         text = {name: yaml.safe_dump(doc) for name, doc in self.tf.items()}
@@ -1554,6 +1554,30 @@ class ApprovalAdmission(unittest.TestCase):
         rules = [v["expression"] for v in self.policy["spec"]["validations"]]
         self.assertIn("(!has(object.spec.force) || object.spec.force == false) && "
                       "(!has(object.spec.destroyResourcesOnDeletion) || object.spec.destroyResourcesOnDeletion == false)", rules)
+
+    #: What kustomize-controller 1.8 looks for on the object in the cluster, as a label or as an annotation, before it applies a commit.
+    MARKS = ("kustomize.toolkit.fluxcd.io/reconcile", "kustomize.toolkit.fluxcd.io/ssa")
+
+    def test_no_mark_keeps_a_commit_from_the_object(self):
+        """With one of them Flux leaves the object as it is and says Ready. What the API server answers: relay_agent_guards_measure.py."""
+        rules = [v["expression"] for v in self.policy["spec"]["validations"]]
+        self.assertIn("!['{}', '{}'].exists(k, k in variables.notes || k in variables.labels)".format(*self.MARKS), rules)
+        variables = {v["name"]: v["expression"] for v in self.policy["spec"]["variables"]}
+        for name, field in (("notes", "annotations"), ("labels", "labels")):
+            self.assertEqual(variables[name], f"has(object.metadata.{field}) ? object.metadata.{field} : {{}}")
+        for path in site.TERRAFORM_FILES.values():  # what is committed is admitted
+            metadata = docs_of(REPO / path)[0]["metadata"]
+            self.assertFalse({*metadata.get("labels", {}), *metadata["annotations"]} & set(self.MARKS), path)
+
+    def test_the_emergency_stop_may_still_set_its_mark(self):
+        """relay-agent-applier.md: it sets the first of the two on the release and the chart of a controller, which no rule here matches."""
+        section = (REPO / "docs/runbooks/relay-agent-applier.md").read_text(encoding="utf-8").split("\n### The emergency stop\n")[1].split("\n## ")[0]
+        self.assertEqual(re.findall(r"`NOTE` is `([^`]+)`", section), [self.MARKS[0]])
+        lines = [line.split() for line in re.findall(r" annotate (.+?) \$NOTE", section)]
+        self.assertEqual(lines, [["helmrelease/tofu-controller", "ocirepository/tofu-controller-chart"]] * 2, "the stop, and the way back")
+        matched = {name for policy in (self.policy, self.pinned) for rule in policy["spec"]["matchConstraints"]["resourceRules"]
+                   for name in rule["resources"]}
+        self.assertEqual(matched, {"terraforms"})
 
     def test_it_reads_the_two_annotations_the_tools_write(self):
         text = yaml.safe_dump(self.policy["spec"]["variables"], width=10000)

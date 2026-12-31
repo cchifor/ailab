@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import platform
 import pwd
+import shutil
 import struct
 import subprocess
 import sys
@@ -271,6 +272,18 @@ if failures.get('lock-claude-dir', 0) > 0:  # The hook write that follows this c
         groups = json.loads(self.settings.read_text()).get('hooks', {}).get('UserPromptSubmit', [])
         return [entry for group in groups for entry in group['hooks'] if hook.is_relay_inbox_hint(entry)]
 
+    def verify_unit(self):
+        """systemd's own reading of the unit: it is valid, and no message names it. A message about another unit or about
+        this machine is not the unit's fault. The workflow needs the program and fails without it, so this never skips there."""
+        if shutil.which('systemd-analyze') is None:
+            self.skipTest('no systemd-analyze here: systemd did not read the unit')
+        runtime = self.root/'systemd-runtime'
+        runtime.mkdir(mode=0o700, exist_ok=True)
+        result = subprocess.run(['systemd-analyze', '--user', 'verify', str(self.unit_path)], text=True,
+            capture_output=True, timeout=15, env={**os.environ, 'XDG_RUNTIME_DIR': str(runtime)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([line for line in result.stderr.splitlines() if self.unit in line], [])
+
     def test_01_disabled_does_nothing(self):
         out = self.role(dict(relay_connector_enabled=False, relay_connector_source='missing'))
         self.assertRegex(out, r'changed=0\s')
@@ -292,15 +305,10 @@ if failures.get('lock-claude-dir', 0) > 0:  # The hook write that follows this c
             if f.is_file(): self.assertNotIn(TOKEN.encode(), f.read_bytes())
         unit = self.unit_path.read_text()
         self.assertNotIn(TOKEN, unit)
-        self.assertIn(' --state '+str(self.identity)+' serve', unit)
+        self.assertIn(' --state "'+str(self.identity)+'" serve', unit)
         self.assertIn('KillMode=control-group', unit)
         self.assertNotIn('control-plane', unit)
-        runtime = self.root/'systemd-runtime'
-        runtime.mkdir(mode=0o700)
-        result = subprocess.run(['systemd-analyze','--user','verify',str(self.unit_path)],
-            text=True, capture_output=True, timeout=15,
-            env={**os.environ,'XDG_RUNTIME_DIR':str(runtime)})
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.verify_unit()
 
     def test_04_identity_and_service_inputs_are_not_repaired_silently(self):
         original = json.loads(self.original_identity)
@@ -867,6 +875,80 @@ if failures.get('lock-claude-dir', 0) > 0:  # The hook write that follows this c
             for path in (self.settings, self.claude_json):
                 if path.is_fifo():
                     path.unlink()
+
+    def test_24_the_unit_stops_the_connector_as_its_own_release_does(self):
+        # `service install` writes KillMode=control-group before 0.31.3 and mixed from it on. Each pin gets
+        # the unit of its own release, a rollback pin too, and the rest of the unit is the same.
+        self.seed_claude()
+        self.state_update(active='active', enabled=True)  # A worker's connector is running.
+        for version, own in [('0.10.11', '0.10.11'), ('0.31.2', '0.10.11'), ('0.31.3', '0.31.3'),
+                             ('0.100.0', '0.31.3'), ('0.10.11', '0.10.11')]:
+            with self.subTest(version=version):
+                artifact, pin = self.release(version)
+                managed = {**pin, 'relay_connector_manage_service': True}
+                self.role(managed)
+                self.assertEqual(self.unit_path.read_text(), service_install_unit(
+                    own, self.connector_path(artifact), self.identity))
+                # systemd has the new unit before the restart, so the connector that ran until now stops the way
+                # the new unit says (docs/runbooks/relay-connectors.md: a worker's panes are closed first).
+                self.assertEqual([c for c in self.commands if c[0] in ('daemon-reload', 'restart', 'start')],
+                                 [['daemon-reload'], ['restart', self.unit]])
+                self.assertEqual(json.loads(self.receipt.read_text())['version'], version)
+                self.assertRegex(self.role(managed), r'changed=0\s')
+                self.assertEqual(self.identity.read_bytes(), self.original_identity)
+                self.verify_unit()  # The last step: without systemd-analyze it skips.
+
+    def test_25_a_host_that_service_install_set_up_keeps_its_unit_and_restarts_once(self):
+        # A new host asks for access with `service install`, and its pin comes later. The role then finds the binary and
+        # the unit as it would write them. It has no receipt of its own yet, so it cannot know what the running
+        # connector was started with: it restarts it once, and never again.
+        self.seed_claude()
+        self.state_update(active='active', enabled=True)
+        artifact, pin = self.release('0.31.3')
+        managed = {**pin, 'relay_connector_manage_service': True}
+        installed = Path(self.connector_path(artifact))
+        installed.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        installed.write_bytes(Path(artifact).read_bytes())
+        installed.chmod(0o755)
+        self.unit_path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        self.unit_path.write_text(service_install_unit('0.31.3', installed, self.identity))
+        self.unit_path.chmod(0o644)
+        self.receipt.unlink(missing_ok=True)
+        before = self.unit_path.stat()
+        self.assertRegex(self.role(managed, check=True), r'changed=0\s')
+        self.role(managed)
+        after = self.unit_path.stat()
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        self.assertEqual([c for c in self.commands if c[0] in ('restart', 'start')], [['restart', self.unit]])
+        self.assertEqual(json.loads(self.receipt.read_text())['version'], '0.31.3')
+        self.assertRegex(self.role(managed), r'changed=0\s')
+        self.assertFalse(any(c[0] in ('restart', 'start') for c in self.commands))
+        self.assertEqual(self.identity.read_bytes(), self.original_identity)
+
+
+# The unit that `relay-connector service install` writes: the format string of unit() in Relay's connector/src/service.rs,
+# copied from the release's source. The one of v0.10.11 is that of v0.9.0 too, and up to v0.31.2 the text is the same on a
+# host without a proxy or a CA of its own.
+SERVICE_INSTALL = {
+    '0.10.11': (
+        '[Unit]\nDescription=Relay persistent tmux connector\nAfter=network-online.target\nWants=network-online.target\n\n'
+        '[Service]\nType=notify\nNotifyAccess=main\nExecStart={} --state {} serve\nRestart=always\nRestartSec=10\n'
+        'WatchdogSec=60\nUMask=0077\nNoNewPrivileges=true\nKillMode=control-group\nTimeoutStopSec=15\n'
+        'MemoryMax={MEMORY_MAX}\nTasksMax={TASKS_MAX}\nLimitNOFILE={LIMIT_NOFILE}\n\n[Install]\nWantedBy=default.target\n'),
+    '0.31.3': (
+        '[Unit]\nDescription=Relay persistent tmux connector\nAfter=network-online.target\nWants=network-online.target\n\n'
+        '[Service]\nType=notify\nNotifyAccess=main\n{variables}ExecStart={exec}\nRestart=always\nRestartSec=10\n'
+        'WatchdogSec=60\nUMask=0077\nNoNewPrivileges=true\nKillMode=mixed\nTimeoutStopSec=15\n'
+        'MemoryMax={MEMORY_MAX}\nTasksMax={TASKS_MAX}\nLimitNOFILE={LIMIT_NOFILE}\n\n[Install]\nWantedBy=default.target\n'),
+}
+
+
+def service_install_unit(release, binary, state):
+    """That string filled in as the release does it: each path through quote(), which adds the quotes and would escape what
+    the role refuses in a path, and no variables without a proxy."""
+    paths = f'"{binary}"', f'"{state}"'
+    return SERVICE_INSTALL[release].format(*paths, variables='', exec='{} --state {} serve'.format(*paths),
+                                           MEMORY_MAX='1G', TASKS_MAX=1024, LIMIT_NOFILE=8192)
 
 
 def set_acl(test, path, name='system.posix_acl_access'):

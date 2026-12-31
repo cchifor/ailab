@@ -147,32 +147,32 @@ roleRef: { kind: Role, name: openbao-k8stoken-sync, apiGroup: rbac.authorization
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
-metadata: { name: openbao-k8stoken-sync, namespace: helmtest-dw7 }
+metadata: { name: openbao-k8stoken-sync, namespace: helmtest-dw5 }
 rules:
   - apiGroups: [""]
     resources: ["serviceaccounts/token"]
-    resourceNames: ["helmtest-dw7"]
+    resourceNames: ["helmtest-dw5"]
     verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
-metadata: { name: openbao-k8stoken-sync, namespace: helmtest-dw7 }
+metadata: { name: openbao-k8stoken-sync, namespace: helmtest-dw5 }
 subjects:
   - { kind: ServiceAccount, name: openbao-k8stoken-sync, namespace: openbao }
 roleRef: { kind: Role, name: openbao-k8stoken-sync, apiGroup: rbac.authorization.k8s.io }
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
-metadata: { name: openbao-k8stoken-sync, namespace: helmtest-dw8 }
+metadata: { name: openbao-k8stoken-sync, namespace: helmtest-dw6 }
 rules:
   - apiGroups: [""]
     resources: ["serviceaccounts/token"]
-    resourceNames: ["helmtest-dw8"]
+    resourceNames: ["helmtest-dw6"]
     verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
-metadata: { name: openbao-k8stoken-sync, namespace: helmtest-dw8 }
+metadata: { name: openbao-k8stoken-sync, namespace: helmtest-dw6 }
 subjects:
   - { kind: ServiceAccount, name: openbao-k8stoken-sync, namespace: openbao }
 roleRef: { kind: Role, name: openbao-k8stoken-sync, apiGroup: rbac.authorization.k8s.io }
@@ -223,7 +223,7 @@ data:
     # The context namespace equals the SA namespace for helmtest; the platform observer's SA
     # lives in platform-access but its kubeconfig must land the agent in strive-ailab.
     TARGETS = []
-    for _n in (1, 2, 3, 4, 7, 8):
+    for _n in (1, 2, 3, 4, 5, 6):
         TARGETS.append((f"dev-worker-{_n}", "helmtest_kubeconfig", f"helmtest-dw{_n}", f"helmtest-dw{_n}", f"helmtest-dw{_n}"))
         TARGETS.append((f"dev-worker-{_n}", "platform_kubeconfig", "platform-access", f"platform-dw{_n}", "strive-ailab"))
 
@@ -438,10 +438,12 @@ spec:
                 - { name: BAO_CACERT, value: "/tls/ca.crt" }
                 - { name: BAO_ROLE, value: "k8stoken-sync" }
                 - { name: BAO_KV_MOUNT, value: "af" }
-                # The endpoint a DEV-WORKER can reach — .40 is the Talos API VIP. Must match
-                # ansible dev_worker_kube_server; a ClusterIP here would render kubeconfigs that
-                # work nowhere.
-                - { name: KUBE_PUBLIC_SERVER, value: "https://192.168.0.40:6443" }
+                # The endpoint a DEV-WORKER can reach — .40 is the Talos API VIP, the Infra one
+                # (192.168.2.40) since the zone move: the Home VIP 192.168.0.40 goes dark when cp1
+                # leaves Home (S4). Must match ansible dev_worker_kube_server; a ClusterIP here
+                # would render kubeconfigs that work nowhere. The token audience stays
+                # https://192.168.0.40:6443 (a string, see the comment at the top).
+                - { name: KUBE_PUBLIC_SERVER, value: "https://192.168.2.40:6443" }
                 - { name: TOKEN_TTL_SECONDS, value: "2592000" } # 30d REQUESTED; the API server may cap it
                 - { name: TOKEN_FLOOR_SECONDS, value: "259200" } # 72h — fail rather than publish below this
               volumeMounts:
@@ -521,10 +523,8 @@ spec:
             - { name: BAO_CACERT, value: "/tls/ca.crt" }
             - { name: BAO_ROLE, value: "k8stoken-sync" }
             - { name: BAO_KV_MOUNT, value: "af" }
-            # The endpoint a DEV-WORKER can reach — .40 is the Talos API VIP. Must match
-            # ansible dev_worker_kube_server; a ClusterIP here would render kubeconfigs that
-            # work nowhere.
-            - { name: KUBE_PUBLIC_SERVER, value: "https://192.168.0.40:6443" }
+            # The same value as the CronJob's above: the Infra API VIP, 192.168.2.40.
+            - { name: KUBE_PUBLIC_SERVER, value: "https://192.168.2.40:6443" }
             - { name: TOKEN_TTL_SECONDS, value: "2592000" } # 30d REQUESTED; the API server may cap it
             - { name: TOKEN_FLOOR_SECONDS, value: "259200" } # 72h — fail rather than publish below this
           volumeMounts:

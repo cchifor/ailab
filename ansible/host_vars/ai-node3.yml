@@ -3,8 +3,8 @@
 # (Ubiquiti UACC, AQC113/atlantic -> enp99s0) is a DIRECT 10G link to the QNAP eth1 (10.55.1.0/24),
 # and talos-cp3's k8s CSI traffic is forwarded+SNATed onto it by the storage_router role. So the
 # SNAT reconcile (storage-router.sh + 30s self-heal timer) MUST stay rendered for the current
-# storage_iface here. node1/2 remain build-ready/deferred (storage_router default false) — they use
-# the native Thunderbolt tbtbr0 bridge and have no SNAT cutover yet. See docs/decisions/
+# storage_iface here. node1/2 run the same reconcile over thunderbolt0 (live since 2026-06-15, in their host_vars since
+# C2). See docs/decisions/
 # 0011-k8s-csi-over-thunderbolt.md and docs/runbooks/dev-workers.md / network-plan.md.
 #
 # Real YAML boolean (not an -e string) so `when: storage_router_enabled | default(false)` stays a
@@ -57,15 +57,15 @@ pve_ec_fan_enabled: true
 # applied from a workstation or from CI. The playbook turns these into the state variables of the roles; the
 # zone and the VNet come from kubernetes/infra/relay-agent-sdn/vnets.yaml and are never repeated here.
 #   off | present | absent. `absent` is the teardown.
-relay_agent_host_vnet_dns_state: "off"       # dnsmasq for the agent VNet (role relay_agent_vnet_dns)
-relay_agent_host_outer_filter_state: "off"   # the nftables outer table (role relay_agent_outer_filter)
+relay_agent_host_vnet_dns_state: "present"   # dnsmasq for the agent VNet (role relay_agent_vnet_dns)
+relay_agent_host_outer_filter_state: "present" # the nftables outer table (role relay_agent_outer_filter)
 # true for R0 only: the test VM's Job may have this host take the outer table away for up to three minutes, to prove that
-# the deadline stop then stops the VM (docs/runbooks/relay-agent-outer-filter.md, "The drill"). It goes on by a pull request
-# of its own after the table, and off again before the first VM that holds a credential (acts 41 and 42 of
+# the deadline stop then stops the VM (docs/runbooks/relay-agent-outer-filter.md, "The drill"). It goes on with the table or
+# after it, and off again before the first VM that holds a credential (acts 41 and 42 of
 # docs/runbooks/relay-agent-automation.md).
-relay_agent_host_outer_drill: false
-relay_agent_host_sdn_guard_state: "off"      # the local guard of an SDN apply (role relay_agent_sdn_guard)
-relay_agent_host_build_seed_state: "off"     # the build VM's cloud-init snippet (role relay_agent_vm_build_seed)
+relay_agent_host_outer_drill: true
+relay_agent_host_sdn_guard_state: "present"  # the local guard of an SDN apply (role relay_agent_sdn_guard)
+relay_agent_host_build_seed_state: "present" # the build VM's cloud-init snippet (role relay_agent_vm_build_seed)
 # The deadline stop timer, and with it the watch over the outer table (role relay_agent_vm_deadline_stop): on exactly where
 # the table is, so no agent network comes without them.
 relay_agent_host_deadline_stop_enabled: "{{ relay_agent_host_outer_filter_state == 'present' }}"

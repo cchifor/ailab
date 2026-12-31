@@ -248,7 +248,9 @@ class Make(unittest.TestCase):
             before = commit({gate.OWNER_ONLY: head + "    - old/\n", "old/a": "1"})
             after = commit({gate.OWNER_ONLY: head + "    - old/\n    # why\n    - new/\n    - one.py\n    - docs/keys/relay-agent-x.pub\n",
                             "new/a/b.yaml": "2", "one.py": "3", "old/b": "4", "tests/relay-agent-x.yaml": "5"})
+            before = cut.listed_at(before)
             made = cut.make("HEAD", before)
+            self.assertEqual(cut.make("HEAD", ["old/", "one.py"])["entries"], ["docs/keys/relay-agent-x.pub", "new/"], "whatever is protected")
             self.assertEqual((made["commit"], sorted(made["files"]), made["others"]), (after, ["new/a/b.yaml", "one.py"], ["tests/relay-agent-x.yaml"]))
             self.assertEqual(made["entries"], ["docs/keys/relay-agent-x.pub", "new/", "one.py"])
             self.assertEqual(made["files"]["one.py"], "100644 " + cut.git("rev-parse", "HEAD:one.py").strip())

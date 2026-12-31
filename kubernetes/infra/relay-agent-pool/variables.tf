@@ -81,7 +81,7 @@ variable "test_vm_id" {
 }
 
 variable "workspace_disk_gb" {
-  description = "Size in GiB of the test VM's workspace disk (scsi1), as an agent VM gets: 40 in the `default` profile of the relay plan (A4)."
+  description = "Size in GiB of the test VM's workspace disk (scsi1): test_vm.workspace_disk_gb of site.yaml. An agent VM's is a value of its own there."
   type        = number
 
   validation {

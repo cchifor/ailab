@@ -313,7 +313,7 @@ class FakeRun:
         if argv[1:3] == ["config", "get-contexts"]:
             return subprocess.CompletedProcess(argv, 0, "\n".join(self.contexts) + "\n", "")
         if argv[1:3] == ["config", "view"]:
-            return subprocess.CompletedProcess(argv, 0, "https://192.168.0.40:6443", "")
+            return subprocess.CompletedProcess(argv, 0, SNAP["api_server"], "")
         name = next(k for k, v in rwp.QUERIES.items() if argv[-len(v):] == v)
         if name in self.fail:
             return subprocess.CompletedProcess(argv, 1, "", self.fail[name])

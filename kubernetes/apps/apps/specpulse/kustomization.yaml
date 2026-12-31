@@ -647,6 +647,55 @@ components:
   # Previous image (publish run 212290, main f79aec47c104ff5a23f45bb67f398d5c4275ee60,
   # includes #225, #228, #231 to #233, #239, schema 0038)
   # sha256:7f34965a45553a05a6e1abd85aec2b6448d4cfcfa2c3b1ed3d8733862be13efc
+  #
+  # This release (main b35917db, image digest prefix efeb57c5, publish run 216321) adds application #263 (the
+  # feature page shows the evidence again when two or more groups of a feature set are open: on PostgreSQL the page's
+  # request for several groups answered 500, UnsupportedSQL, because the rows of the statement's list gave their
+  # placeholders no type; each row now says its own) and #262 (the commands of the move refuse a server whose
+  # certificate is not checked, and `db open` makes the mark of a moved hosted workspace; no container of the site
+  # runs one of them). #263 is a read: nothing was written, so nothing is repaired.
+  # No migration and no change of the schema. No new setting, dependency, environment variable or Secret key.
+  # manifests.yaml is unchanged. The digest is in components/specpulse-image. The same pull request took the
+  # finished Jobs of the move out of apps/specpulse-move, so this pin runs none of them, and neither does a re-pin.
+  # Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #2724, publish run 213876, main 29c645e643b107424e818f730e8fc735389ae9fd,
+  # includes #234 to #238 and #243, the release of the PostgreSQL move, schema 0038)
+  # sha256:c77f6d23572867709253649f28ba25dffc65735fb2c20d52f9a34a383e6db191
+  #
+  # This release (main 40f3dcca, image digest prefix b5acfd5b, publish run 216785) adds application #264 alone:
+  # three reads behind the pages ask in a few statements what they asked row by row or key by key. The commits of a
+  # feature set's period take two statements; the cited evidence of a period's moved keys is read in batches of a
+  # fixed size, so that what is held in memory is bounded; a past snapshot of the code index answers many chunk
+  # questions of the evidence comparison at once. They are reads: nothing is repaired.
+  # No migration and no change of the schema. No new setting, dependency, environment variable or Secret key.
+  # manifests.yaml is unchanged. The digest is in components/specpulse-image. apps/specpulse-move lists no Job, so
+  # this pin runs none. Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #2854, publish run 216321, main b35917db8ae4859a49ae4350f6d9d161668673f0,
+  # includes #262 and #263, schema 0038)
+  # sha256:efeb57c58fa7e421d74947b3f67d3747f585085393892bb0a18c08fe51c53380
+  #
+  # This release (main 7a9565b9, image digest prefix c44c86b9, publish run 216968) adds application #266 alone:
+  # the two secret commands of a hosted deployment (`secret-set`, `secret-check`) work on a workspace whose database
+  # is on PostgreSQL. This site is not a hosted deployment and runs neither, so nothing it does changes; the pin
+  # keeps it on the same image as specpulse.ai.
+  # No migration and no change of the schema. No new setting, dependency, environment variable or Secret key.
+  # manifests.yaml is unchanged. The digest is in components/specpulse-image. apps/specpulse-move lists no Job, so
+  # this pin runs none. Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #2868, publish run 216785, main 40f3dcca6340a723cba380efbc3643db4d770341,
+  # includes #264, schema 0038)
+  # sha256:b5acfd5b753a52bb620f3cb8daf24ffbdd1ab0bf2a60280ec4f9a40ba88e8d92
+  #
+  # This release (main 7982e610, image digest prefix 679ecf76, publish run 219477) adds application #265 and
+  # #274 to #279: the statements of the data layer are SQLAlchemy Core constructs, compiled at one place in the store,
+  # where they were SQL texts (#271 and #272 change tests and CI alone). Every page and every run reads and writes
+  # through them.
+  # No migration and no change of the schema. One new dependency, sqlalchemy==2.1.10, which the image's own build
+  # installs from pyproject.toml: a process refuses to start on any other release. No new setting, environment
+  # variable or Secret key. manifests.yaml is unchanged. The digest is in components/specpulse-image.
+  # apps/specpulse-move lists no Job, so this pin runs none. Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #2874, publish run 216968, main 7a9565b974b51f45ee22a6893a2371295d2f3086,
+  # includes #266, schema 0038)
+  # sha256:c44c86b95d16cc17c2dd23ab745b6052567c08503845d077982539df20faa310
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.

@@ -347,14 +347,16 @@
         - name: End the plan phase before any role runs
           ansible.builtin.meta: end_play
 
-    # Such a release is published only with the seed off (scripts/relay_agent_guest_units.py, what_can_run). With the seed
-    # `present` the role below refuses it.
+    # Such a release is published only with the seed off (scripts/relay_agent_guest_units.py, what_can_run). In a converge that
+    # somebody starts from another tree the seed may be `absent`, and the role below removes it: then this says nothing. With the
+    # seed `present` that role refuses the release.
     - name: No image in this release
       ansible.builtin.debug:
         msg: "no image in this release: it names no relay release, and no build seed is written or removed"
       when:
         - relay_agent_host_phase == 'converge'
         - inventory_hostname == relay_agent_host_identity.node
+        - relay_agent_host_want.build_seed == 'off'
         - >-
           (lookup('ansible.builtin.file', playbook_dir ~ '/relay-agent-vm-image-inputs.yml')
           | from_yaml).relay_agent_vm_build.relay_artifact is none

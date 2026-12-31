@@ -1,13 +1,14 @@
 #!/bin/bash
-# Renders the hosted site (specpulse-hosted/app), the Jobs of its workspace's move to PostgreSQL (specpulse-hosted-move) and
-# the move's gate under the same pinned kustomize as scripts/manifest-lint.sh, and checks what only the rendered objects
+# Renders the hosted site (specpulse-hosted/app) and the Jobs of its workspace's move to PostgreSQL (specpulse-hosted-move)
+# under the same pinned kustomize as scripts/manifest-lint.sh, and checks what only the rendered objects
 # show, at every step of the move (docs/runbooks/specpulse-hosted-postgresql-cutover.md):
 #   * every container of the site and of every Job has one and the same image, and no placeholder of a registry is left;
 #   * each Job mounts the generated ConfigMap of its own namespace, and that holds this directory's script byte for byte;
 #   * the claim `customers` is there (Flux would prune a missing one) and has the 80Gi that the move needs;
 #   * the claim `control` has the label that keeps it out of every Velero backup, and `customers` has it not;
-#   * the gate's Job mounts its own script;
-#   * while the rehearsal stands, its check has the site's image and its own script, and so has the restored pod.
+#   * while the rehearsal stands, its check has the site's image and its own script, and so has the restored pod;
+#   * no Job of the move is built since the pin of application #263: the move has ended, and a pin would run a listed
+#     Job again.
 # The contract of the objects is test_specpulse_hosted_move.py's. Requires docker.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -19,7 +20,6 @@ trap 'rm -rf "$WORK"' EXIT
 render() { docker run --rm -v "$REPO_ROOT:/work:ro" -w /work "$KUSTOMIZE_IMAGE" build "./kubernetes/apps/$1"; }
 render specpulse-hosted/app > "$WORK/site.yaml"
 render specpulse-hosted-move > "$WORK/move.yaml"
-render specpulse-hosted-move/gate > "$WORK/gate.yaml"
 for one in restore restore-check; do
   if [ -d "$REPO_ROOT/kubernetes/apps/specpulse-hosted-move/$one" ]; then render "specpulse-hosted-move/$one"; fi > "$WORK/$one.yaml"
 done
@@ -31,8 +31,8 @@ import sys
 import yaml
 
 work, source = map(pathlib.Path, sys.argv[1:])
-site, move, gate, restore, check = ([doc for doc in yaml.safe_load_all((work / f"{name}.yaml").read_text(encoding="utf-8")) if doc]
-                    for name in ("site", "move", "gate", "restore", "restore-check"))
+site, move, restore, check = ([doc for doc in yaml.safe_load_all((work / f"{name}.yaml").read_text(encoding="utf-8")) if doc]
+                    for name in ("site", "move", "restore", "restore-check"))
 
 
 def of(docs, kind):
@@ -54,6 +54,12 @@ def script(docs, directory, files):
 
 
 [deployment] = of(site, "Deployment")
+# The image is in every Job's template, and Flux runs a Job again whose template has changed. The move has ended, and
+# the pin of application #263 took its finished Jobs out of the list, so that a pin of the site runs none of them again.
+# A pull request that lists a Job again (the tidying, a way back) changes this line on purpose; what follows holds its
+# Job to the site's image and to the script, as it held the Jobs of the move.
+listed = [job["metadata"]["name"] for job in of(move, "Job")]
+assert not listed, f"a pin of the site would run a Job again: {listed}"
 images = {box["image"] for doc in (deployment, *of(move, "Job"), *of(check, "Job"))
           for box in pod(doc).get("initContainers", []) + pod(doc)["containers"]}
 assert len(images) == 1, f"the site and the Jobs differ in their image: {sorted(images)}"
@@ -61,8 +67,6 @@ assert next(iter(images)).startswith("registry.chifor.me/specpulse/specpulse@sha
 
 mine = script(move, "apps/specpulse-hosted-move", ("move.sh", "checks.py"))
 assert mine["metadata"]["namespace"] == "specpulse-hosted"
-assert of(gate, "Job"), "no gate"
-script(gate, "apps/specpulse-hosted-move/gate", ("offline-set.sh",))
 
 assert len(of(restore, "Restore")) == len(of(check, "Job")) <= 1
 if check:

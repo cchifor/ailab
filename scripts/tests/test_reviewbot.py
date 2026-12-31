@@ -2780,7 +2780,7 @@ class AllowlistDefaultsTest(unittest.TestCase):
     EXPECTED = ["cchifor/ailab", "cchifor/platform", "cchifor/dsh-team-conductor",
                 "cchifor/forge", "cchifor/relay", "cchifor/llm-router", "cchifor/dsh-acp-plus",
                 "cchifor/workbricks", "cchifor/workbricks-apps", "cchifor/specpulse",
-                "cchifor/repository-template", "cchifor/home"]
+                "cchifor/repository-template", "cchifor/home", "cchifor/tracerig"]
 
     @staticmethod
     def _strict_yaml(text):
@@ -2922,12 +2922,12 @@ class AllowlistDefaultsTest(unittest.TestCase):
                     self._parse_repos(text + tail, key)
 
     # The merge-author allowlist, same contract (ailab plan 2026-10-11-worker-identities, Phase 3).
-    # dev-worker-bot STAYS next to the slot bots (1-4, and 7/8 since 2026-12-27): eligibility keys on the PR author, so its
+    # dev-worker-bot STAYS next to the slot bots (1-6; 5/6 since 2026-12-27, named 7/8 until 2026-12-28): eligibility keys on the PR author, so its
     # open PRs need it until none is left (Phase 5 removes it, and then this list changes on purpose).
     EXPECTED_MERGE_AUTHORS = ["chifor", "renovate-bot", "dev-worker-bot",
                               "workstation-bot", "dev-worker-1-bot", "dev-worker-2-bot",
-                              "dev-worker-3-bot", "dev-worker-4-bot", "dev-worker-7-bot",
-                              "dev-worker-8-bot"]
+                              "dev-worker-3-bot", "dev-worker-4-bot", "dev-worker-5-bot",
+                              "dev-worker-6-bot"]
 
     def test_the_shipped_merge_authors(self):
         text = (ROOT / "ansible" / "roles" / "pr_reviewer" / "defaults" / "main.yml").read_text(
@@ -6232,15 +6232,38 @@ class ReviewerModeTest(unittest.TestCase):
         for state in ("inactive", "active"):
             self.values[service["register"]] = {"status": {"ActiveState": state}}
             self.assertEqual(state == "active", self.matches(service["failed_when"]))
-        progress, firewall, files, overrides, reload, verify, receipt, state, clear = tasks[check + 1:]
+        after = tasks[check + 1:]
+
+        def named(name):
+            found = [t for t in after if t.get("name") == name]
+            self.assertEqual(1, len(found), f"remove-legacy.yml: one task named {name!r} after the check")
+            return found[0]
+
+        progress = named("Save the complete verified manifest once before any deletion")
+        files = named("Remove the legacy service, helpers, credentials and stale metrics")
+        overrides = named("Remove local legacy timers and drop-ins")
+        reload = named("Reload systemd after legacy unit removal")
+        verify = named("Verify the deployment including every local timer and drop-in is gone")
+        receipt = named("Record both verified archive digests for subsequent converges")
+        state = named("Remove the archived legacy state last")
+        clear = named("Clear the progress marker after state removal")
+        # The webhook port's closes, one per allow rule in legacy.yml (Home, and the nodes' zone since #2996), come
+        # right after the progress marker. Nothing else runs after the check, and the order is the removal's.
+        closes = [t for t in after if "community.general.ufw" in t]
+        self.assertEqual([progress, *closes, files, overrides, reload, verify, receipt, state, clear], after)
         for status in ("absent", "resuming", "verified"):
             self.values[verify["register"]] = {"rc": 0, "stdout": json.dumps({"status": status})}
             self.assertEqual(status != "absent", self.matches(verify["failed_when"]))
         legacy = self.tasks("tasks/legacy.yml")
-        rule, = [t["community.general.ufw"] for t in legacy if "community.general.ufw" in t]
-        rule.pop("comment")
-        self.assertEqual(dict(rule, delete=True), firewall["community.general.ufw"])
-        self.assertEqual("8477", self.render(rule["to_port"]))
+        allows = [t for t in legacy if "community.general.ufw" in t]
+        self.assertTrue(allows, "legacy.yml opens the webhook port")
+        self.assertEqual(len(allows), len(closes), "each webhook allow rule in legacy.yml has its close")
+        for allow, close in zip(allows, closes):
+            rule = dict(allow["community.general.ufw"])
+            rule.pop("comment")
+            self.assertEqual(dict(rule, delete=True), close["community.general.ufw"])
+            self.assertEqual(allow.get("loop"), close.get("loop"))
+            self.assertEqual("8477", self.render(rule["to_port"]))
         play, = self.tasks("../../reviewers.yml")
         self.assertNotIn("8477", str(play["pre_tasks"]))
         markers = [t["ansible.builtin.copy"]["dest"] for t in (progress, receipt)]
@@ -9247,7 +9270,7 @@ class MergeAuthorTransitionTest(unittest.TestCase):
     override never hides a global author."""
 
     SLOT_BOTS = ["dev-worker-1-bot", "dev-worker-2-bot", "dev-worker-3-bot", "dev-worker-4-bot",
-                 "dev-worker-7-bot", "dev-worker-8-bot"]
+                 "dev-worker-5-bot", "dev-worker-6-bot"]
 
     @classmethod
     def setUpClass(cls):
@@ -9307,7 +9330,8 @@ class MergeAuthorTransitionTest(unittest.TestCase):
 
     def test_an_unrelated_author_is_denied(self):
         m = self._bot(self.shipped)
-        for author in ("a-stranger", "dev-worker-5-bot", "dev-worker-bot-evil", "reviewer-claude",
+        # dev-worker-7-bot: a retired slot number (slots 5/6 are live again since 2026-12-28).
+        for author in ("a-stranger", "dev-worker-7-bot", "dev-worker-bot-evil", "reviewer-claude",
                        "dsh", "", None):
             with self.subTest(author=author):
                 self.assertFalse(self._merges(m, author, "o/other"))

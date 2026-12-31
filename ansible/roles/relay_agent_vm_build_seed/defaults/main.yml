@@ -8,10 +8,10 @@
 # writes the file locally.
 #
 # The user-data holds NO SECRET: no key, no password, no token, no address. It installs git and ansible-core,
-# writes a local inventory with the group relay_agent_vm_image, and starts the build wrapper
-# (scripts/relay-agent-vm-build-guest.sh, embedded from this checkout) as a detached transient systemd unit,
-# so that the image role's purge of cloud-init cannot kill it. The wrapper checks ailab out at the exact
-# commit of the release this host verified, and converges the VM with a local connection.
+# and starts the build wrapper (scripts/relay-agent-vm-build-guest.sh, embedded from this checkout) as a
+# detached transient systemd unit, so that the image role's purge of cloud-init cannot kill it. The wrapper
+# checks ailab out at the exact commit of the release this host verified, writes an inventory with this one
+# host in the group relay_agent_vm_image, and converges the VM with a local connection.
 #
 #   off      (default) the role does nothing at all.
 #   present  write the snippet. Refused while ansible/relay-agent-vm-image-inputs.yml holds a null.

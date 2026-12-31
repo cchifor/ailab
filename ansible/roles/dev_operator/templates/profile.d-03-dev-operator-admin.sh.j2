@@ -1,0 +1,9 @@
+# Managed by ansible (role: dev_operator). The admin set the bao agent renders (docs/runbooks/dev-workers.md,
+# "The operator VM"): kubectl, talosctl and sops find it without flags. Only for the admin user, whose files
+# they are. Sourced by login shells (profile.d) and by interactive non-login shells such as tmux panes
+# (~/.bashrc).
+if [ "$(id -un)" = "{{ dev_operator_admin_user }}" ]; then
+  export KUBECONFIG="{{ dev_operator_admin_dir }}/kubeconfig"
+  export TALOSCONFIG="{{ dev_operator_admin_dir }}/talosconfig"
+  export SOPS_AGE_KEY_FILE="{{ dev_operator_admin_dir }}/age.agekey"
+fi

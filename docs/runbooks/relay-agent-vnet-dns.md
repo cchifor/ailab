@@ -95,12 +95,12 @@ before the dead-man timer of the outer table is armed: steps 1 to 6, all that ne
 
    | Directive | Why |
    | --- | --- |
-   | `interface=<vnet>`, `except-interface=lo`, `except-interface=vmbr0` | DHCP and DNS on this host's agent VNet and nowhere else, never on the LAN. The role refuses to act without the name, because dnsmasq with no `interface` line serves every interface |
+   | `interface=<vnet>`, `except-interface=lo`, `except-interface=vmbr0`, `except-interface=vmbr0v2` | DHCP and DNS on this host's agent VNet and nowhere else, never on the LAN. The role refuses to act without the name, because dnsmasq with no `interface` line serves every interface |
    | `bind-dynamic` | Binds the addresses of that interface one by one. Never `bind-interfaces` beside it |
    | `dhcp-range=<net>,static,...`, `dhcp-hostsfile`, `dhcp-ignore=tag:!known` | A card the service has written down gets its address. Any other card gets no answer |
    | `dhcp-option=option:router`, `option:dns-server` | The VNet gateway, for both |
    | `stop-dns-rebind` | Drops an upstream answer that holds a private address |
-   | `rebind-domain-ok=/chifor.me/` | The estate zone only: `relay`, `git` and `router` answer `192.168.0.51` on the LAN |
+   | `rebind-domain-ok=/chifor.me/` | The estate zone only: `relay`, `git` and `router` answer `192.168.2.51` on the LAN |
    | `bogus-priv` | Reverse lookups for private ranges are answered here, not forwarded |
    | `domain-needed` | A name with no dot is never forwarded |
    | `dns-forward-max=150` | The cap on queries in flight to the upstream resolver |
@@ -243,10 +243,10 @@ run.
 
    ```bash
    cat /etc/resolv.conf
-   getent ahostsv4 relay.chifor.me                    # 192.168.0.51 on the LAN
+   getent ahostsv4 relay.chifor.me                    # 192.168.2.51 on the LAN
    ```
 
-   Record both. If `relay.chifor.me` does not resolve to `192.168.0.51` from the host, an agent VM
+   Record both. If `relay.chifor.me` does not resolve to `192.168.2.51` from the host, an agent VM
    would not reach the hub through this resolver either: stop and take it to the plan's S20d.
 
 6. **A health baseline**, so that a fault that happens to fall in the window is not put down to
@@ -366,27 +366,27 @@ ip -br addr show dev <vnet>
 ```
 
 This is the stage's success measure: ports 53 and 67 bound only on agent VNet addresses and never
-on `vmbr0`. Read the `ss` lines against these shapes:
+on a bridge of the LAN. Read the `ss` lines against these shapes:
 
 | Line | Reading |
 | --- | --- |
 | `udp ... <gateway>:53` and `tcp ... <gateway>:53`, process `dnsmasq` | Expected: DNS on the VNet gateway address |
 | `udp ... 0.0.0.0%<vnet>:67`, process `dnsmasq` | Expected: DHCP bound to the VNet device. The address is a wildcard because a DHCP discover is a broadcast; `%<vnet>` is the binding |
 | `[fe80::...]%<vnet>:53` | Accepted by the check, and expected to go once S20e sets `disable_ipv6` on the bridge. Record it |
-| `0.0.0.0:67` with no `%<vnet>` | **Failure.** DHCP is open on every interface, `vmbr0` included. Stop; see below |
-| anything on a `192.168.0.x` address, `127.0.0.1`, `*`, `[::]` or `%vmbr0` | **Failure.** Stop |
+| `0.0.0.0:67` with no `%<vnet>` | **Failure.** DHCP is open on every interface, those of the LAN included. Stop; see below |
+| anything on a `192.168.2.x` address, `127.0.0.1`, `*`, `[::]`, `%vmbr0` or `%vmbr0v2` | **Failure.** Stop |
 
 The check must end with `0 failed (VNets: <vnet>)` and exit 0.
 
 If port 67 is an unscoped wildcard: stop. dnsmasq still answers only on `<vnet>`
-(`interface=`, and `vmbr0` is excluded by name), and the outer table drops the rest, but the measure of this stage
+(`interface=`, and the bridges of the LAN are excluded by name), and the outer table drops the rest, but the measure of this stage
 is not met and the owner decides whether the two remaining layers are enough. Record the `ss`
 output.
 
 That the configuration is in effect, asked from the host itself (the proof from a guest is the R0 gate's rows):
 
 ```bash
-dig +short @<gateway> relay.chifor.me                  # 192.168.0.51: rebind-domain-ok
+dig +short @<gateway> relay.chifor.me                  # 192.168.2.51: rebind-domain-ok
 dig @<gateway> -x 10.1.2.3 | grep status               # NXDOMAIN, answered here: bogus-priv
 dig @<gateway> plainname | grep status                 # not forwarded: domain-needed
 dig +short @<gateway> example.org                      # a public address: forwarding works

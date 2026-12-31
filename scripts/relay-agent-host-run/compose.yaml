@@ -3,16 +3,18 @@
 #
 #   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm look
 #   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm archive --commit <full commit id of main>
-#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm dry-run --host 192.168.0.4 --approved "<the line>" host
-#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run --host 192.168.0.4 --approved "<the line>" host
-#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run-identity --host 192.168.0.4 --approved "<the line>" identity
-#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm --no-deps run --host 192.168.0.4 --approved "<the line>" teardown
+#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm dry-run --host 192.168.2.4 --approved "<the line>" host
+#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run --host 192.168.2.4 --approved "<the line>" host
+#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run-identity --host 192.168.2.4 --approved "<the line>" identity
+#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm --no-deps run --host 192.168.2.4 --approved "<the line>" teardown
+#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm forge-token sweep
 #
 # `look` says whether the kubeconfig is one that this program uses: `yes`, or which word of it is wrong. It has no network and makes no token.
 # The authority in that file, which the certificate of the API is checked against, is taken as it is: the file is the administrator's own.
 # `dry-run` is the program's `run --dry-run`, always. `run` starts `token` by itself, and `run-identity` starts `token-identity`: the two
-# are the same, for the two accounts of the two logins. `run-identity` starts `forge-token` too, which is SWITCHED OFF until it is
-# approved: until then `run-identity` is refused before it connects to a host. Nobody types a line for one of the three that give a token.
+# are the same, for the two accounts of the two logins. `run-identity` starts `forge-token` too. With APPROVED at False in
+# forge_token.py `run-identity` is refused before it connects to a host. Nobody types a line for one of the three that give a token,
+# but for the last one above: with the word `sweep` forge_token.py makes none, and deletes what a run left behind.
 # `teardown` needs no token: with --no-deps its run starts none of them. What one of them said: `logs token` in the place of `run ...`.
 # Nothing is built: both images are published ones, each named by its digest.
 #
@@ -34,12 +36,13 @@
 #   - `noswap`, which keeps the tokens out of the swap, is there from Linux 6.4 on: `docker info` names the kernel. With an older one `run`
 #     and `run-identity` do not start. `look`, `archive` and `dry-run` have no such volume, so they do not show it;
 #   - the key and the kubeconfig are there before the first line is typed. Docker Desktop makes an empty directory in the place of a file that
-#     is missing, whatever `create_host_path` says. `look` says `NO` then, and a run is refused. Take the directory away before the file comes.
+#     is missing, whatever `create_host_path` says. For the kubeconfig `look` says `NO` then, and `run` is refused; for the key `look` says
+#     nothing, and `dry-run` and `run` are refused. Take the directory away before the file comes.
 #
 # WHERE THEY CONNECT, and nowhere else:
 #   github.com, port 443          archive, dry-run, run and run-identity, to read main. Without a login
-#   192.168.0.2, .3 or .4         dry-run, run and run-identity, port 22: the one host of --host
-#   192.168.0.40, port 6443       token, token-identity and forge-token: the API of the cluster
+#   192.168.2.2, .3 or .4         dry-run, run and run-identity, port 22: the one host of --host
+#   192.168.2.40, port 6443       token, token-identity and forge-token: the API of the cluster
 #   git.chifor.me, port 443       forge-token, once: that the token is refused after its end
 #   nowhere                       look: it has no network
 #
@@ -87,7 +90,8 @@ x-lent:
     read_only: true
     bind: { create_host_path: false }
 
-# Whatever somebody writes behind the name of one of these becomes an argument of its program, and the program refuses it.
+# Whatever somebody writes behind the name of one of these becomes an argument of its program, and the program refuses it. One word is
+# known: `sweep`, behind `forge-token`.
 x-kubectl: &kubectl
   <<: *safe
   image: docker.io/alpine/k8s:1.35.9@sha256:b9cb6db0091a2327c0a56ecda69d37fa830c7a96ea669e7382b3ee778aa07a24
@@ -153,11 +157,11 @@ services:
       - *kubeconfig
       - { type: volume, source: token-identity, target: /answer }
       - { type: volume, source: ask-identity, target: /ask, read_only: true }
-  # The forge token of `identity`: there for the length of that run. SWITCHED OFF until it is approved, by APPROVED of forge_token.py.
+  # The forge token of `identity`: there for the length of that run, and only while APPROVED of forge_token.py is True.
   forge-token:
     <<: *asks
     entrypoint: [/usr/bin/python3, -I, -B, /program/forge_token.py]
-    stop_grace_period: 5m # whoever stops it waits until the token is deleted
+    stop_grace_period: 10m # whoever stops it waits until the token is deleted: 585 s at the longest (forge_token.py)
     volumes:
       - *program
       - *kubeconfig

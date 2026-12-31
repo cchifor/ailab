@@ -1,0 +1,39 @@
+---
+# dev-worker-5 — vmid 4207 on ai-node1, created 2026-12-27 as dev-worker-7 and renamed 2026-12-28 (owner
+# decision). The uniform 4 GiB balloon floor and the 16 GiB ceiling (kubernetes/infra/dev-workers/variables.tf).
+
+# Per-slot Gitea identity from the first converge: a fresh slot whose host_vars already set the gate is the
+# supported case (docs/runbooks/openbao-dev-workers.md, "Gitea identity cut-over (per slot)"). It needs
+# dev-worker-5-bot and its three tokens in af/dev-workers/dev-worker-5 (docs/runbooks/s2s-identity.md, "Enrol a
+# worker identity"); without them the guarded switch rolls the slot back to the shared dev-worker-bot.
+dev_worker_gitea_identity_cutover: true
+
+# No web terminal: the owner wants none in public for this slot (2026-12-28: LAN and SSH only), so it has no
+# dw5.chifor.me and no Cloudflare Access app. web_gate.yml refuses to run without an Access AUD in
+# dev_worker_web_access_aud, so ttyd stays off and the slot is reached by SSH. A LAN-only web terminal would
+# need the gate to accept a slot without an Access app, a role change of its own.
+dev_worker_enable_ttyd: false
+
+# Relay connector (ansible/relay-connectors.yml; docs/runbooks/relay-connectors.md, "Enrol a new host"). Adopts this
+# slot's enrolled and approved account-scope identity; never enrolls. The values below are the identity's nonsecret
+# settings and must match it exactly. The state is at the connector's default path.
+relay_connector_enabled: true
+relay_connector_manage_service: true
+relay_connector_user: c4
+relay_connector_arch: amd64
+relay_connector_host_id: 95347d33-72d7-4126-ac88-1803bff5a652
+relay_connector_state_file: /home/c4/.local/state/relay/f765a05a957da5b4/connector.json
+relay_connector_name: dev-worker-5
+relay_connector_sockets: ['']
+
+# The relay-bus skill for this slot's agents (ansible/relay-agent-skill.yml, `just relay-agent-skill`;
+# docs/runbooks/relay-connectors.md, "The relay-bus skill"). Agents ask for their own keys, which a person
+# approves by code in Relay.
+relay_agent_skill_enabled: true
+
+# Daily chunked trim of /workspace and / (role dev_worker, tag fstrim; docs/runbooks/dev-workers.md "Daily trim").
+# The workers take turns, 12 min each: dev-worker-1 00:30, dev-worker-2 00:42, dev-worker-3 01:15, dev-worker-4 01:27,
+# dev-worker-5 01:39 (UTC). This one is on ai-node1. The second band ends at 02:00, so dev-worker-6 has no turn yet.
+dev_worker_fstrim_enabled: true
+dev_worker_fstrim_start: "01:39"
+dev_worker_root_nodiscard: true

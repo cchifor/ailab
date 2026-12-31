@@ -74,7 +74,7 @@ which defeats any owner-review gate. The split was executed on 2026-10-06.
   were proven to return 401.
 - `.12`/`.13` presented changed SSH host keys and were not touched. Resolved: the dev-worker-5 and
   dev-worker-6 slots were retired on 2026-09-23 and 2026-09-21. Those addresses now belong to the
-  cloudlab CI runner `cloud-ci-13` (6113) and the operator VM `operator-1` (4210; `.13` was the
+  cloudlab CI runner `cloud-ci-13` (6113) and the operator VM `dev-operator` (4210, created as `operator-1`; `.13` was the
   cloudlab runner `cloud-ci-9` until its retirement on 2026-12-27), as `docs/network-plan.md`
   records. The fleet is `dev-worker-1..4` on `.8`–`.11`.
 - Known effects, both by design: the owner-ack `approve-pin` flow on platform can no longer be

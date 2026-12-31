@@ -18,4 +18,4 @@ patches:
       - { op: add, path: /spec/destroy, value: true }
       - { op: replace, path: /spec/approvePlan, value: "" }
       - { op: replace, path: /metadata/annotations/relay-agent-iac~1approved-spec-sha256, value: "" }
-      - { op: replace, path: /metadata/annotations/relay-agent-iac~1spec-sha256, value: "5beb3e54fef32660e8702093cd312d199f4ed0b94330412e9817d04436b20036" }
+      - { op: replace, path: /metadata/annotations/relay-agent-iac~1spec-sha256, value: "dee8098b5b47c1e7202e01d524430d7cbaf64fdf992ad9ea48f8e65821a96d62" }

@@ -233,8 +233,8 @@ roleRef:
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: helmtest-dw7
-  namespace: helmtest-dw7
+  name: helmtest-dw5
+  namespace: helmtest-dw5
 # No token Secret, deliberately: the Role below can delete Secrets (Helm needs it) and RBAC cannot
 # carve one out by name, so a standing token Secret would be destroyable by an ordinary chart
 # collision. Tokens are minted via TokenRequest by openbao-k8stoken-sync instead.
@@ -243,7 +243,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: helmtest-deployer
-  namespace: helmtest-dw7
+  namespace: helmtest-dw5
 rules:
   - apiGroups: [""]
     resources: ["secrets", "configmaps", "services", "serviceaccounts", "persistentvolumeclaims", "pods"]
@@ -274,9 +274,9 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: helmtest-deployer
-  namespace: helmtest-dw7
+  namespace: helmtest-dw5
 subjects:
-  - { kind: ServiceAccount, name: helmtest-dw7, namespace: helmtest-dw7 }
+  - { kind: ServiceAccount, name: helmtest-dw5, namespace: helmtest-dw5 }
 roleRef:
   kind: Role
   name: helmtest-deployer
@@ -285,8 +285,8 @@ roleRef:
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: helmtest-dw8
-  namespace: helmtest-dw8
+  name: helmtest-dw6
+  namespace: helmtest-dw6
 # No token Secret, deliberately: the Role below can delete Secrets (Helm needs it) and RBAC cannot
 # carve one out by name, so a standing token Secret would be destroyable by an ordinary chart
 # collision. Tokens are minted via TokenRequest by openbao-k8stoken-sync instead.
@@ -295,7 +295,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: helmtest-deployer
-  namespace: helmtest-dw8
+  namespace: helmtest-dw6
 rules:
   - apiGroups: [""]
     resources: ["secrets", "configmaps", "services", "serviceaccounts", "persistentvolumeclaims", "pods"]
@@ -326,9 +326,9 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: helmtest-deployer
-  namespace: helmtest-dw8
+  namespace: helmtest-dw6
 subjects:
-  - { kind: ServiceAccount, name: helmtest-dw8, namespace: helmtest-dw8 }
+  - { kind: ServiceAccount, name: helmtest-dw6, namespace: helmtest-dw6 }
 roleRef:
   kind: Role
   name: helmtest-deployer

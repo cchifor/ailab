@@ -18,7 +18,7 @@ and prints it. `scripts/relay-agent-owner-bootstrap.sh preflight` does that and 
   same reading is equal after the load and no rule of the table has counted a packet;
 - **the SDN apply**, which Proxmox makes on every host. `relay-agent-sdn-guard` keeps a reading of the host's full
   nftables and iptables rules, this table and the conntrack-zone rules included, and of every forwarding switch, and
-  compares after the apply. The apply may add the VNet's own forwarding switch and nothing else. Anything more is
+  compares after the apply. The apply may add the VNet's own two forwarding switches and nothing else. Anything more is
   undone by the dead-man script and reported (docs/runbooks/relay-agent-host-pull.md, "The SDN guard").
 
 ## What the table can judge
@@ -33,9 +33,9 @@ other:
 - in `input` alone, the tap devices `tap<vmid>i*` of the same VMIDs, in the set `agent_tap`: what a bridge does not
   forward but hands to the host itself
 
-`vmbr0`, the storage links, the bridges of every other guest and the host's own traffic meet none of its rules.
+`vmbr0`, `vmbr0v2`, the storage links, the bridges of every other guest and the host's own traffic meet none of its rules.
 Its two other chains are as narrow: `snat_from_agent` translates packets from an agent /24 that leave through
-`vmbr0`, and `ct_zone_agent` gives the firewall bridges of the same set a conntrack zone of their own. It has no
+`vmbr0v2`, and `ct_zone_agent` gives the firewall bridges of the same set a conntrack zone of their own. It has no
 `output` chain and sets no forwarding switch.
 
 The second table, `bridge relay_agent_ports`, judges the frames that enter the host from the tap devices
@@ -43,7 +43,7 @@ The second table, `bridge relay_agent_ports`, judges the frames that enter the h
 host itself. The third, `arp relay_agent_arp`, drops the ARP that the host would take from one of those tap
 devices itself. No other device's.
 
-What an agent VNet sends toward the LAN registry (192.168.0.36) is dropped by a rule of its own, before every other
+What an agent VNet sends toward the LAN registry (192.168.2.36) is dropped by a rule of its own, before every other
 IPv4 rule, with its own counter and the log prefix `relay-agent-outer registry:` (chain `drop_registry`).
 
 ## ai-node1
@@ -51,8 +51,13 @@ IPv4 rule, with its own counter and the log prefix `relay-agent-outer registry:`
 Before, from this repository:
 
 ```text
-(no packet-filter rule)
-net.ipv4.ip_forward = not set by this repository
+iptables -t nat -A POSTROUTING -s 192.168.0.0/24 -d 10.55.0.254 -o thunderbolt0 -j SNAT --to-source 10.55.0.1
+iptables -t filter -A FORWARD -s 192.168.0.0/24 -d 10.55.0.254 -o thunderbolt0 -j ACCEPT
+iptables -t filter -A FORWARD -d 192.168.0.0/24 -i thunderbolt0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -t nat -A POSTROUTING -s 192.168.2.0/24 -d 10.55.0.254 -o thunderbolt0 -j SNAT --to-source 10.55.0.1
+iptables -t filter -A FORWARD -s 192.168.2.0/24 -d 10.55.0.254 -o thunderbolt0 -j ACCEPT
+iptables -t filter -A FORWARD -d 192.168.2.0/24 -i thunderbolt0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+net.ipv4.ip_forward = 1 (role storage_router)
 ```
 
 Added:
@@ -64,18 +69,20 @@ table arp relay_agent_arp                 (the same)
 net.ipv4.conf.agentv1.forwarding = 1              (Proxmox, with the VNet; the SDN apply)
 ```
 
-What the table does for `10.66.2.0/24` on this host, beside the filter: `vmbr0` traffic leaves with 192.168.0.2.
-
-Nothing in this repository turns forwarding on for `vmbr0` of ai-node1, and an answer from the LAN needs it to reach
-a guest. It is no part of this change: read it before a VNet is applied on this host.
+What the table does for `10.66.2.0/24` on this host, beside the filter: `vmbr0v2` traffic leaves with 192.168.2.2.
 
 ## ai-node2
 
 Before, from this repository:
 
 ```text
-(no packet-filter rule)
-net.ipv4.ip_forward = not set by this repository
+iptables -t nat -A POSTROUTING -s 192.168.0.0/24 -d 10.55.0.254 -o thunderbolt0 -j SNAT --to-source 10.55.0.2
+iptables -t filter -A FORWARD -s 192.168.0.0/24 -d 10.55.0.254 -o thunderbolt0 -j ACCEPT
+iptables -t filter -A FORWARD -d 192.168.0.0/24 -i thunderbolt0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -t nat -A POSTROUTING -s 192.168.2.0/24 -d 10.55.0.254 -o thunderbolt0 -j SNAT --to-source 10.55.0.2
+iptables -t filter -A FORWARD -s 192.168.2.0/24 -d 10.55.0.254 -o thunderbolt0 -j ACCEPT
+iptables -t filter -A FORWARD -d 192.168.2.0/24 -i thunderbolt0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+net.ipv4.ip_forward = 1 (role storage_router)
 ```
 
 Added:
@@ -87,10 +94,7 @@ table arp relay_agent_arp                 (the same)
 net.ipv4.conf.agentv2.forwarding = 1              (Proxmox, with the VNet; the SDN apply)
 ```
 
-What the table does for `10.66.3.0/24` on this host, beside the filter: `vmbr0` traffic leaves with 192.168.0.3.
-
-Nothing in this repository turns forwarding on for `vmbr0` of ai-node2, and an answer from the LAN needs it to reach
-a guest. It is no part of this change: read it before a VNet is applied on this host.
+What the table does for `10.66.3.0/24` on this host, beside the filter: `vmbr0v2` traffic leaves with 192.168.2.3.
 
 ## ai-node3
 
@@ -100,6 +104,9 @@ Before, from this repository:
 iptables -t nat -A POSTROUTING -s 192.168.0.0/24 -d 10.55.0.254 -o enp99s0 -j SNAT --to-source 10.55.1.9
 iptables -t filter -A FORWARD -s 192.168.0.0/24 -d 10.55.0.254 -o enp99s0 -j ACCEPT
 iptables -t filter -A FORWARD -d 192.168.0.0/24 -i enp99s0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -t nat -A POSTROUTING -s 192.168.2.0/24 -d 10.55.0.254 -o enp99s0 -j SNAT --to-source 10.55.1.9
+iptables -t filter -A FORWARD -s 192.168.2.0/24 -d 10.55.0.254 -o enp99s0 -j ACCEPT
+iptables -t filter -A FORWARD -d 192.168.2.0/24 -i enp99s0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 net.ipv4.ip_forward = 1 (role storage_router)
 ```
 
@@ -112,7 +119,7 @@ table arp relay_agent_arp                 (the same)
 net.ipv4.conf.agentv3.forwarding = 1              (Proxmox, with the VNet; the SDN apply)
 ```
 
-What the table does for `10.66.1.0/24` on this host, beside the filter: `vmbr0` traffic leaves with 192.168.0.4.
+What the table does for `10.66.1.0/24` on this host, beside the filter: `vmbr0v2` traffic leaves with 192.168.2.4.
 
 ## Why Proxmox writes no rule of its own
 
@@ -164,15 +171,15 @@ table inet relay_agent_outer {
 
 	chain forward_from_agent {
 		meta nfproto ipv6 counter goto drop_logged
-		ip daddr 192.168.0.36 counter goto drop_registry
-		oifname != "vmbr0" counter goto drop_logged
+		ip daddr 192.168.2.36 counter goto drop_registry
+		oifname != "vmbr0v2" counter goto drop_logged
 		iifname "agentv1" ip saddr != 10.66.2.0/24 counter goto drop_logged
 		iifname "agentv2" ip saddr != 10.66.3.0/24 counter goto drop_logged
 		iifname "agentv3" ip saddr != 10.66.1.0/24 counter goto drop_logged
 		ct state invalid counter goto drop_logged
 		ct state new ct count over 4096 counter goto drop_logged
-		ip daddr 192.168.0.51 tcp dport 443 ct state new limit rate 20/second burst 100 packets log prefix "relay-agent-outer new: " level info
-		ip daddr 192.168.0.51 tcp dport 443 counter accept
+		ip daddr 192.168.2.51 tcp dport 443 ct state new limit rate 20/second burst 100 packets log prefix "relay-agent-outer new: " level info
+		ip daddr 192.168.2.51 tcp dport 443 counter accept
 		ip daddr @hard_deny counter goto drop_logged
 		tcp dport 25 counter goto drop_logged
 		udp dport 25 counter goto drop_logged
@@ -189,9 +196,9 @@ table inet relay_agent_outer {
 
 	chain forward_to_agent {
 		meta nfproto ipv6 counter goto drop_logged
-		oifname "agentv1" ip daddr 10.66.2.0/24 ct original ip daddr 192.168.0.51 ct original proto-dst 443 ct state established,related counter accept
-		oifname "agentv2" ip daddr 10.66.3.0/24 ct original ip daddr 192.168.0.51 ct original proto-dst 443 ct state established,related counter accept
-		oifname "agentv3" ip daddr 10.66.1.0/24 ct original ip daddr 192.168.0.51 ct original proto-dst 443 ct state established,related counter accept
+		oifname "agentv1" ip daddr 10.66.2.0/24 ct original ip daddr 192.168.2.51 ct original proto-dst 443 ct state established,related counter accept
+		oifname "agentv2" ip daddr 10.66.3.0/24 ct original ip daddr 192.168.2.51 ct original proto-dst 443 ct state established,related counter accept
+		oifname "agentv3" ip daddr 10.66.1.0/24 ct original ip daddr 192.168.2.51 ct original proto-dst 443 ct state established,related counter accept
 		ct direction reply ct original ip daddr @hard_deny counter goto drop_logged
 		ct direction reply ct original proto-dst { 25, 53, 465, 587, 853 } counter goto drop_logged
 		oifname "agentv1" ip daddr 10.66.2.0/24 ct state established,related counter accept
@@ -235,9 +242,9 @@ table inet relay_agent_outer {
 
 	chain snat_from_agent {
 		type nat hook postrouting priority 100; policy accept;
-		ip saddr 10.66.2.0/24 oifname "vmbr0" counter snat ip to 192.168.0.2
-		ip saddr 10.66.3.0/24 oifname "vmbr0" counter snat ip to 192.168.0.3
-		ip saddr 10.66.1.0/24 oifname "vmbr0" counter snat ip to 192.168.0.4
+		ip saddr 10.66.2.0/24 oifname "vmbr0v2" counter snat ip to 192.168.2.2
+		ip saddr 10.66.3.0/24 oifname "vmbr0v2" counter snat ip to 192.168.2.3
+		ip saddr 10.66.1.0/24 oifname "vmbr0v2" counter snat ip to 192.168.2.4
 	}
 }
 

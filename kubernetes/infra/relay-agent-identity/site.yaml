@@ -21,12 +21,12 @@
 #   kubernetes/apps/relay-agent-jobs/probe-config.yaml    the site values of the Jobs, the copied settings, and the
 #                                                         configuration of relay's operator CLI
 #   kubernetes/apps/relay-agent-iac/{sdn,vm}/terraform-*.yaml   `apply_nodes`, and the hash of each committed spec
-# Nobody edits those by hand: `.gitea/workflows/relay-agent-site-render.yaml` renders them as a fix-up commit
-# on the pull request's branch, and fails on main when one is stale.
+# Nobody edits those by hand: `.gitea/workflows/relay-agent-site-render.yaml` renders them, fails on a pull request and on
+# main when one is stale, and prints the patch for the pull request's branch.
 #
-# NO VALUE MAY BE NULL: the generator refuses one (scripts/relay_agent_site.py). The one input of R0 that is still
-# open is not in this file: `relay_artifact` of ansible/relay-agent-vm-image-inputs.yml, the digest of a relay
-# release's guest artifact, by the pull request that names it. A value here is a decision or a public fact with its
+# NO VALUE MAY BE NULL: the generator refuses one (scripts/relay_agent_site.py). Which relay release the agent VMs are
+# built from is not in this file: that is `relay_artifact` of ansible/relay-agent-vm-image-inputs.yml, the digest of the
+# release's guest artifact, and a pull request there names it. A value here is a decision or a public fact with its
 # source; NOTHING HERE IS A SECRET, and nothing may become one.
 #
 # NOT IN THE PINNED PLAN: this file is in the directory the workspaces' source carries, but no module reads
@@ -34,10 +34,10 @@
 version: 1
 
 proxmox:
-  # false: the API certificate of the node is VERIFIED, for the address the endpoint names (https://<ansible_host of
-  # identity.yaml's node>:8006/), under the CA certificate of host-facts.yaml. There is no insecure mode anywhere: the
-  # Jobs' driver has none, and the runners get the CA in kubernetes/apps/relay-agent-iac/pve-ca.yaml. `true` would
-  # hand the Proxmox token to whoever answers at that address.
+  # false: the API certificate of the node is VERIFIED, for the address the endpoint names (https://<relay_agent_lan_address
+  # of identity.yaml's node in inventory/hosts.yml>:8006/, the one that the hosts' packet table has too), under the CA
+  # certificate of host-facts.yaml. There is no insecure mode anywhere: the Jobs' driver has none, and the runners get the CA
+  # in kubernetes/apps/relay-agent-iac/pve-ca.yaml. `true` would hand the Proxmox token to whoever answers at that address.
   insecure: false
 
 release:
@@ -50,10 +50,10 @@ state_encryption:
   # Whether the provision Job may still GENERATE the two passphrases that encrypt the OpenTofu states (ADR 0052). true
   # until they are recoverable, then false FOR GOOD: an encryption key cannot be set anew, and a passphrase generated
   # after a vault wipe would replace the last copy of the old one. THE OWNER sets it to false, once, by the pull request
-  # that records the two facts nobody else can state: a nightly raft snapshot taken after the first run of the Job is
-  # verified off-site (docs/runbooks/openbao-recovery.md, "Raft snapshot"), and the escrow it is encrypted to was
-  # test-opened (docs/runbooks/owner-escrow.md). While it is true no plan can be approved.
-  may_generate: true
+  # that records two facts in docs/runbooks/owner-escrow.md, "History": a raft snapshot, from a run that was started by
+  # hand after the first run of the Job, is verified off-site (docs/runbooks/openbao-recovery.md, "Raft snapshot"), and the
+  # escrow it is encrypted to was test-opened. While it is true no plan can be approved.
+  may_generate: false
 
 bootstrap_login:
   # Until when the two OpenBao logins of the bootstrap exist (docs/runbooks/relay-agent-bootstrap.md, "The two logins"):
@@ -91,8 +91,9 @@ template:
 test_vm:
   # VMID of the one test VM (R0, R1). Inside vmid.build_band of identity.yaml.
   vmid: 9200
-  # Its workspace disk in GiB, as an agent VM gets (40 in the `default` profile).
-  workspace_disk_gb: 40
+  # Its workspace disk in GiB. The parity probe writes one small file on it: Docker's data and the probe's clones and builds
+  # are elsewhere, on the root disk. An agent's workspace is relay.workspace_disk_gb below.
+  workspace_disk_gb: 20
   # true: the test VM exists. false: the next approved plan destroys it.
   enabled: true
 
@@ -120,12 +121,19 @@ relay:
   gate_holders_from: 9194
   # VMIDs of one agent slot. Two: the VM of the next generation can be made while the last one is still being removed.
   slot_width: 2
+  # The workspace disk of an agent VM in GiB (40 in the `default` profile). The template and one agent VM of this size fit
+  # into the store (identity.yaml, storage.dedicated) once the test VM is gone; with the test VM they do not, at full size.
+  workspace_disk_gb: 40
   # The site id that is written into every VM of the gate. No real site has it, and the gate deletes what bears it.
   gate_site_id: 330f5bde-125b-45f4-a28d-9b47b8e9d254
 runs:
-  # The R0 run. A new value runs the probe again.
-  probe: r0-1
-  # The R1 run and the image of its gate (digest-pinned). NOT PART OF R0: these two literal values mean "no R1 run",
-  # the gate Job is committed suspended with them, and `.invalid` never resolves (RFC 2606).
-  gate: unset
-  gate_image: registry.invalid/relay-vm-provider-cli:unset
+  # The R0 run. A new value runs the probe again. The host that is drilled knows the name only from a host release, so the
+  # same pull request sets `probe.host_release` of kubernetes/apps/relay-agent-jobs/probe-config.yaml to the number of the
+  # next one, and no VM starts for the run before that one is applied (docs/runbooks/relay-agent-jobs.md).
+  probe: r0-3
+  # The R1 run and the image of its gate (digest-pinned). NOT PART OF R0. `unset` and the `registry.invalid` name mean "no R1
+  # run": the gate Job is committed suspended with them, and `.invalid` never resolves (RFC 2606).
+  # BEFORE A NEW VALUE IS MERGED HERE THE HOST HAS SAID THAT THE TEST VM IS GONE and that the template is protected: the gate's token
+  # sees the test VM, and the gate fails beside it (docs/runbooks/relay-agent-jobs.md, "Before a run of the gate").
+  gate: r1-3
+  gate_image: registry.chifor.me/relay/vm-provider-cli@sha256:966717b550d9067dca427196d3281444cf9ab1cbdf98e2466cb3e990383af6f3

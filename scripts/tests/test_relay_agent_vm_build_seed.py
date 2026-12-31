@@ -3,9 +3,9 @@ signature-verified release (relay VM-per-agent provider, host tier), and the ima
 
 Offline: no host, no Proxmox, no Ansible. Pinned here:
 
-  * the template renders with sample values to valid cloud-config YAML; it installs git and ansible-core,
-    writes a local inventory whose only group is relay_agent_vm_image, embeds the build wrapper byte for byte,
-    names the exact commit, and starts the wrapper as a detached transient unit;
+  * the template renders with sample values to valid cloud-config YAML; it installs git and ansible-core, embeds the
+    build wrapper byte for byte, names the exact commit, and starts the wrapper as a detached transient unit;
+  * the wrapper's inventory, the only one, has one host, in the group relay_agent_vm_image alone;
   * the rendered file holds no key, no password, no token and no address, and an unset input does not render;
   * the role is off by default, names no storage, refuses undecided image inputs, never changes a
     storage's content types unless the reviewed switch says so, and flushes the file it wrote to the disk;
@@ -91,9 +91,12 @@ class Template(unittest.TestCase):
             self.assertNotIn(banned, packages)
 
     def test_the_inventory_has_one_host_in_the_image_group_only(self):
-        inventory = yaml.safe_load(self.files["/etc/relay-agent-vm-build/inventory.yml"]["content"])
-        self.assertEqual({"all": {"children": {"relay_agent_vm_image": {"hosts": {"localhost": {
-            "ansible_connection": "local", "ansible_python_interpreter": "/usr/bin/python3"}}}}}}, inventory)
+        """The image role refuses a host that is in any other group. The build wrapper writes the one that Ansible gets; the seed has none."""
+        wrapper = (ROOT / "scripts/relay-agent-vm-build-guest.sh").read_text(encoding="utf-8")
+        self.assertEqual([r"[relay_agent_vm_image]\nlocalhost ansible_connection=local\n"],
+                         re.findall(r"""(?m)^printf '([^']*)' > "\$WORK/inventory"$""", wrapper))
+        self.assertEqual(['-i "$WORK/inventory" relay-agent-vm-image.yml'], re.findall(r"-i \S+ \S+\.yml", wrapper))
+        self.assertEqual({"/etc/relay-agent-vm-build/build.env", "/usr/local/sbin/relay-agent-vm-build-guest"}, set(self.files))
         playbook = (ROOT / "ansible/relay-agent-vm-image.yml").read_text(encoding="utf-8")
         self.assertIn("hosts: relay_agent_vm_image", playbook)
 
@@ -174,6 +177,13 @@ class Role(unittest.TestCase):
         self.assertEqual("", self.defaults["relay_agent_vm_build_seed_commit"])
         self.assertEqual("", self.defaults["relay_agent_vm_build_seed_repo_url"])
         self.assertIn("scripts/relay-agent-vm-build-guest.sh", self.defaults["relay_agent_vm_build_seed_wrapper_source"])
+
+    def test_a_storage_that_is_not_named_is_corrected_where_the_play_reads_it(self):
+        playbook = (ROOT / "ansible/relay-agent-host.yml").read_text(encoding="utf-8")
+        self.assertIn('relay_agent_vm_build_seed_storage: "{{ relay_agent_host_identity.storage.image }}"', playbook)
+        said = next(task for task in self.tasks if task["name"] == "Check that the image storage is named")["ansible.builtin.assert"]["fail_msg"]
+        self.assertIn("`storage.image` of kubernetes/infra/relay-agent-identity/identity.yaml", said)
+        self.assertNotIn("host_vars", said, "test_host_vars_invent_nothing refuses the key there")
 
     def test_off_does_nothing(self):
         for task in self.tasks[1:]:

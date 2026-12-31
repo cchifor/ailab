@@ -44,7 +44,7 @@ the script:
 | The privilege names of this Proxmox version | `preflight` | the Administrator role lacks one |
 | Free memory | `preflight` | less is available than the guests of `capacity` at full size plus `memory_reserve_mib` |
 | Free space and metadata of the pool the store is cut from | `preflight` | the pool would be fuller than `source_pool_max_percent` with the whole store in use |
-| Whether the template, the test VM and the agents fit the store | `preflight` | their disks can grow to more than the agents' pool |
+| Whether the template, the test VM and one more VM of its size fit the store | `preflight` | their disks can grow to more than the agents' pool |
 | The next-id range, and who uses a VMID of a band | `preflight` | a guest outside the plan's pools does. The range found is recorded and put back by the teardown |
 | Storage, volume group, zone and VNet names in use | `preflight` | one exists and is not what the plan would make, its size included |
 | Pools, users, tokens and roles with a name of the plan | `preflight` | the bootstrap did not make it: the comment of a pool, a user or a token is not the plan's, or a role is granted to somebody else |
@@ -309,6 +309,10 @@ cut off while apt installed a package: see `host`). A token whose record is stil
 in OpenBao: the next run removes it and makes it again, and it touches no token whose end date is not the recorded
 one. One run at a time: a second one on the same host refuses.
 
+**`identity` runs again when a merge changes the pools, the roles or the rows of `identity.yaml`**, and not after a new
+image: the rights on the template are on its pool, which stays
+([the run that moved them there, and what it must show](relay-agent-jobs.md#the-rights-on-the-template)).
+
 **A rotation** has two halves. `rotate <token>` makes the token with the new `token_id` and leaves the one before it.
 `rotate <token> --retire-old` removes that one, and refuses while the new one has no confirmed delivery, has expired or
 lacks a right.
@@ -328,9 +332,9 @@ directory. Then the run is refused, and the directory has to be taken away befor
 ```bash
 docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm look
 docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm archive --commit <full commit id of main>
-docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm dry-run --host 192.168.0.4 --approved "<the line>" host
-docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run --host 192.168.0.4 --approved "<the line>" host
-docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run-identity --host 192.168.0.4 --approved "<the line>" identity
+docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm dry-run --host 192.168.2.4 --approved "<the line>" host
+docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run --host 192.168.2.4 --approved "<the line>" host
+docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run-identity --host 192.168.2.4 --approved "<the line>" identity
 ```
 
 1. **`look`** says whether the kubeconfig is one that this program uses: `yes`, or `NO` with the word of it that is wrong, and never a
@@ -368,15 +372,20 @@ a test asks that of every service in the file:
 | `archive` | `scripts/` of the checkout | `github.com`, port 443 |
 | `dry-run`, `run`, `run-identity` | The same, and the key to the hosts | `github.com`, port 443; the one host of `--host`, port 22 |
 | `look` | Its program, and the kubeconfig | Nowhere: it has no network |
-| `token`, `token-identity` | The same as `look` | The API of the cluster, `192.168.0.40`, port 6443 |
-| `forge-token` (switched off) | The same as `token` | The same, and `git.chifor.me`, port 443, once |
+| `token`, `token-identity` | The same as `look` | The API of the cluster, `192.168.2.40`, port 6443 |
+| `forge-token` | The same as `token` | The same, and `git.chifor.me`, port 443, once |
 
 `run` starts `token` by itself, and `run-identity` starts `token-identity`: each pair has the account of its own login, and cannot use the
 other's. A run asks for the token only when everything is checked: the commit, the archive, its own files, the pinned key. The container
 beside it then runs the one command of [above](#the-two-logins) for its one account, hands the answer over in memory and ends. A run that
 is refused before that asks for none. What the containers write is in memory and gone with them. **One run at a time**: a second `run` on
 this computer is refused at once, and so is a second `run-identity`. **All runs of a day are started from one checkout**, with the same
-`AILAB_MAIN`: from another one Docker Compose may replace the containers beside the first run, before the program can refuse the second.
+`AILAB_MAIN`: from another one Docker Compose replaces the containers beside the first run, before the program can refuse the second. The
+forge token of a first `run-identity` is deleted then, and no second one is made. The script on the host uses it once, before its first
+change: when it is gone by then, that run is refused and nothing was changed.
+
+**Two runs one after the other need no pause**, also when the first one was killed. When a run is refused with `try again in two minutes`, a
+container beside the run before has not ended yet. The refused run logged in to no host: type the same line again after that time.
 
 **The record of the run** has a line for each connection, `connection <time> <step>: <name> <address>:<port>`, one that was refused
 too; and the account of the token, how long it is good for and until when, never the token. Each container prints its connections before it
@@ -392,16 +401,52 @@ The program connects to a host with OpenSSH and one key, to the three host keys 
 There is no password, no other machine on the way and no second way: a key that is refused ends the run.
 
 `identity` also needs the forge token of the [merge rule](#the-merge-rule-of-main). `forge-token` makes one for the length of the run, with
-the scope `read:repository`, and **is switched off until that is approved**: `APPROVED` of `scripts/relay-agent-host-run/forge_token.py`,
-which only a reviewed pull request changes. Until then `run-identity` is refused before it connects to a host, and `dry-run` works. **Before
-that pull request** everything is tried that the head of that file lists under "BEFORE THAT LINE IS CHANGED". Once it is
-on: the token is deleted by its name when the run is over, however it ends, also when the run was cut off or somebody stops the container;
-then the database has to count none of that name, and the token's next use has to be refused with 401. When one of the two is not so, the
-run says it, with the name, and ends with 5. It ends with 5 as well when nobody knows whether there was a token: then the name, if there is
-one, is in what `logs forge-token` shows. A token that stayed because this computer itself went down is deleted by the next run, an hour
-later or more: only tokens of the same account whose name begins with `relay-agent-host-run-`, and the run says how many.
+the scope `read:repository`. **That this is allowed** is the line `APPROVED` of `scripts/relay-agent-host-run/forge_token.py`, which only a
+reviewed pull request changes. With `False` there `run-identity` is refused before it connects to a host, and `dry-run` works.
 
-**When that approval is not there on the day of the bootstrap**, `host` runs on all three hosts, and `identity` has its dry run and nothing
+**What was tried**, on 2026-12-27 with stand-ins for the cluster, the forge and the host: two runs at the same time, from one checkout and from two;
+two runs one after the other, also when the first one was killed and when the container beside it had not ended yet; and a run that is held
+until that container has ended by its time. On 2026-12-28 with a forge and a database of their own, from the images that this repository pins,
+with throwaway accounts and only `kubectl` as a stand-in: a token was made, could read the merge rule and change nothing, and was refused after its
+end; and `sweep` removed one that a killed program had left. The estate's own forge and database were in neither, and `token-identity` was not.
+
+The token is deleted by its name when the run is over, however it ends, also when the run was cut off or somebody stops the
+container; then the database has to count none of that name, and the token's next use has to be refused with 401. When one of the two is not so, the
+run says it, with the name, and ends with 5. It ends with 5 as well when nobody knows whether there was a token: then the name, if there is
+one, is in what `logs forge-token` shows. When that container was killed before it handed the token over, and it is started again beside the
+same run, it makes no second one: it names the first, the run says that name at once, and both end with 5. A token that stayed because this
+computer itself went down is deleted by the next run, an hour later or more: only tokens of the same account whose name begins with
+`relay-agent-host-run-`, and the run says how many.
+
+**When the forge gives no token**, for example because the connection to the cluster was too slow, it may still make one after that. Its program
+in the pod ends by itself after 35 seconds at the latest. So the container waits 40 seconds, deletes the name, and deletes it once more after 5.
+The run says the name and ends with 5 all the same: nothing says how long the cluster may take to start a program whose request was on its way
+already, or how long the database may take for a row that it was told before. A token that comes later still is found by the look after the last
+run, below. This end can take five minutes when the cluster answers slowly. Leave it that time.
+
+**After the last run of the day** the operator reads that no such token is left. This only reads, and shows names, never a value. A name says
+when the token was made, in UTC: `relay-agent-host-run-<year month day hour minute second>-<8 characters>`.
+
+```bash
+primary=$(kubectl --context admin@ai -n databases get pod -l cnpg.io/cluster=infra-pg,cnpg.io/instanceRole=primary -o name)
+kubectl --context admin@ai -n databases exec "$primary" -c postgres -- psql -U postgres -d gitea -Atc \
+  "select name from access_token where uid=(select id from \"user\" where name='chifor') and name like 'relay-agent-host-run-%' order by name"
+```
+
+No line is right. When a name is there while no run is at work, the operator removes it with the same program, an hour after the time in
+the name:
+
+```bash
+docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm forge-token sweep
+```
+
+It deletes the tokens of the same account whose name begins so and is more than an hour old, and nothing else. It makes no token, so it
+works also while `APPROVED` is `False`. It says how many it deleted, and ends with 0 when the database has none of these names any more. It
+ends with 5 when one is left, also one that is too young, and when it could not see that: then the line that it printed says why. A run that
+is at work keeps its token as long as the clock of this computer is right, because that one is never an hour old. **So type it only when no
+run is at work.**
+
+**When `APPROVED` is `False` on the day of the bootstrap**, `host` runs on all three hosts, and `identity` has its dry run and nothing
 else. So act 13 of [the table](relay-agent-automation.md#the-acts-in-order) waits: `ai-node3` has no store and no automation user, OpenBao
 has none of the four Proxmox tokens and no public facts of the hosts. Steps 9 to 12 there go on without them, the first release tag of the hosts
 first (act 14). **What waits is step 13 and all that follows**: the pull request `relay-agent/host-facts` (act 5) has nothing to bring, and
@@ -437,11 +482,11 @@ volume of fixed size (`identity.yaml`, `storage.dedicated`):
 
 ```text
 pve/data                        the host's thin pool, unchanged
-  pve/relay-agent-store         ONE thin volume of size_gib (256 GiB): this size is the cap
+  pve/relay-agent-store         ONE thin volume of size_gib (180 GiB): this size is the cap
     /dev/mapper/relayagentstore   the same blocks as a plain device
       volume group relayagent
-        vmdisks                 thin pool, 236 GiB, blocks zeroed  -> Proxmox storage relay-agent-vm (images)
-        image                   16 GiB, ext4, /var/lib/relay-agent-image -> storage relay-agent-image (import, snippets)
+        vmdisks                 thin pool, 164 GiB, blocks zeroed  -> Proxmox storage relay-agent-vm (images)
+        image                   12 GiB, ext4, /var/lib/relay-agent-image -> storage relay-agent-image (import, snippets)
 ```
 
 - **The cap is hard.** When the store is full, the agent VMs get write errors and nobody else does.
@@ -474,6 +519,19 @@ lvs -o lv_name,lv_size,data_percent,pool_lv relayagent
 
 The size of an existing store is never changed by a run: a plan with another `size_gib` is refused by
 name. To change it, tear the store down (no guest may be left) and run `identity` again.
+
+**What fits, each disk at its full size**, into the 164 GiB for VM disks:
+
+| | Template | Test VM | Agent VM | Together |
+| --- | --- | --- | --- | --- |
+| R0: the template and the test VM, and one more VM of its size, which the preflight counts | 40 | 40 + 20 | 40 + 20 | 160 |
+| R2: the test VM is gone | 40 | | 40 + 40 | 120 |
+| An agent VM while the test VM is there | 40 | 40 + 20 | 40 + 40 | 180: too much |
+
+So the test VM goes (`test_vm.enabled: false`, applied) before the first agent VM comes, and before the gate of R1
+([its stops](relay-agent-jobs.md#before-a-run-of-the-gate)). The gate makes two VMs and a disk of 4 GiB beside the template, at full
+size 124 GiB together. Its first step, `read` of relay's gate program (`scripts/vm-provider-gate.ts`), refuses with less than 84 GiB
+free, which is two root disks of 40 and that disk. No VM is made before it.
 
 ### What relay's provider asks of the host
 
@@ -544,8 +602,8 @@ They get there [from another machine](#from-another-machine), with a new line fo
 started without the container that could ask for one, by `--no-deps`:
 
 ```bash
-docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm dry-run --host 192.168.0.4 --approved "<the line>" teardown
-docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm --no-deps run --host 192.168.0.4 --approved "<the line>" teardown
+docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm dry-run --host 192.168.2.4 --approved "<the line>" teardown
+docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm --no-deps run --host 192.168.2.4 --approved "<the line>" teardown
 docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm --no-deps run --host <the address of each other host> --approved "<the line>" teardown --host-only
 ```
 
@@ -579,7 +637,7 @@ old signed tag if the host is bootstrapped again.
 | --- | --- | --- |
 | Decide [the merge rule of `main`](#the-merge-rule-of-main), and put the paths of this work into both lists | Owner | above; the entries for `policy.json` come with the pull request that adds the paths here |
 | Open the two OpenBao logins, and close them | Owner merges; operator proposes | two pull requests, [above](#the-two-logins) |
-| Allow that the forge token of `identity` is made for it, for the length of its run | Owner merges; operator proposes | a pull request on `APPROVED` of `scripts/relay-agent-host-run/forge_token.py`; until then `identity` has its dry run only, [above](#from-another-machine) |
+| Allow that the forge token of `identity` is made for it, for the length of its run, or take that back | Owner merges; operator proposes | a pull request on `APPROVED` of `scripts/relay-agent-host-run/forge_token.py`; with `False` there `identity` has its dry run only, [above](#from-another-machine) |
 | Run `host` on each host | Owner, as root | [From another machine](#from-another-machine), in the order given there |
 | Run `identity` on `ai-node3` | Owner, as root | the same way |
 | Compare the CA certificate's fingerprint that `identity` prints with the one in the pull request `relay-agent/host-facts`, and merge it | Owner | once, and after each `host-facts` run |

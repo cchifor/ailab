@@ -8,8 +8,9 @@ rule's own promtool fixtures, which scripts/rules-lint.sh runs) through the COMM
 
     python3 -m unittest scripts.tests.test_relay_agent_network_change_alert -v
 
-Offline: files only. The routing half of the evaluator below is held to amtool's answers by every case of
-alertmanager-routes.test.txt, which scripts/alertmanager-routes-lint.sh gives to amtool on every pull request. amtool
+Offline: files only. The routing half of the evaluator below is held to amtool's answers by every case with ONE receiver in
+alertmanager-routes.test.txt, which scripts/alertmanager-routes-lint.sh gives to amtool on every pull request. A case with
+two receivers is amtool's alone: it takes a route that goes on (`continue`), and the evaluator refuses such a one. amtool
 knows no inhibition; the evaluator's half for that follows Alertmanager's documentation: a target is muted while an
 alert that matches the source matchers fires with the same values of the `equal` labels.
 
@@ -75,7 +76,8 @@ def matches(matchers, labels):
 
 
 def route_of(tree, labels):
-    """The node LABELS end at: the first child that matches, depth first. `continue` is not used and is refused."""
+    """The node LABELS end at: the first child that matches, depth first. A matching child with `continue` or with hours
+    (`active_time_intervals`) is refused: HostNetworkChange reaches none."""
     unknown = set(tree) - {"receiver", "group_by", "group_wait", "group_interval", "repeat_interval", "routes", "matchers"}
     if unknown:
         raise AssertionError(f"a route field this test does not know: {sorted(unknown)}")
@@ -126,9 +128,11 @@ def route_cases():
 class TheEvaluator(unittest.TestCase):
     """The routes as read here give amtool's answers."""
 
-    def test_it_agrees_with_every_case_amtool_runs(self):
+    def test_it_agrees_with_every_case_of_one_receiver(self):
         cases = [(receiver, labels) for receiver, labels in route_cases() if receiver in ("ntfy", "ntfy-low", "null")]
         self.assertGreater(len(cases), 40)
+        left = [(receiver, labels["alertname"]) for receiver, labels in route_cases() if (receiver, labels) not in cases]
+        self.assertEqual([row for row in left if "," not in row[0] or row[1] == ALERT], [], "only a case with two receivers is left out")
         for receiver, labels in cases:
             with self.subTest(labels=labels):
                 self.assertEqual(receiver, route_of(config()["route"], labels)["receiver"])
@@ -271,7 +275,7 @@ class Producers(unittest.TestCase):
     def test_the_label_of_the_config_map_is_exported_and_read(self):
         allowed = values()["kube-state-metrics"]["metricLabelsAllowlist"]
         self.assertEqual([f"configmaps=[{self.job.CHANGE_BEFORE},{self.job.CHANGE_AFTER},{self.job.IMAGE_STATE},{self.job.IMAGE_RELEASE},"
-                          f"{self.job.R0_PASSED}]"],
+                          f"{self.job.IMAGE_UBUNTU},{self.job.IMAGE_AGE},{self.job.R0_PASSED}]"],
                          [entry for entry in allowed if entry.startswith("configmaps=")])
         for phase, label in (("before", self.job.CHANGE_BEFORE), ("after", self.job.CHANGE_AFTER)):
             exported = "label_" + re.sub(r"[^a-zA-Z0-9_]", "_", label)

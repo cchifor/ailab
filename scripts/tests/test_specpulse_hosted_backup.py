@@ -528,10 +528,10 @@ class LibTests(unittest.TestCase):
         self.assertEqual(lib.check_quiesced(good_snap(), BASE, None, REVS), [])
         self.assertEqual(lib.check_quiesced(with_copy_pod(good_snap()), BASE, RUN, REVS), [])
 
-    def test_every_layer_but_the_dump_s_and_the_data_server_s_must_be_at_the_stop_commit(self):
+    def test_every_layer_but_the_dump_s_the_registry_copy_s_and_the_data_server_s_must_be_at_the_stop_commit(self):
         path = REPO / "kubernetes/apps/clusters/ai/specpulse-hosted.yaml"
         layers = {d["metadata"]["name"] for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d}
-        beside = {"specpulse-hosted-identity-dump", "specpulse-hosted-data"}
+        beside = {"specpulse-hosted-identity-dump", "specpulse-hosted-registry-copy", "specpulse-hosted-data"}
         self.assertEqual(layers - set(lib.FLUX_KUSTOMIZATIONS), beside)
         self.assertEqual(set(lib.FLUX_KUSTOMIZATIONS) - layers, set())
         snap = good_snap()
@@ -584,6 +584,46 @@ class LibTests(unittest.TestCase):
                       ("Job", "sp-identity-pg-open-20261225223000", "j")):  # the drill opens dumps, and can write
             self.assertEqual(self.with_dump_pod(owner, "Succeeded"), ["unexpected-pod"], owner)
         self.assertEqual(self.with_dump_pod(self.HOLDER, claims=()), ["unexpected-pod"])
+
+    # The nightly copy of the registry (specpulse-hosted/registry-copy/cronjob.yaml): its pod names `control`, read-only.
+    def with_registry_pod(self, owner, phase="Running", claims=("control", "sp-registry-copies")):
+        snap = good_snap()
+        snap["pods"].append({"uid": "u-registry", "name": "x", "phase": phase, "labels": {}, "job": None,
+                             "claims": list(claims), "owner_refs": [owner] if owner else []})
+        return lib.check_quiesced(snap, BASE, None, REVS)
+
+    COPIES_HOLDER = ("ReplicaSet", "sp-registry-copies-holder-7c9f", "rs")
+    COPIES = (("Job", "sp-registry-copy-29420115", "j"), ("Job", "sp-registry-copy-hand-20261228231500", "j"))
+
+    def test_the_holder_of_the_registry_s_copies_and_an_ended_copy_are_allowed(self):
+        self.assertEqual(self.with_registry_pod(self.COPIES_HOLDER, claims=("sp-registry-copies",)), [])
+        for owner in self.COPIES:
+            for phase in ("Succeeded", "Failed"):
+                self.assertEqual(self.with_registry_pod(owner, phase), [], (owner, phase))
+                self.assertEqual(self.with_registry_pod(owner, phase, ("sp-registry-copies", "control")), [], owner)
+
+    def test_a_registry_copy_that_runs_or_waits_is_refused(self):
+        for owner in self.COPIES:
+            for phase in ("Pending", "Running", "Unknown"):  # it reads the registry, and holds `control` to its node
+                self.assertEqual(self.with_registry_pod(owner, phase), ["unexpected-pod", "writer-names-claim"],
+                                 (owner, phase))
+
+    def test_a_pod_that_only_looks_like_the_registry_copy_s_is_refused(self):
+        both = ["unexpected-pod", "writer-names-claim"]
+        for owner in (None, ("ReplicaSet", "sp-registry-copies-holder-7c9f", "rs"), ("Job", "other-1", "j"),
+                      ("Job", "sp-registry-copy", "j"), ("CronJob", "sp-registry-copy-29420115", "j"),
+                      ("Job", "sp-identity-pg-dump-29420100", "j")):
+            self.assertEqual(self.with_registry_pod(owner, "Succeeded"), both, owner)  # a holder never names `control`
+        ended = self.COPIES[0]
+        self.assertEqual(self.with_registry_pod(ended, "Succeeded", ("sp-registry-copies",)), ["unexpected-pod"])
+        self.assertEqual(self.with_registry_pod(ended, "Succeeded", ("control",)), both)
+        self.assertEqual(self.with_registry_pod(ended, "Succeeded", ("control", "customers", "sp-registry-copies")), both)
+        self.assertEqual(self.with_registry_pod(ended, "Succeeded", ("customers", "sp-registry-copies")), both)
+        self.assertEqual(self.with_registry_pod(self.COPIES_HOLDER, claims=("sp-registry-copies", "other")),
+                         ["unexpected-pod"])
+        # Not on the dumps' volumes, and the dumps' pods not on this one.
+        self.assertEqual(self.with_dump_pod(self.COPIES_HOLDER), ["unexpected-pod"])
+        self.assertEqual(self.with_registry_pod(self.HOLDER, claims=("sp-registry-copies",)), ["unexpected-pod"])
 
     # The PostgreSQL server for the workspace's data (specpulse-hosted/data): nothing uses it, so it may stand beside.
     def with_data_pod(self, owner, phase="Running", claims=("sp-data-pg-dumps",), name="x"):
