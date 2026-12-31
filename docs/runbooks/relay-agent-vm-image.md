@@ -229,10 +229,12 @@ is built, and the template is replaced.**
   A security update is itself never phased
   (<https://ubuntu.com/server/docs/explanation/software/about-apt-upgrade-and-phased-updates/>), but a phased version of the same package
   can lie above it. While the image has neither of the two, apt takes the phased one, on every machine, and the package does not stay
-  behind the security update. That is not rare: at three of seven states from September to December 2026 one package of Ubuntu's image lay
-  so, counted from the versions of the first day of 24.04. And a package that the build installs anew comes in the newest version of the
-  state, phased or not. After the upgrade the build looks again. When a package was left without a version that is there for every machine,
-  the build ends red, and another time is the way on.
+  behind the security update. How often: counted from the versions of the first day of 24.04, one package of Ubuntu's image lay so at three
+  of seven states from September to December 2026. That is an upper bound, because a newer Ubuntu image has many of those security updates
+  already. Only one of the seven is later than the image of 2026-12-13, that of 30 December, and it has no phased update at all.
+
+  A package that the build installs anew comes in the newest version of the state, phased or not. After the upgrade the build looks again.
+  When a package was left without a version that is there for every machine, the build ends red, and another time is the way on.
 - **The kernel stays the one of the Ubuntu image.** The build VM runs it, and the image gets the modules of the kernel that runs; a second
   one beside it would be the one that a clone starts. So a security update of the kernel comes with a newer Ubuntu image only. This limit is
   acceptable because the kernel of an agent VM separates nobody from anybody: the guest's code is root in it already
