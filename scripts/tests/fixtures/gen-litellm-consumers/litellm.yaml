@@ -13,7 +13,7 @@ data:
       - model_name: alpha-cloud
         litellm_params:
           model: openai/alpha
-          api_base: http://192.168.0.26:8080/v1
+          api_base: http://192.168.2.26:8080/v1
           api_key: "sk-noauth"
         model_info: { supports_vision: true, max_input_tokens: 81920 }
       - model_name: beta-hidden

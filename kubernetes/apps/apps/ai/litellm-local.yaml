@@ -80,7 +80,7 @@ data:
       - model_name: qwen3.8-27b-vllm-cloud
         litellm_params:
           model: openai/qwen3.8-27b
-          api_base: http://192.168.0.26:8080/v1   # cloud3 vLLM under llama-swap, TP=2 (see litellm.yaml)
+          api_base: http://192.168.2.26:8080/v1   # cloud3 vLLM under llama-swap, TP=2 (see litellm.yaml)
           api_key: "sk-noauth"
           temperature: 1.0
           top_p: 0.95
@@ -135,7 +135,7 @@ spec:
         # startup; no Reloader in-cluster). Recompute on every model_list change with EXACTLY:
         #   yq -r 'select(.kind=="ConfigMap" and .metadata.name=="litellm-local-config") | .data."config.yaml"' \
         #     kubernetes/apps/apps/ai/litellm-local.yaml | sha256sum | cut -c1-12
-        checksum/config: "38a93b547d71"
+        checksum/config: "52e6a5108f18"
     spec:
       # Gate the gateway on the litellm DB being reachable. The DB is created declaratively by the CNPG
       # Database resource (databases/infra-pg-litellm-database.yaml), but the `apps` and `databases` Flux

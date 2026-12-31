@@ -63,7 +63,7 @@ data:
       # from the restored llama-swap entry's -c/--parallel, and regenerate the consumers with
       # `just af-gen-litellm` (never hand-edit Open WebUI's model_ids or the checksum).
       # ---- CLOUD GPU CLUSTER (cloud3, 3x RTX 3090 = 72 GiB VRAM; GPU3 pulled, cloudlab #52) --------------
-      # Served by llama-swap in LXC 5101 on cloud3 at 192.168.0.26:8080 — a plain LAN address, not a
+      # Served by llama-swap in LXC 5101 on cloud3 at 192.168.2.26:8080 (Infra, VLAN 2, since C2) — a plain address, not a
       # k8s Service: the `pve` cloud cluster is a SEPARATE Proxmox cluster and these are not cluster
       # workloads. Serving side: git.chifor.me/cchifor/cloudlab (host/llama-swap.yaml).
       #
@@ -368,7 +368,7 @@ data:
       - model_name: qwen3.8-27b-vllm-cloud
         litellm_params:
           model: openai/qwen3.8-27b
-          api_base: http://192.168.0.26:8080/v1
+          api_base: http://192.168.2.26:8080/v1
           api_key: "sk-noauth"
           temperature: 1.0
           top_p: 0.95
@@ -986,7 +986,9 @@ spec:
         # BUMPED 2026-11-07: the two image routes move to cloud1's llama-swap (192.168.0.27:8080).
         # BUMPED 2026-12-31: the two image routes follow cloud-exec-1 (CT 5102) to its Infra address
         # (192.168.2.27:8080, C2).
-        checksum/config: "b8c66096f34a"
+        # BUMPED 2026-12-31: qwen3.8-27b-vllm-cloud's cloud3 deployment follows cloud-llm-3 (CT 5101) to its Infra
+        # address (192.168.2.26:8080, C2).
+        checksum/config: "ee805ca08b48"
         # Rolls the pod when chatgpt_chat.py changes. That file is merged into the litellm-config
         # ConfigMap by kustomization.yaml (kustomize configMapGenerator, behavior: merge, no name
         # hash), so like config.yaml it updates IN PLACE and nothing else rolls the Deployment on an
