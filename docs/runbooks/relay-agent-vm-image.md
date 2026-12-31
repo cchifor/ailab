@@ -160,18 +160,115 @@ the chain from a delivered enrolment to `relay-turn-driver.service`.
 **An agent VM is replaced and not upgraded.** Ubuntu's two daily timers would change packages and the kernel under an agent's work,
 and restart the services that use a changed library. In a clone whose image is from an earlier day both are overdue at the first start.
 The role masks them in the image, and the image check fails a build in which one of them is on. Who works in a VM still installs
-with `apt` as before. So security updates reach an agent VM with a new image, and only with one: a build takes what Ubuntu's archive
-and the three added repositories hold on its day.
+with `apt` as before. So security updates reach an agent VM with a new image, and only with one. That holds for an image from a host
+release whose image role has `tasks/own_upgrades.yml`; in one from an earlier release the timers are Ubuntu's own.
 
-- **How old one may get: 30 days from its build.** Proposed and not decided ([Proposed values](#proposed-values-not-decisions)).
-- **Who sees it: nobody is told yet.** The day is in the record, `finished_at` in the key `build_result` of ConfigMap
-  `relay-agent-vm-image`. No alert and no check reads it.
+**The packages of the Ubuntu image are as old as that image.** A build takes them as they are, and renews one of them when a package that
+it installs asks for a newer one. What the role installs beside them is of the build day, as Ubuntu's archive and the three added
+repositories hold it then. So **the age of an image is the age of the Ubuntu image in it**, and a rebuild for another relay release makes
+it no younger.
+
+- **How old one may get** is the first of the [proposed values](#proposed-values-not-decisions), with the reason, and not decided. The
+  alert goes by `build.max_age_days` of `jobs.json` (`kubernetes/apps/relay-agent-jobs/probe-config.yaml`); a test holds that row to it.
+- **Who sees it.** Two labels on ConfigMap `relay-agent-vm-image`, which the CronJob `relay-agent-vm-image-build` writes:
+  `relay-agent-jobs/image-ubuntu`, the day of the Ubuntu image, and `relay-agent-jobs/image-age`, `fresh`, `old` or `unknown`. The day is
+  the one in the name of the dated directory that the template was built from. It is written once for each template, so a newer image that
+  `main` names and nobody has built yet changes nothing. Each run that ends well compares it with the limit. Two alerts read the labels
+  (`relay-agent-image-rules.yaml`), and both go to the operators' stream and never to the phone:
+  - `RelayAgentVmImageOld`: the image is older than the limit. To do:
+    [a new image of the same relay release](#a-new-image-of-the-same-relay-release). It goes on until there is another image;
+  - `RelayAgentVmImageAgeUnknown`: [nothing says how old the image is](#nothing-says-how-old-the-image-is).
+
+  Both speak of the image that new VMs are made from, and they begin with the first one. The second waits while the build VM is building or
+  has failed. A deleted ConfigMap comes back from Flux without the labels, and a run writes them again when it finds the image that
+  `main` names.
 - **What builds a new one**: a pull request that pins another relay release, and a host release that contains it
   (`docs/runbooks/relay-agent-jobs.md`, "The image build"). An old image alone leads to none, because the automation compares the relay
-  releases and not the days. Before a build the test VM goes, a clone of the old template (`docs/runbooks/relay-agent-automation.md`,
-  act 39).
+  releases and not the days. Then a person asks for it, as below.
 
-What else a clone does by itself stays as Ubuntu has it. Read from the packages of the pinned cloud image; the packages of the
+### A new image of the same relay release
+
+**First look whether there is a newer Ubuntu image**: a directory `release-<day>` in <https://cloud-images.ubuntu.com/releases/noble/>
+with a later day than the alert names. While there is none, there is nothing to ask for: another build of the same Ubuntu image makes it
+no younger, and the alert goes on until Ubuntu publishes and the new one is built.
+
+**Then look which release builds it, before anything is changed.** The image is built from the host release that `image_release_tag` of
+`kubernetes/infra/relay-agent-identity/host-facts.yaml` names, with the image role, the seed and the build program of that release, and
+not with those of `main`. The build in a virtual machine of step 2 takes those of its own commit. Where the two differ, a green trial
+says nothing about the real build. And the plan removes the old template before it makes the new build VM, because both have one VMID: a
+build that fails then leaves no template, and another one needs another host release. So:
+
+- **The request of step 2 names a release with the same files.** `scripts/relay_agent_site.py check` refuses the request while one of them
+  differs and names it (`BUILD_FILES` there; the tests of the role do not count). It compares the storage of the seed as well, and each
+  variable of the image role and of the seed role in `ansible/group_vars/all.yml` and in the `host_vars` of the host with the seed. Where
+  one of these files is not there, in the release or in the request, that is a difference too. Then the same request also sets
+  `image_release_tag` to a host release that has them, `relay-agent-host-<number>`. When there is none, a host release comes first.
+- **The host with the build seed must have applied that release**, because its seed file is on the host only from then on. Read the number
+  before the merge: `relay_agent_host_pull_applied_sequence` in Prometheus, for the node that `identity.yaml` names. The automation
+  offers that release by itself only for another relay release or a failed build.
+
+Then three requests, one after the other. None of them needs a new relay release. CI prints the generated files of each as a patch for the
+same request, and the plans are offered, approved and cleared like every other one (`docs/runbooks/relay-agent-automation.md`, acts 16 to
+18).
+
+1. **The way is made free**, in `kubernetes/infra/relay-agent-identity/site.yaml`: `protection: false` under `template` (act 37), and
+   `enabled: false` under `test_vm` when the test VM is there (act 39). Both plans are applied and cleared before step 2: a plan that
+   replaces a protected VM fails. From then on the automation offers `relay-agent/template-protection`, which puts the protection back.
+   **Leave that request alone until step 3.** While a plan of the template waits or is approved, it closes the request by itself, and it
+   offers it again afterwards; after the plan of step 2 not before a run has written the day of the new image, if the report has a day at
+   all. Until step 3 the template is without its protection. So the plan of step 2 is approved, or step 2 is taken back, and neither is
+   left for later.
+2. **The new image is asked for.** In the same file, under `image`, the three lines `url`, `sha256` and `file_name` name the newest dated
+   release of Ubuntu's cloud image; the comment above them says where the hash comes from and how it is checked. Before the merge run
+   `ansible/roles/relay_agent_vm/tests/base-image-kernel.py`, and start
+   [the build in a virtual machine](#the-build-in-a-virtual-machine) on that commit. The plan replaces the template, and the CronJob
+   builds the new image in the VM that comes.
+3. **The protection comes back**, when ConfigMap `relay-agent-vm-image` says `template` again: merge
+   `relay-agent/template-protection`. The word on the age changes by itself, with the next run.
+
+**To take step 2 back while its plan is not approved**, revert its merge as a whole, `image_release_tag` with it when it was set there, and
+merge that first. `main` then says again what the template was built from, so the plan has nothing to change, and the automation closes the
+request for its approval. After that it offers `relay-agent/template-protection`, which is step 3. The check of the release lets the revert
+through, also when the role has moved on since: what `main` asked for right before it went over to another image may always come back.
+**Once the plan is approved the old template goes**, and the same revert is one more new image, of the old lines: with a plan, an approval
+and a build of its own, and step 3 after that.
+
+**That way back is meant for lines from which an image was built.** When none was, because the request for them was taken back too or its
+build failed, going back to them removes the template all the same and makes that build then, from the release they name. The build in a
+virtual machine that counts for it is the one of the first request, and not a new one on today's files.
+
+**The age counts from Ubuntu's day** and not from the merge, so the next image is due earlier than the limit after this one.
+
+Open: **agent VMs that exist while the template is replaced.** They are linked clones of it. `docs/runbooks/relay-agent-jobs.md` says that
+Proxmox refuses to remove a template with clones; Proxmox's source, as it was read for this, says that it does not refuse on thin LVM.
+Nobody has tried it, nor what such a VM does afterwards. It is to be shown with one agent VM alive, before agents run for real. If
+Proxmox does refuse, there is no new image while one agent VM exists.
+
+### Nothing says how old the image is
+
+Two readings say which of these it is: `kubectl -n relay-agent-vm get cronjob relay-agent-vm-image-build`, and the last line of the newest
+run (`kubectl -n relay-agent-vm logs -l app.kubernetes.io/name=relay-agent-vm-image-build --tail=50`).
+
+- **The last run is long ago**, or the CronJob is suspended: look at the Flux unit `relay-agent-jobs`.
+- **The run ends with `failed`** (exit code 1): its `code` names what it could not read or write; `image_age_not_written` is the ConfigMap.
+  The first run that ends well ends the alert.
+- **It ends with `refused`** (exit code 2): it does not work with what it was given, a setting or a file of its pod. `code` and the words
+  beside it say which one. The repair is a commit.
+- **It ends with `build_done`**, and the label `relay-agent-jobs/image-ubuntu` of ConfigMap `relay-agent-vm-image` is `unknown`: the
+  address under `image` of `site.yaml` is none of a dated directory, `…/releases/noble/release-<day>/…`. The program takes such an address
+  and writes `unknown`. A test in CI is red for one, so look also whether the test or the program's pattern (`UBUNTU_IMAGE`) was changed.
+  The next run after the repair writes the day.
+- **It ends with `build_done`**, and that label is not there: the run could not write it and said `image_state_not_written` before its
+  end. The next run writes it.
+- **It ends with `build_waiting`**, and that label is not there. Either there is no template yet, and then there is nothing whose age could
+  be said. Or there is one, and `main` already names another image than the one that it was built from, and then nobody can say its day.
+  In both cases the build that it waits for brings the day.
+- **It ends with `build_done`**, and both labels say something: kube-state-metrics does not export them. They are in
+  `metricLabelsAllowlist` of `kubernetes/apps/infrastructure/monitoring/kube-prometheus-stack.yaml`.
+
+### What else a clone does by itself
+
+That stays as Ubuntu has it. Read from the packages of the pinned cloud image; the packages of the
 three added repositories were not read for this:
 
 | Unit | What it does | In an agent VM |
@@ -274,7 +371,7 @@ Each is a default in `defaults/main.yml`. None has been agreed with the plan own
 
 | Value | Proposed | Why it needs a decision |
 | --- | --- | --- |
-| How old an image may get | 30 days | Security updates reach an agent VM with a new image only ([How old an image gets](#how-old-an-image-gets)). |
+| How old an image may get | 60 days from the day of the Ubuntu image in it | Security updates reach an agent VM with a new image only ([How old an image gets](#how-old-an-image-gets)). The alert has to come when there is a newer Ubuntu image to take: of the 58 dated releases in Ubuntu's list, read on 2026-12-31, six came more than 30 days after the one before, and the longest gap was 58 days. So the margin is two days: after a gap longer than any so far the alert stands until Ubuntu publishes. |
 | uid and gid of `relay` | 2000 | Files on a workspace volume outlive the instance. Once a volume exists the numbers cannot change. |
 | `relay` in the `docker` group | yes | Compose parity needs the socket. It is root in the guest, which the contract already assumes. The profile for Playwright's Chromium depends on it: with `no` the role stops before that profile (`tasks/sandbox.yml`), because it would then be a real grant and has to be decided again. |
 | `relay` has no sudo rule | none | The contract says guest code is root; whether the harness also gets `sudo` is not stated anywhere. |
@@ -299,8 +396,9 @@ merge. `relay_agent_vm_segment_cidr` (empty) is for one more range the role itse
 `ansible/relay-agent-vm-image-inputs.yml`, the digest of a relay release's guest artifact,
 `registry.chifor.me/relay/vm-guest@sha256:...`. The release's receipt names it
 (`deployment-images-<run>.json`, `vmGuest.image`). It is never a tag: relay's tag `v<X.Y.Z>-<run>` is there from the
-push on, also for a run that failed afterwards. CI does the rest, but for one case. A release that names a version of
-Codex, Pi or Claude Code without a lock in the role needs that lock in the same pull request:
+push on, also for a run that failed afterwards. CI does the rest, but for two things, which go into the same pull request. A
+person reads the two lists of targets of that release's parity probe again: `docs/runbooks/relay-agent-jobs.md`, "The network rows". And a
+release that names a version of Codex, Pi or Claude Code without a lock in the role needs that lock:
 `scripts/relay-agent-vm-npm-lock.sh`.
 
 The artifact is one OCI manifest. Its config is the list of what is in the release (the relay repository's
@@ -566,7 +664,8 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
   (`relay_agent_vm_kernel_checks: false`). They run in a real build and in the one in a virtual machine, and the role stops when one
   fails. A green run's log does not name them: it has the role's output only when the build fails. That a clone loads the profiles at
   its own boot, without a command, is a question of the build in a virtual machine that is newer than run 218356.
-- **Ubuntu's packages and those of the three added repositories** are what the archives have on the build day, signed.
+- **Ubuntu's packages and those of the three added repositories** are what the archives have on the build day, signed, but for those
+  that the pinned Ubuntu image already has ([How old an image gets](#how-old-an-image-gets)).
   They are the part of the image that differs between two builds of one commit
   ([What is fixed, and how it moves](#what-is-fixed-and-how-it-moves)). `dpkg -l` in the image says which.
 - **A session of the npm tools.** The converge check of 2026-12-26 installed `claude`, `codex` and `pi` from their locks

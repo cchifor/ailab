@@ -13,20 +13,16 @@ variable "pve_endpoint" {
   description = "Proxmox API endpoint: https://<the LAN address of a Proxmox host>:8006/, the address its certificate names. Owner or operator supplies it (OA1 decides where the apply runs)."
   type        = string
 
-  # Each host of `pve_nodes` in inventory/hosts.yml with its address in 192.168.0.0/24 and in 192.168.2.0/24, and nothing else:
-  # the hosts go one by one from the first to the second and keep their last numbers, so both stay until the last has moved. The
-  # provider sends its credential to this address, and only when the certificate there names it and is from the hosts' CA:
-  # `insecure = false` in providers.tf, with the CA that tofu.sh gives. A test holds the list equal to that.
+  # The `ansible_host` of each host of `pve_nodes` in inventory/hosts.yml, and nothing else. The provider sends its credential to
+  # this address, and only when the certificate there names it and is from the hosts' CA: `insecure = false` in providers.tf, with
+  # the CA that tofu.sh gives. A test holds the list equal to the inventory's.
   validation {
     condition = contains([
-      "https://192.168.0.2:8006/",
       "https://192.168.2.2:8006/",
-      "https://192.168.0.3:8006/",
       "https://192.168.2.3:8006/",
-      "https://192.168.0.4:8006/",
       "https://192.168.2.4:8006/",
     ], var.pve_endpoint)
-    error_message = "pve_endpoint must be https://<address>:8006/, written exactly like this, with the address of a Proxmox host of inventory/hosts.yml in 192.168.0.0/24 or in 192.168.2.0/24."
+    error_message = "pve_endpoint must be https://<address>:8006/, written exactly like this, with the ansible_host of a Proxmox host of inventory/hosts.yml."
   }
 }
 

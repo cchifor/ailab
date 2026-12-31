@@ -4,8 +4,7 @@
 Stage S20a of the VM-per-agent provider plan (relay repository, docs/plans/2026-12-25-vm-provider/plan.md,
 section A5). The table is kubernetes/infra/relay-agent-identity/agent-pins.yaml; the runbook is docs/runbooks/relay-agent-vm-pins.md.
 
-    python scripts/edge/agent_pins.py check              # the committed table is well formed (nulls allowed); one more line
-                                                         # while the edge has moved and the hosts' packet table has not
+    python scripts/edge/agent_pins.py check              # the committed table is well formed (nulls allowed)
     python scripts/edge/agent_pins.py check --complete   # ... and every VNet gateway address is set
     python scripts/edge/agent_pins.py show               # the table, one row per line
 
@@ -26,8 +25,8 @@ Both refuse a table with an unset gateway address unless the caller says the rea
 What the validator refuses (the S20a success measure, and the reason for each constant below):
   * a row that is a control-plane, Kubernetes node, NAS or hypervisor address, or on the S25a negative list;
   * a row that names OpenBao, in any field, or one of its ports;
-  * an `edge_vip` that is not the registry's `vip`, nor the same last number in the other network of the edge's move
-    (`places`): the hosts' packet table has this address, so it changes only with a host release;
+  * an `edge_vip` that is not the registry's `vip`. The hosts' packet table has this address, so both change only with a host
+    release;
   * an `edge` row whose address is not the edge VIP, whose service is not exactly tcp/443, or whose host is not
     a public, natively authenticated, non-gated, published, lan_dns host of the edge registry;
   * an `edge` host set other than AGENT_EDGE_HOSTS;
@@ -58,17 +57,6 @@ def load_yaml(path: pathlib.Path):
         return yaml.safe_load(fh)
 
 
-# The networks `Home` and `Infra` (docs/network-plan.md). The Proxmox hosts, the nodes of the cluster and the edge go from one to
-# the other, one after the other, and each keeps its last number.
-HOME, INFRA = "192.168.0", "192.168.2"
-
-
-def places(address: str) -> list[str]:
-    """The address, and the one with the same last number in the other of the two networks. One of neither stands alone."""
-    network, _, number = address.rpartition(".")
-    return [f"{place}.{number}" for place in (HOME, INFRA)] if network in (HOME, INFRA) else [address]
-
-
 # The edge hosts of the agent tier (plan A5 "Edge trust under SNAT", S20a success measure: "The table lists
 # relay, git and router and no other edge host"). Adding one is an owner decision (OA3; O17 for a forge gateway):
 # change this set and the table in the same pull request.
@@ -85,24 +73,33 @@ GATEWAY_SERVICES = frozenset({
 
 # Addresses that are never a pin, each with why. Sources: plan S25a "Negative" and S20a's success measure;
 # the owners of the addresses are in docs/network-plan.md and inventory/hosts.yml. The test also reads the live
-# registry and inventory, so an address added there later is refused without an edit here.
+# registry and inventory, so an address added there later is refused without an edit here. In a row, an address that nobody has
+# any more is refused all the same, by its network below. `edge_vip` lies in such a network itself: it has to be the registry's
+# `vip`, and none of these names.
 DENIED_ADDRESSES = {
     "192.168.0.1": "the LAN gateway (UXG)",
-    "192.168.0.2": "hypervisor ai-node1",
-    "192.168.0.3": "hypervisor ai-node2",
-    "192.168.0.4": "hypervisor ai-node3",
-    "192.168.0.20": "cloudlab host cloud1",
-    "192.168.0.21": "cloudlab host cloud2",
-    "192.168.0.22": "cloudlab host cloud3",
-    "192.168.0.36": "the registry LXC",
-    "192.168.2.36": "the registry LXC in the network Infra",
-    "192.168.0.40": "the Kubernetes API VIP",
-    "192.168.0.41": "control plane talos-cp1",
-    "192.168.0.42": "control plane talos-cp2",
-    "192.168.0.43": "control plane talos-cp3",
-    "192.168.0.47": "Kubernetes node agent-node-1",
-    "192.168.0.48": "Kubernetes node agent-node-2",
-    "192.168.0.49": "Kubernetes node agent-node-3",
+    "192.168.2.2": "hypervisor ai-node1",
+    "192.168.2.3": "hypervisor ai-node2",
+    "192.168.2.4": "hypervisor ai-node3",
+    "192.168.2.20": "cloudlab host cloud1",
+    "192.168.2.21": "cloudlab host cloud2",
+    "192.168.2.22": "cloudlab host cloud3",
+    "192.168.2.36": "the registry LXC",
+    "192.168.2.40": "the Kubernetes API VIP",
+    "192.168.2.41": "control plane talos-cp1",
+    "192.168.2.42": "control plane talos-cp2",
+    "192.168.2.43": "control plane talos-cp3",
+    "192.168.2.47": "Kubernetes node agent-node-1",
+    "192.168.2.48": "Kubernetes node agent-node-2",
+    "192.168.2.49": "Kubernetes node agent-node-3",
+    # The same six nodes as scripts/relay_agent_firewall.py names them (KUBERNETES_NODES). That file is on the Proxmox hosts too, so
+    # it gets their addresses of today with a host release, and these rows go then. A test holds the two lists together.
+    "192.168.0.41": "control plane talos-cp1, before its move",
+    "192.168.0.42": "control plane talos-cp2, before its move",
+    "192.168.0.43": "control plane talos-cp3, before its move",
+    "192.168.0.47": "Kubernetes node agent-node-1, before its move",
+    "192.168.0.48": "Kubernetes node agent-node-2, before its move",
+    "192.168.0.49": "Kubernetes node agent-node-3, before its move",
     "192.168.0.52": "Kubernetes node relay-worker-1",
     "192.168.1.225": "the NAS (QNAP ai-storage)",
     "192.168.1.152": "the UniFi Cloud Key",
@@ -282,10 +279,8 @@ def validate(table, registry, nodes, *, complete=False, extra_denied=None) -> li
     vip = _ipv4(table["edge_vip"], "edge_vip", errors)
     reg_vip = registry.get("vip")
     if vip is not None:
-        # The registry's address moves with the LAN's DNS. This one is in the packet table of the hosts, which compare it by its hash,
-        # so it follows with the host release that brings the new table.
-        if str(vip) not in places(str(reg_vip)):
-            errors.append(f"edge_vip {vip} is not the registry's vip ({reg_vip}), nor its address in the other network of its move")
+        if str(vip) != reg_vip:
+            errors.append(f"edge_vip {vip} is not the registry's vip ({reg_vip})")
         why = denied_reason(vip, extra_addresses=extra_denied, allow=vip)
         if why:
             errors.append(f"edge_vip {vip} is denied: {why}")
@@ -439,17 +434,6 @@ def load(*, complete=False, table_path=TABLE, registry_path=REGISTRY, inventory_
     return table
 
 
-def edge_moves(table, registry) -> str | None:
-    """What `check` says while the pinned address of the edge is not the one that the LAN's DNS gives, or None when it is. Both are
-    right in that time (`validate`), so it is a line and no error."""
-    pinned, vip = table["edge_vip"], registry.get("vip")
-    if pinned == vip:
-        return None
-    return (f"the edge moves: edge_vip is {pinned}, and the registry's vip is {vip}. The packet table of the Proxmox hosts lets agent VMs "
-            "through to the first only, and the LAN's DNS gives the second, so none of them reaches the edge. The host release that brings "
-            "both to one address ends this. Until then nobody else gets the first (docs/runbooks/relay-agent-vm-pins.md)")
-
-
 def agent_hosts(table) -> list[str]:
     """S20d: the edge host ids admitted to the agent tier, sorted. Needs no gateway address."""
     return sorted(row["host"] for row in table["pins"] if row["kind"] == "edge")
@@ -500,9 +484,6 @@ def main(argv=None) -> int:
     print(f"agent pin table OK: {len(table['pins'])} rows; edge hosts {', '.join(agent_hosts(table))}; "
           + (f"VNet gateway address UNSET for {', '.join(unset)} (vnets.yaml holds them)" if unset
              else "every VNet gateway address set"))
-    moves = edge_moves(table, load_yaml(REGISTRY))
-    if moves:
-        print(moves)
     return 0
 
 

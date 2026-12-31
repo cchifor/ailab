@@ -5,6 +5,7 @@ import contextlib
 import copy
 import io
 import json
+import os
 import pathlib
 import re
 import signal
@@ -358,6 +359,17 @@ class Commands(unittest.TestCase):
             code, said, left = self.record(self.HEAD, look(0), read=trial.sources)
         self.assertEqual((code, left, len(said.splitlines())), (2, False, 1), said)
         self.assertIn("where Prometheus and Loki are: kubernetes/infra/not-there.tf: cannot be read", said)
+
+    def test_it_finds_the_module_beside_it_from_another_directory(self):
+        """Loaded by its path, as another program would load it: nothing but the program itself has named the folder of its neighbours. A
+        second question adds nothing to where Python looks."""
+        load = ("import importlib.util, sys; spec = importlib.util.spec_from_file_location('trial', sys.argv[1]); "
+                "trial = importlib.util.module_from_spec(spec); spec.loader.exec_module(trial); print(*trial.where()); "
+                "path = [*sys.path]; trial.where(); print(sys.path == path)")
+        done = subprocess.run([sys.executable, "-B", "-c", load, str(ROOT / "scripts/relay_agent_trial_check.py")], cwd=self.dir,
+                              env={name: value for name, value in os.environ.items() if name != "PYTHONPATH"},
+                              capture_output=True, text=True, check=False)
+        self.assertEqual((done.returncode, done.stdout.split()), (0, [*trial.where(), "True"]), done.stderr)
 
     def test_a_fault_while_the_sources_are_read_is_no_wrong_file(self):
         for fault in (TypeError, OverflowError):

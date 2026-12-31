@@ -107,7 +107,10 @@ def get(base, path, **query):
 
 def where():
     """The addresses of Prometheus and Loki: their LAN ports on the first control plane, where kubernetes/infra/variables.tf has it."""
-    import relay_agent_network_rows as rows  # not at the top: only `record` needs that module and the files that it reads
+    # Not at the top: only `record` needs that module and the files that it reads. It is beside this file, wherever that was started from.
+    if (beside := str(ROOT / "scripts")) not in sys.path:
+        sys.path.insert(0, beside)
+    import relay_agent_network_rows as rows
     try:
         node = rows.cluster(ROOT)[1][0]
     except rows.Problem as problem:

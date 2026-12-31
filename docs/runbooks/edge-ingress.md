@@ -13,7 +13,7 @@ delivers; until then the step does not exist yet.
 | Host list, modes, auth, backends | `kubernetes/edge/hostnames.yaml` |
 | Generated proxy config | `kubernetes/apps/apps/edge/proxy/Caddyfile` (never edit by hand: `just edge-render`) |
 | Proxy workload | `kubernetes/apps/apps/edge/proxy/` (namespace `edge`, DaemonSet `edge-proxy`) |
-| VIP | 192.168.2.51 on the Infra VLAN (Service `edge-proxy-infra`, MetalLB pool `edge-infra`, `kubernetes/apps/infrastructure/metallb-config/`). The former one, 192.168.0.51 on Home (Service `edge-proxy`, pool `edge`), answers beside it only until the last control plane has left Home (C2, `docs/runbooks/infra-zone-move.md`): use it for nothing |
+| VIP | 192.168.2.51 on the Infra VLAN (Service `edge-proxy-infra`, MetalLB pool `edge-infra`, `kubernetes/apps/infrastructure/metallb-config/`). The former one, 192.168.0.51 on Home (Service `edge-proxy`, pool `edge`), is announced only by control planes on Home, and C2 left none there (`docs/runbooks/infra-zone-move.md`): use it for nothing |
 | Gateway desired state / owned IDs | `kubernetes/edge/gateway.yaml` / `kubernetes/edge/gateway-state.yaml` |
 | Cloudflare DNS | `kubernetes/infra/cloudflare` (local state in the operator's checkout) |
 | Tunnel connector | `kubernetes/apps/apps/edge/cloudflared.yaml` |
@@ -48,8 +48,7 @@ Only a control plane on the Infra VLAN announces the VIP, and only while its `ed
 `kubectl --context admin@ai get nodes -L ailab.io/net-zone` shows `infra` for it. To find which one does, connect to
 the VIP from a machine on that VLAN, check `ip neigh show 192.168.2.51` there and match the MAC to a control-plane
 VM, or read the speaker logs in `metallb-system`. A machine on another network reaches the VIP through the gateway
-and has no such entry. As long as the former address answers, those logs also name a control plane on Home: it
-announces that address, and it is no fault.
+and has no such entry.
 
 **Every registry edit is followed by `just edge-render`**, and the registry is committed together with everything it
 renders:
@@ -358,9 +357,9 @@ Gitea mirrors to GitHub, where Flux reads.
 ## Recovery access without the proxy
 
 From the LAN or the VPN:
-- **Proxmox**: `https://192.168.0.2:8006` (also .3, .4).
+- **Proxmox**: `https://192.168.2.2:8006` (also .3, .4).
 - **QNAP**: `https://192.168.1.225`.
-- **Dev-worker terminals**: `https://192.168.0.8` to `.11`.
+- **Dev-worker terminals**: `https://192.168.3.8` to `.11`.
 
 These logins do not depend on the cluster. The OpenBao UI has no cluster-independent path; use
 `kubectl port-forward` to `svc/openbao-ui`.
