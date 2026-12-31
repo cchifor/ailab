@@ -15,11 +15,12 @@
 #                with (its `admitCloudflared` switch, say). The denies cover every pod outside `edge`, every pod in
 #                `edge` but the proxy (cloudflared and cloudflared-strive too), the outside world and the other nodes.
 #                `Exists` keeps reserved identities (the host) out of the first selector. The kubelet's host is not
-#                denied: on this cluster it also carries the kube-apiserver identity on the control-plane nodes, where
-#                the app may run. Egress is not this policy's (enableDefaultDeny; oidc-egress.yaml).
+#                denied: the probes come from it. (On the control-plane nodes the host identity also carries the
+#                kube-apiserver; the app's pods run only on the agent nodes, apps/nibe/helmrelease.yaml.) Egress is
+#                not this policy's (enableDefaultDeny; oidc-egress.yaml).
 #
 # RESIDUAL (as heat-pump-egress.yaml's): the host entity is the node itself, so a process or host-network pod on the nibe
-# pod's own node (kube-system, monitoring, trident, metallb, cloud-power) can still reach port 8000. Cilium admits the
+# pod's own agent node (the five DaemonSets heat-pump-egress.yaml names) can still reach port 8000. Cilium admits the
 # host to local pods anyway (allow-localhost, the default). Every other node is denied.
 #
 # CHECK after the app is deployed: `bash scripts/edge/nibe-ingress-check.sh` (requests from other namespaces must time

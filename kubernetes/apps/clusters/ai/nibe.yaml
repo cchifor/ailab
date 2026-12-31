@@ -5,9 +5,16 @@
 # object of the app comes from main, as Flux's own controllers apply it: no identity of the app's writes one, and no
 # unit applies a tree of another repository (ADR 0051 R4; scripts/relay_agent_final_cut.py).
 #
-# SUSPENDED until (1) nibe-git-auth has applied the deploy key and the app's auth Secret, and realm nibe is imported
-# (apps/keycloak/kustomization.yaml), and (2) the app's blocking changes from its review are merged in cchifor/nibe.
-# Resuming = drop `suspend: true` here, in a reviewed PR.
+# BOTH OBJECTS ARE SUSPENDED until (1) nibe-git-auth has applied the deploy key and the app's auth Secret, and realm
+# nibe is imported (apps/keycloak/kustomization.yaml), and (2) the app's blocking changes from its review are merged in
+# cchifor/nibe. Activation = one reviewed PR that drops `suspend: true` from the GitRepository AND the Kustomization and
+# sets the GitRepository's ref.commit to the reviewed merge commit on the app's main.
+#
+# EVERY APP VERSION COMES THROUGH A PR HERE: the GitRepository follows a pinned commit, not the app's branch. This app is
+# the one workload allowed to reach the heat pump (infrastructure/nibe-operator/heat-pump-egress.yaml), so a new commit
+# on cchifor/nibe changes nothing in the cluster until a PR here moves ref.commit to it. That PR's review renders the
+# chart with both values files and this repo's inline values (apps/nibe/helmrelease.yaml) and checks that the
+# Deployment still carries the agent-node pin.
 #
 # THE BOUNDARY: helm-controller renders the app's chart as nibe/nibe-helm (infrastructure/nibe-operator/
 # helm-applier-rbac.yaml), a Role in `nibe` alone, never as itself (cluster-admin). Admission (admission-guards.yaml)
@@ -22,10 +29,15 @@ metadata:
   name: nibe
   namespace: flux-system
 spec:
+  suspend: true # until activation: the deploy key does not exist yet, and every fetch would fail (see the header)
   interval: 5m
   url: ssh://git@gitea-ssh.gitea.svc.cluster.local:2222/cchifor/nibe.git
   ref:
+    # With both fields set, a commit that is not on `main` cannot be fetched: merged main only. Today the commit is main's
+    # head, the merge of cchifor/nibe #1, which has no deploy/ tree: a placeholder that cannot deploy anything. The
+    # activation PR moves it to the merge commit of cchifor/nibe #2 (the reviewed chart), and later PRs bump it.
     branch: main
+    commit: 90ef805193c477d70b6773a965a691fabf03e204
   secretRef:
     name: nibe-deploy-key
   # Ship only what the cluster consumes: the chart and its values files, under deploy/helm/. spec.ignore REPLACES

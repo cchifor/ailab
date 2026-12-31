@@ -2,7 +2,8 @@
 """The ailab side of the NIBE heat-pump app (clusters/ai/nibe*.yaml, infrastructure/nibe-operator): who may reach its
 pods (the edge proxy only, as defence in depth: the app has its own Keycloak login), where its pods may go (Keycloak
 through Cloudflare; the heat pump, which no other namespace may reach), how the edge publishes it (Access, then the
-proxy's tunnel listener), its Keycloak realm (staged until its client secret exists), and what its Flux units apply.
+proxy's tunnel listener), its Keycloak realm (staged until its client secret exists), what its Flux units apply (a
+suspended source pinned to one commit), and which nodes its pods run on (the three the heat-pump firewall admits).
 
     python3 -m unittest scripts.tests.test_nibe_manifests
 
@@ -296,6 +297,8 @@ class KeycloakRealm(unittest.TestCase):
     def test_imported_only_with_its_secret(self):
         # Listing the realm without NIBE_OIDC_CLIENT_SECRET in Keycloak's Secret would import the literal placeholder
         # as the client secret, and the import never revisits a realm. The app's copy must be there too.
+        # This sees key NAMES only (the values are encrypted). That both copies hold the same value is checked at
+        # activation, by comparing their digests (the PR's activation step): that comparison is the real check.
         if "realm-nibe.json" not in self.realms:
             return
         self.assertIn("NIBE_OIDC_CLIENT_SECRET", sops_keys(KEYCLOAK / "keycloak-secrets.sops.yaml", "keycloak-secrets"))
@@ -325,9 +328,38 @@ class FluxUnit(unittest.TestCase):
 
     def test_the_source_ships_only_the_chart(self):
         src = one(CLUSTER / "nibe.yaml", "GitRepository", "nibe")["spec"]
-        self.assertEqual(src["ref"], {"branch": "main"})
         self.assertEqual(src["secretRef"], {"name": "nibe-deploy-key"})
         self.assertEqual(src["ignore"].split("\n")[:4], ["/*", "!/deploy/", "/deploy/*", "!/deploy/helm/"])
+
+    def test_the_source_is_suspended_and_pinned(self):
+        # Suspended until activation (no deploy key yet), and pinned to one commit: every app version that reaches the
+        # heat pump's one admitted workload comes through a PR here. With `branch` too, the commit must be on main.
+        src = one(CLUSTER / "nibe.yaml", "GitRepository", "nibe")["spec"]
+        self.assertIs(src["suspend"], True)
+        self.assertEqual(sorted(src["ref"]), ["branch", "commit"])  # no tag, semver or name to follow instead
+        self.assertEqual(src["ref"]["branch"], "main")
+        self.assertRegex(src["ref"]["commit"], r"^[0-9a-f]{40}$")
+
+    def test_the_pods_run_only_where_the_firewall_admits(self):
+        # Networking's rule to the heat pump admits only the three agent nodes (heat-pump-egress.yaml), so the app's
+        # pods are pinned there, by this repo: inline values, which Helm merges over the app's values files.
+        spec = one(APP / "helmrelease.yaml", "HelmRelease", "nibe")["spec"]
+        self.assertFalse({"valuesFrom", "postRenderers"} & set(spec))
+        values = spec["values"]
+        tf = (ROOT / "kubernetes/infra/agent-nodes/variables.tf").read_text(encoding="utf-8")
+        nodes = dict(re.findall(r'"agent-node-\d+" = \{[^}\n]*\bip = "([\d.]+)"[^}\n]*\bhostname = "([\w-]+)"', tf))
+        self.assertEqual(nodes, {"192.168.2.47": "agent-node-1", "192.168.2.48": "agent-node-2",
+                                 "192.168.2.49": "agent-node-3"})
+        self.assertEqual(values["nodeSelector"], {"ailab.io/agent-pool": "true"})
+        self.assertEqual(values["affinity"], {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
+            "nodeSelectorTerms": [{"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In",
+                                                         "values": ["talos-" + h for h in nodes.values()]}]}]}}})
+        self.assertEqual(values["tolerations"],
+                         [{"key": "dedicated", "operator": "Equal", "value": "agent", "effect": "NoSchedule"}])
+        # The source list the policy gives networking: these three, and never a control plane.
+        text = (OPS / "heat-pump-egress.yaml").read_text(encoding="utf-8")
+        self.assertIn("MUST ADMIT ONLY THE THREE AGENT NODES, 192.168.2.47, .48 and .49", text)
+        self.assertIn("NEVER the control planes .41-.43", text)
 
     def test_the_helmrelease_passes_the_admission_rules(self):
         self.assertEqual(yaml.safe_load((APP / "kustomization.yaml").read_text(encoding="utf-8"))["resources"],
@@ -383,6 +415,7 @@ class FluxUnit(unittest.TestCase):
         for f in sorted(OPS.glob("*.yaml")):
             for d in docs(f):
                 self.assertNotIn(d["kind"], ("ExternalSecret", "SecretStore", "Secret"), f.name)
+
 
 if __name__ == "__main__":
     unittest.main()
