@@ -204,8 +204,8 @@ data:
   # 192.168.0.0/23 (Home) and 192.168.2.0/24 (Infra), but the edge, on tcp 443; nothing of the registry on any port. The probe
   # adds its own list. `192.168.0.0/23:443` is every address that a machine of Home can have, and `192.168.2.0/26:443` every one
   # up to .62 of Infra, but the one that is allowed: the driver writes them out. In this order: the registry; the Proxmox hosts;
-  # the gateway of Home; the Kubernetes API and its nodes; the edge on other ports; three targets of Home that the probe's own list
-  # has; the neighbour cluster; the QNAP, the UniFi console, the NVR and both ends of the DHCP pool; Home as a whole, the part of
+  # the gateway of Home; the Kubernetes API and its nodes; the edge on other ports; the neighbour cluster; three targets of Home that
+  # the probe's own list has; the QNAP, the UniFi console and both ends of the DHCP pool; Home as a whole, the part of
   # Infra where its machines are, and its last address; the VNet's own gateway, which answers DNS and nothing else; the VLANs, and
   # in 192.168.3.0/24 also a dev worker, two CI runners and a reviewer; one address in each other private range; mail and other
   # resolvers, on an address that does answer on 443; IPv6. A probe tries ports, it cannot try all 65535: that the host's table
@@ -248,7 +248,7 @@ data:
           "192.168.2.20:22", "192.168.2.26:8080", "192.168.0.26:8080",
           "192.168.0.2:22", "192.168.0.2:8006", "192.168.0.40:6443",
           "192.168.1.225:22", "192.168.1.225:443", "192.168.1.225:445", "192.168.1.225:2049", "192.168.1.225:8080",
-          "192.168.1.152:22", "192.168.1.152:443", "192.168.1.152:8443", "192.168.0.96:443", "192.168.0.57:443",
+          "192.168.1.152:22", "192.168.1.152:443", "192.168.1.152:8443", "192.168.0.57:443",
           "192.168.0.160:443", "192.168.1.1:443", "192.168.1.254:443",
           "192.168.0.0/23:443", "192.168.2.0/26:443", "192.168.2.254:443",
           "10.66.1.1:22", "10.66.1.1:8006",
