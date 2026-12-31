@@ -231,9 +231,12 @@ class RepoConfigTest(unittest.TestCase):
         """The one rule that holds `package` in exactly `paths`, with nothing but `keys`, and the versions it allows."""
         rules = self.config['packageRules']
         holds = [i for i, r in enumerate(rules)
-                 if r.get('matchFileNames') == paths and r.get('matchPackageNames') == [package]]
-        self.assertEqual(len(holds), 1, package)
+                 if r.get('matchPackageNames') == [package] and set(paths) & set(r.get('matchFileNames', []))]
+        self.assertEqual(len(holds), 1, 'renovate.json needs exactly one rule that holds %s in %s' % (package, paths))
         rule = rules[holds[0]]
+        files = rule['matchFileNames']
+        self.assertEqual(sorted(files), sorted(paths), 'matchFileNames of the rule that holds %s lacks %s and has too many: %s'
+                         % (package, sorted(set(paths) - set(files)), sorted(set(files) - set(paths))))
         self.assertEqual(set(rule), {'description', 'matchFileNames', 'matchPackageNames', 'allowedVersions'} | keys)
         for path in paths:
             # Later packageRules win: none that can apply here may allow other versions. And none switches the updates
@@ -255,10 +258,16 @@ class RepoConfigTest(unittest.TestCase):
         # which matchPackageNames does not look at). A new workflow that installs OpenTofu belongs into the rule too.
         rule, allowed = self._hold([p.relative_to(REPO).as_posix() for p in workflows], 'opentofu/opentofu',
                                    {'extractVersion'})
-        runner = re.search(r'bundles OpenTofu (\d+)\.(\d+)\.\d+',
+        # The OpenTofu of an image cannot be read here, so the comment above the runner's tag says it. Both are held
+        # together: a new runner is red until somebody has read what it has.
+        runner = re.search(r'bundles OpenTofu (\d+\.\d+\.\d+)\.\s+tag: "([^"@]+)@sha256:[0-9a-f]{64}"',
                            (REPO / 'kubernetes/apps/tofu-controller/helmrelease.yaml').read_text(encoding='utf-8'))
-        self.assertIsNotNone(runner, 'helmrelease.yaml says which OpenTofu the runner has')
-        major, minor = int(runner[1]), int(runner[2])
+        self.assertIsNotNone(runner, "helmrelease.yaml says right above the runner's tag which OpenTofu that image has")
+        self.assertEqual((runner[2], runner[1]), ('v0.17.0', '1.12.1'),
+                         "another runner image, or another OpenTofu in it: read ARG TOFU_VERSION in runner.Dockerfile at the "
+                         "runner's tag, correct the comment in helmrelease.yaml and this pair, and move or lift the rule in "
+                         "renovate.json if the series is a new one")
+        major, minor = (int(part) for part in runner[1].split('.')[:2])
 
         def offered(tag):
             """What Renovate writes for a release: its tag without the `v`, which these files do not have."""
