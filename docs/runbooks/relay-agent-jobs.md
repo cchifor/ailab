@@ -213,6 +213,15 @@ verified build.
 `template`; no label, no build was started) and `relay-agent-jobs/image-release`, the host release it is said of.
 kube-state-metrics exports them, and the change notice puts them into its report.
 
+**How old it is** stands in two more, for the alerts: `relay-agent-jobs/image-ubuntu`, the day of the Ubuntu image in the template, and
+`relay-agent-jobs/image-age`, which each run that ends well sets from that day and `build.max_age_days` of `jobs.json`
+([How old an image gets](relay-agent-vm-image.md#how-old-an-image-gets)). A run that finds the day and cannot write the word ends with
+`image_age_not_written`, also after a build that went well. While no run has written the day there is no word, and no run is red for
+that. The day stays as it is through a new build, until that is an image. It is in the report of the change notice too: while it is
+another day than that of the Ubuntu image that `main` names, the automation does not offer the template's protection. For an image that is
+only old a person asks for the next one:
+[A new image of the same relay release](relay-agent-vm-image.md#a-new-image-of-the-same-relay-release).
+
 New image: a pull request pins another relay release in `ansible/relay-agent-vm-image-inputs.yml`, and the owner tags a
 host release that contains it. Everything else is proposed, as for a failed build. A later host release alone builds
 nothing again. [The rights on the template](#the-rights-on-the-template) are there for the new one as well.
@@ -319,7 +328,8 @@ What the Job does with it:
   While one of them has to wait, the run of `.gitea/workflows/relay-agent-plan-review.yaml` says for what.
 
 **A template that has clones cannot be replaced**: Proxmox refuses it. Before a new image, `test_vm.enabled` of `site.yaml`
-is set to `false` and the pool's plan applied.
+is set to `false` and the pool's plan applied. Nobody has tried the refusal, and there is a reason to doubt it: "Open" in
+[A new image of the same relay release](relay-agent-vm-image.md#a-new-image-of-the-same-relay-release).
 
 **A later host release does not touch a running build.** Every release writes a seed file of its own, and the build VM
 names the one of its release.
@@ -430,10 +440,11 @@ this driver with the list of that day, ran behind the committed table in network
 and with `bridge-nf-call-iptables` off and on. The numbers of today are reckoned from the same rules and were not measured there.
 They differ in the group of `@hard_deny`, which had 570 packets then and has 644 now:
 
-- 99 attempts came later: five targets in `192.168.3.0/24`; in `192.168.2.0/24` tcp 443 on 59 addresses, and 29 targets on other ports with
-  32 attempts; and tcp 443 on the three addresses of `192.168.0.0/24` that the agents' own host, the registry and the edge had then, which
+- 100 attempts came later: five targets in `192.168.3.0/24`; in `192.168.2.0/24` tcp 443 on 59 addresses, and 30 targets on other ports with
+  33 attempts; and tcp 443 on the three addresses of `192.168.0.0/24` that the agents' own host, the registry and the edge had then, which
   another rule counted or let through;
-- 25 are gone, all in `192.168.0.0/24`: the other ports of machines whose address is in one of the two other networks now.
+- 26 are gone, all in `192.168.0.0/24`: the other ports of machines whose address is in one of the two other networks now. The neighbour
+  cluster's first host is one of them: `192.168.0.20:22` went, and `192.168.2.20:22` is one of the 30 targets above.
 
 In two more things a host is different. When every row passed and `short` names something all the same, look at them first:
 

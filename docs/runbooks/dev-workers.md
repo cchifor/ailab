@@ -490,9 +490,10 @@ module also sets `reboot_after_update = false`. What differs:
 - **The first tag per host.** cloud1, cloud2 and cloud3 each get `vmbr0v3` and the bond's `bond0.3` at their first
   tagged start: `cloud-ci-18` makes cloud2's, and the first runner moved on cloud1 and on cloud3 makes theirs. On
   each, read the bridge first as above (`vlan_filtering` → `0`; the C1 spec read it on 2026-12-29), then step 8: `ip
-  -br link | grep -E 'vmbr0v3|\.3@'`, and `ip -br addr show vmbr0` still `192.168.0.20/23`, `.21/23` or `.22/23`. After a
-  later `just network <host>` (cloudlab's `converge-network.sh`) on a host with tagged guests, check that `vmbr0v3`
-  is still there.
+  -br link | grep -E 'vmbr0v3|\.3@'`, and the host's own address unchanged: since C3 (2026-12-31), `ip -br addr
+  show vmbr0` shows no IPv4 address and `ip -br addr show vmbr0v2` shows `192.168.2.20/24`, `.21/24` or `.22/24`
+  (before C3, `vmbr0` held `192.168.0.2N/23`). After a later `just network <host> <primary> <mac>` (cloudlab's
+  `converge-network.sh`) on a host with tagged guests, check that `vmbr0v3` is still there.
 - **The MAC check and the keys.** Steps 9 and 10 as above, on the cloud host (`tap<vmid>i0`) and the UniFi client list,
   then re-pin `192.168.3.N` on the workstation and in the WSL converge clone, from which ailab's `just cloud-runners`
   configures the pool. Remove the `192.168.0.N` line when the Home row is released.
@@ -549,7 +550,7 @@ registration from VLAN 3 before anything else moves. Before it: "Before the firs
    any other line, do not apply. Never apply the old plan file again. Until step 6 has installed the agent, a
    whole-module plan or a plan of cloud-ci-18 waits the same 15 minutes on it. After the apply: `qm config 6118 |
    grep ^net0` shows step 1's MAC and `tag=3`, and `qm status 6118` → `running`. It is cloud2's first tagged guest:
-   step 8 of "Per guest" on cloud2 (`vmbr0v3`, `bond0.3`, the host's `192.168.0.21/23` unchanged). *Undo:* step 7.
+   step 8 of "Per guest" on cloud2 (`vmbr0v3`, `bond0.3`, the host's address unchanged: `192.168.0.21/23` on `vmbr0` then, `192.168.2.21/24` on `vmbr0v2` since 2026-12-31). *Undo:* step 7.
 5. **Checks.** The MAC check (step 9: `bridge fdb show dev tap6118i0 | grep -i <MAC>` on cloud2, and the UniFi client
    list shows `192.168.3.56` with that MAC). Then pin the key, a first one with no stale line:
    `ssh-keyscan -t ed25519 192.168.3.56 >> ~/.ssh/known_hosts` on the workstation and in the WSL converge clone. In
@@ -2967,13 +2968,12 @@ paths, so list any case variant that exists in the tree, or keep such a PR vetoe
 
 **A decided change of `policy.json`** goes in as one commit that the operator sends with
 `scripts/reviewer-policy-edit.py`. The policy is private, so this repository holds only the change, in the code of that
-tool. The present one (2026-12-30) adds `dev-worker-5-bot` and `dev-worker-6-bot` to the global `merge_authors`, as
-`dev-worker-1-bot` to `-4-bot` are: the role's `pr_reviewer_merge_authors` has named them since the owner's decision of
-2026-12-27, but the live policy did not, so the packaged reviewers reviewed slot 5's and 6's pull requests and never merged
-them. It starts from `chifor/reviewer-coord` `main` `2f2f185d`, the list merge of 2026-12-28 (below). The one before it
-(live 2026-12-28, `d20966384a79`) took dsh out of its three places, and added the six paths of ADR 0052, condition 6, and
-`ansible/roles/pr_reviewer/` to the owner's paths of `cchifor/ailab`. `epoch` and `v` stay: a reviewer that sees another
-epoch stops until it is restarted.
+tool. The present one (2026-12-31) adds one entry to the owner's paths of `cchifor/ailab`
+(`owner_approval_paths_by_repo`): `kubernetes/apps/infrastructure/monitoring/relay-agent-image-rules.yaml`, the alerts on
+the age of the agent VM image, as the role's `pr_reviewer_owner_approval_paths_by_repo` names it. It starts from
+`chifor/reviewer-coord` `main` `34102e33`. The one before it, which that commit holds, added `dev-worker-5-bot` and
+`dev-worker-6-bot` to the global `merge_authors`, as `dev-worker-1-bot` to `-4-bot` are. `epoch` and `v` stay: a reviewer
+that sees another epoch stops until it is restarted.
 
 The tool knows two files, the one before and the one after the change, and does nothing while another one is live. It
 finds both itself, through git in the forge's pod, so nobody copies the policy or builds a request. It starts a write only
@@ -2990,8 +2990,9 @@ Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes 
    python3 scripts/reviewer-policy-edit.py write
    ```
 
-   A login that is not in the output is a merge author already. A login in another letter case (`Dev-Worker-5-Bot`) is
-   refused, not taken as there: the tool stops with "in another letter case: decide that file by hand", and nothing is sent.
+   It prints exactly one line with `+` and none with `-`: `+ owner_approval_paths_by_repo > cchifor/ailab: "…"` with the
+   path above. If the list has the path already, or in another spelling (another letter case, a `/` in front), the tool
+   refuses and says which, and nothing is sent.
 3. The same with `--execute`. It ends with `LIVE`, the digest that both reviewers must report, and the ids of the new
    commit and file. After `NOT LIVE` its last lines say why, and what comes next: no write was sent, the forge refused it, or
    the answer was lost. After `NOT KNOWN` run `reviewer-policy-edit.py verify` first. The same command may always run again:
@@ -3029,12 +3030,12 @@ If a reviewer refuses the new file, it stops all its work. **To undo**, run `rev
 with `--execute`: it puts back the exact bytes from before, also when other files of that `main` have changed since.
 For the next change, a reviewed pull request puts the new start and the new change into the tool.
 
-**The act that completes the list** comes after that change, and **not before the owner's yes**. It is a pull request in
-`chifor/reviewer-coord` with two files: `policy.json` with the reviewed list
-(`pr_reviewer_owner_approval_paths_by_repo`), and the record of the files below every path that the list begins to protect
-(`relay-agent-automation.md`, "The owner's act that fills the list"). `scripts/reviewer-list-complete.py` makes both files,
-opens the pull request, merges exactly the commit that was reviewed, and can take the act back. Without `--execute` it
-shows the difference and every call, and sends nothing.
+**The act that completes the list** comes after that change, and **not before the owner's yes**. It was done on 2026-12-28
+(`2f2f185d`); a later entry goes in as a decided change, as above. The act is a pull request in `chifor/reviewer-coord` with
+two files: `policy.json` with the reviewed list (`pr_reviewer_owner_approval_paths_by_repo`), and the record of the files
+below every path that the list begins to protect (`relay-agent-automation.md`, "The owner's act that fills the list").
+`scripts/reviewer-list-complete.py` makes both files, opens the pull request, merges exactly the commit that was reviewed,
+and can take the act back. Without `--execute` it shows the difference and every call, and sends nothing.
 
 **The tool does not check the owner's yes.** Before every line with `--execute`, the undo included, the operator reads the
 owner's approval of this act on the forge and names in the step where it stands. Without it the operator stops. The act can
