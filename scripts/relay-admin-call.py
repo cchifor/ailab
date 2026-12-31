@@ -716,8 +716,9 @@ CLUSTER_AGENT_FIELDS = ("workerId", "name", "state", "removed", "holdsStorage", 
 # was approved this way.
 APPROVE_DECISIONS: dict[str, dict] = {
     "2027-01-01-dev-operator": {
-        "text": "the owner's approval of the request that brought this entry to main, and nothing else: that request asks "
-                "for the account relay-connector on dev-operator and for the approval of this one host",
+        "text": "the owner's approval of the request that brought this entry to main, ailab#3053, and nothing else: that "
+                "request asks for the account relay-connector on dev-operator and for the approval of this one host; the "
+                "date in the key is the day the entry was written",
         "granted": True,
         "notAfter": "2027-01-06T00:00:00Z",
         "hosts": ("dev-operator",),  # a tuple: in a string every part of the name would count as a name

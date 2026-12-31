@@ -502,7 +502,14 @@ The connector of `dev-operator` runs in a Linux account of its own, `relay-conne
 account on the configured sockets. The account has no tmux session, so Fleet shows the machine as connected and without
 sessions. `relay-connectors.yml` has a play for it that makes the account: no password, no login shell, no other group, a
 private home `/var/lib/relay-connector`, linger, and no entry to the interactive user's home, `/workspace` or tmux
-sockets. The play checks the last part as the account on every run.
+sockets. tmux keeps its sockets in a folder of the interactive user with mode 0700, and the play checks that folder when
+it is there.
+
+On every run, with `--check` too once the account is there, the play checks as the account that it has no such entry and
+no other group, and that no process of the account has one. With `--check` it also fails for an entry or a group that the
+next run without it takes away. A process keeps the groups it was started with, so the user manager can still have a group
+that the play has taken from the account. The play then fails and names the process. Run `systemctl restart user@<uid of
+relay-connector>.service` as root, which restarts the connector too, and then the play again.
 
 In this order: the request with the play and the approval's entry is merged, the play, the enrolment, `approve-host`, what
 the host says is read back, and then the request with the pin.
@@ -528,9 +535,15 @@ the host says is read back, and then the request with the pin.
 4. **The pin** goes into `ansible/host_vars/dev-operator.yml` without `relay_connector_user`: the play names the account.
    The same request takes the entry out of `APPROVE_DECISIONS` again.
 
-**Back out:** as above. To take the account away too, first take the play out of `relay-connectors.yml`, and then, as root:
-`setfacl -x u:relay-connector /home/c4 /workspace`, `loginctl disable-linger relay-connector`, `systemctl stop user@<uid of
-relay-connector>.service` and `userdel -r relay-connector`.
+**Back out:** as above, which keeps the identity. To take the account away too, in this order:
+
+1. If the host was approved, revoke it in Fleet ("Revoke…"). A request that still waits is refused there with "Block…".
+2. Take the play out of `relay-connectors.yml`, in a request, and wait until it is merged.
+3. As root: `setfacl -n -x u:relay-connector /home/c4 /workspace` (`-n` leaves the mask as it is), `loginctl disable-linger
+   relay-connector`, `systemctl stop user@<uid of relay-connector>.service` and `userdel -r relay-connector`.
+
+`/home/c4` is the home of `dev_worker_admin_user`. `userdel -r` removes the connector's identity and state with the
+account's home, so a later connection is a new enrolment.
 
 ## Converge one worker
 
@@ -541,6 +554,9 @@ cd ansible
 ansible-playbook relay-connectors.yml --limit <reviewed-worker> -e @<host-vars-file> --check --diff
 ansible-playbook relay-connectors.yml --limit <reviewed-worker> -e @<host-vars-file> --diff
 ```
+
+Every run of this playbook names its host with `--limit`. On [the operator VM](#the-operator-vm), a run without it before
+the enrolment would only make the account earlier. The account has no identity then, so it connects nowhere.
 
 Staging requires a reachable user manager and the selected connector service
 inactive/dead with no pending job. It never stops a running service for you.

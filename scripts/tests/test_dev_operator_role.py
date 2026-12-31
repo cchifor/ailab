@@ -13,8 +13,9 @@ hold:
 - the playbook targets only `operators`, applies neither dev_worker nor pr_reviewer, and reads only this host's AppRole
   pair from the SOPS file, never the whole file;
 - the one other play for this VM is relay-connectors.yml's: it makes the connector's account, with no other group, no
-  password and no login shell, checks as that account that it has no entry to c4's places, and runs the connector there
-  (scripts/tests/test_relay_connector_hosts.py holds the pin, as for every host);
+  password and no login shell, checks as that account that it has no entry to c4's places and that none of its processes
+  has another group, and runs the connector there (scripts/tests/test_relay_connector_hosts.py holds the pin, as for
+  every host);
 - dev-operator is in no dev-worker group, and group_vars/operators.yml switches the fleet features off and puts codex
   on the LLM router with the VM's own key, the file the bao agent renders (owner, 2026-12-29);
 - the dev-operator policy is exactly one read, on the operator's own document (nothing under af/estate/: a grant is
@@ -30,7 +31,10 @@ The Job's script itself runs under its own image in scripts/tests/test-devworker
 Ansible in ansible/roles/dev_operator/tests/test-dev-operator.sh. Stdlib + PyYAML, like the rest.
 """
 import json
+import os
 import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -311,16 +315,55 @@ class RelayConnector(unittest.TestCase):
 
     def test_it_has_no_entry_to_the_interactive_users_places_and_the_play_checks_it_last(self):
         acl = next(t for t in self.tasks if "ansible.posix.acl" in t)
+        # Without no_mask, setfacl makes the mask anew and gives other entries back what it takes from them.
         self.assertEqual(acl["ansible.posix.acl"], {"path": "{{ item }}", "entity": self.ACCOUNT, "etype": "user",
-                                                    "permissions": "---", "state": "present"})
+                                                    "permissions": "---", "recalculate_mask": "no_mask", "state": "present"})
         self.assertEqual(acl["loop"], ["/home/{{ dev_worker_admin_user }}", "/workspace"])
         check = self.tasks[-1]
-        self.assertEqual((check["become_user"], check["when"]), (self.ACCOUNT, "not ansible_check_mode"))
+        self.assertEqual((check["become_user"], check["check_mode"]), (self.ACCOUNT, False))
+        # Both are left out in one case only: check mode on a host without the account, which `getent` says with 2.
+        for task in (acl, check):
+            self.assertEqual(task["when"], "relay_connector_account.rc == 0 or not ansible_check_mode")
+        ask = next(t for t in self.tasks if t.get("register") == "relay_connector_account")
+        self.assertEqual({k: v for k, v in ask.items() if k not in ("name", "register")},
+                         {"ansible.builtin.command": f"getent passwd {self.ACCOUNT}", "check_mode": False,
+                          "changed_when": False, "failed_when": "relay_connector_account.rc not in [0, 2]"})
+        self.assertLess(self.tasks.index(ask), self.tasks.index(acl))
         for word in ("id -Gn", '"/home/$person"', "/workspace", '"/tmp/tmux-$(id -u "$person")"', '-r "$place"', '-w "$place"',
                      '-x "$place"', 'exit "$bad"'):
             self.assertIn(word, check["ansible.builtin.shell"])
         self.assertNotIn("ignore_errors", check)
         self.assertNotIn("failed_when", check)
+
+    def test_the_check_reads_the_groups_of_running_processes_too(self):
+        """The check's own part, run on a made-up /proc: this test's user is the account, uid 1 is somebody else."""
+        script = self.tasks[-1]["ansible.builtin.shell"]
+        me, own = os.getuid(), os.getgid()
+        fine = {"10": ("systemd", f"{me} {me} {me} {me}", f"{own} {own} {own} {own}", ""),
+                "11": ("(sd-pam)", f"{me} {me} {me} {me}", f"{own} {own} {own} {own}", str(own)),
+                "12": ("somebody's", "1 1 1 1", "1 1 1 1", "4 990"),
+                "13": None}  # it has ended: its folder was listed and has no status any more
+        bad = {"20": ("systemd", f"{me} {me} {me} {me}", f"{own} {own} {own} {own}", f"990 {own}"),
+               "21": ("relay-connector", f"1 {me} 1 1", f"991 {own} {own} {own}", "")}
+
+        def check(processes):
+            with tempfile.TemporaryDirectory() as proc:
+                for pid, status in processes.items():
+                    (Path(proc) / pid).mkdir()
+                    if status:
+                        name, uids, gids, groups = status
+                        (Path(proc) / pid / "status").write_text(
+                            f"Name:\t{name}\nUmask:\t0077\nPid:\t{pid}\nUid:\t{uids}\nGid:\t{gids}\nFDSize:\t64\nGroups:\t{groups} \n",
+                            encoding="utf-8")
+                self.assertIn("/proc/[0-9]*;", script)
+                part = script[script.index("for process in"):script.index("for place in")].replace("/proc/", f"{proc}/")
+                run = subprocess.run(["sh", "-c", f'bad=0 uid={me} gid={own}\n{part}exit "$bad"'], capture_output=True, text=True,
+                                     env={"PATH": os.environ["PATH"]}, timeout=60)
+            return run.returncode, run.stdout.splitlines(), run.stderr
+        self.assertEqual(check(fine), (0, [], ""))
+        hint = f"as root, systemctl restart user@{me}.service"
+        self.assertEqual(check({**fine, **bad}), (1, [f"process 20 (systemd) still has group 990: {hint}",
+                                                      f"process 21 (relay-connector) still has group 991: {hint}"], ""))
 
 
 class Inventory(unittest.TestCase):

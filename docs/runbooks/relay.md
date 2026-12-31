@@ -1125,8 +1125,8 @@ ended with 0, both hosts read `approved` at revision 2, and their connectors wer
 
 **Now it approves one host, `dev-operator`,** whose connector runs in the account `relay-connector`, until
 2027-01-06T00:00Z. `APPROVE_DECISIONS` in `relay-admin-call.py` has the one entry `2027-01-01-dev-operator`. The owner's
-approval of the request that brought it to main is the decision. The request that pins the host takes the entry out again
-([relay-connectors.md](relay-connectors.md#the-operator-vm)).
+approval of the request that brought it to main, ailab#3053, is the decision. The request that pins the host takes the
+entry out again ([relay-connectors.md](relay-connectors.md#the-operator-vm)).
 
 **Any other host** that asks for access is approved in Fleet by an administrator. While there is no entry, `approve-host`
 says so and refuses before it logs in at Relay. Another use needs another decision of the owner and an entry for it, in a

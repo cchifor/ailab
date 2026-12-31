@@ -1775,6 +1775,7 @@ class ApproveDecisions(unittest.TestCase):
         self.assertEqual(entries, {self.KEY: {
             "text": None, "granted": True, "notAfter": "2027-01-06T00:00:00Z",
             "hosts": ("dev-operator",), "account": "relay-connector"}})
+        self.assertIn("ailab#3053", rac.APPROVE_DECISIONS[self.KEY]["text"])  # the request whose approval is the decision
         # delete-host and batch-delete-hosts accept every key of the other two lists.
         self.assertFalse(set(rac.APPROVE_DECISIONS) & {*rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS})
 
