@@ -1868,11 +1868,11 @@ class Rendering(unittest.TestCase):
             ("192.168.0.8", True, False),     # dev-worker-1: automation
             ("192.168.0.14", True, False),    # ci-runner-1
             ("192.168.0.25", True, False),    # reviewer-2
-            ("192.168.0.51", True, False),    # the VIP itself
+            ("192.168.0.51", True, False),    # the VIP's number in Home
             ("192.168.0.1", False, False),    # the gateway (NAT loopback)
-            ("192.168.0.2", False, False),    # ai-node1: the SNAT source of its agent VMs (the agent tier)
-            ("192.168.0.3", False, False),    # ai-node2
-            ("192.168.0.4", False, False),    # ai-node3
+            ("192.168.0.2", False, False),    # excluded by name, as .3 and .4
+            ("192.168.0.3", False, False),
+            ("192.168.0.4", False, False),
             ("192.168.0.5", True, False),     # cloud-ci-12, the next lab static: still the LAN tier
             ("192.168.0.41", False, False),   # talos-cp1
             ("192.168.0.52", False, False),   # Relay worker SNAT source
@@ -1880,7 +1880,7 @@ class Rendering(unittest.TestCase):
             ("192.168.0.56", True, False),    # reserved for a cloud2 CI runner
             ("192.168.0.57", True, True),     # the first DHCP address
             ("192.168.2.10", False, False),   # VLAN 2 (Infra): not admitted
-            ("192.168.2.2", False, False),    # ai-node1 on Infra (C2): the agent tier, not the LAN tier
+            ("192.168.2.2", False, False),    # ai-node1: the SNAT source of its agent VMs, the agent tier and not the LAN tier
             ("192.168.2.3", False, False),    # ai-node2 on Infra
             ("192.168.2.4", False, False),    # ai-node3 on Infra
             ("192.168.2.13", True, False),    # dev-operator on Infra: the LAN tier it has on Home, never admin
@@ -2243,12 +2243,7 @@ class AvailabilityTests(unittest.TestCase):
             render.check_markers(committed(), {"binaryData": {"unknown": "eA=="}})
 
 
-AGENT_IPS = ("192.168.0.2", "192.168.0.3", "192.168.0.4")  # ai-node1..3's former addresses, listed until the clean-up
-# C2 (the Infra VLAN move, docs/runbooks/infra-zone-move.md): the same three hosts' Infra addresses, what an agent VM
-# arrives as (SNAT) since host release 6. Both sets are agent sources (kubernetes/edge/hostnames.yaml agent_sources, the
-# registry's order). The inventory check below compares with these.
-AGENT_IPS_MOVED = ("192.168.2.2", "192.168.2.3", "192.168.2.4")
-AGENT_SOURCES = AGENT_IPS + AGENT_IPS_MOVED
+AGENT_SOURCES = ("192.168.2.2", "192.168.2.3", "192.168.2.4")  # ai-node1..3: what an agent VM arrives as (SNAT)
 AGENT_HOSTS = ("git", "relay", "router")
 
 
@@ -2467,13 +2462,17 @@ class AgentTier(unittest.TestCase):
         inventory = yaml.safe_load((ROOT / "inventory/hosts.yml").read_text(encoding="utf-8"))
         nodes = inventory["all"]["children"]["pve_nodes"]["hosts"]
         # What the hosts' table gives an agent's packet, not `ansible_host` (scripts/relay_agent_outer_filter.py, LAN_ADDRESS).
-        self.assertEqual(sorted(h["relay_agent_lan_address"] for h in nodes.values()), list(AGENT_IPS_MOVED))
+        self.assertEqual(sorted(h["relay_agent_lan_address"] for h in nodes.values()), list(AGENT_SOURCES))
 
-    def test_the_moved_addresses_are_the_same_hosts(self):
-        # C2: a host keeps its host number on the Infra VLAN (docs/runbooks/infra-zone-move.md), so AGENT_IPS_MOVED names
-        # the same three hosts as AGENT_IPS, in the same order.
-        self.assertEqual([ip.rsplit(".", 1)[1] for ip in AGENT_IPS_MOVED], [ip.rsplit(".", 1)[1] for ip in AGENT_IPS])
-        self.assertTrue(all(ip.startswith("192.168.2.") for ip in AGENT_IPS_MOVED), AGENT_IPS_MOVED)
+    def test_an_excluded_address_that_is_no_agent_source_is_refused_everywhere(self):
+        # out of the LAN tier and in no other one: the gateway, every node of the cluster, and whatever else the registry excludes
+        reg = with_agent_tier("whole")
+        excluded = {net.removesuffix("/32") for net in reg["trusted_sources"]["exclude"]} - set(AGENT_SOURCES)
+        self.assertGreater(len(excluded), 10)
+        for name in sorted(reg["hosts"]):
+            want = "served" if render.effective_mode(reg, name) == "direct" else 403
+            for ip in sorted(excluded):
+                self.assertEqual(direct_answer(reg, name, ip), want, (ip, name))
 
     def test_admitted_on_the_three_hosts(self):
         reg = with_agent_tier("whole")
@@ -2561,22 +2560,27 @@ class AgentTier(unittest.TestCase):
 
     def test_agent_sources_are_single_addresses_outside_every_other_tier(self):
         self.assert_rejected(lambda r: r.pop("agent_sources"), "missing key 'agent_sources'")
-        self.assert_rejected(lambda r: r.update(agent_sources="192.168.0.2/32"), "agent_sources: a list")
+        self.assert_rejected(lambda r: r.update(agent_sources="192.168.2.2/32"), "agent_sources: a list")
         self.assert_rejected(lambda r: r.update(agent_sources=["nope"]), "is not a CIDR")
         self.assert_rejected(lambda r: r["agent_sources"].append("192.168.2.0/24"), "is not a single IPv4 address")
         self.assert_rejected(lambda r: r["agent_sources"].append("fd00::2/128"), "is not a single IPv4 address")
-        self.assert_rejected(lambda r: r["agent_sources"].append("192.168.0.2/32"), "listed twice")
+        self.assert_rejected(lambda r: r["agent_sources"].append("192.168.2.2/32"), "listed twice")
         self.assert_rejected(lambda r: r["agent_sources"].append("10.244.1.1/32"), "overlaps cluster_sources")
-        self.assert_rejected(lambda r: r.update(tunnel_trusted_proxies=["192.168.0.0/29"]),
+        self.assert_rejected(lambda r: r.update(tunnel_trusted_proxies=["192.168.2.0/29"]),
                              "overlaps tunnel_trusted_proxies")
         # the exclusion and the tier are one change: an agent source still inside the LAN tier is refused ...
-        self.assert_rejected(lambda r: r["trusted_sources"]["exclude"].remove("192.168.0.3/32"),
-                             "agent_sources: 192.168.0.3/32 is inside the LAN tier")
         self.assert_rejected(lambda r: r["agent_sources"].append("192.168.0.8/32"),
                              "agent_sources: 192.168.0.8/32 is inside the LAN tier")
+        # ... also when the LAN tier gets the hosts' whole network one day: the exclusion of each host is what counts then
+        def widened(reg):
+            reg["trusted_sources"]["allow"].append("192.168.2.0/24")
+            return reg
+        self.assertEqual(render.validate(widened(with_agent_tier("whole", raw()))), [])
+        self.assert_rejected(lambda r: widened(r)["trusted_sources"]["exclude"].remove("192.168.2.3/32"),
+                             "agent_sources: 192.168.2.3/32 is inside the LAN tier")
         # ... and the admin tier cannot take one in either: what it includes has to be inside the LAN tier
-        self.assert_rejected(lambda r: r["admin_sources"]["include"].append("192.168.0.2/32"),
-                             "admin_sources.include: 192.168.0.2/32 is not inside the LAN tier")
+        self.assert_rejected(lambda r: r["admin_sources"]["include"].append("192.168.2.2/32"),
+                             "admin_sources.include: 192.168.2.2/32 is not inside the LAN tier")
         # ... and so no agent source is ever in the LAN or the admin tier
         import ipaddress
         lan, admin = render.source_tiers(committed())
@@ -2586,14 +2590,16 @@ class AgentTier(unittest.TestCase):
     def test_the_matchers_list_the_agent_addresses_after_the_lan(self):
         text = render.render(with_agent_tier("whole"))
         direct = text[text.index("https://:8443 {"):text.index("http://:8080 {")]
-        tail = "".join(f" {ip}/32" for ip in AGENT_SOURCES)  # the registry's order: Home, then (C2) Infra
+        tail = "".join(f" {ip}/32" for ip in AGENT_SOURCES)  # the registry's order
         line = lambda m: next(ln for ln in direct.splitlines() if ln.startswith(f"\t{m} not remote_ip "))  # noqa: E731
         lan = line("@not_lan").removeprefix("\t@not_lan not remote_ip ")
         self.assertEqual(line("@not_lan_or_agent"), f"\t@not_lan_or_agent not remote_ip {lan}{tail}")
         self.assertEqual(line("@not_lan_or_cluster_or_agent"),
                          f"\t@not_lan_or_cluster_or_agent not remote_ip {lan} 10.244.0.0/16{tail}")
-        self.assertNotIn("192.168.0.2/3", lan)  # /31 or /32: the hosts are out of the LAN tier
+        self.assertNotIn("192.168.0.2/3", lan)  # /31 or /32: what the registry excludes is out of the LAN tier
         self.assertNotIn("192.168.0.4/3", lan)
+        self.assertNotIn("192.168.2.2/3", lan)
+        self.assertNotIn("192.168.2.4/3", lan)
 
     def test_only_the_direct_listener_knows_the_agent_tier(self):
         reg = with_agent_tier("whole")
@@ -2637,7 +2643,7 @@ class AgentTier(unittest.TestCase):
 class SmokeRoles(unittest.TestCase):
     """smoke.py --as: what each kind of source must get, and the curl script for a machine without the repository."""
 
-    ADDR = {"trusted": "192.168.0.86", "automation": "192.168.0.8", "agent": "192.168.0.2", "untrusted": "203.0.113.7"}
+    ADDR = {"trusted": "192.168.0.86", "automation": "192.168.0.8", "agent": "192.168.2.2", "untrusted": "203.0.113.7"}
 
     def test_expected_outcomes_follow_the_renderer(self):
         import smoke
@@ -2787,7 +2793,7 @@ class RuntimeChecks(unittest.TestCase):
                         if source != "agent" or case["port"] != 8443:
                             continue
                         name = names[case["host"]]
-                        want = direct_answer(variant, name, AGENT_IPS[0], case["target"])
+                        want = direct_answer(variant, name, AGENT_SOURCES[0], case["target"])
                         self.assertEqual(403 if check(refused) == [] else "served", want, (state, case["id"]))
                         if "url" in variant["hosts"][name]["backend"]:
                             reached = echoed(variant["hosts"][name]["backend"]["url"], [

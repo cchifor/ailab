@@ -12,7 +12,7 @@ This is stage S20d of the VM-per-agent provider plan (relay repository,
 
 A Relay agent VM sits on a Proxmox SDN VNet with no LAN address. Its host SNATs its traffic, so the
 edge proxy sees an agent on `ai-node1` as `192.168.2.2`, on `ai-node2` as `.3` and on `ai-node3` as
-`.4` (`192.168.0.2` to `.4` before the hosts moved). Before this change those three addresses were in the LAN tier, so an agent VM would have been served
+`.4`. Before this change the addresses that the three hosts had then were in the LAN tier, so an agent VM would have been served
 every tunnel-mode host the LAN is served: `sso`, `grafana`, `ntfy`, `vault`, `api`, `chat` and the rest.
 The guest is root and runs code we did not write.
 
@@ -139,10 +139,10 @@ Nobody logs in on a host for this. The edge's access log names the peer of every
 ```logql
 sum by (request_remote_ip, request_host, status) (
   count_over_time({namespace="edge", container="caddy"} | json
-    | request_remote_ip="192.168.0.2" or request_remote_ip="192.168.0.3" or request_remote_ip="192.168.0.4"
-      or request_remote_ip="192.168.2.2" or request_remote_ip="192.168.2.3" or request_remote_ip="192.168.2.4" [7d]))
+    | request_remote_ip="192.168.2.2" or request_remote_ip="192.168.2.3" or request_remote_ip="192.168.2.4" [7d]))
 ```
 
+The hosts have had these addresses since C2 (2026-12-30): a query over a time before that needs `192.168.0.2`, `.3` and `.4` as well.
 Compare for equality, as here, and not with a regular expression: one with alternatives matched parts of other addresses.
 
 Loki keeps seven days (`retention_period` in `kubernetes/apps/infrastructure/monitoring/loki.yaml`). A fetch that is made once a
@@ -389,8 +389,8 @@ re-applies `main`; revert in git.
 **Once any agent VM exists, the full revert is no longer a rollback.** It would put `.2`-`.4` back
 in the LAN tier with agents behind them. From then on, to take the agent tier away, **close** it:
 
-1. In one commit, on a branch: remove the three `agent_access` flags, set `agent_sources: []`, **keep** the three
-   `trusted_sources.exclude` lines, and render (`python scripts/edge/render.py`). The generator, the unit tests and the
+1. In one commit, on a branch: remove the three `agent_access` flags, set `agent_sources: []`, **keep** every line of
+   `trusted_sources.exclude`, and render (`python scripts/edge/render.py`). The generator, the unit tests and the
    runtime fixture are green in this state, and so is `test_agent_pins` once the pin table is on `main`. The unit tests
    refuse everything between the whole tier and the closed one, so take all of it away in one commit.
 2. Merge it. That fails closed: agents and hosts get 403 everywhere, except on a direct-mode host.
