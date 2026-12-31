@@ -1675,5 +1675,259 @@ class RemoveClusterAgent(unittest.TestCase):
                                     "--installation", RM_INST, "--owner-decision", RM_DECISION)[0], 2)
 
 
+AP_HOST = "5b5b5b5b-0000-4000-8000-000000000007"
+AP_ENV_HOST = "e4e4e4e4-0000-4000-8000-000000000008"
+AP_PERSON = "c0c0c0c0-0000-4000-8000-000000000009"
+AP_NAME, AP_ACCOUNT, AP_DECISION = "dev-worker-5", "relayuser", "2026-12-31-dev-workers-5-6"
+AP_PATH = f"/api/connectors/{AP_HOST}/authorize"
+AP_CODE = {"kind": "code", "mintedBy": AP_PERSON, "minterName": "SECRET-MINTER", "confirmed": True}
+
+
+def waiting(meta=None, **over):
+    """A host whose access request waits, as GET /api/connectors shows it (hostColumns, hostOrigins, online, health)."""
+    h = host(id=AP_HOST, name=AP_NAME, access_state="pending", revoked=True, revision=3, last_seen=None,
+             requested_at="2026-12-31T09:00:00.000Z", expires_at="2027-01-01T09:00:00.000Z", decided_at=None,
+             owner_id=None, self_approved_by=None, owner_can_delete=False, owner_name=None,
+             connect_origin={"kind": "anonymous"}, capabilities=[], health=None,
+             metadata={"platform": "linux/x86_64", "version": "0.31.3", "panes": [], "scope": "account",
+                       "sockets": [""], "account": AP_ACCOUNT, "linger": True, **(meta or {})})
+    h.update(over)
+    return h
+
+
+def without(h, field):
+    """The row without `field` (`metadata.X`: without that metadata field)."""
+    row = h["metadata"] if field.startswith("metadata.") else h
+    del row[field.rpartition(".")[2]]
+    return h
+
+
+class FakeApprovals:
+    """GET /api/connectors and POST /api/connectors/AP_HOST/authorize, nothing else. The POST approves the host when
+    `commits`; `then` changes the rows after it, as a running connector or another actor would."""
+
+    def __init__(self, hosts=None, status=200, body=None, commits=None, raises=False, read_back=None, then=None):
+        self.hosts = [waiting(), host(id=OTHER_HOST, name="dev-worker-9", online=True, owner_id=None),
+                      env_host(id=AP_ENV_HOST, access_state="approved", revoked=False)] if hosts is None else hosts
+        self.status, self.body, self.raises, self.read_back, self.then = status, body, raises, read_back, then
+        self.commits = (status == 200) if commits is None else commits
+        self.calls = []
+
+    def api(self, method, path, payload=None):
+        self.calls.append((method, path, payload))
+        if (method, path) == ("GET", "/api/connectors"):
+            if self.posts() and self.read_back is not None:
+                return self.read_back
+            return 200, json.loads(json.dumps(self.hosts))
+        if (method, path) == ("POST", AP_PATH):
+            if self.commits:
+                self.hosts[0].update(access_state="approved", revoked=False, revision=self.hosts[0]["revision"] + 1,
+                                     decided_at="2026-12-31T10:00:00.000Z", expires_at=None)
+            answer = self.body or (json.loads(json.dumps(self.hosts[0])) if self.status == 200 else {"error": "x"})
+            if self.then:
+                self.then(self.hosts)
+            if self.raises:
+                raise TimeoutError("timed out")
+            return self.status, answer
+        raise AssertionError(f"unexpected call {method} {path}")
+
+    def posts(self):
+        return [(p, body) for m, p, body in self.calls if m == "POST"]
+
+
+class ApproveHost(unittest.TestCase):
+    ARGV = ["approve-host", AP_HOST, "--expect-name", AP_NAME, "--expect-revision", "3", "--expect-account", AP_ACCOUNT,
+            "--expect-sockets", "default", "--owner-decision", AP_DECISION]
+
+    def setUp(self):
+        self.decide("the owner's words")  # the tests do not hang on whether the committed text is still PENDING
+
+    def decide(self, text):
+        p = mock.patch.dict(rac.APPROVE_DECISIONS,
+                            {AP_DECISION: {**rac.APPROVE_DECISIONS[AP_DECISION], "text": text}})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def approve(self, f, name=AP_NAME, revision=3, decision=AP_DECISION):
+        return rac.approve_host(f, AP_HOST, name, revision, AP_ACCOUNT, [""], decision)
+
+    def refused(self, f, **kw):
+        with self.assertRaises(rac.Fail) as cm:
+            self.approve(f, **kw)
+        self.assertEqual(f.posts(), [])
+        self.assertEqual(cm.exception.rc, 2)
+        return str(cm.exception)
+
+    def test_the_two_names_are_the_whole_list(self):
+        self.assertEqual([d["hosts"] for d in rac.APPROVE_DECISIONS.values()], [("dev-worker-5", "dev-worker-6")])
+        # delete-host and batch-delete-hosts accept every key of the other two lists
+        self.assertFalse(set(rac.APPROVE_DECISIONS) & {*rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS})
+
+    def test_any_other_name_is_refused_before_a_request(self):
+        for name in ("dev-worker-1", "dev-worker-7", "dev-worker-50", "Dev-Worker-5", "dev-worker-5 ", "", HOST_NAME):
+            f = FakeApprovals(hosts=[waiting(name=name)])  # everything else is as it should be
+            self.assertIn("names dev-worker-5 and dev-worker-6, not", self.refused(f, name=name), name)
+            self.assertEqual(f.calls, [], name)
+            argv = [name if a == AP_NAME else a for a in self.ARGV]
+            rc, err = Arguments().run_main("--username", "u@x", *argv)  # fails if it reaches the login
+            self.assertEqual((rc, "refused, nothing sent" in err), (2, True), name)
+        f = FakeApprovals()
+        self.assertIn("unknown owner decision", self.refused(f, decision="2026-12-20-fleet-cleanup"))
+        self.assertEqual(f.calls, [])
+
+    def test_a_pending_decision_approves_nothing(self):
+        self.decide("PENDING: the owner's words")
+        f = FakeApprovals()
+        self.assertIn("recorded as PENDING", self.refused(f))
+        self.assertEqual(f.calls, [])
+        rc, err = Arguments().run_main("--username", "u@x", *self.ARGV)
+        self.assertEqual((rc, "recorded as PENDING" in err), (2, True))
+
+    def test_the_good_way_is_one_read_one_pinned_approval_and_one_read(self):
+        for name in ("dev-worker-5", "dev-worker-6"):
+            f = FakeApprovals()
+            f.hosts[0]["name"] = name
+            out = self.approve(f, name=name)
+            self.assertEqual(f.calls, [("GET", "/api/connectors", None), ("POST", AP_PATH, {"revision": 3}),
+                                       ("GET", "/api/connectors", None)])
+            self.assertEqual((out["approved"], out["notAsWanted"], out["otherHostsUnchanged"]), (True, [], True))
+            self.assertEqual(out["otherHosts"], {"before": 2, "after": 2, "missing": [], "added": [], "changed": {}})
+            self.assertEqual((out["status"], out["body"]["access_state"], out["body"]["revision"]), (200, "approved", 4))
+            for when, state, revision in (("before", "pending", 3), ("after", "approved", 4)):
+                seen = out[when]
+                self.assertEqual((seen["name"], seen["access_state"], seen["revision"]), (name, state, revision))
+                self.assertEqual(seen["meta"], {"version": "0.31.3", "platform": "linux/x86_64", "scope": "account",
+                                                "account": AP_ACCOUNT, "sockets": [""]})
+
+    def test_each_difference_refuses_by_itself(self):
+        no = "approve-host: refused, nothing sent: "
+        for h, why in (
+                (waiting(name="dev-worker-6"), "name is 'dev-worker-6', not 'dev-worker-5'"),
+                (waiting(revision=4), "revision is 4, not 3"),
+                (waiting(revision=2), "revision is 2, not 3"),
+                (waiting(access_state="approved"), "access_state is 'approved', not 'pending'"),
+                (waiting(access_state="blocked"), "access_state is 'blocked', not 'pending'"),
+                (waiting(access_state="expired"), "access_state is 'expired', not 'pending'"),
+                (waiting(owner_id=AP_PERSON), f"owner_id is '{AP_PERSON}', not None"),
+                (waiting(lifecycle_owner="relay-environment"), "lifecycle_owner is 'relay-environment', not 'external'"),
+                (waiting(lifecycle_owner=None), "lifecycle_owner is None, not 'external'"),
+                (waiting(connect_origin=AP_CODE), "connect_origin is 'code', not {'kind': 'anonymous'}"),
+                (waiting(connect_origin=None), "connect_origin is None, not {'kind': 'anonymous'}"),
+                (waiting({"account": "root"}), "metadata.account is 'root', not 'relayuser'"),
+                (waiting({"account": None}), "metadata.account is None, not 'relayuser'"),
+                (waiting({"scope": "panes"}), "metadata.scope is 'panes', not 'account'"),
+                (waiting({"sockets": ["", "/tmp/other"]}), "metadata.sockets is '<non-scalar>', not ['']"),
+                (waiting({"sockets": ["/tmp/other"]}), "metadata.sockets is '<non-scalar>', not ['']"),
+                (waiting({"sockets": []}), "metadata.sockets is '<non-scalar>', not ['']"),
+                (waiting({"sockets": "default"}), "metadata.sockets is 'default', not ['']"),
+                *((without(waiting(), field), f"{field} is missing")
+                  for field in ("owner_id", "connect_origin", "metadata.account", "metadata.scope", "metadata.sockets")),
+                (waiting(metadata=None), "metadata.account is missing; metadata.scope is missing; "
+                                         "metadata.sockets is missing")):
+            with self.subTest(why):
+                self.assertEqual(self.refused(FakeApprovals(hosts=[h])), no + why)
+        self.assertEqual(self.refused(FakeApprovals(hosts=[host()])), no + "the hub lists no host with this ID")
+
+    def test_two_rows_or_a_malformed_list_refuse(self):
+        lists = [[waiting(), waiting()], [waiting(), waiting(name="dev-worker-6")], [waiting(), None],
+                 [waiting(), {"id": OTHER_HOST}]]
+        lists += [[without(waiting(), f)] for f in ("name", "access_state", "revision", "lifecycle_owner", "metadata")]
+        for hosts in lists:
+            self.assertIn("lacks the hub's host shape", self.refused(FakeApprovals(hosts=hosts)))
+        f = FakeApprovals()
+        f.api = lambda *a: (502, None)
+        self.assertIn("HTTP 502", self.refused(f))
+
+    def test_a_refusal_by_the_hub_is_never_an_approval(self):
+        body = {"error": "Host changed; review its current access state", "detail": "SECRET-DETAIL"}
+        for commits, seen in ((False, ["the hub refused the approval", "access_state is 'pending', not 'approved'",
+                                       "revoked is True, not False", "revision is 3, not 4"]),
+                              (True, ["the hub refused the approval"])):  # another one approved it meanwhile
+            f = FakeApprovals(status=409, body=body, commits=commits)
+            out = self.approve(f)
+            self.assertEqual((out["approved"], out["notAsWanted"], len(f.posts())), (False, seen, 1))
+            self.assertEqual(out["body"], {"error": body["error"]})
+
+    def test_without_an_answer_the_read_back_decides_and_nothing_is_sent_again(self):
+        for lost in ({"raises": True}, {"status": 502}):
+            for commits in (True, False):
+                f = FakeApprovals(commits=commits, **lost)
+                out = self.approve(f)
+                self.assertIs(out["approved"], commits)
+                self.assertEqual([c[0] for c in f.calls], ["GET", "POST", "GET"])
+                self.assertEqual(out["after"]["access_state"], "approved" if commits else "pending")
+        self.assertEqual(self.approve(FakeApprovals(raises=True))["error"], "TimeoutError: timed out")
+
+    def test_an_answer_of_200_is_not_enough(self):
+        for over in ({"access_state": "pending"}, {"access_state": "blocked"}, {"revoked": True}, {"revision": 5},
+                     {"revision": 3}, {"name": "dev-worker-6"}, {"owner_id": AP_PERSON}, {"connect_origin": AP_CODE},
+                     {"lifecycle_owner": "relay-environment"},
+                     *({"metadata": waiting(m)["metadata"]} for m in ({"account": "root"}, {"scope": "panes"},
+                                                                      {"sockets": ["", "/tmp/other"]}))):
+            out = self.approve(FakeApprovals(then=lambda rows, over=over: rows[0].update(over)))
+            self.assertEqual((out["status"], out["approved"], len(out["notAsWanted"])), (200, False, 1), over)
+        out = self.approve(FakeApprovals(then=lambda rows: rows.pop(0)))
+        self.assertEqual((out["approved"], out["after"]), (False, None))
+
+    def test_a_failed_read_back_is_unknown(self):
+        for rb in ((502, None), (200, [None]), (200, {"not": "a list"}), (200, [waiting(), waiting()])):
+            f = FakeApprovals(read_back=rb)
+            out = self.approve(f)
+            self.assertIsNone(out["approved"], rb)
+            self.assertIn("readBackError", out)
+            self.assertEqual(len(f.posts()), 1)
+
+    def test_what_a_running_connector_writes_is_no_surprise(self):
+        def run(rows):
+            rows[0].update(last_seen="2026-12-31T10:00:01.000Z", online=True, health={"sessions": 0})
+            rows[0]["metadata"].update(version="0.31.4", tmuxServers={"": {"serverPid": 1}})
+            rows[1].update(last_seen="2026-12-31T10:00:01.000Z", online=False, health={"sessions": 2},
+                           metadata={"version": "0.31.4"})
+            rows[2].update(revision=rows[2]["revision"] + 1, authority_expires_at="2026-12-31T10:15:00.000Z")
+        out = self.approve(FakeApprovals(then=run))
+        self.assertEqual((out["approved"], out["otherHostsUnchanged"]), (True, True))
+        self.assertEqual((out["after"]["online"], out["after"]["meta"]["version"]), (True, "0.31.4"))
+
+    def test_another_host_that_changed_is_reported(self):
+        for over in ({"access_state": "blocked"}, {"revoked": True}, {"name": "x"}, {"owner_id": AP_PERSON},
+                     {"revision": 5}):
+            out = self.approve(FakeApprovals(then=lambda rows, over=over: rows[1].update(over)))
+            self.assertEqual((out["approved"], out["otherHostsUnchanged"]), (True, False), over)
+            self.assertEqual(out["otherHosts"]["changed"], {OTHER_HOST: list(over)})
+        out = self.approve(FakeApprovals(then=lambda rows: rows.pop(1)))
+        self.assertEqual((out["otherHosts"]["missing"], out["otherHostsUnchanged"]), ([OTHER_HOST], False))
+        out = self.approve(FakeApprovals(then=lambda rows: rows.append(host())))
+        self.assertEqual((out["otherHosts"]["added"], out["otherHostsUnchanged"]), ([HOST], False))
+
+    def test_main_exit_codes_and_what_it_prints(self):
+        for label, f, code, words in (
+                ("the good way", FakeApprovals(), 0, ""),
+                ("no answer, approved", FakeApprovals(raises=True), 0, ""),
+                ("no answer, still pending", FakeApprovals(raises=True, commits=False), 6, "access_state is 'pending'"),
+                ("a 409", FakeApprovals(status=409), 6, "the hub refused the approval"),
+                ("a 409, approved by another", FakeApprovals(status=409, commits=True), 6, "the hub refused the approval"),
+                ("a 200, still pending", FakeApprovals(commits=False), 6, "access_state is 'pending'"),
+                ("no read-back", FakeApprovals(read_back=(502, None)), 6, "state UNKNOWN"),
+                ("another host changed", FakeApprovals(then=lambda rows: rows.pop(1)), 6, "other hosts changed"),
+                ("refused", FakeApprovals(hosts=[waiting(connect_origin=AP_CODE)]), 2, "refused, nothing sent")):
+            with self.subTest(label):
+                rc, out, err = run_main(self.ARGV, f)
+                self.assertEqual((rc, words in err, len(f.posts())), (code, True, 0 if code == 2 else 1))
+                shown = json.loads(out)
+                self.assertEqual((shown["sent"], shown["before"]["id"]), (code != 2, AP_HOST))
+                self.assertEqual("Do not send it again" in err, code == 6 and label != "another host changed")
+                for s in ("HASH-VALUE", "SECRET-MINTER"):
+                    self.assertNotIn(s, out + err)
+
+    def test_arguments(self):
+        def ends(argv):
+            return Arguments().run_main("--username", "u@x", *argv)[0]
+        for i in range(2, len(self.ARGV), 2):  # every pin and the decision are required
+            self.assertEqual(ends(self.ARGV[:i] + self.ARGV[i + 2:]), 2, self.ARGV[i])
+        for old, new in ((AP_HOST, "5b5b5b5b"), (AP_HOST, AP_HOST.upper()), ("3", "0"), ("3", "-1"), (AP_ACCOUNT, " "),
+                         ("default", "all"), ("default", ""), (AP_DECISION, "2026-12-20-fleet-cleanup")):
+            self.assertEqual(ends([new if a == old else a for a in self.ARGV]), 2, new)
+
+
 if __name__ == "__main__":
     unittest.main()
