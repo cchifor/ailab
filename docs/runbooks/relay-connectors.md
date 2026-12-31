@@ -44,23 +44,26 @@ from the worker (`detach-client`): that can still end the tmux server, until the
 **Roll out one worker at a time**, dev-worker-1, then -2, -3 and -4. The connector that runs until then still ends its
 tmux clients in the old way, also when the role restarts it, so nobody may watch a pane at that moment:
 
-1. **Nobody watches a pane of this worker.** Ask on the worker, as the execution user:
+1. **Nobody watches a pane of this worker.** Before anything is closed or left, ask on the worker, as the execution
+   user:
 
    ```sh
+   tmux display-message -p '#{pid} #{start_time}'
    tmux list-clients -F '#{client_control_mode} #{session_name}'
    ```
 
-   Relay's client for a watched pane is a line that begins with `1`; a Full tmux view is a line with a `relay-view-`
-   session.
+   The first line is the tmux server. Note it: it has to be the same one until the end. After it, Relay's client for a
+   watched pane is a line that begins with `1`; a Full tmux view is a line with a `relay-view-` session.
 
    - **Best is a moment without such a line.** Then nothing has to be left, and leaving carries no risk.
    - **If there is one,** close the Full tmux views in the browser. Leave the panes in Relay one at a time, for a page
      without a terminal and not for the next pane. Leave a pane only once its screen has appeared, and while nothing
-     prints in **any** window of its tmux session: the old connector's client is attached to the whole session and gets
-     the output of all its windows. Every login on a worker joins the one session `main`, so that session is often busy.
-     Then this one leave carries the old connector's risk, as every leave did until now.
-
-   Note what `tmux display-message -p '#{pid} #{start_time}'` prints: the tmux server that has to be there afterwards.
+     prints in **any** window of its tmux session: output in any window of the session counts, not only in the pane
+     itself. Every login on a worker joins the one session `main`, so that session is often busy. Then this one leave
+     carries the old connector's risk, as every leave did until now.
+   - **After leaving,** `tmux display-message` must print the same as before. If it does not, stop, and look at the
+     agents on this worker before going on: their tmux server ended. A new one can have the old names and screens,
+     because tmux-continuum restores them.
 2. **Converge this worker** as in [Converge one worker](#converge-one-worker), with
    `~/.ailab-converge/artifacts/relay-connector/v0.31.3/relay-connector-linux-amd64` as `relay_connector_source`. After
    the `--check` run and right before the real one, ask as in step 1 once more: somebody may have opened a pane. The
@@ -73,13 +76,15 @@ tmux clients in the old way, also when the role restarts it, so nobody may watch
    is still the same tmux server.
 
 **Roll back** to v0.10.11 with one change on main: `relay_connector_release` in
-`ansible/roles/relay_connector/defaults/main.yml` gets that version and the three values below. Nothing else changes, this
-page neither: `scripts/tests/test_relay_connector_release.py` accepts the pin of this release and that of the one below.
-Then converge one worker at a time, with the v0.10.11 binary.
+`ansible/roles/relay_connector/defaults/main.yml` gets that version and the three values below. Nothing else changes,
+this page neither: `scripts/tests/test_relay_connector_release.py` accepts the pin of this release and that of the one
+below. The owner approves a change of that file, as for every pin, so the way back waits for that yes. Then converge one
+worker at a time, with the v0.10.11 binary.
 
-Here too nobody may watch a pane at the real run, so ask as in step 1, and once more after the `--check` run: the role
-loads the older unit before it stops the new connector, and that unit signals the tmux clients together with it. A pane
-that is open can be left at any time before that, because v0.31.3 waits for tmux. After the way back, every leave carries
+Here too nobody may watch a pane at the real run. So ask as in step 1, note the tmux server first, and ask once more
+after the `--check` run: the role loads the older unit before it stops the new connector, and that unit signals the tmux
+clients together with it. A pane that is open can be left at any time before that, because v0.31.3 waits for tmux. The
+tmux server must be the same one after leaving and after the run, as in step 1. After the way back, every leave carries
 the old connector's risk again.
 
 **Relay v0.10.11** (release workflow run 145909, 2026-11-22, source
