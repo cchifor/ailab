@@ -144,9 +144,10 @@ ALLOW_FROM = [
 # segment sees regardless of subnet mask. Since C2/C3 (2026-12-30/31) the sender's node and the cloud
 # hosts are all on Infra, 192.168.2.0/24, so 192.168.2.255 is the directed broadcast of the sender's
 # own subnet: it leaves as the same layer-2 broadcast on VLAN 2, whatever the route for the limited
-# broadcast picks. The two Home ones remain from the /23 the hosts used to be on; from an Infra
-# sender they are not on-link, so they go to the gateway and reach Home only if it forwards them.
-BROADCASTS = ["255.255.255.255", "192.168.2.255", "192.168.0.255", "192.168.1.255"]
+# broadcast picks. Nothing else: the Home broadcasts (192.168.0.255, 192.168.1.255) are not on-link
+# from Infra, so each wake sent them to the gateway, where the Infra -> Home block dropped them. A
+# wake from Home is cloudlab scripts/wol.py on the workstation, which sends the Home broadcasts.
+BROADCASTS = ["255.255.255.255", "192.168.2.255"]
 WOL_PORTS = (9, 7)
 
 _confirms = {}

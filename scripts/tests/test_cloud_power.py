@@ -1792,7 +1792,12 @@ class InfraAddressTests(unittest.TestCase):
         for n in app.NODES:
             self.assertIn(app.ipaddress.ip_address(n["ip"]), infra, n["name"])
 
-    def test_wake_sends_the_infra_directed_broadcast(self):
+    def test_broadcasts_are_infra_only(self):
+        # The Home broadcasts are not on-link from an Infra sender: they only reached the gateway's
+        # Infra -> Home block. cloudlab scripts/wol.py on the workstation covers Home.
+        self.assertEqual(app.BROADCASTS, ["255.255.255.255", "192.168.2.255"])
+
+    def test_wake_sends_exactly_the_infra_packets(self):
         sent = []
 
         class FakeSocket:
@@ -1817,12 +1822,17 @@ class InfraAddressTests(unittest.TestCase):
             out = app.wake_all()
         finally:
             app.socket.socket = real
-        per_node = len(app.BROADCASTS) * len(app.WOL_PORTS)
-        self.assertEqual([o["packets"] for o in out], [per_node] * len(app.NODES))
+        # What reached the socket, not what wake_all() says it sent: every node's magic packet to
+        # each Infra destination on both ports, and nothing else.
+        expected = [(app.magic(n["mac"]), (b, p))
+                    for n in app.NODES
+                    for b in ("255.255.255.255", "192.168.2.255")
+                    for p in (9, 7)]
+        self.assertCountEqual(sent, expected)
         for n in app.NODES:
-            pkt = app.magic(n["mac"])
-            for addr in (("192.168.2.255", 9), ("192.168.2.255", 7), ("255.255.255.255", 9)):
-                self.assertIn((pkt, addr), sent, (n["name"], addr))
+            self.assertIn((app.magic(n["mac"]), ("192.168.2.255", 9)), sent, n["name"])
+        self.assertEqual([o["packets"] for o in out],
+                         [sum(1 for pkt, _ in sent if pkt == app.magic(n["mac"])) for n in app.NODES])
 
 
 if __name__ == "__main__":
