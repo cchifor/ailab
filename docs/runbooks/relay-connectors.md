@@ -29,7 +29,8 @@ fetched for a worker must have the pinned hash ([below](#converge-one-worker)). 
   Now it waits for tmux's answer, for at most 2 seconds, and the clients of one tmux server take turns.
 - **The unit says `KillMode=mixed`.** A stop signals the connector alone, which ends its tmux clients itself, and
   systemd ends what is left of them. The template follows the pin, so an older pin keeps `control-group`.
-- **The log says what tmux said** when a tmux command failed.
+- **The log says what tmux said** when a tmux command failed. At every start it also names a unit that still has
+  `KillMode=control-group`; the role writes the unit together with the binary, so a converged worker never logs that.
 - **`HTTPS_PROXY` and `NO_PROXY` now count for the connection that carries the panes too.** The role writes neither, so
   nothing changes on a worker where `systemctl --user show-environment` lists neither. A proxy that is not
   `http://host:port` is an error.
@@ -53,10 +54,13 @@ tmux clients in the old way, also when the role restarts it, so its panes are le
    Note what `tmux display-message -p '#{pid} #{start_time}'` prints: the tmux server that has to be there afterwards.
 2. **Converge this worker** as in [Converge one worker](#converge-one-worker), with
    `~/.ailab-converge/artifacts/relay-connector/v0.31.3/relay-connector-linux-amd64` as `relay_connector_source`. The
-   role loads the new unit and then restarts the connector once: a short gap in the console.
+   role loads the new unit and then restarts the connector once: a short gap in the console. systemd already stops the
+   old connector by the new unit's `KillMode` (checked with systemd 252), but that connector ends its tmux clients
+   itself then, in the old way.
 3. **Look at it.** `relay-connector --state <state file> status --json` says `"state": "fresh"`, `"connected": true` and
-   version 0.31.3, `systemctl --user show relay-connector-<UUID>.service -p KillMode` says `KillMode=mixed`, and the
-   tmux server is the one noted. Open a pane in Relay and leave it: it is still the same tmux server.
+   version 0.31.3, `systemctl --user show relay-connector-<UUID>.service -p KillMode` says `KillMode=mixed`, its log has
+   no line about `KillMode=control-group`, and the tmux server is the one noted. Open a pane in Relay and leave it: it
+   is still the same tmux server.
 
 **Roll back** to v0.10.11 with step 1 first here too: the role loads the older unit before it stops the new connector,
 and that unit signals the tmux clients together with it. Then repin the values below and converge with that binary.
