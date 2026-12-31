@@ -98,10 +98,14 @@
 #       of the bootstrap go in this mode also when it refuses the value.
 #
 # THE MAINTENANCE RULE for a policy change (relay-budget-provision-job.yaml has the reasoning): edit the
-# heredoc, set *_DESIRED to the new normalised form, and set *_BASELINE to the OUTGOING *_DESIRED. A plain
-# revert of that commit is refused by the Job it brings back, unless a commit BEFORE it named the new form as *_LATER. A
+# heredoc, set *_DESIRED to the new normalised form, and set *_BASELINE to the OUTGOING *_DESIRED. A
 # change of the signing key's NAME is the same rule through a variable: set
 # RELAY_AGENT_HOST_SIGNING_KEY_PREVIOUS to the outgoing name in the same commit.
+#
+# THE WAY BACK of such a change is one plain revert, when a commit BEFORE it named the new form as *_LATER and
+# gave it to `guard` as the fourth argument. Without that the Job that the revert brings back refuses the form.
+# The commit that makes that form *_DESIRED drops *_LATER and the argument. So does the one that gives the change
+# up: a form that nobody is going to write is not accepted any longer.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -390,7 +394,7 @@ data:
         echo "--- end existing policy ---"
         prev_norm="$(printf '%s\n' "$prev" | normalise)"
         if [ "$prev_norm" = "${4:-$3}" ] && [ "$prev_norm" != "$3" ]; then
-          echo "policy $1 has the form of a later change that was taken back: this run writes the form of this commit again"
+          echo "LATER FORM: policy $1 has the form that this Job names as a later one; this run writes the form of this commit"
         elif [ "$prev_norm" != "$2" ] && [ "$prev_norm" != "$3" ]; then
           echo "REFUSING: policy $1 does not match the reviewed baseline or the desired" >&2
           echo "document. Something changed it outside git. Reconcile" >&2
