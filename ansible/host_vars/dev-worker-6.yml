@@ -27,7 +27,7 @@ relay_connector_enabled: true
 relay_connector_manage_service: true
 relay_connector_user: c4
 relay_connector_arch: amd64
-relay_connector_host_id: "" # GAP: the installation id, as `service install` prints it
+relay_connector_host_id: 2dcb4728-4158-4efd-a37c-a545a0a69165
 relay_connector_state_file: /home/c4/.local/state/relay/f765a05a957da5b4/connector.json
 relay_connector_name: dev-worker-6
 relay_connector_sockets: ['']

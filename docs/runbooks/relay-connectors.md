@@ -397,8 +397,8 @@ the enrolment gives ([Enrol a new host](#enrol-a-new-host)); the test is red whi
 | dev-worker-2 | `14123362-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['']` (default) | new 2026-10-14 |
 | dev-worker-3 | `47405392-…` | `~/.local/state/relay/relay.chifor.me/connector.json` | `['']` (default) | migrated from the v0.2.2 `join` runner in tmux session `relay-chifor` (removed) |
 | dev-worker-4 | `a7366b7a-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['/tmp/tmux-1000/default']` | service mode since 2026-10-04. Its install recorded the default socket's explicit path |
-| dev-worker-5 | GAP | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['']` (default) | new GAP |
-| dev-worker-6 | GAP | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['']` (default) | new GAP |
+| dev-worker-5 | `95347d33-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['']` (default) | new GAP |
+| dev-worker-6 | `2dcb4728-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['']` (default) | new GAP |
 
 dev-worker-1 and dev-worker-3 kept their original state paths: `service install --state` on the
 existing identity keeps the UUID and credential, and only the scope change needed a fresh approval.
@@ -462,7 +462,9 @@ pinned release in the forge. A connected host shares the tmux sessions of the ac
    the same page without the host). Compare the installation id, the account and the sockets with step 4, then "Approve
    host…" and "Approve host". A request expires after 24 hours; the connector then asks again by itself, for 7 days,
    with the same installation id. When its journal says "No approval in 7 days", a restart of the unit
-   (`systemctl --user restart relay-connector-<UUID>.service`) asks again.
+   (`systemctl --user restart relay-connector-<UUID>.service`) asks again. The requests of dev-worker-5 and -6 were approved
+   without the browser, with `approve-host` ([relay.md](relay.md#operator-automation-identity-just-in-time-admin-2026-11-16),
+   "Approving a host an owner decision names"), under a decision for these two names alone that ends on 2027-01-08.
 6. **Check:** `relay-connector --state <state file> status --json` says `"state": "fresh"` and `"connected": true`, and
    `jq -c '{id, phase, service}' <state file>` says `approved` with the name, the sockets and the account.
 7. **Pin:** the UUID goes into `ansible/host_vars/<host>.yml` and the table above. Once that is merged, converge as below.
