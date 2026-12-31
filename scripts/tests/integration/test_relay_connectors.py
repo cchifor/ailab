@@ -868,6 +868,59 @@ if failures.get('lock-claude-dir', 0) > 0:  # The hook write that follows this c
                 if path.is_fifo():
                     path.unlink()
 
+    def test_24_the_unit_stops_the_connector_as_its_own_release_does(self):
+        # `service install` writes KillMode=control-group before 0.31.3 and mixed from it on. Each pin gets
+        # the unit of its own release, a rollback pin too, and the rest of the unit is the same.
+        self.seed_claude()
+        self.state_update(active='active', enabled=True)  # A worker's connector is running.
+        runtime = self.root/'systemd-runtime-24'
+        runtime.mkdir(mode=0o700)
+        for version, mode in [('0.10.11', 'control-group'), ('0.31.2', 'control-group'), ('0.31.3', 'mixed'),
+                              ('0.100.0', 'mixed'), ('0.10.11', 'control-group')]:
+            with self.subTest(version=version):
+                artifact, pin = self.release(version)
+                managed = {**pin, 'relay_connector_manage_service': True}
+                self.role(managed)
+                self.assertEqual(self.unit_path.read_text(), SERVICE_INSTALL_UNIT.format(
+                    binary=self.connector_path(artifact), state=self.identity, mode=mode))
+                # systemd has the new unit before the restart, so the connector that ran until now stops the way
+                # the new unit says (docs/runbooks/relay-connectors.md: a worker's panes are closed first).
+                self.assertEqual([c for c in self.commands if c[0] in ('daemon-reload', 'restart', 'start')],
+                                 [['daemon-reload'], ['restart', self.unit]])
+                self.assertEqual(json.loads(self.receipt.read_text())['version'], version)
+                self.assertRegex(self.role(managed), r'changed=0\s')
+                verified = subprocess.run(['systemd-analyze', '--user', 'verify', str(self.unit_path)], text=True,
+                    capture_output=True, timeout=15, env={**os.environ, 'XDG_RUNTIME_DIR': str(runtime)})
+                self.assertEqual((verified.returncode, verified.stderr), (0, ''))
+                self.assertEqual(self.identity.read_bytes(), self.original_identity)
+
+
+# What `relay-connector service install` writes from 0.9.0 on for a host without a proxy or a CA of its own
+# (Relay, connector/src/service.rs, unit()). It quotes the two paths; the role takes only paths that need no quotes.
+SERVICE_INSTALL_UNIT = '''[Unit]
+Description=Relay persistent tmux connector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart={binary} --state {state} serve
+Restart=always
+RestartSec=10
+WatchdogSec=60
+UMask=0077
+NoNewPrivileges=true
+KillMode={mode}
+TimeoutStopSec=15
+MemoryMax=1G
+TasksMax=1024
+LimitNOFILE=8192
+
+[Install]
+WantedBy=default.target
+'''
+
 
 def set_acl(test, path, name='system.posix_acl_access'):
     """Give `path` a minimal POSIX ACL, or skip `test` where the filesystem has none."""
