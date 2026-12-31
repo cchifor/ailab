@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# nibe-ingress-check.sh - prove that only the edge proxy reaches the nibe pods, so that nobody else can hand the app
-# Authelia's Remote-User/Remote-Groups headers (kubernetes/apps/infrastructure/nibe-operator/ingress-edge-proxy-only.yaml).
+# nibe-ingress-check.sh - prove that only the edge proxy reaches the nibe pods: no other namespace reaches them at all
+# (kubernetes/apps/infrastructure/nibe-operator/ingress-edge-proxy-only.yaml; defence in depth, the app has its own login).
 # Run AFTER the nibe app is deployed and Ready, from a host with `kubectl --context admin@ai`:
 #
 #   bash scripts/edge/nibe-ingress-check.sh
 #
 # 1. Positive control: the edge proxy itself (busybox wget in its caddy container) gets an HTTP answer from the nibe
 #    Service. Without it a refusal below could only mean that nibe is down.
-# 2. Short-lived curl pods (deleted afterwards, also on Ctrl-C) send FORGED headers (Remote-User: forged,
-#    Remote-Groups: admins) to the nibe Service and to a nibe pod IP, and must be refused:
+# 2. Short-lived curl pods (deleted afterwards, also on Ctrl-C) request the nibe Service and a nibe pod IP, and must
+#    not get through at all:
 #      $OTHER_NS (default), no label                          -> blocked
 #      edge ns, label app.kubernetes.io/name=cloudflared      -> blocked (the chart's admitCloudflared cannot reopen it)
 #    "Blocked" needs evidence: curl exit 28 (the SYN was dropped; policy-deny-response is none, so a policy drop is a
@@ -90,9 +90,8 @@ spec:
       args:
         - |
           r() { curl -s -o /dev/null -w '%{http_code}' --connect-timeout 4 -m 6 "\$@"; echo " rc=\$?"; }
-          f() { r -H 'Remote-User: forged' -H 'Remote-Groups: admins' -H 'Remote-Email: forged@example.invalid' "\$@"; }
-          echo "svc \$(f '$SVC')"
-          echo "pod \$(f 'http://$nibe_ip:8000/api/health')"
+          echo "svc \$(r '$SVC')"
+          echo "pod \$(r 'http://$nibe_ip:8000/api/health')"
           echo "control \$(r -k --resolve 'router.chifor.me:8443:$edge_ip' https://router.chifor.me:8443/)"
 EOF
   then
@@ -113,9 +112,9 @@ EOF
     line=$(printf '%s\n' "$out" | sed -n "s/^$key //p")
     got=$(verdict "$line")
     if [ "$got" = blocked ]; then
-      echo "ok   $what -> nibe $key, forged Remote-*: blocked ($line; control $ctl)"
+      echo "ok   $what -> nibe $key: blocked ($line; control $ctl)"
     elif [ "$got" = open ]; then
-      echo "FAIL $what -> nibe $key, forged Remote-*: ANSWERED ($line)"; fail=1
+      echo "FAIL $what -> nibe $key: ANSWERED ($line)"; fail=1
     else
       echo "ERR  $what -> nibe $key: inconclusive curl outcome '$line'"; infra=1
     fi

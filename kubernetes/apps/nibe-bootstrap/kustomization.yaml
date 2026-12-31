@@ -1,13 +1,20 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-# The read-only SSH deploy key the `nibe` GitRepository (clusters/ai/nibe.yaml) clones cchifor/nibe with, applied by
-# the decrypting nibe-git-auth Kustomization (clusters/ai/nibe-git-auth.yaml). Same shape as muse-stream-bootstrap and
-# cloudlab-bootstrap.
+# nibe's SOPS Secrets, applied by the decrypting nibe-git-auth Kustomization (clusters/ai/nibe-git-auth.yaml). The
+# deploy key has the shape of muse-stream-bootstrap and cloudlab-bootstrap; the auth Secret, that of
+# apps/llm-router/llm-router-oidc.sops.yaml.
 #
-# PLACEHOLDER: no key exists yet, so nothing is listed. The operator adds, in one change:
-#   nibe-deploy-key.sops.yaml   Secret flux-system/nibe-deploy-key, stringData identity / identity.pub / known_hosts,
-#                               encrypted with this repo's .sops.yaml (the generic *.sops.yaml rule: data|stringData,
-#                               recipient age1g0exjq..., the key Flux's sops-age Secret holds); `git diff` must show
-#                               only ENC[...] leaves.
-# and lists it under `resources`. The public half is registered on cchifor/nibe as a READ-ONLY deploy key.
+# PLACEHOLDER: neither exists yet, so nothing is listed. The operator generates them OFF the workstation and adds, in
+# one change, each encrypted with this repo's .sops.yaml (the generic *.sops.yaml rule: data|stringData, recipient
+# age1g0exjq..., the key Flux's sops-age Secret holds; `git diff` must show only ENC[...] leaves):
+#   nibe-deploy-key.sops.yaml   Secret flux-system/nibe-deploy-key, stringData identity / identity.pub / known_hosts.
+#                               The public half is registered on cchifor/nibe as a READ-ONLY deploy key.
+#   nibe-auth.sops.yaml         Secret nibe/nibe-auth (the chart's auth.existingSecret, read with envFrom), stringData
+#                               NIBE_OIDC_CLIENT_SECRET (byte-identical to the same key in
+#                               apps/keycloak/keycloak-secrets.sops.yaml, which the same change adds, together with
+#                               realm-nibe.json in that kustomization's realm generator), NIBE_SESSION_SECRET and
+#                               NIBE_SETTINGS_ENCRYPTION_KEY (its own value: without it the app derives the key that
+#                               encrypts the heat-pump credential on its volume from the session secret, so rotating
+#                               sessions would lose that credential).
+# and lists both under `resources`.
 resources: []

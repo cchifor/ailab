@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The ailab side of the NIBE heat-pump app (clusters/ai/nibe*.yaml, infrastructure/nibe-operator): who may reach its
-pods (the edge proxy only, so nobody else can hand it Authelia's headers), who may reach the heat pump (nibe only), how
-the edge publishes it (Access, then the proxy's tunnel listener and Authelia), and what its Flux unit may do.
+pods (the edge proxy only, as defence in depth: the app has its own Keycloak login), where its pods may go (Keycloak
+through Cloudflare; the heat pump, which no other namespace may reach), how the edge publishes it (Access, then the
+proxy's tunnel listener), its Keycloak realm (staged until its client secret exists), and what its Flux units may do.
 
     python3 -m unittest scripts.tests.test_nibe_manifests
 
@@ -115,8 +116,8 @@ class IngressLimit(unittest.TestCase):
         for what, peer in allowed.items():
             self.assertEqual(verdict(self.p, peer), "allowed", what)
             self.assertEqual(verdict(self.p, peer, 9000), "default-deny", f"{what}: another port")
-        # Every other peer is refused by a DENY, not just by default-deny: the chart's own NetworkPolicy, which admits
-        # edge/cloudflared by default (admitCloudflared), is an allow that a deny overrides and default-deny does not.
+        # Every other peer is refused by a DENY, not just by default-deny: the chart's own NetworkPolicy may admit more
+        # (its admitCloudflared switch, say), an allow that a deny overrides and default-deny does not.
         refused = {
             "edge/cloudflared": pod("edge", "cloudflared"),
             "edge/cloudflared-strive": pod("edge", "cloudflared-strive"),
@@ -164,33 +165,70 @@ class HeatPumpEgress(unittest.TestCase):
         self.assertFalse({"egress", "ingress", "ingressDeny"} & set(spec))
 
 
+class OidcEgress(unittest.TestCase):
+    def setUp(self):
+        self.p = one(OPS / "oidc-egress.yaml", "CiliumNetworkPolicy")
+
+    def test_only_dns_and_keycloak_through_cloudflare(self):
+        spec = self.p["spec"]
+        self.assertEqual(self.p["metadata"]["namespace"], "nibe")
+        self.assertEqual(spec["endpointSelector"], {})
+        self.assertEqual(spec["enableDefaultDeny"], {"egress": True, "ingress": False})
+        self.assertFalse({"ingress", "ingressDeny", "egressDeny"} & set(spec))
+        dns, fqdn = spec["egress"]  # exactly these two rules
+        self.assertEqual(dns["toEndpoints"], [{"matchLabels": {"k8s:" + NS_KEY: "kube-system", "k8s-app": "kube-dns"}}])
+        self.assertEqual(dns["toPorts"][0]["ports"], [{"port": "53", "protocol": "ANY"}])
+        self.assertIn("dns", dns["toPorts"][0]["rules"])  # through the DNS proxy, which feeds toFQDNs
+        self.assertEqual(fqdn, {"toFQDNs": [{"matchName": "id.chifor.me"}],
+                                "toPorts": [{"ports": [{"port": "443", "protocol": "TCP"}]}]})
+
+    def test_keycloak_stays_closed_to_the_cluster(self):
+        # The back-channel goes through Cloudflare: Keycloak's own policy still admits only the tunnel and the proxy.
+        np = one(ROOT / "kubernetes/apps/apps/keycloak/network-policy.yaml", "NetworkPolicy")
+        peers = [p["podSelector"]["matchLabels"]["app.kubernetes.io/name"] for r in np["spec"]["ingress"] for p in r["from"]]
+        self.assertCountEqual(peers, ["cloudflared", "edge-proxy"])
+
+
 class Edge(unittest.TestCase):
+    def setUp(self):
+        self.reg = yaml.safe_load((ROOT / "kubernetes/edge/hostnames.yaml").read_text(encoding="utf-8"))
+        cm = one(EDGE / "cloudflared.yaml", "ConfigMap", "cloudflared-config")
+        self.rules = yaml.safe_load(cm["data"]["config.yaml"])["ingress"]
+
     def test_registry_host(self):
-        reg = yaml.safe_load((ROOT / "kubernetes/edge/hostnames.yaml").read_text(encoding="utf-8"))
-        h = reg["hosts"]["nibe"]
-        self.assertEqual({k: h[k] for k in ("exposure", "edge", "auth", "authelia_group", "access_gated", "lan_dns")},
-                         {"exposure": "public", "edge": "tunnel", "auth": "authelia", "authelia_group": "admins",
-                          "access_gated": True, "lan_dns": False})
+        h = self.reg["hosts"]["nibe"]
+        self.assertEqual({k: h[k] for k in ("exposure", "edge", "auth", "access_gated", "lan_dns")},
+                         {"exposure": "public", "edge": "tunnel", "auth": "native", "access_gated": True,
+                          "lan_dns": False})
+        self.assertNotIn("authelia_group", h)
         self.assertEqual(h["backend"], {"url": "http://nibe.nibe.svc.cluster.local:80"})
         self.assertTrue(h.get("publish", True))
+        # anonymous: the SPA (its login page), and /auth/login starts the realm's sign-in
+        self.assertIn({"path": "/", "status": 200}, h["smoke"])
+        self.assertIn({"path": "/auth/login", "status": 303,
+                       "location_contains": "https://id.chifor.me/realms/nibe/protocol/openid-connect/auth"}, h["smoke"])
 
-    def test_tunnel_route_is_the_proxy(self):
-        cm = one(EDGE / "cloudflared.yaml", "ConfigMap", "cloudflared-config")
-        rules = yaml.safe_load(cm["data"]["config.yaml"])["ingress"]
-        mine = [r for r in rules if "nibe" in str(r.get("hostname", ""))]
-        self.assertEqual(mine, [{"hostname": "nibe.chifor.me", "service": TUNNEL_LISTENER}])
-        self.assertLess(rules.index(mine[0]), len(rules) - 1)
-        self.assertEqual(rules[-1], {"service": "http_status:404"})
-
-    def test_tunnel_listener_strips_remote_headers_and_asks_authelia(self):
+    def test_no_authelia(self):
+        conf = (ROOT / "kubernetes/apps/apps/auth/configuration.yml").read_text(encoding="utf-8")
+        self.assertNotIn("nibe.chifor.me", conf)
         text = (EDGE / "proxy/Caddyfile").read_text(encoding="utf-8")
         start = text.index("http://:8080 {")
         tunnel = text[start:text.index("\n}\n", start)]
-        first_handle = tunnel.index("\t\thandle @h_")
-        self.assertIn("request_header -Remote-*", tunnel[:first_handle])
         block = tunnel[tunnel.index("\t\thandle @h_nibe {"):]
         block = block[:block.index("\n\t\t}\n")]
-        self.assertLess(block.index("import edge_authelia"), block.index("reverse_proxy http://nibe.nibe.svc.cluster.local:80"))
+        self.assertNotIn("edge_authelia", block)
+        self.assertIn("reverse_proxy http://nibe.nibe.svc.cluster.local:80", block)
+
+    def test_tunnel_route_is_the_proxy(self):
+        mine = [r for r in self.rules if "nibe" in str(r.get("hostname", ""))]
+        self.assertEqual(mine, [{"hostname": "nibe.chifor.me", "service": TUNNEL_LISTENER}])
+        self.assertLess(self.rules.index(mine[0]), len(self.rules) - 1)
+        self.assertEqual(self.rules[-1], {"service": "http_status:404"})
+
+    def test_realm_on_both_paths_to_keycloak(self):
+        kc = "http://keycloak.keycloak.svc.cluster.local:80"
+        self.assertIn({"hostname": "id.chifor.me", "path": "^/realms/nibe(/|$)", "service": kc}, self.rules)
+        self.assertIn({"match": {"path_regexp": "^/realms/nibe(/|$)"}, "to": "default"}, self.reg["hosts"]["id"]["routes"])
 
     def test_access_app_before_the_record(self):
         tf = (ROOT / "kubernetes/infra/cloudflare/access.tf").read_text(encoding="utf-8")
@@ -207,6 +245,63 @@ class Edge(unittest.TestCase):
         self.assertEqual({k: rec["records"]["nibe"][k] for k in ("type", "proxied")}, {"type": "CNAME", "proxied": True})
 
 
+KEYCLOAK = ROOT / "kubernetes/apps/apps/keycloak"
+BOOTSTRAP = ROOT / "kubernetes/apps/nibe-bootstrap"
+PLACEHOLDER = "${NIBE_OIDC_CLIENT_SECRET}"
+
+
+def sops_keys(path, name):
+    """The stringData/data key names of Secret `name` in a SOPS file (names are plaintext, values ENC[...])."""
+    if not path.exists():
+        return set()
+    for d in docs(path):
+        if d.get("kind") == "Secret" and d["metadata"]["name"] == name:
+            return set(d.get("stringData") or {}) | set(d.get("data") or {})
+    return set()
+
+
+class KeycloakRealm(unittest.TestCase):
+    def setUp(self):
+        self.realm = json.loads((KEYCLOAK / "realm-nibe.json").read_text(encoding="utf-8"))
+        gen = yaml.safe_load((KEYCLOAK / "kustomization.yaml").read_text(encoding="utf-8"))["configMapGenerator"]
+        (self.realms,) = [g["files"] for g in gen if g["name"] == "keycloak-realms"]
+
+    def test_realm_settings(self):
+        r = self.realm
+        self.assertEqual(r["realm"], "nibe")
+        self.assertIs(r["registrationAllowed"], False)  # the owner creates their own admin user
+        self.assertIs(r["bruteForceProtected"], True)
+        self.assertEqual(sorted(x["name"] for x in r["roles"]["realm"]), ["admin", "viewer"])
+        self.assertFalse({"users", "federatedUsers", "identityProviders"} & set(r), "no users or brokers in git")
+
+    def test_client(self):
+        (c,) = self.realm["clients"]
+        self.assertEqual(c["clientId"], "nibe")
+        self.assertIs(c["publicClient"], False)
+        self.assertEqual(c["clientAuthenticatorType"], "client-secret")
+        self.assertEqual(c["secret"], PLACEHOLDER)  # never a value
+        self.assertEqual(c["attributes"]["pkce.code.challenge.method"], "S256")
+        self.assertEqual(c["redirectUris"], ["https://nibe.chifor.me/auth/callback"])
+        self.assertEqual(c["webOrigins"], ["https://nibe.chifor.me"])
+        self.assertEqual((c["standardFlowEnabled"], c["implicitFlowEnabled"], c["directAccessGrantsEnabled"],
+                          c["serviceAccountsEnabled"]), (True, False, False, False))
+
+    def test_no_secret_value_anywhere(self):
+        text = (KEYCLOAK / "realm-nibe.json").read_text(encoding="utf-8")
+        self.assertEqual(text.count('"secret"'), 1)
+        self.assertNotRegex(text, r'"(password|value|hashedSaltedValue)"\s*:')
+
+    def test_imported_only_with_its_secret(self):
+        # Listing the realm without NIBE_OIDC_CLIENT_SECRET in Keycloak's Secret would import the literal placeholder
+        # as the client secret, and the import never revisits a realm. The app's copy must be there too.
+        if "realm-nibe.json" not in self.realms:
+            return
+        self.assertIn("NIBE_OIDC_CLIENT_SECRET", sops_keys(KEYCLOAK / "keycloak-secrets.sops.yaml", "keycloak-secrets"))
+        self.assertIn("NIBE_OIDC_CLIENT_SECRET", sops_keys(BOOTSTRAP / "nibe-auth.sops.yaml", "nibe-auth"))
+        self.assertIn("nibe-auth.sops.yaml", yaml.safe_load((BOOTSTRAP / "kustomization.yaml").read_text(
+            encoding="utf-8"))["resources"])
+
+
 class FluxUnit(unittest.TestCase):
     def test_suspended_and_confined(self):
         ks = one(CLUSTER / "nibe.yaml", "Kustomization")["spec"]
@@ -217,25 +312,26 @@ class FluxUnit(unittest.TestCase):
         auth = one(CLUSTER / "nibe-git-auth.yaml", "Kustomization")["spec"]
         self.assertIs(auth["suspend"], True)
         self.assertEqual(auth["decryption"], {"provider": "sops", "secretRef": {"name": "sops-age"}})
+        self.assertEqual(auth["dependsOn"], [{"name": "nibe-operator"}])  # nibe-auth lands in the nibe namespace
 
     def test_operator_unit_is_live_and_holds_the_limits(self):
         # Not suspended: the egress deny must be live before the firewall opens, the ingress limit before a pod exists.
         self.assertNotIn("suspend", one(CLUSTER / "nibe-operator.yaml", "Kustomization")["spec"])
         res = yaml.safe_load((OPS / "kustomization.yaml").read_text(encoding="utf-8"))["resources"]
-        for f in ("namespace.yaml", "admission-guards.yaml", "ingress-edge-proxy-only.yaml", "heat-pump-egress.yaml"):
+        for f in ("namespace.yaml", "admission-guards.yaml", "ingress-edge-proxy-only.yaml", "oidc-egress.yaml",
+                  "heat-pump-egress.yaml"):
             self.assertIn(f, res)
         ns = one(OPS / "namespace.yaml", "Namespace")["metadata"]["labels"]
         self.assertEqual(ns["pod-security.kubernetes.io/enforce"], "restricted")
 
-    def test_no_credential_plumbing(self):
-        # The owner enters the heat pump's credential in the app's own settings: no OpenBao role, store or secret here.
+    def test_no_openbao_plumbing(self):
+        # The heat pump's credential is entered in the app; its auth Secret is SOPS (nibe-bootstrap). No OpenBao here.
         self.assertFalse((CLUSTER / "nibe-credentials.yaml").exists())
         self.assertFalse((OPS / "credentials").exists())
         self.assertFalse((ROOT / "kubernetes/apps/infrastructure/security/openbao/nibe-provision-job.yaml").exists())
         for f in sorted(OPS.glob("*.yaml")):
             for d in docs(f):
                 self.assertNotIn(d["kind"], ("ExternalSecret", "SecretStore", "Secret"), f.name)
-
 
 if __name__ == "__main__":
     unittest.main()

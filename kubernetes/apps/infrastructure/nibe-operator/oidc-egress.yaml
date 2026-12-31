@@ -1,0 +1,40 @@
+# The nibe pods' way to Keycloak: https://id.chifor.me/realms/nibe, the app's OIDC back-channel (token, certs and logout
+# endpoints; the browser reaches the same realm on its own). As for the router (apps/llm-router/router.yaml), through
+# Cloudflare and the tunnel, not in-cluster: Keycloak's NetworkPolicy admits only cloudflared and the edge proxy, and its
+# X-Forwarded-* trust rests on that, and a direct path would also skip cloudflared's realm allowlist (no master realm, no
+# admin API). Pods resolve the name publicly, to Cloudflare. So the app's in-cluster back-channel setting
+# (auth.oidcInternalUrl) stays empty on ailab, and the chart's egress to the keycloak namespace (allowKeycloak) stays off.
+#
+# The narrowest rule: TCP 443 to the addresses id.chifor.me resolves to, learnt from the pods' own DNS answers (toFQDNs,
+# so DNS goes through Cilium's DNS proxy; every name still resolves, as before). Those are Cloudflare's shared front
+# addresses, so L3/L4 cannot tell id.chifor.me from another name on them; TLS names the host (the app verifies the
+# certificate, auth.oidcVerifySsl). Additive: DNS and the heat pump also stay allowed by the chart's own NetworkPolicy.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: nibe-oidc-egress
+  namespace: nibe
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  endpointSelector: {}
+  enableDefaultDeny:
+    egress: true
+    ingress: false
+  egress:
+    # DNS through the proxy, so that the toFQDNs rule below learns id.chifor.me's addresses.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - { port: "53", protocol: ANY }
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toFQDNs:
+        - matchName: id.chifor.me
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }

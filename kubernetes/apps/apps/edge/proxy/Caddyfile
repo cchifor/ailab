@@ -300,7 +300,8 @@ https://:8443 {
 	@h_id host id.chifor.me
 	@rt_id_0 path_regexp `^/realms/relay(/|$)`
 	@rt_id_1 path_regexp `^/realms/llm-router(/|$)`
-	@rt_id_2 path_regexp `^/resources/`
+	@rt_id_2 path_regexp `^/realms/nibe(/|$)`
+	@rt_id_3 path_regexp `^/resources/`
 	@h_k8s host k8s.chifor.me
 	@h_muse host muse.chifor.me
 	@h_nibe host nibe.chifor.me
@@ -505,6 +506,11 @@ https://:8443 {
 						import edge_upstream
 					}
 				}
+				handle @rt_id_3 {
+					reverse_proxy http://keycloak.keycloak.svc.cluster.local:80 {
+						import edge_upstream
+					}
+				}
 				handle {
 					respond 404
 				}
@@ -530,7 +536,6 @@ https://:8443 {
 		handle @h_nibe {
 			route {
 				respond @not_admin 403
-				import edge_authelia
 				reverse_proxy http://nibe.nibe.svc.cluster.local:80 {
 					import edge_upstream
 				}
@@ -715,7 +720,8 @@ http://:8080 {
 	@h_id host id.chifor.me
 	@rt_id_0 path_regexp `^/realms/relay(/|$)`
 	@rt_id_1 path_regexp `^/realms/llm-router(/|$)`
-	@rt_id_2 path_regexp `^/resources/`
+	@rt_id_2 path_regexp `^/realms/nibe(/|$)`
+	@rt_id_3 path_regexp `^/resources/`
 	@h_k8s host k8s.chifor.me
 	@h_muse host muse.chifor.me
 	@h_nibe host nibe.chifor.me
@@ -965,6 +971,11 @@ http://:8080 {
 						import edge_upstream
 					}
 				}
+				handle @rt_id_3 {
+					reverse_proxy http://keycloak.keycloak.svc.cluster.local:80 {
+						import edge_upstream
+					}
+				}
 				handle {
 					respond 404
 				}
@@ -987,7 +998,6 @@ http://:8080 {
 		}
 		handle @h_nibe {
 			route {
-				import edge_authelia
 				reverse_proxy http://nibe.nibe.svc.cluster.local:80 {
 					import edge_upstream
 				}

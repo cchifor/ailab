@@ -155,10 +155,10 @@ resource "cloudflare_zero_trust_access_application" "pi" {
   same_site_cookie_attribute = "lax"
 }
 
-# nibe -- the NIBE S1155 heat-pump app (cchifor/nibe; owner decision 2026-12-31: public behind Cloudflare). It has no
-# login of its own and it writes to the heat pump, so Access is the first gate and Authelia (admins, at the edge proxy,
-# whose tunnel listener cloudflared sends it to) the second. 8h and lax, as for pi. Created before its record: dns.tf
-# depends_on.
+# nibe -- the NIBE S1155 heat-pump app (cchifor/nibe; owner decisions 2026-12-31: public behind Cloudflare, its own
+# Keycloak login). It can write to the heat pump, so Access stays in front of the app's login (realm nibe at
+# id.chifor.me, roles admin and viewer), as it does for proxmox's. 8h and lax, as for pi: the sign-in round trip through
+# id.chifor.me is same-site. Created before its record: dns.tf depends_on.
 resource "cloudflare_zero_trust_access_application" "nibe" {
   account_id                 = var.cloudflare_account_id
   name                       = "nibe (NIBE heat-pump UI)"

@@ -1,6 +1,6 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-# ailab Keycloak at id.chifor.me (ADR 0038): one realm per application: `relay` and `llm-router`.
+# ailab Keycloak at id.chifor.me (ADR 0038): one realm per application: `relay` and `llm-router`, and `nibe` staged.
 # Runbook: docs/runbooks/keycloak.md. Its database is the `keycloak` DB on infra-pg (databases layer).
 resources:
   - namespace.yaml
@@ -14,6 +14,13 @@ configMapGenerator:
   # change with kcadm first (docs/runbooks/keycloak.md "Realm changes").
   # One ConfigMap holds every realm file: the import skips a realm that already exists, so adding a file
   # imports only the new realm (renamed from keycloak-realm-relay when llm-router was added, 2026-10-26).
+  #
+  # realm-nibe.json (the NIBE heat-pump app, byte-identical to cchifor/nibe deploy/keycloak/realm-nibe.json) is
+  # STAGED, not listed: its client secret is the placeholder ${NIBE_OIDC_CLIENT_SECRET}, and an import without that
+  # variable would store the literal placeholder as the secret, which the import never revisits. It is listed in the
+  # change that adds NIBE_OIDC_CLIENT_SECRET to keycloak-secrets.sops.yaml and the same value to the app's Secret
+  # (kubernetes/apps/nibe-bootstrap), generated once, off the workstation ("Adding a realm" in the runbook, which also
+  # asks for a Gatus discovery check). scripts/tests/test_nibe_manifests.py refuses the listing without the key.
   - name: keycloak-realms
     namespace: keycloak # the generator does not inherit one; without it Flux rejects the ConfigMap
     files:

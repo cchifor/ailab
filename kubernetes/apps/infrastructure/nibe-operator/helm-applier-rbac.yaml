@@ -1,6 +1,6 @@
 # nibe/nibe-helm: the identity helm-controller installs and upgrades the nibe chart as (HelmRelease
 # spec.serviceAccountName, required by admission-guards.yaml). The kinds cchifor/nibe's chart renders (deploy/helm/nibe:
-# Deployment, Service, ServiceAccount, PVC, NetworkPolicy, optionally a Secret) with full CRUD so upgrades and
+# Deployment, Service, ServiceAccount, PVC, NetworkPolicy) with full CRUD so upgrades and
 # uninstalls work, plus Helm's release storage (Secrets in this namespace). Moved here from the app repo's
 # appliers.yaml (PR #2): the app's unit may not write RBAC. Read-only on pods/replicasets for readiness tracking.
 # A namespaced Role: nothing outside `nibe`, nothing cluster-scoped, no RBAC writes.
@@ -30,8 +30,8 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, watch]
-  # secrets: Helm's release storage, and the chart's optional credentials Secret (unused on ailab: the owner enters
-  # the credential in the app's own settings).
+  # secrets: Helm's release storage. The chart renders no Secret on ailab: its auth Secret (nibe-auth) comes from SOPS
+  # (clusters/ai/nibe-git-auth.yaml), and the owner enters the heat pump's credential in the app's own settings.
   - apiGroups: [""]
     resources: [services, serviceaccounts, configmaps, secrets, persistentvolumeclaims]
     verbs: [get, list, watch, create, update, patch, delete]
