@@ -794,6 +794,8 @@ pr_reviewer_guarded_paths:
   - .gitea/workflows/
   - .github/workflows/
 pr_reviewer_allow_cidr: "{{ lan_cidr | default('192.168.0.0/24') }}"
+# The Kubernetes nodes' zone, Infra (C2), on the webhook port: Gitea's deliveries egress as its node.
+pr_reviewer_cluster_cidrs: ["192.168.2.0/24"]
 
 # Fail the play when the Gitea org-webhook configuration cannot be READ or is wrong.
 # On by default: an unverifiable delivery path is the precise condition that let reviews die

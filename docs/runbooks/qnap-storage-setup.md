@@ -136,9 +136,23 @@ it. Security matters here: the factory `/etc/config/snmpd.conf` ships **`rwcommu
 writable agent — so it was rewritten before the service was started:
 
 - `rwcommunity` removed entirely; a single random read-only community
-- source-restricted to `192.168.0.0/23` + `10.55.0.0/24` + `10.55.1.0/24`
+- source-restricted to `192.168.0.0/23` + `10.55.0.0/24` + `10.55.1.0/24`, plus `192.168.2.41/32`,
+  `192.168.2.42/32` and `192.168.2.43/32` (added 2026-12-30): the Talos control planes on Infra. The exporter runs
+  on a control plane, and Cilium masquerades its SNMP requests to that node's address. It is not pinned: it lands
+  only on a control plane because the agent nodes carry the `dedicated=agent:NoSchedule` taint and it has no
+  toleration. If that changes, the new node's address needs a line too.
 - community lives in the SOPS secret `qnap-snmp-auth` (monitoring ns); original config saved as
-  `/etc/config/snmpd.conf.bak.audit`
+  `/etc/config/snmpd.conf.bak.audit`, the config before the 2026-12-30 change as
+  `/etc/config/snmpd.conf.bak-c2-20261230`
+- the file also carries a bare `rocommunity6` line (no community, no source), left as found; its effect is not
+  verified yet
+
+To add a source, back the file up beside it first (`snmpd.conf.bak-<tag>-<date>`), then copy an existing
+`rocommunity` line in the file and change only its source, so the community never leaves the NAS. Then restart
+only the agent: `/etc/init.d/snmp restart` (it starts `snmpd -c /etc/config/snmpd.conf` and does not regenerate
+that file), and check it listens: `netstat -anu | grep ':161 '`. That shows the agent is up, not that the new
+source is accepted: confirm that in Prometheus, where `up{job="qnap-snmp-exporter"}` is 1 and
+`qnap_disk_smart_status` has fresh samples.
 
 **If you ever re-enable SNMP from the QNAP UI, re-check that `rwcommunity` did not come back.**
 

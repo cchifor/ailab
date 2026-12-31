@@ -1,0 +1,43 @@
+---
+# Ubuntu's own upgrades are off: in every clone (vars/main.yml, relay_agent_vm_units_off, has the why) and from here on in the build.
+#
+# BEFORE THE FIRST INSTALL. The build machine is an Ubuntu that has booted, so its timers run. An upgrade that begins while the role
+# works holds apt's lock, and an install fails that finds the lock taken for longer than ansible waits. The guard of build_guard.yml
+# does not help here: it keeps a package's scripts from starting a service, and says nothing to systemd's timers.
+# The order inside this file: the timers stop first, so that no new upgrade begins. One that has begun is waited for and never
+# stopped, because that would leave packages half installed. Then the masks.
+- name: See whether systemd runs on this machine
+  ansible.builtin.stat:
+    path: /run/systemd/system
+  register: relay_agent_vm_systemd_runs
+
+- name: Stop the timers of Ubuntu's own upgrades
+  ansible.builtin.command:
+    argv: [systemctl, stop, "{{ item }}"]
+  loop: "{{ relay_agent_vm_units_off | select('search', '[.]timer$') | list }}"
+  changed_when: false
+  when: relay_agent_vm_systemd_runs.stat.exists
+
+# Fifteen minutes for each, and then the build stops: nothing is masked under an upgrade that works. `systemctl is-active` says
+# `activating` of these two services for as long as they work, and its exit status is not 0 for one that is over.
+- name: Wait until an upgrade that has begun is over
+  ansible.builtin.command:
+    argv: [systemctl, is-active, "{{ item }}"]
+  loop: "{{ relay_agent_vm_units_off | select('search', '[.]timer$') | map('regex_replace', '[.]timer$', '.service') | list }}"
+  register: relay_agent_vm_own_upgrade
+  until: relay_agent_vm_own_upgrade.stdout in ['inactive', 'failed']
+  retries: 90
+  delay: 10
+  check_mode: false
+  changed_when: false
+  failed_when: relay_agent_vm_own_upgrade.stdout not in ['inactive', 'failed']
+  when: relay_agent_vm_systemd_runs.stat.exists
+
+# The link is what `systemctl mask` makes. It needs no systemd that runs, and an upgrade of the package leaves it alone.
+# unattended-upgrades.service goes on in the build machine: it installs nothing and waits for the shutdown.
+- name: Keep the units of Ubuntu's own upgrades off
+  ansible.builtin.file:
+    src: /dev/null
+    dest: "/etc/systemd/system/{{ item }}"
+    state: link
+  loop: "{{ relay_agent_vm_units_off }}"

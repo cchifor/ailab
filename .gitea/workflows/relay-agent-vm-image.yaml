@@ -1,5 +1,5 @@
-# DRAFT (relay VM-per-agent provider plan, stages S17a and S17b). This workflow has never run.
-# IT STARTS BY HAND ONLY: no pull request and no merge starts it.
+# Relay VM-per-agent provider plan, stages S17a and S17b.
+# IT STARTS BY HAND ONLY: no pull request and no merge starts it. "WHY NO TRIGGER" below says why, and when somebody starts it.
 #
 # The Relay agent VM image role (ansible/roles/relay_agent_vm): role lint, the role applied to a plain Ubuntu 24.04
 # container, and the first boot of what came out of it. The plan's success measures for S17a and S17b are this job passing:
@@ -11,8 +11,12 @@
 # aggregator, no `continue-on-error`, no `if:`, no `|| true`, and a timeout. A tool that cannot be installed
 # fails the step; nothing is skipped.
 #
-# WHAT THE OPERATOR MUST CONFIRM BEFORE THE FIRST RUN (docs/runbooks/relay-agent-vm-image.md, "CI"). After a green one, a pull
-# request of its own gives `on:` its two triggers, `pull_request` and `push` to main, both for the paths listed there:
+# WHY NO TRIGGER (docs/runbooks/relay-agent-vm-image.md, "CI"). The merge rule of main waits for every check that reports on a pull
+# request (scripts/owner-ops/ailab-main-merge-rule.json), so a trigger would make this one required. It takes a quarter of an hour
+# and needs what the hosts below serve on that day, so it can be red without a fault of the request. SO SOMEBODY STARTS IT, on the
+# request's branch and before the merge, when a request changes one of the paths above `on:`.
+#
+# WHAT IT NEEDS OF A RUNNER:
 #   * the converge step installs the whole image in a container on the runner, so it needs the network: Ubuntu's
 #     archive, cloud-images.ubuntu.com, PyPI, download.docker.com, deb.nodesource.com, pkgs.k8s.io, the npm registry, nodejs.org,
 #     github.com release downloads, get.helm.sh and static.rust-lang.org, and, once a relay release is pinned, the estate's
@@ -24,8 +28,8 @@
 #   * the two pins marked PIN below.
 name: relay-agent-vm-image
 
-# The paths of the two triggers to come: the role and its playbook, the relay release the image is built from and what
-# unpacks it, what the role reads from the dev_worker role and from scripts/, and this file:
+# Start it for a request that changes one of these: the role and its playbook, the relay release the image is built from and
+# what unpacks it, what the role reads from the dev_worker role and from scripts/, and this file:
 #   ansible/roles/relay_agent_vm/**                       ansible/relay-agent-vm-image.yml
 #   ansible/relay-agent-vm-image-inputs.yml               scripts/relay_agent_guest_units.py
 #   scripts/tests/relay_guest_release.py                  scripts/tools-parity.py
@@ -52,8 +56,8 @@ jobs:
       - uses: actions/checkout@v7
 
       # ansible-core is the version relay-router-workers.yaml pins. PIN: ansible-lint and yamllint have no
-      # version in this repository yet; 26.9.0 and 1.38.0 are what the role was drafted against (yamllint ran;
-      # ansible-lint did not, see the runbook). The role uses ansible.builtin modules only, so no collection.
+      # version in this repository yet; 26.9.0 and 1.38.0 are what the role was drafted against, and both ran here
+      # without a finding. The role uses ansible.builtin modules only, so no collection.
       - name: Role lint (yamllint, ansible-lint, syntax check)
         shell: bash
         run: |

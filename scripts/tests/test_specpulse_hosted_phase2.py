@@ -75,7 +75,7 @@ IDENTITY_INGRESS = [
     ((EDGE, EDGE_PROXY[1]), 8080),
 ]
 APP_INGRESS = [((EDGE, EDGE_PROXY[1]), 8000)]
-VIP = "192.168.0.51"
+VIP = "192.168.2.51"  # kubernetes/edge/hostnames.yaml `vip`, on the Infra VLAN since C2's edge cutover
 HOST_ALIASES = {"identity": {"auth.specpulse.ai": VIP}, "app": {"specpulse.ai": VIP, "auth.specpulse.ai": VIP}}
 PRIVATE_EXCEPT = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8",
                   "100.64.0.0/10", "0.0.0.0/8", "224.0.0.0/4", "240.0.0.0/4", "198.18.0.0/15")
@@ -316,6 +316,36 @@ class Phase2(unittest.TestCase):
                 self.assertTrue(reg["hosts"][key].get("cluster_access"), name)
                 self.assertFalse(reg["hosts"][key].get("cluster_dns"), name)
         self.assertNotIn("hostAliases", self.installer()["spec"]["template"]["spec"])
+
+    def test_the_clone_script_asks_the_registrys_vip_also_from_a_scratch_copy(self):
+        """scripts/specpulse-clone/run.sh: the rendered `vip` beside a checkout's script, its own copy of it elsewhere."""
+        text = (base.REPO / "scripts/specpulse-clone/run.sh").read_text(encoding="utf-8")
+        part = re.search(r"^EDGE_VIP=\S+\nedge_vip\(\) \{\n.*?^\}\n", text, re.M | re.S)
+        self.assertIsNotNone(part, "run.sh has no EDGE_VIP with edge_vip() below it")
+        self.assertIn('vip=$(edge_vip) || die', text)
+        self.assertEqual(re.findall(r'--resolve\s+(\S+)', text), ['"specpulse.ai:443:$vip"'])  # no address of its own
+
+        def ask(folder):
+            return subprocess.run(["bash", "-c", f'set -euo pipefail\nD=$1\n{part[0]}edge_vip', "-", str(folder)],
+                                  capture_output=True, text=True, check=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch, checkout = pathlib.Path(tmp, "scratch"), pathlib.Path(tmp, "checkout")
+            other, edge = checkout / "scripts/specpulse-clone", checkout / "kubernetes/edge"
+            for d in (scratch, other, edge):
+                d.mkdir(parents=True)
+            (edge / "lan-hosts.json").write_text('{"vip": "192.0.2.1"}', encoding="utf-8")  # another address: it is read
+            for d, want in ((base.REPO / "scripts/specpulse-clone", VIP), (scratch, VIP), (other, "192.0.2.1")):
+                r = ask(d)
+                self.assertEqual((r.returncode, r.stdout.strip()), (0, want), f"{d}: {r.stderr}")
+            for broken in ("", "{}", None):  # a checkout whose rendered file is empty, has no `vip`, or is not there
+                if broken is None:
+                    (edge / "lan-hosts.json").unlink()
+                else:
+                    (edge / "lan-hosts.json").write_text(broken, encoding="utf-8")
+                r = ask(other)
+                self.assertNotEqual(r.returncode, 0, repr(broken))
+                self.assertEqual(r.stdout, "", repr(broken))
 
     def test_the_edge_grants_negative_fixtures(self):
         ident = self.labels(self.find("Deployment", "identity"))

@@ -6232,15 +6232,38 @@ class ReviewerModeTest(unittest.TestCase):
         for state in ("inactive", "active"):
             self.values[service["register"]] = {"status": {"ActiveState": state}}
             self.assertEqual(state == "active", self.matches(service["failed_when"]))
-        progress, firewall, files, overrides, reload, verify, receipt, state, clear = tasks[check + 1:]
+        after = tasks[check + 1:]
+
+        def named(name):
+            found = [t for t in after if t.get("name") == name]
+            self.assertEqual(1, len(found), f"remove-legacy.yml: one task named {name!r} after the check")
+            return found[0]
+
+        progress = named("Save the complete verified manifest once before any deletion")
+        files = named("Remove the legacy service, helpers, credentials and stale metrics")
+        overrides = named("Remove local legacy timers and drop-ins")
+        reload = named("Reload systemd after legacy unit removal")
+        verify = named("Verify the deployment including every local timer and drop-in is gone")
+        receipt = named("Record both verified archive digests for subsequent converges")
+        state = named("Remove the archived legacy state last")
+        clear = named("Clear the progress marker after state removal")
+        # The webhook port's closes, one per allow rule in legacy.yml (Home, and the nodes' zone since #2996), come
+        # right after the progress marker. Nothing else runs after the check, and the order is the removal's.
+        closes = [t for t in after if "community.general.ufw" in t]
+        self.assertEqual([progress, *closes, files, overrides, reload, verify, receipt, state, clear], after)
         for status in ("absent", "resuming", "verified"):
             self.values[verify["register"]] = {"rc": 0, "stdout": json.dumps({"status": status})}
             self.assertEqual(status != "absent", self.matches(verify["failed_when"]))
         legacy = self.tasks("tasks/legacy.yml")
-        rule, = [t["community.general.ufw"] for t in legacy if "community.general.ufw" in t]
-        rule.pop("comment")
-        self.assertEqual(dict(rule, delete=True), firewall["community.general.ufw"])
-        self.assertEqual("8477", self.render(rule["to_port"]))
+        allows = [t for t in legacy if "community.general.ufw" in t]
+        self.assertTrue(allows, "legacy.yml opens the webhook port")
+        self.assertEqual(len(allows), len(closes), "each webhook allow rule in legacy.yml has its close")
+        for allow, close in zip(allows, closes):
+            rule = dict(allow["community.general.ufw"])
+            rule.pop("comment")
+            self.assertEqual(dict(rule, delete=True), close["community.general.ufw"])
+            self.assertEqual(allow.get("loop"), close.get("loop"))
+            self.assertEqual("8477", self.render(rule["to_port"]))
         play, = self.tasks("../../reviewers.yml")
         self.assertNotIn("8477", str(play["pre_tasks"]))
         markers = [t["ansible.builtin.copy"]["dest"] for t in (progress, receipt)]

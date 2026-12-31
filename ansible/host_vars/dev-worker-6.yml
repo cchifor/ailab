@@ -8,6 +8,12 @@
 # worker identity"); without them the guarded switch rolls the slot back to the shared dev-worker-bot.
 dev_worker_gitea_identity_cutover: true
 
+# gh and git on https://github.com as the owner's GitHub account (dev_worker_github_user, cchifor), only on this
+# slot (2026-12-30): the bao agent renders ~/.config/gh/hosts.yml from github_token in af/dev-workers/dev-worker-6,
+# seeded from dev-worker-6.json in devworker-seeds.sops.yaml (#2947). Until that field is readable the converge
+# renders nothing and says so. docs/runbooks/openbao-dev-workers.md, "GitHub login (per host)".
+dev_worker_github_token_from_openbao: true
+
 # No web terminal: the owner wants none in public for this slot (2026-12-28: LAN and SSH only), so it has no
 # dw6.chifor.me and no Cloudflare Access app. web_gate.yml refuses to run without an Access AUD in
 # dev_worker_web_access_aud, so ttyd stays off and the slot is reached by SSH. A LAN-only web terminal would

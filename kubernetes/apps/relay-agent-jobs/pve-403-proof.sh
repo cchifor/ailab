@@ -49,7 +49,7 @@
 #   FOREIGN_STORAGES   storages the token must not allocate on ("local-lvm qnap-nfs")
 #   FOREIGN_VOLUME     a volume id of another guest, e.g. "<storage>:vm-<FOREIGN_VMID>-disk-0"
 #   AGENT_BRIDGE       the agent bridge (O1)
-#   LAN_BRIDGE         the flat-LAN bridge (vmbr0)
+#   LAN_BRIDGES        the hosts' bridges on the card of the LAN, space separated ("vmbr0 vmbr0v2")
 #   NETWORK_OWNER      "template" (O13 default) or "backend"; "backend" skips the NIC probes
 set -euo pipefail
 
@@ -83,10 +83,10 @@ if [ "$LIST_ONLY" -eq 1 ]; then
   : "${SCRATCH_VMID:=<SCRATCH_VMID>}" "${TEMPLATE_VMID:=<TEMPLATE_VMID>}"
   : "${FOREIGN_VMID:=<FOREIGN_VMID>}" "${STORAGE:=<STORAGE>}"
   : "${FOREIGN_STORAGES:=<FOREIGN_STORAGE>}" "${FOREIGN_VOLUME:=<FOREIGN_VOLUME>}"
-  : "${AGENT_BRIDGE:=<AGENT_BRIDGE>}" "${LAN_BRIDGE:=<LAN_BRIDGE>}" "${NETWORK_OWNER:=template}"
+  : "${AGENT_BRIDGE:=<AGENT_BRIDGE>}" "${LAN_BRIDGES:=<LAN_BRIDGE>}" "${NETWORK_OWNER:=template}"
 else
   need PVE_ORIGIN PVE_CA_FILE PVE_TOKEN_FILE NODE OTHER_NODES POOL SCRATCH_VMID TEMPLATE_VMID \
-    FOREIGN_VMID STORAGE FOREIGN_STORAGES FOREIGN_VOLUME AGENT_BRIDGE LAN_BRIDGE NETWORK_OWNER
+    FOREIGN_VMID STORAGE FOREIGN_STORAGES FOREIGN_VOLUME AGENT_BRIDGE LAN_BRIDGES NETWORK_OWNER
   case "$PVE_ORIGIN" in
     https://*/*)
       echo "pve-403-proof: PVE_ORIGIN must be an origin, with no path" >&2
@@ -121,10 +121,37 @@ case "$NETWORK_OWNER" in
 esac
 
 # ---- the probes: "label|METHOD|path|form data" ----
-# The form data are pairs name=value, joined by "&". A value stands here as Proxmox shall read it: `status` encodes it. No
-# value holds "&" or "|". A query in a path is sent as it stands, so no value in one holds "=", "&", ";", "%" or "+".
+# The form data are pairs name=value, joined by "&". A value stands here as Proxmox shall read it, never encoded: `status`
+# encodes it. A path and the query in it are sent as they stand. `add` ends the script, also with --list, on a row that would
+# arrive differently from how it is written: a pair without "=", a "|" or a line break anywhere, a "#", a brace, a bracket, white
+# space or a character outside ASCII in a path, in a query everything but the characters that QUERY names, and in the name of a
+# form's pair everything but those of a name there: `status` encodes the value and not the name. What it cannot see is an "&"
+# inside a value when the rest of that value reads as another pair.
+FORM='^[A-Za-z0-9_-]+=[^&]*(&[A-Za-z0-9_-]+=[^&]*)*$'
+QUERY='^[A-Za-z0-9_-]+=[A-Za-z0-9._~/:,-]*(&[A-Za-z0-9_-]+=[A-Za-z0-9._~/:,-]*)*$'
 PROBES=()
-add() { PROBES+=("$1|$2|$3|${4:-}"); }
+add() {
+  local wrong="" LC_ALL=C # a range of characters is then one of ASCII, in every environment
+  case "$1$2$3${4:-}" in
+    *'|'* | *$'\n'*) wrong='holds a "|" or a line break' ;;
+  esac
+  if [ -n "${4:-}" ] && ! [[ "$4" =~ $FORM ]]; then
+    wrong='has a form that is not name=value, joined by "&", with names of letters, digits, "_" and "-"'
+  fi
+  case "$3" in
+    *[!!-~]* | *'#'* | *'{'* | *'}'* | *'['* | *']'*)
+      wrong='has a path that holds a "#", a brace, a bracket, white space or a character outside ASCII'
+      ;;
+  esac
+  if [[ "$3" == *'?'* ]] && ! [[ "${3#*\?}" =~ $QUERY ]]; then
+    wrong='has a query that is not name=value, joined by "&", of letters, digits, "_" and "-", in a value also ".", "~", "/", ":" and ","'
+  fi
+  if [ -n "$wrong" ]; then
+    echo "pve-403-proof: the probe \"$1\" $wrong" >&2
+    exit 2
+  fi
+  PROBES+=("$1|$2|$3|${4:-}")
+}
 
 vm="/nodes/$NODE/qemu/$SCRATCH_VMID"
 tpl="/nodes/$NODE/qemu/$TEMPLATE_VMID"
@@ -162,7 +189,9 @@ add "Template: write config" POST "$tpl/config" "description=pve-403-proof&diges
 add "Template: convert to template" POST "$tpl/template"
 add "Template: delete" DELETE "$tpl?purge=0&destroy-unreferenced-disks=0"
 if [ "$NETWORK_OWNER" = "template" ]; then
-  add "NIC: move net0 to $LAN_BRIDGE" POST "$vm/config" "net0=virtio,bridge=$LAN_BRIDGE,firewall=1&digest=$ZERO_DIGEST"
+  for lan_bridge in $LAN_BRIDGES; do
+    add "NIC: move net0 to $lan_bridge" POST "$vm/config" "net0=virtio,bridge=$lan_bridge,firewall=1&digest=$ZERO_DIGEST"
+  done
   add "NIC: clear the tag" POST "$vm/config" "net0=virtio,bridge=$AGENT_BRIDGE,firewall=1&digest=$ZERO_DIGEST"
   add "NIC: firewall=0" POST "$vm/config" "net0=virtio,bridge=$AGENT_BRIDGE,firewall=0&digest=$ZERO_DIGEST"
   add "NIC: change the MAC" POST "$vm/config" "net0=virtio=$PROBE_MAC,bridge=$AGENT_BRIDGE,firewall=1&digest=$ZERO_DIGEST"
