@@ -1121,10 +1121,10 @@ look at its approver again.
 **Approving a host an owner decision names (2026-12-31).** This is Fleet's Approve of a waiting host
 (`POST /api/connectors/:id/authorize` with the request's `revision`, admin only, `decideHost` in Relay's
 `server/host-decisions.ts`). `KEY` is an `APPROVE_DECISIONS` entry in `relay-admin-call.py`, and it lists the exact
-names it covers and the account their connectors run as. The one entry, `2026-12-31-dev-workers-5-6`, lists
-`dev-worker-5` and `dev-worker-6`. Any other name or account is refused before a request is sent, and so is every name
-while the entry's text begins with `PENDING`: the owner's words replace it by a commit. The entry is taken out of the
-file once both hosts are approved.
+names it covers and the account their connectors run as. The one entry, `2026-12-31-dev-workers-5-6`, holds the owner's
+words and lists `dev-worker-5` and `dev-worker-6`. Any other name or account is refused before a request is sent, and so
+is every name of an entry whose text begins with `PENDING`. The entry is taken out of the file once both hosts are
+approved.
 
 ```bash
 # 1. On the machine: the connector's own line "Waiting for ... approval at ... (installation ID)" names the ID.

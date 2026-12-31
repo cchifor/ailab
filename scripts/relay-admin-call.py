@@ -697,8 +697,8 @@ CLUSTER_AGENT_FIELDS = ("workerId", "name", "state", "removed", "holdsStorage", 
 # still begins with PENDING approves nothing. An entry is taken out once all its hosts are approved.
 APPROVE_DECISIONS = {
     "2026-12-31-dev-workers-5-6": {
-        "text": "PENDING: the owner, 2026-12-31, as the operator reported it: the operator approves the hosts "
-                "dev-worker-5 and dev-worker-6",
+        "text": "the owner, 2026-12-31 about 18:06Z: \"yes on the approve step for dw5 and dw6\", asked whether "
+                "this tool may approve the hosts dev-worker-5 and dev-worker-6",
         "hosts": ("dev-worker-5", "dev-worker-6"),
         "account": "c4",
     },
