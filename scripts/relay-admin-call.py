@@ -142,11 +142,14 @@ from __future__ import annotations
 
 import argparse
 import html
+import http.client
 import http.cookiejar
 import json
 import math
+import os
 import re
 import sys
+import traceback
 import urllib.error
 import urllib.parse
 import time
@@ -414,9 +417,14 @@ def _call(c: Client, method: str, path: str, payload: dict | None = None) -> dic
 
 
 def _failure(e: Exception) -> str:
-    """How every report and every line names an exception: its type, and its words when it is a network failure (OSError: a
-    timeout, a reset, a URLError) or this tool's own (Fail). Of any other exception the type alone."""
-    return f"{type(e).__name__}: {e}"[:200] if isinstance(e, (OSError, Fail)) else type(e).__name__
+    """How every report and every line names an exception. A network failure (OSError: a timeout, a reset, a URLError; and
+    IncompleteRead) and this tool's own (Fail): the type and the words. Any other: the type and the place, which is the last
+    line of this file that it came through, such as `KeyError (relay-admin-call.py:512)`."""
+    if isinstance(e, (OSError, http.client.IncompleteRead, Fail)):
+        return f"{type(e).__name__}: {e}"[:200]
+    here = _failure.__code__.co_filename
+    lines = [line for frame, line in traceback.walk_tb(e.__traceback__) if frame.f_code.co_filename == here]
+    return type(e).__name__ + (f" ({os.path.basename(here)}:{lines[-1]})" if lines else "")
 
 
 def _read_back(fn):
@@ -1373,7 +1381,7 @@ def remove_cluster_agent(c: Client, worker: str, name: str, installation: str, d
         try:
             why = worker_refusal(c, worker, name, installation, now_ms, rows[0].get("environmentId"))
         except Exception as ex:  # noqa: BLE001 - nothing sent yet: refuse, and keep the list's row in the report
-            why = f"the worker view could not be read ({type(ex).__name__})"
+            why = f"the worker view could not be read: {_failure(ex)}"
     if why:
         e = Fail(f"remove-cluster-agent: refused, nothing sent: {why}")
         e.report = report  # main prints what the list showed, so the operator can look
@@ -1482,14 +1490,16 @@ def main() -> int:
         p.error("password expected on stdin")
 
     c = Client(a.relay)
-    rc = 0
+    rc, lost = 0, ""
     try:
         login(c, a.username, password)
         password = ""
         if a.op == "enrollment-token":
             op_id = str(uuid.uuid4())
+            lost = "; the answer is lost, so a token may have been issued: a new call takes a new operation id"
             st, out = c.api("POST", f"/api/infrastructure/installations/{a.id}/enrollment-token",
                             {"operationId": op_id, "enrollmentTtlSeconds": a.ttl})
+            lost = ""
             print(json.dumps({"status": st, "operationId": op_id, "receipt": redact(out)}), file=sys.stderr)
             # The reissue route answers 200 (approve answers 201). A replay returns the stored receipt,
             # whose token is null: only a fresh (replayed=false) receipt carries the token, once.
@@ -1626,7 +1636,7 @@ def main() -> int:
         print(f"relay-admin-call: {e}", file=sys.stderr)
         rc = e.rc
     except Exception as e:  # noqa: BLE001
-        print(f"relay-admin-call: {_failure(e)}", file=sys.stderr)
+        print(f"relay-admin-call: {a.op}: {_failure(e)}{lost}", file=sys.stderr)
         rc = 1
     finally:
         try:

@@ -1,9 +1,12 @@
 """Offline tests for scripts/relay-admin-call.py (no network): login-form parsing, redaction, the
 allowlist and argument validation. The live flow is exercised by `relay-operator.py call me`."""
+import ast
+import http.client
 import importlib.util
 import io
 import json
 import pathlib
+import re
 import sys
 import time
 import unittest
@@ -1663,7 +1666,7 @@ class RemoveClusterAgent(unittest.TestCase):
 
         hub = WorkerViewRaises()
         rc, out, err = self.run_rm(hub)
-        self.assertEqual((rc, "the worker view could not be read (TimeoutError)" in err, hub.posts()), (2, True, []))
+        self.assertEqual((rc, "the worker view could not be read: TimeoutError: timed out\n" in err, hub.posts()), (2, True, []))
         self.assertIn('"state": "deleted"', out)  # the list's row is still printed
 
     def test_arguments(self):
@@ -2094,19 +2097,29 @@ class ApproveHost(unittest.TestCase):
                 self.assertEqual(json.loads(out)["sent"], bool(sent))
                 self.assertEqual(f.calls[-1][:2], ("POST", "/api/auth/logout"))
 
+    def named(self, said, words, step="c.api("):
+        """SAID is how the tool names an exception: WORDS, or for a type alone the type and the line of the tool that has STEP."""
+        if ":" in words:
+            return self.assertEqual(said, words)
+        place = re.fullmatch(rf"{words} \(relay-admin-call\.py:([0-9]+)\)", said)
+        self.assertIsNotNone(place, said)
+        self.assertIn(step, _MOD_PATH.read_text(encoding="utf-8").splitlines()[int(place[1]) - 1])
+
     def test_only_a_network_failure_is_printed_with_its_words(self):
-        """Of any other exception the type alone."""
-        other = ValueError("OTHER-WORDS")
-        reset = rac.urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer"))
-        for e, words in ((other, "ValueError"), (reset, "URLError: <urlopen error [Errno 104] Connection reset by peer>")):
-            rc, out, err = run_main(self.ARGV, FakeApprovals(raises=e), logout=mock.Mock(side_effect=e))
-            self.assertEqual((rc, json.loads(out)["error"], json.loads(out)["approved"]), (4, words, True))
-            self.assertIn(f"relay-admin-call: logout failed: {words}\n", err)
-            self.assertNotIn("OTHER-WORDS", out + err)
+        """Of any other exception the type and the place."""
+        for failure, words in (
+                (lambda: ValueError("OTHER-WORDS"), "ValueError"),
+                (lambda: rac.urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer")),
+                 "URLError: <urlopen error [Errno 104] Connection reset by peer>")):
+            rc, out, err = run_main(self.ARGV, FakeApprovals(raises=failure()), logout=mock.Mock(side_effect=failure()))
+            self.assertEqual((rc, json.loads(out)["approved"]), (4, True))
+            self.named(json.loads(out)["error"], words)
+            self.named(re.search(r"relay-admin-call: logout failed: (.*)\n", err)[1], words, "logout(c)")
+        self.assertEqual(rac._failure(ValueError("OTHER-WORDS")), "ValueError", "one that was never raised has no place")
 
     def test_every_report_of_a_change_names_a_failure_the_same_way(self):
-        """The change was made and its answer is lost, or the read after it fails: the report has the type of the exception,
-        and its words when it is a network failure or this tool's own. What was there before stays in the report."""
+        """The change was made and its answer is lost, or the read after it fails. The report names the exception, and keeps what
+        was there before. A lost answer has no status, and the read after it still decides; without that read nothing is said."""
         def broken(hub, e, at):
             """HUB, which raises E instead of the answer to the change (`sent`), or at every read after it (`read`)."""
             api, sent = hub.api, []
@@ -2122,45 +2135,87 @@ class ApproveHost(unittest.TestCase):
                 return answer
             hub.api = call
             return hub
-        operations = {
+        operations = {  # the hub, the call, and what the read decides when the answer is lost
             "revoke-agent-key": (lambda: FakeClient([key()]),
-                                 lambda c: rac.revoke_key(c, KEY_ID, NAME, None, now=NOW)),
+                                 lambda c: rac.revoke_key(c, KEY_ID, NAME, None, now=NOW), "revoked", True),
             "retire-holder-observation": (FakeHolderHub, lambda c: rac.retire_observation(
-                c, CONN, HOLDER, JOURNAL, OBS_AT, "operator session", OP)),
-            "revoke-launch-profile": (FakeProfiles, lambda c: rac.revoke_profile(c, PROFILE, 2, "canary-pi-codex")),
+                c, CONN, HOLDER, JOURNAL, OBS_AT, "operator session", OP), "retired", False),  # it needs the answer too
+            "revoke-launch-profile": (FakeProfiles, lambda c: rac.revoke_profile(c, PROFILE, 2, "canary-pi-codex"),
+                                      "revoked", True),
             "revoke-router-binding": (FakeRouter, lambda c: rac.revoke_binding(
-                c, BINDING, "dw1 canary codex", "canary-pi-codex", 3, CONN, OP)),
-            "delete-host": (FakeFleet, lambda c: rac.delete_host(c, HOST, HOST_NAME, 4, SEEN_LONG_AGO, now=NOW)),
+                c, BINDING, "dw1 canary codex", "canary-pi-codex", 3, CONN, OP), "accepted", True),
+            "delete-host": (FakeFleet, lambda c: rac.delete_host(c, HOST, HOST_NAME, 4, SEEN_LONG_AGO, now=NOW),
+                            "deleted", True),
             "remove-cluster-agent": (FakeClusterHub, lambda c: rac.remove_cluster_agent(
-                c, RM_WORKER, RM_NAME, RM_INST, RM_DECISION, now=RM_NOW)),
-            "approve-host": (FakeApprovals, self.approve)}
-        failures = ((ValueError("OTHER-WORDS"), "ValueError"), (TimeoutError("timed out"), "TimeoutError: timed out"),
-                    (rac.Fail("GET /api/x: HTTP 502"), "Fail: GET /api/x: HTTP 502"),
-                    (OSError("x" * 300), "OSError: " + "x" * 191))
-        for op, (hub, run) in operations.items():
-            for e, words in failures:
-                with self.subTest(op, e=type(e).__name__):
-                    out = run(broken(hub(), e, "sent"))
-                    self.assertEqual(out.get("delete", out)["error"], words)
-                    out = run(broken(hub(), e, "read"))
-                    self.assertEqual((out["readBackError"], bool(out["before"])), (words, True))
+                c, RM_WORKER, RM_NAME, RM_INST, RM_DECISION, now=RM_NOW), "removed", True),
+            "approve-host": (FakeApprovals, self.approve, "approved", True)}
+        failures = ((lambda: ValueError("OTHER-WORDS"), "ValueError"),
+                    (lambda: http.client.BadStatusLine("OTHER-WORDS"), "BadStatusLine"),
+                    (lambda: http.client.IncompleteRead(b"abc", 5),
+                     "IncompleteRead: IncompleteRead(3 bytes read, 5 more expected)"),
+                    (lambda: TimeoutError("timed out"), "TimeoutError: timed out"),
+                    (lambda: rac.Fail("GET /api/x: HTTP 502"), "Fail: GET /api/x: HTTP 502"),
+                    (lambda: OSError("x" * 300), "OSError: " + "x" * 191))
+        for op, (hub, run, flag, decided) in operations.items():
+            for failure, words in failures:
+                with self.subTest(op, words=words[:30]):
+                    out = run(broken(hub(), failure(), "sent"))
+                    answer = out.get("delete", out)
+                    self.named(answer["error"], words)
+                    self.assertEqual((answer["status"], bool(out["before"]), out[flag]), (None, True, decided))
+                    out = run(broken(hub(), failure(), "read"))
+                    self.named(out["readBackError"], words)
+                    self.assertIn(out.get("delete", out)["status"], (200, 202))
+                    self.assertEqual((bool(out["before"]), out[flag]), (True, None))
 
-    def test_main_names_an_exception_that_is_not_its_own_the_same_way(self):
-        """It ends with 1, whether the logout closed the session or not."""
-        for e, words in ((ValueError("OTHER-WORDS"), "ValueError"), (TimeoutError("timed out"), "TimeoutError: timed out")):
-            for closed in (True, False):
-                with self.subTest(words, closed=closed):
-                    c = mock.Mock()
-                    c.api.side_effect = e
-                    said = run_main(["me"], c, logout=lambda _: ("the logout's line", closed))
-                    self.assertEqual(said, (1, "", f"relay-admin-call: {words}\nrelay-admin-call: the logout's line\n"))
-                    c.api.assert_called_once_with("GET", "/api/auth/me")
+    def test_main_names_the_operation_and_the_exception(self):
+        """It ends with 1, whether the logout closed the session or not. A lost answer to enrollment-token has a hint."""
+        hint = "; the answer is lost, so a token may have been issued: a new call takes a new operation id"
+        for argv, more in ((["me"], ""), (["enrollment-token", INST], hint)):
+            for failure, words in ((lambda: ValueError("OTHER-WORDS"), "ValueError"),
+                                   (lambda: TimeoutError("timed out"), "TimeoutError: timed out")):
+                for closed in (True, False):
+                    with self.subTest(argv[0], words=words, closed=closed):
+                        c = mock.Mock()
+                        c.api.side_effect = failure()
+                        rc, out, err = run_main(argv, c, logout=lambda _: ("the logout's line", closed))
+                        self.assertEqual((rc, out, c.api.call_count), (1, "", 1))
+                        said = re.fullmatch(rf"relay-admin-call: {argv[0]}: (.*){re.escape(more)}\n"
+                                            r"relay-admin-call: the logout's line\n", err)
+                        self.assertIsNotNone(said, err)
+                        self.named(said[1], words)
+        c = mock.Mock()
+        c.api.return_value = 200, object()  # the answer is there, and json cannot write it: the tool's line, not json's
+        rc, out, err = run_main(["enrollment-token", INST], c)
+        self.assertEqual((rc, out, "the answer is lost" in err), (1, "", False))
+        self.named(re.search(r"enrollment-token: (.*)\n", err)[1], "TypeError", "print(json.dumps(")
 
-    def test_no_other_place_prints_the_words_of_an_exception(self):
+    @staticmethod
+    def other_uses(source):
+        """The lines that use what an `except ... as NAME` caught for anything but `_failure(NAME)` and the parts below."""
+        parts = {"Fail": {"rc", "report"}, "urllib.error.HTTPError": {"code", "headers", "read"}}
+        found = []
+        for handler in ast.walk(ast.parse(source)):
+            if not isinstance(handler, ast.ExceptHandler) or not handler.name:
+                continue
+            own, nodes = parts.get(ast.unparse(handler.type), set()), list(ast.walk(handler))
+            fine = {id(n.value) for n in nodes if isinstance(n, ast.Attribute) and n.attr in own}
+            for n in nodes:
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.args:
+                    read = n.func.id == "getattr" and isinstance(n.args[1], ast.Constant) and n.args[1].value in own
+                    if n.func.id == "_failure" or read:
+                        fine.add(id(n.args[0]))
+            found += [source.splitlines()[n.lineno - 1].strip() for n in nodes
+                      if isinstance(n, ast.Name) and n.id == handler.name and id(n) not in fine]
+        return found
+
+    def test_no_other_place_names_an_exception(self):
         """`_failure` is the one way. Only main prints a Fail as it is, whose words are this tool's own."""
-        source = _MOD_PATH.read_text(encoding="utf-8")
-        self.assertEqual(source.count("type(e).__name__}: {e}"), 1)
-        self.assertEqual(source.count("_failure(e)"), 9, "the seven places that report one, main's line and the logout's")
+        self.assertEqual(self.other_uses(_MOD_PATH.read_text(encoding="utf-8")),
+                         ['print(f"relay-admin-call: {e}", file=sys.stderr)'])
+        for use in ('print(f"{exc}")', "print(str(exc))", 'print(f"{exc!r}")', "print(type(exc).__name__)", "print(exc.args)",
+                    "print(exc.code)", "print(getattr(exc, 'reason'))", "again = exc"):
+            self.assertEqual(self.other_uses(f"try:\n    pass\nexcept Exception as exc:\n    {use}\n"), [use])
 
     def test_arguments(self):
         def ends(argv):
