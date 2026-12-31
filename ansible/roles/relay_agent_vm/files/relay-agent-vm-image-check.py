@@ -84,8 +84,11 @@ BOOL_KEYS = ("kernel_checks", "cache_disk")
 PROBE_RUNNER = "/usr/local/sbin/relay-agent-vm-probe-run"
 PROBE_TMPFILES = "/etc/tmpfiles.d/relay-agent-vm-probe.conf"
 BROWSER_PROFILE = "/etc/apparmor.d/relay-agent-chromium"
-BROWSER_PROFILE_HEAD = ("profile relay-agent-chromium @{relay_browsers}/chromium{,_headless_shell}-[0-9]*/chrome*-linux*/"
-                        "{chrome,chrome-headless-shell,headless_shell} flags=(unconfined) {")
+# Every line of it but the comments, as templates/apparmor-relay-agent-chromium.j2 of the role has them.
+BROWSER_PROFILE_LINES = ("abi <abi/4.0>,", "include <tunables/global>", "@{relay_browsers} = %s",
+                         "profile relay-agent-chromium @{relay_browsers}/chromium{,_headless_shell}-[0-9]*/chrome*-linux*/"
+                         "{chrome,chrome-headless-shell,headless_shell} flags=(unconfined) {",
+                         "userns,", "include if exists <local/relay-agent-chromium>", "}")
 MODPROBE_DIRS = ("etc/modprobe.d", "usr/lib/modprobe.d", "lib/modprobe.d", "run/modprobe.d")
 MODULE_DIRS = ("usr/lib/modules", "lib/modules")
 # In the order systemd reads them: a file hides the one of the same name in a later directory.
@@ -378,23 +381,24 @@ def check_contract(root, c):
 
 
 def browser_profile_problem(root, c):
-    """Why Playwright's Chromium could not build its sandbox from one of the directories it is put in, or that the profile is
-    for more than these, or ''. That the profile parses is the image role's check, and that it works is its other one, on the
-    build machine's kernel."""
+    """Why Playwright's Chromium could not build its sandbox from one of the directories it is put in, or which line the profile
+    has that the role does not write, or ''. That the profile parses is the image role's check, and that it works is its other
+    one, on the build machine's kernel. What the file below local/ says, if somebody puts one there, is not read."""
     text = read_text(under(root, BROWSER_PROFILE))
     if text is None:
         return "no " + BROWSER_PROFILE
-    lines = [line.split() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
-    if ["userns,"] not in lines:
+    # `#include` is an include for AppArmor and no comment.
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    lines = [line for line in lines if line and (line.startswith("#include") or not line.startswith("#"))]
+    if "userns," not in lines:
         return "%s does not allow a user namespace" % BROWSER_PROFILE
-    dirs = [words for words in lines if words[0].startswith("@{relay_browsers}")]
-    left_out = [d for d in c["browser_dirs"] if not any(d in words for words in dirs)]
+    left_out = [d for d in c["browser_dirs"] if not any(d in line.split() for line in lines)]
     if left_out:
         return "%s does not name %s" % (BROWSER_PROFILE, ", ".join(left_out))
-    # A line that opens a block has a word that ends in the bracket, with the keyword `profile` or without it.
-    heads = [words for words in lines if any(w.endswith("{") for w in words)]
-    if dirs != [["@{relay_browsers}", "="] + c["browser_dirs"]] or heads != [BROWSER_PROFILE_HEAD.split()]:
-        return "%s is for other programs than Playwright's Chromium" % BROWSER_PROFILE
+    expected = [line.replace("%s", " ".join(c["browser_dirs"])) for line in BROWSER_PROFILE_LINES]
+    if lines != expected:
+        other = [line for line in lines if line not in expected]
+        return "%s is not what the role writes: %s" % (BROWSER_PROFILE, "; ".join(other) or "a line is missing, or not in its place")
     return ""
 
 

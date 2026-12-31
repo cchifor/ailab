@@ -503,7 +503,7 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
   **Newer than both runs,** and tried by offline tests only:
   - in the role (`8e7c46701`): it stops before the browser profile when the `relay` user cannot use Docker (`tasks/sandbox.yml`). The
     profile's text has four more lines of comment;
-  - in the image check: it also compares which programs the browser profile is for, and refuses one that is for any other;
+  - in the image check: it also compares the browser profile with what the role writes, line by line and without the comments;
   - in the role: it loads the two AppArmor profiles on every run, and no longer only when their file changed;
   - in the build in a virtual machine: the kernel's line on the power-off, and the loaded AppArmor profiles of the clone. Its question for
     20 GiB of free disk (`9d2e2f819`) is newer than run 218356 too.

@@ -1653,7 +1653,7 @@ class ImageCheck(unittest.TestCase):
         self.fails("no leftover build guard")
 
     def test_the_browser_profile(self):
-        """The file is there, allows the namespace, and is for each directory that Playwright puts a browser in and nothing else."""
+        """The file is there, allows the namespace, is for each directory that Playwright puts a browser in, and has no line but its own."""
         name = "relay-agent-chromium AppArmor profile"
         text = (self.image.root / BROWSER_PROFILE).read_text(encoding="utf-8")
         for broken, said in ((text.replace("  userns,\n", ""), "does not allow a user namespace"),
@@ -1661,15 +1661,18 @@ class ImageCheck(unittest.TestCase):
                              (text.replace("/home/relay/.cache/ms-playwright ", ""), "does not name /home/relay/.cache/ms-playwright"),
                              (text.replace(" /run/relay/harness/", " /run/relay/"), "does not name /run/relay/harness/.cache/ms-playwright"),
                              (text.replace("@{relay_browsers} =", "# @{relay_browsers} ="), "does not name /home/relay"), ("", "does not allow"),
-                             (text.replace(" @{relay_browsers}/chromium", " /usr/bin/chromium"), "is for other programs"),
-                             (text.replace(" @{relay_browsers}/chromium", " @{relay_browsers}/firefox"), "is for other programs"),
-                             (text + "\nprofile other /usr/bin/unshare flags=(unconfined) {\n  userns,\n}\n", "is for other programs"),
-                             (text + "\n/usr/bin/unshare flags=(unconfined) {\n  userns,\n}\n", "is for other programs"),
-                             (text + "\n  profile other /usr/bin/unshare flags=(unconfined) {\n  userns,\n}\n", "is for other programs"),
-                             (text + "\n/usr/bin/unshare flags=(unconfined) { userns, }\n", "is for other programs"),
-                             (text.replace("@{relay_browsers} = ", "@{relay_browsers} = /usr/bin "), "is for other programs"),
-                             (text.replace("\nprofile ", "\n@{relay_browsers} += /usr/bin\nprofile "), "is for other programs"),
-                             (text.replace("-[0-9]*/chrome*-linux*/{chrome,chrome-headless-shell,headless_shell} ", "*/** "), "is for other programs")):
+                             (text.replace(" @{relay_browsers}/chromium", " /usr/bin/chromium"), "writes: profile relay-agent-chromium /usr/bin/chromium"),
+                             (text.replace(" @{relay_browsers}/chromium", " @{relay_browsers}/firefox"), "writes: profile relay-agent-chromium @{relay_browsers}/firefox"),
+                             (text + "\nprofile other /usr/bin/unshare flags=(unconfined) {\n  userns,\n}\n", "writes: profile other /usr/bin/unshare"),
+                             (text + "\n/usr/bin/unshare flags=(unconfined) {\n  userns,\n}\n", "writes: /usr/bin/unshare"),
+                             (text + "\n/usr/bin/unshare flags=(unconfined) {userns,}\n", "writes: /usr/bin/unshare"),
+                             (text.replace("@{relay_browsers} = ", "@{relay_browsers} = /usr/bin "), "writes: @{relay_browsers} = /usr/bin "),
+                             (text.replace("\nprofile ", "\n@{relay_browsers} += /usr/bin\nprofile "), "writes: @{relay_browsers} += /usr/bin"),
+                             (text.replace("-[0-9]*/chrome*-linux*/{chrome,chrome-headless-shell,headless_shell} ", "*/** "), "_shell}*/** flags"),
+                             (text.replace("\nprofile ", "\ninclude <local/more>\nprofile "), "writes: include <local/more>"),
+                             (text.replace("\nprofile ", "\n  #include <local/more>\nprofile "), "writes: #include <local/more>"),
+                             (text + "}\n", "a line is missing, or not in its place"),
+                             (text.replace("abi <abi/4.0>,\n", ""), "a line is missing, or not in its place")):
             with self.subTest(said=said):
                 self.assertNotEqual(broken, text)
                 self.image.write(BROWSER_PROFILE, broken)
