@@ -127,8 +127,9 @@ OPs (the allowlist; nothing else is reachable):
                                         grant, a creation policy and a delegation do not: Relay checks their approver
                                         again at every use (`approver_invalid`), so they stay out of this tool
 
-Exit codes: 0 done; 1 a plain GET that is not 200; 2 refused, or not confirmed; 6 approve-host was sent and is not
-confirmed; 4 the logout did not close the session (only when nothing else failed).
+Exit codes: 0 done; 1 a plain GET that is not 200, or an exception that is not this tool's own; 2 refused, or not
+confirmed; 6 approve-host was sent and is not confirmed; 4 the logout did not close the session (only when nothing else
+failed).
 
 Flow: Relay /api/auth/oidc -> Keycloak login form (#kc-form-login) -> Relay /api/auth/callback ->
 relay_session (memory only) -> /api/auth/me must say role admin -> the OP -> POST /api/auth/logout
@@ -392,11 +393,11 @@ def revoke_key(c: Client, key_id: str, name: str, host: str | None, allow_recent
         if st != 200 or not isinstance(out, dict) or out.get("keyId") != key_id:
             report["delete"]["unexpected"] = True  # reported; the read-back still decides
     except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the DELETE may have committed
-        report["delete"] = {"status": None, "error": f"{type(e).__name__}: {e}"[:200]}
+        report["delete"] = {"status": None, "error": _failure(e)}
     try:
         after = next((k for k in list_keys(c) if k.get("id") == key_id), None)
     except Exception as e:  # noqa: BLE001
-        report.update(after=None, revoked=None, readBackError=f"{type(e).__name__}: {e}"[:200])
+        report.update(after=None, revoked=None, readBackError=_failure(e))
         return report
     report["after"] = after
     report["revoked"] = bool(after) and after.get("state") == "revoked" and bool(after.get("revokedAt"))
@@ -409,13 +410,13 @@ def _call(c: Client, method: str, path: str, payload: dict | None = None) -> dic
         st, out = c.api(method, path, payload)
         return {"status": st, "body": redact(out)}
     except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the change may have committed
-        return {"status": None, "error": f"{type(e).__name__}: {e}"[:200]}
+        return {"status": None, "error": _failure(e)}
 
 
 def _failure(e: Exception) -> str:
-    """The type of the exception, and for a network failure (OSError: a timeout, a reset, a URLError) its words; of any
-    other exception the type alone."""
-    return f"{type(e).__name__}: {e}"[:200] if isinstance(e, OSError) else type(e).__name__
+    """How every report and every line names an exception: its type, and its words when it is a network failure (OSError: a
+    timeout, a reset, a URLError) or this tool's own (Fail). Of any other exception the type alone."""
+    return f"{type(e).__name__}: {e}"[:200] if isinstance(e, (OSError, Fail)) else type(e).__name__
 
 
 def _read_back(fn):
@@ -423,7 +424,7 @@ def _read_back(fn):
     try:
         return fn(), None
     except Exception as e:  # noqa: BLE001
-        return None, f"{type(e).__name__}: {e}"[:200]
+        return None, _failure(e)
 
 
 # ---- holder observation (Relay v0.25.5: server/agent-sessions/holder-observation.ts) ----
@@ -1080,7 +1081,7 @@ def delete_host(c: Client, hid: str, name: str, revision: int, last_seen: str | 
         # deleteHost answers exactly {ok: true} (host-decisions.ts); judged on the whole answer, before the reduction
         report["deleteOk"] = st == 200 and isinstance(out, dict) and set(out) == {"ok"} and out["ok"] is True
     except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the DELETE may have committed
-        report.update(status=None, deleteOk=False, error=f"{type(e).__name__}: {e}"[:200])
+        report.update(status=None, deleteOk=False, error=_failure(e))
     ids, err = _read_back(lambda: {h["id"] for h in list_hosts_raw(c)})
     if err:
         report.update(deleted=None, readBackError=err)
@@ -1385,7 +1386,7 @@ def remove_cluster_agent(c: Client, worker: str, name: str, installation: str, d
                       answer=cluster_agent_view(out) if mine else
                       ({"code": _scalar(out.get("code"))} if isinstance(out, dict) else type(out).__name__))
     except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the Remove may have committed
-        report.update(status=None, accepted=False, error=f"{type(e).__name__}: {e}"[:200])
+        report.update(status=None, accepted=False, error=_failure(e))
     after, err = _read_back(lambda: cluster_agent_rows(c, installation, worker))
     if err:
         report.update(removed=None, readBackError=err)
@@ -1624,6 +1625,9 @@ def main() -> int:
     except Fail as e:
         print(f"relay-admin-call: {e}", file=sys.stderr)
         rc = e.rc
+    except Exception as e:  # noqa: BLE001
+        print(f"relay-admin-call: {_failure(e)}", file=sys.stderr)
+        rc = 1
     finally:
         try:
             msg, closed = logout(c)

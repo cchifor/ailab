@@ -2104,6 +2104,64 @@ class ApproveHost(unittest.TestCase):
             self.assertIn(f"relay-admin-call: logout failed: {words}\n", err)
             self.assertNotIn("OTHER-WORDS", out + err)
 
+    def test_every_report_of_a_change_names_a_failure_the_same_way(self):
+        """The change was made and its answer is lost, or the read after it fails: the report has the type of the exception,
+        and its words when it is a network failure or this tool's own. What was there before stays in the report."""
+        def broken(hub, e, at):
+            """HUB, which raises E instead of the answer to the change (`sent`), or at every read after it (`read`)."""
+            api, sent = hub.api, []
+
+            def call(method, path, payload=None):
+                if sent and at == "read":
+                    raise e
+                answer = api(method, path, payload)
+                if method != "GET":
+                    sent.append(path)
+                    if at == "sent":
+                        raise e
+                return answer
+            hub.api = call
+            return hub
+        operations = {
+            "revoke-agent-key": (lambda: FakeClient([key()]),
+                                 lambda c: rac.revoke_key(c, KEY_ID, NAME, None, now=NOW)),
+            "retire-holder-observation": (FakeHolderHub, lambda c: rac.retire_observation(
+                c, CONN, HOLDER, JOURNAL, OBS_AT, "operator session", OP)),
+            "revoke-launch-profile": (FakeProfiles, lambda c: rac.revoke_profile(c, PROFILE, 2, "canary-pi-codex")),
+            "revoke-router-binding": (FakeRouter, lambda c: rac.revoke_binding(
+                c, BINDING, "dw1 canary codex", "canary-pi-codex", 3, CONN, OP)),
+            "delete-host": (FakeFleet, lambda c: rac.delete_host(c, HOST, HOST_NAME, 4, SEEN_LONG_AGO, now=NOW)),
+            "remove-cluster-agent": (FakeClusterHub, lambda c: rac.remove_cluster_agent(
+                c, RM_WORKER, RM_NAME, RM_INST, RM_DECISION, now=RM_NOW)),
+            "approve-host": (FakeApprovals, self.approve)}
+        failures = ((ValueError("OTHER-WORDS"), "ValueError"), (TimeoutError("timed out"), "TimeoutError: timed out"),
+                    (rac.Fail("GET /api/x: HTTP 502"), "Fail: GET /api/x: HTTP 502"),
+                    (OSError("x" * 300), "OSError: " + "x" * 191))
+        for op, (hub, run) in operations.items():
+            for e, words in failures:
+                with self.subTest(op, e=type(e).__name__):
+                    out = run(broken(hub(), e, "sent"))
+                    self.assertEqual(out.get("delete", out)["error"], words)
+                    out = run(broken(hub(), e, "read"))
+                    self.assertEqual((out["readBackError"], bool(out["before"])), (words, True))
+
+    def test_main_names_an_exception_that_is_not_its_own_the_same_way(self):
+        """It ends with 1, whether the logout closed the session or not."""
+        for e, words in ((ValueError("OTHER-WORDS"), "ValueError"), (TimeoutError("timed out"), "TimeoutError: timed out")):
+            for closed in (True, False):
+                with self.subTest(words, closed=closed):
+                    c = mock.Mock()
+                    c.api.side_effect = e
+                    said = run_main(["me"], c, logout=lambda _: ("the logout's line", closed))
+                    self.assertEqual(said, (1, "", f"relay-admin-call: {words}\nrelay-admin-call: the logout's line\n"))
+                    c.api.assert_called_once_with("GET", "/api/auth/me")
+
+    def test_no_other_place_prints_the_words_of_an_exception(self):
+        """`_failure` is the one way. Only main prints a Fail as it is, whose words are this tool's own."""
+        source = _MOD_PATH.read_text(encoding="utf-8")
+        self.assertEqual(source.count("type(e).__name__}: {e}"), 1)
+        self.assertEqual(source.count("_failure(e)"), 9, "the seven places that report one, main's line and the logout's")
+
     def test_arguments(self):
         def ends(argv):
             return Arguments().run_main("--username", "u@x", *argv)[0]
