@@ -565,13 +565,16 @@ class NetworkRows(unittest.TestCase):
         files.remove(TREE / "probe-config.yaml")  # the list under test: it names what it tries, and would hide a folder that is not read
         named = {}
         for path in files:
-            named.setdefault(path.relative_to(ROOT).parts[0], set()).update(
+            top, below = path.relative_to(ROOT).parts[:2]
+            named.setdefault(f"{top}/{below}" if top == "kubernetes" else top, set()).update(
                 set(re.findall(r"(?<![0-9.])192\.168\.2\.[0-9]+(?![0-9])", path.read_text(encoding="utf-8"))) - {str(self.INFRA[0])})
-        # Folder by folder: the cluster's files have every address that the inventory has, so one sum would not miss the inventory.
-        for top, least, whose in (("inventory", 4, "three hosts, the registry"),
-                                  ("kubernetes", 13, "three hosts, the API, six nodes, the registry, the edge, the gateway"),
-                                  ("ansible", 4, "the API, three nodes")):
-            self.assertGreaterEqual(len(named.get(top, ())), least, f"{top}: {whose}")
+        # Place by place: each of these machines is named in more than one, so one sum would not show that a place was not read.
+        # Without kubernetes/apps the list could not be taken out above.
+        for place, least, whose in (("inventory", 4, "three hosts, the registry"),
+                                    ("kubernetes/infra", 13, "three hosts, the API, six nodes, the registry, the edge, the gateway"),
+                                    ("kubernetes/edge", 1, "the edge"),
+                                    ("ansible", 4, "the API, three nodes")):
+            self.assertGreaterEqual(len(named.get(place, ())), least, f"{place}: {whose}")
         tried = {self.split(t)[0] for t in self.deny if self.split(t)[1] == 443}
         self.assertEqual(sorted(set().union(*named.values()) - tried), [self.edge])
 
