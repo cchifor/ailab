@@ -5,14 +5,3 @@ metadata:
   labels:
     app.kubernetes.io/part-of: edge
     pod-security.kubernetes.io/enforce: baseline
----
-# Kept until the operator's release is uninstalled: Helm's record of that release lies in it, and Flux does not wait between two
-# deletions. It goes in a request of its own.
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: tailscale
-  labels:
-    app.kubernetes.io/part-of: edge
-    # The Tailscale operator/subnet-router needs elevated networking; privileged enforce.
-    pod-security.kubernetes.io/enforce: privileged

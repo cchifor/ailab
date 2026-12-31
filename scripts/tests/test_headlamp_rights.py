@@ -36,7 +36,6 @@ HOLD_A_VALUE = {
     "kro.run": {"resourcegraphdefinitions"},
     "kyverno.io": {"updaterequests"},  # another repository installs Kyverno, so this one is not from a pinned version
     "metallb.io": {"bgppeers"},
-    "tailscale.com": {"proxyclasses", "recorders"},
     "trident.qnap.io": {"tridentbackends", "tridenttransactions", "tridentvolumes"},  # read in NetApp's Trident, which QNAP's is made from
     "velero.io": {"downloadrequests"},
 }
@@ -270,9 +269,6 @@ class Headlamp(unittest.TestCase):
                     "clusterexternalsecrets", "clusterpushsecrets", "clustersecretstores", "pushsecrets")),
                 ("headlamp-readonly", rule("metallb.io", "*", "get")),
                 ("headlamp-readonly", rule("metallb.io", "bgppeers", "get")),
-                ("headlamp-readonly", rule("tailscale.com", "*", "get")),
-                ("headlamp-readonly", rule("tailscale.com", "proxyclasses", "get")),
-                ("headlamp-readonly", rule("tailscale.com", "recorders", "get")),
                 ("headlamp-readonly", rule("velero.io", "*", "get")),
                 ("headlamp-readonly", rule("velero.io", "downloadrequests", "get")),
                 ("headlamp-readonly", rule("generators.external-secrets.io", "*", "get")),
