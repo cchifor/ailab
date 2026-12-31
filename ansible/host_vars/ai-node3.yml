@@ -3,8 +3,8 @@
 # (Ubiquiti UACC, AQC113/atlantic -> enp99s0) is a DIRECT 10G link to the QNAP eth1 (10.55.1.0/24),
 # and talos-cp3's k8s CSI traffic is forwarded+SNATed onto it by the storage_router role. So the
 # SNAT reconcile (storage-router.sh + 30s self-heal timer) MUST stay rendered for the current
-# storage_iface here. node1/2 remain build-ready/deferred (storage_router default false) — they use
-# the native Thunderbolt tbtbr0 bridge and have no SNAT cutover yet. See docs/decisions/
+# storage_iface here. node1/2 run the same reconcile over thunderbolt0 (live since 2026-06-15, in their host_vars since
+# C2). See docs/decisions/
 # 0011-k8s-csi-over-thunderbolt.md and docs/runbooks/dev-workers.md / network-plan.md.
 #
 # Real YAML boolean (not an -e string) so `when: storage_router_enabled | default(false)` stays a

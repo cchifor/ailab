@@ -65,7 +65,8 @@ def tofu_nodes():
     m = re.search(r'kubernetes_node_taint" "agent".*?key\s*=\s*"([^"]+)".*?value\s*=\s*"([^"]+)".*?effect\s*=\s*"([^"]+)"',
                   labels, re.S)
     agent_taint = (m.group(1), m.group(2), m.group(3))
-    for host, hostname in re.findall(r'node_name\s*=\s*"([^"]+)".*?hostname\s*=\s*"([^"]+)"\s*\}', agents):
+    # hostname need not be the last field: a node on a VLAN carries vlan_id, gateway, ... after it (C2)
+    for host, hostname in re.findall(r'node_name\s*=\s*"([^"]+)".*?hostname\s*=\s*"([^"]+)"[^}\n]*\}', agents):
         out[f"talos-{hostname}"] = (host, {agent_taint}, agent_ds)
     # The relay workers' taint is Talos's own (machine.nodeTaints in their machine-config template).
     tpl = yaml.safe_load((INFRA / "agent-nodes/machine-config/relay-worker.yaml.tftpl").read_text(encoding="utf-8"))

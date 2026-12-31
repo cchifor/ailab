@@ -32,12 +32,14 @@ import urllib.request
 from dataclasses import dataclass, field
 
 # ---- pool definition (single source of truth: inventory/hosts.yml + infra/runners/variables.tf) ----
+# A runner listed in infra/runners/lab-vlan.tf's lab_vlan_guests is on the Lab VLAN 3 at 192.168.3.N:
+# its entry here carries that address, while variables.tf keeps its Home value (the module derives the Lab one).
 DEFAULT_RUNNERS = [
-    ("192.168.0.14", "ci-runner-1"),
-    ("192.168.0.15", "ci-runner-2"),
-    ("192.168.0.16", "ci-runner-3"),
-    ("192.168.0.17", "ci-runner-4"),
-    ("192.168.0.18", "ci-runner-5"),
+    ("192.168.3.14", "ci-runner-1"),  # Lab VLAN 3 since 2026-12-30 (C1)
+    ("192.168.3.15", "ci-runner-2"),  # Lab VLAN 3 since 2026-12-30 (C1)
+    ("192.168.3.16", "ci-runner-3"),  # Lab VLAN 3 since 2026-12-30 (C1)
+    ("192.168.3.17", "ci-runner-4"),  # Lab VLAN 3 since 2026-12-30 (C1)
+    ("192.168.3.18", "ci-runner-5"),  # Lab VLAN 3 since 2026-12-30 (C1)
 ]
 KNOWN_BY_IP = dict(DEFAULT_RUNNERS)
 # The cloudlab opportunistic runners (cloud-ci-N, ADR 0032) are NEVER part of DEFAULT_RUNNERS: their

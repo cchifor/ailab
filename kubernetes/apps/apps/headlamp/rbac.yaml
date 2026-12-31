@@ -12,7 +12,7 @@
 # - the OpenTofu applier's own objects: scripts/tests/test_tofu_controller.py lets no file outside the applier name their group;
 # - kinds that can hold a value and not only the name of a Secret. A group that has one is listed by resource: Velero's
 #   DownloadRequest, Trivy's ExposedSecretReport, External Secrets' PushSecret, ClusterPushSecret, ClusterExternalSecret and
-#   ClusterSecretStore and its generators except Password, MetalLB's BGPPeer, Tailscale's ProxyClass and Recorder, Envoy
+#   ClusterSecretStore and its generators except Password, MetalLB's BGPPeer, Envoy
 #   Gateway's EnvoyPatchPolicy, Cilium's CiliumEnvoyConfig and CiliumClusterwideEnvoyConfig, and the backends, volumes and
 #   transactions that Trident writes for itself, which take anything, and Kyverno's UpdateRequest, which may carry the request
 #   that it answers;
@@ -126,9 +126,6 @@ rules:
       - ipaddresspools
       - l2advertisements
       - servicel2statuses # MetalLB's own: the node that announces an address
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["tailscale.com"]
-    resources: ["connectors"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["velero.io"]
     resources:

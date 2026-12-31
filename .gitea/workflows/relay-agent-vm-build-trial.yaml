@@ -4,22 +4,24 @@
 # WHAT IT PROVES. The pinned cloud image boots with its own kernel; cloud-init reads the build VM's own user-data; the
 # build program and the image role of this commit run to the sealed image; and the image-build Job's own code reads the
 # verdict through the guest agent, acknowledges it, and sees the machine go off. Then the sealed disk starts once more, as a
-# clone does, without cloud-init: the guest agent, an address, swap, Docker, and no unit that failed.
+# clone does, without cloud-init: the guest agent, an address, swap, Docker, the role's AppArmor profiles, and no unit that failed.
 #
 # WHAT IT DOES NOT PROVE:
 #   * Proxmox: its API, the start of the VM, the seal in the VM's description, the drives taken off, the template, a clone;
 #   * the host: its outer packet filter, its limits for a disk, its own download of the relay release;
 #   * the mirror: the build gets this repository from a git server in the container, by one line in its environment that the
-#     real build does not have, because a commit under test is not on the mirror yet;
+#     real build does not have, because a commit under test may not be on the mirror yet;
 #   * the size: the machine has 6 GiB of memory, the build VM 8.
 #
 # NOTHING LEAVES IT: no image, no artifact, no ConfigMap. NO SECRET GOES IN, and the registry gives the release without one.
 # QEMU runs in a container that gets /dev/kvm and nothing else of the runner (ansible/roles/relay_agent_vm/tests/test-build-vm.sh).
-# The label `vm-boot` is for a runner that has the device and the memory. The first step asks for both, and without one of them
-# the job ends at once, red: nothing was tested then.
+# The label `vm-boot` is for a runner that has the device and the memory. The first step asks for both and for free disk where Docker
+# keeps its data, and without one of the three the job ends at once, red: nothing was tested then. While no runner has the label the
+# job is not red: it waits. The question for the disk is newer than run 218356 of 2026-12-30, so that run does not show it on a runner.
 #
-# FAIL CLOSED: one job, no `if:`, no `continue-on-error`, no `|| true`, and a timeout. A cancelled job leaves no container: it
-# ends itself a minute after the job stopped asking for it.
+# FAIL CLOSED: one job, no `if:`, no `continue-on-error`, no `|| true`, and a timeout. A job that was cancelled or killed leaves
+# nothing that runs: the container ends itself a minute after nobody asks for it. What a killed one can leave is a container that was
+# not started yet, its image and two temporary directories. The next run removes the first two, and the runner's own cleanup all of it.
 name: relay-agent-vm-build-trial
 
 on:
@@ -28,7 +30,8 @@ on:
 permissions:
   contents: read
 
-# One at a time, whatever the branch: it takes 7 GiB of a runner. A second one waits and does not end the first.
+# One at a time, whatever the branch: it takes 7 GiB of a runner, and test-build-vm.sh has one name for its container and its image,
+# which each run removes before it begins and when it ends. A second one waits and does not end the first.
 concurrency:
   group: relay-agent-vm-build-trial
   cancel-in-progress: false
@@ -39,14 +42,17 @@ jobs:
     runs-on: vm-boot
     timeout-minutes: 60
     steps:
-      - name: The runner has /dev/kvm and 9 GiB of free memory
+      - name: The runner has /dev/kvm, 9 GiB of free memory and 20 GiB of free disk
         shell: bash
         run: |
           set -euo pipefail
           [ -c /dev/kvm ] || { echo "REFUSED: this runner has no /dev/kvm. Nothing was tested."; exit 1; }
           free="$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)"
           [ "${free}" -ge 9216 ] || { echo "REFUSED: this runner has ${free} MiB of memory available, and the build needs 9216. Nothing was tested."; exit 1; }
-          echo "/dev/kvm is there, and ${free} MiB of memory are available"
+          root="$(docker info --format '{{.DockerRootDir}}')" && [ -d "${root}" ] || { echo "REFUSED: this job does not see the directory in which Docker keeps its data ('${root}'). Nothing was tested."; exit 1; }
+          disk="$(df --output=avail --block-size=1M "${root}" | tail -n 1 | tr -d ' ')"
+          [ "${disk}" -ge 20480 ] || { echo "REFUSED: this runner has ${disk} MiB of disk free for Docker, and the build needs 20480. Nothing was tested."; exit 1; }
+          echo "/dev/kvm is there, and ${free} MiB of memory and ${disk} MiB of disk are available"
           docker version --format '{{.Server.Version}}'
 
       - uses: actions/checkout@v7

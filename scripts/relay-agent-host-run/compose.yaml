@@ -42,7 +42,7 @@
 # WHERE THEY CONNECT, and nowhere else:
 #   github.com, port 443          archive, dry-run, run and run-identity, to read main. Without a login
 #   192.168.0.2, .3 or .4         dry-run, run and run-identity, port 22: the one host of --host
-#   192.168.0.40, port 6443       token, token-identity and forge-token: the API of the cluster
+#   192.168.2.40, port 6443       token, token-identity and forge-token: the API of the cluster
 #   git.chifor.me, port 443       forge-token, once: that the token is refused after its end
 #   nowhere                       look: it has no network
 #

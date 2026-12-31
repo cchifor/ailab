@@ -21,10 +21,15 @@ variable "pve_ssh_key_path" {
   default = "~/.ssh/id_ed25519"
 }
 
-# ---- Network (mgmt LAN) ----
+# ---- Network: Infra (VLAN 2, 192.168.2.0/24) since the C2 move on 2026-12-30 (docs/runbooks/infra-zone-move.md) ----
 variable "gateway" {
   type    = string
-  default = "192.168.0.1"
+  default = "192.168.2.1"
+}
+# The CT's VLAN on vmbr0 (net0 tag=2). Was untagged Home (192.168.0.36) until the C2 move.
+variable "vlan_id" {
+  type    = number
+  default = 2
 }
 variable "network_prefix" {
   type    = number
@@ -126,7 +131,8 @@ variable "ssh_public_key" {
 }
 
 # The registry CT on ai-node3 (since the zot move, 2026-11-21): vmid 5005 (5001-5003 are the retired ai-lxc module's range;
-# 5004, the old registry on ai-node1, was destroyed 2026-11-22). IP .36 (registry.chifor.me), IP/hostname as before.
+# 5004, the old registry on ai-node1, was destroyed 2026-11-22). IP .36 (registry.chifor.me): 192.168.2.36 on Infra since
+# the C2 move (2026-12-30); 192.168.0.36 on Home before it.
 variable "registry_lxc_n3" {
   type = object({
     node_name = string
@@ -137,7 +143,7 @@ variable "registry_lxc_n3" {
   default = {
     node_name = "ai-node3"
     vm_id     = 5005
-    ip        = "192.168.0.36"
+    ip        = "192.168.2.36"
     hostname  = "registry"
   }
 }

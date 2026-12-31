@@ -1017,11 +1017,8 @@ stop/start for each.
 - **Rebuild a VM (DR):** that runner's saved plan and its apply (§3; it recreates the VM) → `just runners`.
   Stateless/ephemeral — no data loss. During C1 a runner in `lab_vlan_guests` is recreated on `Lab`, and any other on
   `Home` (`docs/runbooks/dev-workers.md`, "VLAN move (C1)").
-  **Except ci-runner-1:** it also carries the dsh conductor's validation image, its archive and the
-  `dsh-conductor-image-pin` container that keeps the image out of BOTH runners' image prunes
-  (`host_vars/ci-runner-1.yml` exempts it from the Gitea reap and from the GitHub agent's
-  `runner-reclaim.sh`; `ansible/dsh-validator-pin.yml` installs the pin). None of that survives a
-  rebuild and the archive is not IaC — see `dsh.md` § "The conductor validator image pin on ci-runner-1".
+  ci-runner-1's dsh validator image pin is removed in C1 (dsh is retired; `dsh.md` § "The conductor
+  validator image pin on ci-runner-1" has the play and its check), so ci-runner-1 rebuilds like the others.
 - **Teardown:** `tofu -chdir=kubernetes/infra/runners destroy`, then remove the offline runners in the
   GitHub UI.
 
@@ -1188,8 +1185,7 @@ stop/start for each.
   - *Heal by hand* (runner idle — `pgrep -P $(systemctl show -p MainPID --value gitea-act-runner)` empty):
     `sudo systemctl stop gitea-act-runner` (drains a live job) → `sudo docker image prune -af` →
     `sudo systemctl restart docker` → `sudo docker builder prune -af` → `<Y>` is no longer listed →
-    `sudo systemctl start gitea-act-runner`. The persistent `dsh-conductor-image-pin` container on
-    ci-runner-1 is `unless-stopped` and comes back with dockerd. Cost: the runner's warm images and
+    `sudo systemctl start gitea-act-runner`. Cost: the runner's warm images and
     cache (ci-runner-1 on 10-07: 43 GB images + 9.4 GB cache), re-pulled from the registry mirror.
 - **Every job that uses one action (e.g. `actions/setup-node@v5`) fails in 1-2 s on ONE runner with
   `Unable to resolve v5: reference not found`, right after `git clone '…' # ref=v5`** (other jobs pass

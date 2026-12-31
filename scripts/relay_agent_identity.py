@@ -104,7 +104,9 @@ _PROVIDER_PATHS = {
         "VM.Allocate", "VM.Audit", "VM.PowerMgmt", "VM.Config.Options", "VM.Config.CPU", "VM.Config.Memory",
         "VM.Config.Disk", "VM.GuestAgent.Audit", "VM.GuestAgent.FileWrite", "Pool.Audit",
     }), False),
-    "/vms/{template_vmid}": (frozenset({"VM.Clone", "VM.Audit"}), False),
+    # The template, by its pool. Not by its VMID: Proxmox deletes the rows of a VM together with the VM, so a row on
+    # /vms/<template VMID> ends with every new image.
+    "/pool/{build_pool}": (frozenset({"VM.Clone", "VM.Audit"}), False),
     "/storage/{vm_disk_storage}": (frozenset({"Datastore.AllocateSpace", "Datastore.Audit"}), False),
     "/sdn/zones/{zone}/{vnet}": (frozenset({"SDN.Use"}), False),
 }
@@ -130,6 +132,13 @@ TOKEN_PATHS = {
 # Without these on its pool a token is not refused: the listing leaves the VMs out (VM.Audit) or names no pool (Pool.Audit),
 # and a site with VMs reads as an empty one.
 MUST_SEE = frozenset({"VM.Audit", "Pool.Audit"})
+# The rows without Pool.Audit, one for each provider token: (token, path form, role). The build pool is not the provider's own:
+# it looks for no VM of a site there, it asks for the template by its VMID. No other row is excepted, and these two may not
+# have Pool.Audit at all.
+READS_NO_POOL = frozenset({
+    ("provider-test", "/pool/{build_pool}", "RelayAgentVmTemplate"),
+    ("provider", "/pool/{build_pool}", "RelayAgentVmTemplate"),
+})
 ALLOWED_PRIVILEGES = frozenset().union(*(privs for forms in TOKEN_PATHS.values() for privs, _ in forms.values()))
 
 PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
@@ -207,7 +216,6 @@ def values(spec, vnets=None) -> dict:
     return {
         "agent_pool": spec["pools"]["agent"],
         "build_pool": spec["pools"]["build"],
-        "template_vmid": spec["vmid"]["template"],
         "vm_disk_storage": spec["storage"]["vm_disk"],
         "image_storage": spec["storage"]["image"],
         "node": spec["node"],
@@ -457,7 +465,8 @@ def validate(spec, nodes, *, complete=False, vnets=None) -> list[str]:
         for priv in sorted({p for p in privs if isinstance(p, str)} - allowed):
             errors.append(f"{where}: role {role} holds {priv}, which this token may not have on this path")
         if path.startswith("/pool/"):
-            for priv in sorted(MUST_SEE - set(privs)):
+            needed = MUST_SEE - {"Pool.Audit"} if (token, path, role) in READS_NO_POOL else MUST_SEE
+            for priv in sorted(needed - set(privs)):
                 errors.append(f"{where}: role {role} lacks {priv}: without it the pool reads as empty instead of failing")
     for role in sorted(set(roles) - used_roles, key=str):
         errors.append(f"roles.{role}: no ACL row uses it")

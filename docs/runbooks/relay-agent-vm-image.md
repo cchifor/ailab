@@ -1,7 +1,7 @@
 # Runbook: the Relay agent VM image role
 
-Status: **DRAFT, no image yet.** The role has run in a container on a workstation and once in the build VM,
-where the build stopped at its own check of the image. What was checked is under
+Status: **an image is built from it since 2026-12-29.** A later change of the role is in no VM until another image is built
+([How old an image gets](#how-old-an-image-gets)). What was checked is under
 [Checks](#checks); what was not is under [What is not proved](#what-is-not-proved).
 
 This is stages S17a, S17b and D13 of the VM-per-agent provider plan (relay repository,
@@ -34,6 +34,7 @@ the role's files ([What is fixed, and how it moves](#what-is-fixed-and-how-it-mo
 | Docker CE, buildx, Compose; `data-root` `/cache/docker`; `default-address-pools` `10.251.0.0/16` in /24s; enabled, not started. Only with `relay_agent_vm_cache_disk`: `docker.service` requires the `/cache` mount | the manifest's `docker.yml` tools, less `oxker` | `docker.yml` |
 | `kernel.panic=10` | the dev_worker role's value | `kernel_panic.yml` |
 | bubblewrap and the `bwrap-userns` AppArmor profile | the dev_worker role's profile file, read from that role | `sandbox.yml` |
+| The `relay-agent-chromium` AppArmor profile: Playwright's Chromium, which is not in the image, may build its own sandbox | the role | `sandbox.yml` |
 | Node 22 (NodeSource) | the major the relay release's programs are tested on | `manifest.yml`, `node.yml` |
 | Claude Code and Codex in `~relay/.npm-global`; Pi on its own Node in `/opt/qwen-pi`; `claude`, `codex` and `pi` in `/usr/local/bin`, where the guest launcher looks | the manifest; the versions of Codex and Pi: the relay release | `manifest.yml`, `harness.yml` |
 | Python, Go | the manifest's `toolchains.yml` tools | `toolchains.yml` |
@@ -45,6 +46,7 @@ the role's files ([What is fixed, and how it moves](#what-is-fixed-and-how-it-mo
 | `/opt/relay/etc/hub-ca.pem`, the certificates the guest trusts for the hub and the Router | `hub.ca_file` of `kubernetes/infra/relay-agent-identity/site.yaml` | `guest_units.yml` |
 | `fd` and `rg`, which Pi needs and may not download (`PI_OFFLINE=1`) | Ubuntu's `fd-find`; the manifest | `packages.yml`, `harness.yml` |
 | `/etc/netplan/60-relay-agent-vm.yaml`: DHCP for IPv4 on `en*`, no address | the role (cloud-init is purged) | `network.yml` |
+| Ubuntu's own upgrades masked: `apt-daily` and `apt-daily-upgrade`, timer and service of each, and `unattended-upgrades.service`. See [How old an image gets](#how-old-an-image-gets) | the role | `own_upgrades.yml` |
 | The guest side of the parity probe: `relay-agent-vm-probe.path` (enabled), its service, the runner, the directories' tmpfiles rule. See [The parity probe in the guest](#the-parity-probe-in-the-guest) | the role | `probe.yml` |
 | `tools-parity` and `relay-agent-vm-image-check` | `scripts/tools-parity.py`, the role | `checks.yml` |
 
@@ -153,6 +155,37 @@ things can go wrong then that no file check of a single unit shows, and the role
 three, the directories, that `systemd-networkd` is still part of the boot, and with a real relay release
 the chain from a delivered enrolment to `relay-turn-driver.service`.
 
+## How old an image gets
+
+**An agent VM is replaced and not upgraded.** Ubuntu's two daily timers would change packages and the kernel under an agent's work,
+and restart the services that use a changed library. In a clone whose image is from an earlier day both are overdue at the first start.
+The role masks them in the image, and the image check fails a build in which one of them is on. Who works in a VM still installs
+with `apt` as before. So security updates reach an agent VM with a new image, and only with one: a build takes what Ubuntu's archive
+and the three added repositories hold on its day.
+
+- **How old one may get: 30 days from its build.** Proposed and not decided ([Proposed values](#proposed-values-not-decisions)).
+- **Who sees it: nobody is told yet.** The day is in the record, `finished_at` in the key `build_result` of ConfigMap
+  `relay-agent-vm-image`. No alert and no check reads it.
+- **What builds a new one**: a pull request that pins another relay release, and a host release that contains it
+  (`docs/runbooks/relay-agent-jobs.md`, "The image build"). An old image alone leads to none, because the automation compares the relay
+  releases and not the days. Before a build the test VM goes, a clone of the old template (`docs/runbooks/relay-agent-automation.md`,
+  act 39).
+
+What else a clone does by itself stays as Ubuntu has it. Read from the packages of the pinned cloud image; the packages of the
+three added repositories were not read for this:
+
+| Unit | What it does | In an agent VM |
+| --- | --- | --- |
+| `snapd`, its socket and `snapd.seeded` | refreshes the snaps that are installed, and there are none | on: somebody who installs a snap gets its refreshes too |
+| `motd-news.timer` | twice a day one request to `motd.ubuntu.com`, for the text of a login | on: changes nothing |
+| `fwupd-refresh.timer` | fetches the list of firmware, and installs none | on: changes nothing |
+| `update-notifier-motd.timer`, `update-notifier-download.timer`, `apt-news`, `esm-cache` | ask for a newer Ubuntu release and for news about packages | on: change no package |
+| `man-db.timer`, `logrotate.timer`, `dpkg-db-backup.timer` | the index of the manuals, the logs, a copy of dpkg's lists, each once a day | on: a little disk work, `man-db` at idle priority |
+| `systemd-tmpfiles-clean.timer` | 15 minutes after the boot and once a day: removes from `/tmp` what is older than 30 days | on: a file there does not stay for ever |
+| `fstrim.timer` | once a week: gives freed blocks back to the storage | on, and wanted: the storage pool is thin |
+| `e2scrub_all.timer`, `xfs_scrub_all.timer`, `mdcheck_start.timer` | check volumes of LVM, XFS and RAID | on or waiting: a clone has none of the three |
+| `needrestart`, no timer: `apt` calls it after each install | restarts the services that use a library which the install has changed, but not Docker, D-Bus and the network | on: **an install by hand can restart a relay unit, and with it a turn that runs** |
+
 ## The cache disk is optional, and off
 
 `relay_agent_vm_cache_disk` is `false` by default, and the first version is built that way: the
@@ -241,8 +274,9 @@ Each is a default in `defaults/main.yml`. None has been agreed with the plan own
 
 | Value | Proposed | Why it needs a decision |
 | --- | --- | --- |
+| How old an image may get | 30 days | Security updates reach an agent VM with a new image only ([How old an image gets](#how-old-an-image-gets)). |
 | uid and gid of `relay` | 2000 | Files on a workspace volume outlive the instance. Once a volume exists the numbers cannot change. |
-| `relay` in the `docker` group | yes | Compose parity needs the socket. It is root in the guest, which the contract already assumes. |
+| `relay` in the `docker` group | yes | Compose parity needs the socket. It is root in the guest, which the contract already assumes. The profile for Playwright's Chromium depends on it: with `no` the role stops before that profile (`tasks/sandbox.yml`), because it would then be a real grant and has to be decided again. |
 | `relay` has no sudo rule | none | The contract says guest code is root; whether the harness also gets `sudo` is not stated anywhere. |
 | PATH for the harness | a drop-in on `relay-holder.service` and `relay-turn-driver.service` | systemd reads no `profile.d` file, so without it the harness finds no `claude`, `codex`, `pi` or `cargo`. The units are the relay repository's; it may prefer to carry the PATH in `holder.env`. |
 | Claude Code's version | exactly the manifest's | On a dev-worker it is a floor and the role installs `@latest`. An image must build the same twice. The CLI can still update itself in a running guest. |
@@ -324,8 +358,8 @@ disk still holds the old release. Nothing is damaged; apply, and tag again.
 ## How the build job applies it (for S18a)
 
 1. Start from the Ubuntu 24.04 cloud image, on a machine with its own kernel (a KVM guest), so that
-   `relay_agent_vm_kernel_checks` stays `true`: the AppArmor profile is loaded, bubblewrap is
-   exercised as `relay`, and the kernel is asked for `zram` and `virtio_balloon`. The cloud image has
+   `relay_agent_vm_kernel_checks` stays `true`: the two AppArmor profiles are loaded, bubblewrap and
+   the right to a user namespace are exercised as `relay`, and the kernel is asked for `zram` and `virtio_balloon`. The cloud image has
    no `zram` module; the role installs the package that carries it for the kernel that runs
    (`relay_agent_vm_kernel_extra_packages`, `linux-modules-extra-<kernel>`), and stops if `modinfo`
    finds none after that. Size the root disk before the first boot
@@ -340,7 +374,7 @@ disk still holds the old release. Nothing is damaged; apply, and tag again.
 5. On the sealed image run both checks and keep their output with the image's digest:
 
    ```bash
-   relay-agent-vm-image-check --root <mount> --require-release-content --sealed
+   relay-agent-vm-image-check --root <mount> --sealed
    runuser -u relay -- env HOME=/home/relay tools-parity --check    # in a boot of the image
    ```
 
@@ -374,7 +408,7 @@ It uses Ubuntu's own `ansible-core`, the package the build VM installs. `ANSIBLE
 from PyPI instead. At the end it commits the container and boots it ([The first boot](#the-first-boot)); that
 container has no network and is not privileged, but it has `CAP_SYS_ADMIN` and no AppArmor profile.
 
-It starts from an Ubuntu 24.04 with an SSH server and what cloud-init's own first boot leaves there (`first-boot.sh` runs its
+It starts from an Ubuntu 24.04 with an SSH server and what cloud-init's own first boot leaves on its disk (`first-boot.sh` runs its
 init stage with the build VM's user-data), applies the role, applies it again
 (no change) and once more on what a run leaves that ended in the middle of an install (it is finished, and its downloads are
 gone), and asserts the exclusions, both `0 failed` lines, and that the image check fails when
@@ -395,7 +429,8 @@ A container has no kernel of its own, no cloud-init that ran, and no Job on the 
 for an image build, the whole build runs once in a virtual machine that is thrown away:
 `.gitea/workflows/relay-agent-vm-build-trial.yaml`, started by hand on the commit that is to be tested. It publishes nothing and
 gets no secret. QEMU runs in a container that gets `/dev/kvm` and nothing else of the runner. The job takes a runner with the
-label `vm-boot`; one without that device, or with less than 9 GiB of memory available, ends the job at once, red.
+label `vm-boot`; one without that device, with less than 9 GiB of memory available or with less than 20 GiB of disk free where Docker
+keeps its data ends the job at once, red. While no runner has the label the job waits, and nothing is red.
 
 | Real | Not in it |
 | --- | --- |
@@ -404,9 +439,13 @@ label `vm-boot`; one without that device, or with less than 9 GiB of memory avai
 | The image-build Job's own code: it reads the verdict through the guest agent, acknowledges it and waits for the seal | The host: its outer filter, its disk limits, its own download of the release |
 | The pinned relay release, its signature verified, as the disk `scsi3` | The size: 6 GiB of memory instead of 8 |
 
-Then the sealed disk starts once more, as a clone does: without cloud-init and with an empty workspace disk. It must bring up the
-guest agent, an address from DHCP, swap on zram at half of the memory, `docker.service` and no failed unit, and it must have no
-user `ubuntu`, no SSH host key and a machine id of its own.
+The build machine has to switch itself off. That QEMU ended with 0 does not show it, because it also does that for a machine that
+started again. So the kernel's own line, `reboot: Power down`, has to be on the serial console after the Job has read `sealed`.
+
+Then the sealed disk starts once more, as a clone does: without cloud-init, with another network card and with an empty
+workspace disk. It must bring up the guest agent, an address from DHCP, swap on zram at half of the memory, `docker.service` and no
+failed unit, and it must have no user `ubuntu`, no SSH host key and a machine id of its own. The five units of Ubuntu's upgrades must
+be masked and inactive, and the kernel's list must have the role's AppArmor profiles, each in its own mode.
 
 A red run shows the lines of the failed checks and the end of the build's logs. What the build stops at there is repaired
 and tried again without a release of the hosts.
@@ -414,23 +453,26 @@ and tried again without a release of the hosts.
 ### CI
 
 `.gitea/workflows/relay-agent-vm-image.yaml` runs the lint and the container converge. **It starts by hand only**
-(`workflow_dispatch`, on main): it holds a runner for up to an hour, downloads from ten hosts and starts a container with
-more rights than the other checks have. Before its first run the operator confirms:
+(`workflow_dispatch`): somebody starts it on the branch of a request that changes the role or what the role reads, before that
+request is merged. The paths are in the file. The first run that passed as a whole was on 2026-12-30 (run 218374, on `9d2e2f819`,
+with relay v0.30.0). It took 14 minutes.
 
-- the runners may reach the hosts the converge downloads from (the workflow's header lists them) and
-  `registry.chifor.me`;
-- a runner's Docker starts a container with `CAP_SYS_ADMIN` and without an AppArmor profile, for the boot;
-- the `ansible-lint` and `yamllint` versions, which this repository pins nowhere else;
-- the repository variable `RELAY_AGENT_VM_UBUNTU_IMAGE`, `ubuntu:24.04` by digest.
+**Why no request starts it by itself.** The merge rule of `main` waits for every check that reports on a pull request, so with
+a trigger this one would be required. It installs from Ubuntu's archive and the other hosts that the workflow's header lists, as they
+are on that day, so it can be red without a fault of the request, and then it would hold up a request that has none. It also
+starts a container with more rights than the other checks have. The role's offline tests run on every request, in
+`script-tests`. What only an install shows is the reason to start this one by hand.
 
-After a green run, a pull request of its own gives the workflow its two triggers, a pull request and a push to `main` that
-touch the role or what it reads. The paths are in the file.
+That run also answered what had to be confirmed before a first one: the runner reached those hosts and `registry.chifor.me`, its
+Docker started a container with `CAP_SYS_ADMIN` and without an AppArmor profile, and `ansible-lint` and `yamllint` in the versions
+of the file found nothing. It took the tag `ubuntu:24.04`, which can be another image on another day. Since 2026-12-31 the
+repository variable `RELAY_AGENT_VM_UBUNTU_IMAGE` holds that image by digest, and a run that starts now takes it from there.
 
 ## Operator acts
 
 1. Owner: the rows of [Proposed values](#proposed-values-not-decisions), the uid and gid first.
-2. Operator: the CI points above, then the first run by hand, and with it green the pull request that adds the two
-   triggers. That run is the plan's success measure for S17a and S17b, and the first time the role runs in CI.
+2. Operator: the repository variable of [CI](#ci), set on 2026-12-31. The first run there, the plan's success measure for S17a and
+   S17b, passed on 2026-12-30.
 3. Operator: a pull request that sets `relay_artifact` to the digest of the relay release the image is built for
    ([The relay release](#the-relay-release)). A release that names a version of Codex, Pi or Claude Code without a
    lock in the role needs that lock in the same pull request: `scripts/relay-agent-vm-npm-lock.sh`. CI prints everything else
@@ -449,31 +491,46 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
 
 ## What is not proved
 
-- **The role on a machine.** It ran on 2026-12-26 in an unprivileged Ubuntu 24.04 container on a
-  workstation, with Ubuntu's ansible-core 2.16.3: the converge check above, then the boot of its result
-  under systemd 255, all cases passed. A container has no kernel of its own, so what needs one was skipped or
-  only read as a file. **Later than that run** are the marks of the npm and Rust installs, the start of `fd` in the
-  role's checks, and the cases of both in the converge check. ansible-core 2.16.3 has run those tasks with stand-ins for
-  npm, rustup's installer and `fd`; the converge check has not run since.
-- **The role with a real relay release.** That run had the release the test makes up. An earlier one, before the image
-  took a whole release by one digest, had the guest units and programs of relay commit `3c7e1e0ef` with the
-  `/run/relay/router` rule added; the connector, the holder and the proxy bundle in it were stand-ins. Only that one tried
-  the chain from an enrolment to `relay-turn-driver.service`.
-- **`ansible-lint` in CI.** `yamllint` 1.38.0, the syntax check and `ansible-lint` 26.9.0 (with
-  ansible-core 2.20.0, `--offline`) were run on a workstation with the workflow's own command lines
-  on 2026-12-25 and ended clean. That run is not the CI run: the workflow has never run on a runner.
-  `meta/main.yml` got an `author` and a `license` because the linter's schema requires them; both are
-  placeholders.
+- **The role on Proxmox, as it is now.** Two runs of 2026-12-30 show it elsewhere, both with the real relay release v0.30.0 and both
+  before the last changes, which the list below names:
+  - in a container, the whole converge check and the boot of its result (run 218374, on `9d2e2f819`, Ubuntu's ansible-core 2.16.3).
+    The second and the third apply changed nothing, and the chain from an enrolment to `relay-turn-driver.service` ran with the
+    release's own units. A container has no kernel of its own, so what needs one was skipped or only read as a file;
+  - on the pinned cloud image with its own kernel, the whole [build in a virtual machine](#the-build-in-a-virtual-machine) (run
+    218356, on `c48039e4e`, which had the same role): 171 checks of the image and 41 of its tools, none failed. Its
+    clone had an address from DHCP, zram of half of its memory, `docker.service` and no failed unit.
+
+  **Newer than both runs,** and tried by offline tests only:
+  - in the role (`8e7c46701`): it stops before the browser profile when the `relay` user cannot use Docker (`tasks/sandbox.yml`). The
+    profile's text has four more lines of comment;
+  - in the image check: it also compares the browser profile with what the role writes, line by line and without the comments;
+  - in the role: it loads the two AppArmor profiles on every run, and no longer only when their file changed;
+  - in the build in a virtual machine: the kernel's line on the power-off, and the loaded AppArmor profiles of the clone. Its question for
+    20 GiB of free disk (`9d2e2f819`) is newer than run 218356 too.
+
+  What shows them is a start of `.gitea/workflows/relay-agent-vm-build-trial.yaml` on a commit that has them, and nothing starts it by
+  itself. Of the role's stop it shows only that today's setting passes.
+
+  VMs that Proxmox cloned from the image of 2026-12-29 have started since: the test VM of R0, and the VMs of the gate R1, whose run
+  `r1-3` passed on 2026-12-30 (`docs/runbooks/relay-agent-jobs.md`). What they showed stands below. None of them had the role as it
+  is now, and where S22 is named, their runs do not judge it.
+- **`author` and `license` in `meta/main.yml`** are placeholders. The linter's schema requires them.
 - **Idempotence on a real build machine.** In the container a second apply changed nothing. The first such
   run found one task that did: purging the SSH server removes empty directories below
   `/etc/systemd/system`, and the role made one again each time. It is now made only when it holds a file.
 - **Playwright's library list.** Written from memory of Playwright's table for Ubuntu 24.04, not read
   from a release. A wrong name fails the converge; a missing one shows only in the comparison with
   `PLAYWRIGHT_VERSION`, or when a browser fails to start.
-- **The Chromium sandbox.** Playwright's Chromium needs an unprivileged user namespace, which Ubuntu
-  24.04's AppArmor restricts, and its binary is in the user's cache, where a profile cannot safely
-  attach. The role adds the bubblewrap profile only. Whether Chromium starts with its sandbox on in a
-  guest is the parity probe's row (S52b on a dev-worker, S53 on an agent VM).
+- **The Chromium sandbox.** Chromium's sandbox needs an unprivileged user namespace, which Ubuntu
+  24.04's AppArmor restricts. The `relay-agent-chromium` profile allows it for the paths Playwright gives
+  the browser in the home of the `relay` user, and in the one an older relay release gives a harness below
+  `/run` (`relay_agent_vm_browser_dirs`). Those directories are that user's own, so the profile
+  is no wall between the user and the kernel; the wall is the VM. The build tries the profile on its own
+  kernel with a stand-in for the browser, and that the same program is refused elsewhere. It tries the directory in
+  the home only. The one below `/run` is made by the launcher, in a VM: that the profile names it is compared, and
+  that a program may be started there at all has not been tried. Not covered: a
+  browser that another tool downloads, and a repository that sets `PLAYWRIGHT_BROWSERS_PATH`. Whether Chromium
+  itself starts with its sandbox on in a guest is the parity probe's row (S52b on a dev-worker, S53 on an agent VM).
 - **Docker's image store.** The role writes `containerd-snapshotter: false` so that images stay
   below `data-root` on the cache path. That a new installation of the Docker version the build gets
   would otherwise use the containerd image store on the root disk is from general knowledge, not
@@ -482,47 +539,41 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
 - **dockerd.** Never started in the build or in the converge check. That it starts in a clone without a
   cache disk is S22. With one, that it waits for the mount and starts on a fresh, labelled disk, and
   that it stays down when the label is missing, waits for the first template that has a cache disk.
-- **The parity probe in a guest.** The rendered units ran under a user manager of systemd 255 on a
-  workstation on 2026-12-25, with the Job's own code on the other side, and without what needs root:
-  the root steps' capability set and the change to the agent user. The guest agent's file writes and
-  reads against these directories, and the units at boot, are the first R0 run.
+- **The parity probe in a guest: shown since.** The rendered units had run under a user manager on a workstation only, without
+  what needs root. In R0 and in the gate they came up with the VM, took their requests through the guest agent and answered.
+  What the browser's row says of this role is open, see "The Chromium sandbox" above.
 - **zram.** `systemd-zram-generator` and its `zram-size = ram / 2` expression are from general
   knowledge of the generator, not read on Ubuntu 24.04's version. The converge check proves the
   package name and the file; no device is made in a container. A zram device of half of `MemTotal`
   and no disk swap in a guest is S22. The package with `zram.ko` was read from Ubuntu's archive and the pinned
   image's package list; that it installs on the build machine is the first real build. **A second kernel** is not
-  expected: the build seed upgrades nothing. If Ubuntu's own `unattended-upgrades` brought one during the build, the
-  image check would stop the build, because it asks every installed kernel for the modules. Tag again then.
+  expected: the build seed upgrades nothing, and the role stops Ubuntu's own upgrades before its first install. If one brought a
+  kernel before that, the image check would stop the build, because it asks every installed kernel for the modules. Tag again then.
 - **Installing `systemd-zram-generator` on the build machine.** The role starts nothing, but whether
   the package's own scripts turn a zram device on in the build machine was not seen. It would not be
   in the image either way.
-- **The network without cloud-init.** That a clone gets an address from the segment's DHCP server
-  with the role's netplan file, and that no service waits for one that is not there, is S22 and
-  S25a. `netplan generate` is not run by the role.
+- **The network without cloud-init.** A clone gets its address from the segment's DHCP server with the role's netplan file: the
+  network rows of R0 (`r0-2`) and of the gate (`r1-3`) held in their VMs. That no service waits for an address that is not there is
+  S22 and S25a. `netplan generate` is not run by the role.
 - **The first build in a VM.** It ran on 2026-12-29 and stopped at its own check of the image, on what the build machine's first
   boot makes for its user ([What the image must not hold](#what-the-image-must-not-hold)); no container check had such a boot.
   Everything before that check was green on the cloud image and its kernel, the purge of cloud-init and the modules
-  included. The two off switches for a cloud-init that comes back were not tried with a cloud-init.
+  included. The second build, on the same day, became the template. The two off switches for a cloud-init that comes back were not
+  tried with a cloud-init.
 - **`systemctl enable` without a running systemd** in a chroot build. In the container check the links it made
   were there after the boot.
-- **The AppArmor profile loaded and bubblewrap as `relay`.** Skipped in the container check
-  (`relay_agent_vm_kernel_checks: false`); they run only in a real build.
+- **The AppArmor profiles loaded, and bubblewrap and a user namespace as `relay`.** Skipped in the container check
+  (`relay_agent_vm_kernel_checks: false`). They run in a real build and in the one in a virtual machine, and the role stops when one
+  fails. A green run's log does not name them: it has the role's output only when the build fails. That a clone loads the profiles at
+  its own boot, without a command, is a question of the build in a virtual machine that is newer than run 218356.
 - **Ubuntu's packages and those of the three added repositories** are what the archives have on the build day, signed.
   They are the part of the image that differs between two builds of one commit
   ([What is fixed, and how it moves](#what-is-fixed-and-how-it-moves)). `dpkg -l` in the image says which.
 - **A session of the npm tools.** The converge check of 2026-12-26 installed `claude`, `codex` and `pi` from their locks
   with Node 22, and each printed its version. The tree of the first two is file for file what `npm install -g` of the same
   versions makes, but for the role's mark, and the registry's own signatures of the packages verified. No session was started.
-- **The pin workflow with a release.** Its first run with one is the pull request that pins v0.30.0. That a runner reaches
-  `registry.chifor.me`, that it may read `relay/vm-guest` there without a credential, and that its Docker can pull the
-  pinned cosign image were not checked before it. If any of them is not so, the job fails and nothing can be
-  pinned. An earlier form of the script read from the registry's own version (v2.1.24) on a workstation, with the access
-  rules `ansible/roles/registry_zot` renders and without a credential; the present form read v0.30.0 from the estate's registry
-  on 2026-12-27, on a workstation and without a credential, and did not verify the signature there.
-- **The release's disk.** That the Proxmox host reaches the registry, that it accepts the tar as a raw image, and
-  that the guest sees the disk as `scsi-0QEMU_QEMU_HARDDISK_drive-scsi3` were not tried.
-- **An image with a pinned relay release.** v0.30.0 is the first release with a guest artifact, and the first one pinned. The
-  pin tool compared it with the role, and it fits. No image has been built from it.
+- **An image with another relay release.** v0.30.0 is the first release with a guest artifact, and the only one an image was
+  built from.
 - **A guest boot.** The boot test has no kernel, workspace disk, network or hub, and its redemption, connector,
-  holder and turn driver are stand-ins; the units, their order and their sandboxes are the image's. S22 is the
-  first boot of a VM.
+  holder and turn driver are stand-ins; the units, their order and their sandboxes are the image's. The VMs of R0 and of the gate
+  had a kernel, a workspace disk and the network. None was enrolled, so none has been connected to a hub.

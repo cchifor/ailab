@@ -16,6 +16,11 @@
 # Run: bash scripts/tests/test-talos-upgrade-node.sh   (Linux, WSL or Git Bash)
 set -u
 
+# The stubs below model a cluster whose control planes are 192.168.0.41-.43. The script's own default
+# list follows the real cluster (it moved to the Infra VLAN, C2), so the test pins the list its stubs
+# answer for instead of reading that default. A case that sets TALOS_CP_IPS itself still overrides it.
+export TALOS_CP_IPS="192.168.0.41 192.168.0.42 192.168.0.43"
+
 SCRIPT="$(cd "$(dirname "$0")/.." && pwd)/talos-upgrade-node.sh"
 [ -f "$SCRIPT" ] || { echo "cannot find $SCRIPT"; exit 1; }
 

@@ -181,7 +181,7 @@ spec:
           annotations:
             summary: "vLLM cloud2's content probe is failing and the nightly-shutdown guard did not suppress it"
             description: >-
-              Gatus's content probe of 192.168.0.28:18020/v1/chat/completions (group 'AI (content)')
+              Gatus's content probe of 192.168.2.28:18020/v1/chat/completions (group 'AI (content)')
               has been failing for 20m without sufficient evidence that this is the nightly
               power-off. That is NOT the same as "a cloud host is up": suppression requires the
               FULL expected inventory of three hosts, all reporting down, so this alert also fires

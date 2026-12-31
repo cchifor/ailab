@@ -217,7 +217,7 @@ class ListenerCheck(unittest.TestCase):
         self.assertIn("FAIL: udp :::53 is outside the agent VNets", out)
 
     def test_a_listener_on_the_lan_bridge_fails(self):
-        for local in ("192.168.0.4:53", "0.0.0.0%vmbr0:67", "127.0.0.1:53", "*:67", "[fe80::1]%vmbr0:53"):
+        for local in ("192.168.2.4:53", "0.0.0.0%vmbr0:67", "0.0.0.0%vmbr0v2:67", "127.0.0.1:53", "*:67", "[fe80::1]%vmbr0v2:53"):
             with self.subTest(local=local):
                 ss = VNET_LISTENERS + f"udp   UNCONN 0      0      {local}    0.0.0.0:*    {DNSMASQ}\n"
                 code, out = run(Host(ss=ss), "--interface", VNET, "--vnet", VNET)
@@ -289,7 +289,7 @@ class ListenerCheck(unittest.TestCase):
 
     def test_bad_arguments_are_refused_before_any_command_runs(self):
         for argv in (["--vnet", "a b"], ["--vnet", "x" * 16], ["--zone", "agentz3"], ["--nope"], ["--vnet", VNET],
-                     ["--interface", "vmbr0"], ["--interface", "lo"], ["--interface", "a b"]):
+                     ["--interface", "vmbr0"], ["--interface", "vmbr0v2"], ["--interface", "lo"], ["--interface", "a b"]):
             with self.subTest(argv=argv):
                 host = Host()
                 code, _ = run(host, *argv)
@@ -471,9 +471,10 @@ class Configuration(unittest.TestCase):
         self.assertIn("lacks stop-dns-rebind", out)
 
     def test_no_line_may_serve_the_lan_or_anybody_who_asks(self):
-        # The operator's rule: DHCP and DNS serve ONLY the VNet, never vmbr0 or the LAN.
+        # The operator's rule: DHCP and DNS serve ONLY the VNet, never a bridge of the LAN.
         for line, needle in (("interface=vmbr0", "serves another interface"), (f"interface={VNET},vmbr0", "serves another interface"),
-                             ("interface=*", "serves another interface"), ("listen-address=192.168.0.4", "may listen on"),
+                             ("interface=vmbr0v2", "serves another interface"), (f"interface={VNET},vmbr0v2", "serves another interface"),
+                             ("interface=*", "serves another interface"), ("listen-address=192.168.2.4", "may listen on"),
                              ("listen-address=0.0.0.0", "may listen on"), ("bind-interfaces", "may listen on"),
                              ("dhcp-relay=198.51.100.1,192.168.0.1", "may listen on"), ("conf-dir=/etc/dnsmasq.d", "this file only"),
                              ("enable-ra", "no router advertisement"),
@@ -484,15 +485,15 @@ class Configuration(unittest.TestCase):
                 code, out = self.check(render() + line + "\n")
                 self.assertEqual(1, code, out)
                 self.assertIn(needle, out)
-        for gone in (f"interface={VNET}", "except-interface=vmbr0", "except-interface=lo", "dhcp-ignore=tag:!known"):
+        for gone in (f"interface={VNET}", "except-interface=vmbr0", "except-interface=vmbr0v2", "except-interface=lo", "dhcp-ignore=tag:!known"):
             with self.subTest(gone=gone):
                 code, out = self.check(render().replace(f"\n{gone}\n", "\n"))
                 self.assertEqual(1, code, out)
                 self.assertIn(f"lacks {gone}", out)
 
     def test_it_holds_what_the_plan_asks_for_and_nothing_else(self):
-        self.assertEqual(["bind-dynamic", f"interface={VNET}", "except-interface=lo", "except-interface=vmbr0", "user=dnsmasq",
-                          "no-hosts", "pid-file=/run/relay-agent-vnet-dns/dnsmasq.pid", "dhcp-range=198.51.100.0,static,255.255.255.0,1h",
+        self.assertEqual(["bind-dynamic", f"interface={VNET}", "except-interface=lo", "except-interface=vmbr0",
+                          "except-interface=vmbr0v2", "user=dnsmasq", "no-hosts", "pid-file=/run/relay-agent-vnet-dns/dnsmasq.pid", "dhcp-range=198.51.100.0,static,255.255.255.0,1h",
                           "dhcp-hostsfile=/run/relay-agent-vnet-dns/hosts", "dhcp-leasefile=/run/relay-agent-vnet-dns/leases",
                           "dhcp-ignore=tag:!known", "dhcp-authoritative", "no-ping", f"dhcp-option=option:router,{GATEWAY}",
                           f"dhcp-option=option:dns-server,{GATEWAY}",
@@ -530,7 +531,7 @@ class Configuration(unittest.TestCase):
         for name in ("interface", "cidr", "gateway", "range", "vmids"):
             self.assertIn(f"relay_agent_vnet_dns_{name} is defined", that)
         pattern = next(found[1] for item in that if (found := re.search(r"is not match\('(.+)'\)$", item)))
-        for name in ("vmbr0", "vmbr1", "lo", "eth0", "enp99s0", "thunderbolt0", "tbtbr0", "fwbr100i0"):
+        for name in ("vmbr0", "vmbr0v2", "vmbr1", "lo", "eth0", "enp99s0", "thunderbolt0", "tbtbr0", "fwbr100i0"):
             self.assertRegex(name, pattern)
         self.assertNotRegex("agentv3", pattern)
 

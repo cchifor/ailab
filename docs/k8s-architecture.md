@@ -15,7 +15,7 @@ made with the user after a cited analysis (2026-06-14); they revise parts of the
 | CNI | **Cilium** (kube-proxy-free, KubePrism) | eBPF + Hubble; required for real NetworkPolicy (Flannel ignores it) |
 | Ingress | **Traefik** + cert-manager | `ingress-nginx` is **retired/EOL (Mar 2026)** — do not use it |
 | Public exposure | **Cloudflare Tunnel** (`chifor.me`, no open ports) + Cloudflare Access | Egress-only, hides home IP, free WAF; DNS-01 wildcard via cert-manager |
-| Admin access | **Tailscale operator** (private tailnet) | Grafana/Flux/Traefik/kube-api off the public internet |
+| Admin access | The names of the row above; everything else from the LAN | The Tailscale operator of the first design is removed (ADR 0007, amendment of 2026-12-30) |
 | Observability | kube-prometheus-stack + Loki (singleBinary/filesystem) + **Grafana Alloy** | Promtail is EOL; GPU metrics via `node_exporter` sysfs/DRM (AMD exporter is blind on gfx1151) |
 | Inference engine | **llama.cpp (Vulkan) + Ollama**; **not vLLM** | ~96–100 tok/s decode (30B MoE) vs vLLM ~4 tok/s + source-only build on this UMA APU |
 
@@ -58,7 +58,7 @@ Bring the cluster up first (mgmt networking), then choose the storage path in th
    `ExternalName` service into k8s.
 4. **Observability** — kube-prometheus-stack + Loki + Alloy; GPU sysfs/DRM metrics + Grafana dashboards.
 5. **Ingress + exposure** — Traefik + cert-manager (Cloudflare DNS-01 `*.chifor.me`); Cloudflare Tunnel
-   + Cloudflare Access; Tailscale operator; Cilium default-deny NetworkPolicy.
+   + Cloudflare Access; Cilium default-deny NetworkPolicy.
 
 ## Repo layout
 ```
@@ -72,7 +72,7 @@ kubernetes/
 ```
 
 ## Manual prerequisites (documented for rebuildability; can't be GitOps'd)
-- Cloudflare account + `chifor.me` zone + scoped API token; Tailscale account + OAuth client.
+- Cloudflare account + `chifor.me` zone + scoped API token.
 - SOPS **age** key (the one bootstrap secret — back up offline, never commit).
 - BIOS iGPU VRAM carve-out per node (already ~64 GB).
 - QNAP iSCSI target/LUN (scripted via `qcli_iscsi`, captured in the runbook).

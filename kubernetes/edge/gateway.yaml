@@ -22,14 +22,22 @@ controller:
   # 6c:63:f8:14:9c:b3, the MAC the switches see at 192.168.1.152 (USW Pro 24 PoE port 22).
   cert_sha256: 6911f85d6446aab15bca2d143339aeb6b4c6957b7619fc657d6bb402c36ebe66
 
-# The LAN the VIP lives on. The reconciler keeps the VIP (hostnames.yaml `vip`) out of the DHCP range,
-# and refuses an apply that would put it back in.
+# Home: a place for the VIP (hostnames.yaml `vip`), and the network whose DHCP range the reconciler sets. It
+# keeps the VIP out of that range, and refuses an apply that would put it back in.
 lan:
   network_name: Home
   network_id: c7406446-259e-48df-9f99-06a0d833fe8a # re-IDed by the controller after 2026-10-27 (was 6584469af81ca8458f9a6af1); UniFi now answers UUIDs
   subnet: 192.168.0.1/23
   dhcp_start: 192.168.0.57 # .2-.56 are lab statics (.51 = the edge VIP, .52 = relay-worker-1, .54-.56 = cloud2 CI runners, owner 2026-12-21; .53 = a free lab static, verified 2026-12-25 after the mxchip lease moved into the pool); was .53 (applied 2026-11-08, plan 1255431b5b8215b942fc)
   dhcp_stop: 192.168.1.254
+
+# The one other network the VIP may live in, in lan.subnet's form: the gateway's address/prefix. A VIP in
+# neither is refused, and so is the gateway's own, the network's or the broadcast address. It is no place for
+# a guest record, nor a guest network one for the VIP: a network that overlaps lan.subnet or an entry of
+# local_dns.guest_networks is refused here. The network itself and its DHCP range are not the reconciler's. It
+# reads the range from the controller: one that covers the VIP is an error and is changed there first, one
+# that could not be checked is a WARN line of the plan.
+vip_network: 192.168.2.1/24 # Infra, VLAN 2 (docs/network-plan.md, docs/runbooks/infra-zone-move.md)
 
 # WAN TCP 443 -> the VIP. Created only once the VIP answers (the reconciler checks it), and only while
 # `enabled`; false removes it. The gateway must keep the WAN client's source address (no SNAT) and
@@ -68,13 +76,16 @@ local_dns:
   guest_networks:
     - 192.168.3.1/24 # the dev-workers' planned VLAN (the 2026-12-29 move); not yet listed in docs/network-plan.md
   guest_records:
-    dw1.lan: 192.168.0.8 # dev-worker-1, vmid 4201
-    dw2.lan: 192.168.0.9 # dev-worker-2, vmid 4202
-    dw3.lan: 192.168.0.10 # dev-worker-3, vmid 4204
-    dw4.lan: 192.168.0.11 # dev-worker-4, vmid 4205
-    dw5.lan: 192.168.0.45 # dev-worker-5, vmid 4207
-    dw6.lan: 192.168.0.46 # dev-worker-6, vmid 4208
-    op1.lan: 192.168.0.13 # dev-operator, vmid 4210 (the first operator VM)
+    dw1.lan: 192.168.3.8 # Lab VLAN 3 since 2026-12-30 (C1); dev-worker-1, vmid 4201
+    dw2.lan: 192.168.3.9 # Lab VLAN 3 since 2026-12-30 (C1); dev-worker-2, vmid 4202
+    dw3.lan: 192.168.3.10 # Lab VLAN 3 since 2026-12-30 (C1); dev-worker-3, vmid 4204
+    dw4.lan: 192.168.3.11 # Lab VLAN 3 since 2026-12-30 (C1); dev-worker-4, vmid 4205
+    dw5.lan: 192.168.3.45 # Lab VLAN 3 since 2026-12-30 (C1); dev-worker-5, vmid 4207
+    dw6.lan: 192.168.3.46 # Lab VLAN 3 since 2026-12-30 (C1); dev-worker-6, vmid 4208
+    # op1.lan (dev-operator, vmid 4210) left this map for its move to Infra, 192.168.2.13 (C2): a guest record
+    # may not point into vip_network. The gateway keeps the name as a hand-made record this tool does not own.
+    # It comes back when gateway.py admits a guest record there (any host but the VIP and the gateway): re-add
+    # this row at the hand-made record's address, then plan with --adopt op1.lan and expect no other operation.
 
 # Read-only: the gateway's DDNS must keep these apex records on the WAN address. Reported if missing,
 # never created or edited by the reconciler (its credential lives on the gateway, and the token scope

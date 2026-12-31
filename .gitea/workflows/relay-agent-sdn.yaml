@@ -95,7 +95,7 @@ jobs:
       - uses: actions/checkout@v7
 
       # PIN (see the header).
-      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1.0.8
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
           tofu_version: "1.12.2"
           tofu_wrapper: false
