@@ -38,7 +38,7 @@ gotchas; the source of truth is `docs/decisions/` (ADRs) and `docs/runbooks/`.
 - Prometheus is distroless (no shell) → `kubectl --context admin@ai -n monitoring port-forward svc/kube-prometheus-stack-prometheus 9090:9090`, then curl the HTTP API.
 
 ## Reaching hosts/guests (no Ansible in WSL → paramiko scripts)
-- Proxmox hosts (root): `python scripts/node-ssh.py <192.168.0.2|.3|.4> "<cmd>"`
+- Proxmox hosts (root): `python scripts/node-ssh.py <192.168.2.2|.3|.4> "<cmd>"` (Infra VLAN since C2)
 - LXCs: `python scripts/node-ssh.py <host> "pct exec <ctid> -- <cmd>"`. (`scripts/lxc-exec.py`, the old AI-LXC
   provisioner, was removed 2026-12-08 with the module, ADR 0044.)
 - Runner VMs: `ssh ubuntu@<ip>` · dev-workers: `ssh c4@<ip>` (key `~/.ssh/id_ed25519`)
@@ -59,19 +59,19 @@ Free static space: **only the rows marked free in `docs/network-plan.md`** (`.53
 
 | Role | IPs | vmid |
 |---|---|---|
-| Proxmox hosts | ai-node1/2/3 = .2 / .3 / .4 | — |
-| Talos CPs (disks on `qnap-nfs`, ADR 0043) | .41 / .42 / .43 (API VIP .40:6443) | 4001–4003 |
-| GHA / Gitea CI runners | .14 / .15 / .16 / .17 / .18 | 4101–4105 |
-| CI runners (ci-runner-6 / ci-runner-9; ci-runner-10 at .23 retired 2026-12-27) | .19 / .31 | 4106, 4109 |
-| dev-workers `dev-worker-1..4` (**slot ≠ vmid**: dw3 = vmid 4204, dw4 = vmid 4205) | .8–.11 (user `c4`) | 4201, 4202, 4204, 4205 |
-| Operator VM `dev-operator` (created as `operator-1`, renamed 2026-12-28; ai-node2; where the operator session runs instead of the owner's workstation, 2026-12-27; `infra/dev-workers` module, role `operator`, not a dev-worker slot; inventory group `operators`) | .13 (user `c4`) | 4210 |
-| Agent nodes (Talos workers running llm-router, llm-router-edge and relay) | .47 / .48 / .49 | 4301–4303 |
+| Proxmox hosts (Infra VLAN 2, `192.168.2.0/24`, since C2 2026-12-30) | ai-node1/2/3 = .2.2 / .2.3 / .2.4 | — |
+| Talos CPs (disks on `qnap-nfs`, ADR 0043; Infra VLAN 2) | .2.41 / .2.42 / .2.43 (API VIP .2.40:6443; the cluster's token issuer stays the string `https://192.168.0.40:6443`) | 4001–4003 |
+| GHA / Gitea CI runners (on the Lab VLAN 3 at `192.168.3.N` since 2026-12-30, C1) | 192.168.3.14 / .15 / .16 / .17 / .18 | 4101–4105 |
+| CI runners (ci-runner-6 / ci-runner-9, on the Lab VLAN 3 since 2026-12-30, C1; ci-runner-10 at .23 retired 2026-12-27) | 192.168.3.19 / 192.168.3.31 | 4106, 4109 |
+| dev-workers `dev-worker-1..4` (**slot ≠ vmid**: dw3 = vmid 4204, dw4 = vmid 4205; all four on the Lab VLAN 3 at `192.168.3.N` since 2026-12-30, C1) | 192.168.3.8 / 192.168.3.9 / 192.168.3.10 / 192.168.3.11 (user `c4`) | 4201, 4202, 4204, 4205 |
+| Operator VM `dev-operator` (created as `operator-1`, renamed 2026-12-28; ai-node2; where the operator session runs instead of the owner's workstation, 2026-12-27; `infra/dev-workers` module, role `operator`, not a dev-worker slot; inventory group `operators`; Infra VLAN 2 since 2026-12-30, C2, net0 tag=2 set by hand) | 192.168.2.13 (user `c4`) | 4210 |
+| Agent nodes (Talos workers running llm-router, llm-router-edge and relay; Infra VLAN 2) | .2.47 / .2.48 / .2.49 | 4301–4303 |
 | Relay-worker pool: Talos worker `relay-worker-1` on ai-node3, label `ailab.io/relay-worker-pool`, taint `dedicated=relay-worker`, gVisor schematic, RuntimeClass `relay-gvisor` (`infra/agent-nodes/relay-workers.tf`; `docs/runbooks/relay-worker-capacity.md`; KubeVirt spike `docs/runbooks/relay-worker-kubevirt-feasibility.md`) | .52 | 4304 |
-| Reviewer VMs (out-of-band, not in tofu) | .24 / .25 | 4501–4502 |
-| dev-workers `dev-worker-5` / `dev-worker-6` (ai-node1 / ai-node2, 2026-12-27; created as `dev-worker-7` / `dev-worker-8`, renamed 2026-12-28 by owner decision; slots 7/8 are retired) — the addresses of the AI LLM LXCs retired 2026-12-08 (ADR 0044), whose rollback window the owner ended on 2026-12-27 | .45 / .46 (user `c4`) | 4207, 4208 |
-| registry LXC (node3; the old CT 5004 on node1 was archived and destroyed 2026-11-22) | .36 | 5005 |
-| Edge ingress VIP (MetalLB pool `edge`, Caddy `edge-proxy`; WAN 443 forwarded here; `docs/standards/edge-ingress.md`) | .51 | — |
-| Cloud CI runner VMs (`cloud-ci-1..18` on **cloudlab** cloud1 ×5 / cloud2 ×5 / cloud3 ×7; on cloud2, `cloud-ci-9` was retired 2026-12-27 (its `.13` is dev-operator) and `cloud-ci-18` is created stopped (2026-12-26, ADR 0032); opportunistic, offline at night by design; `../cloudlab/kubernetes/infra/ci-runners`, ailab `just cloud-runners`, ADR 0032) | .32 / .33 / .29 / .37 / .39 (cloud1) · .44 / .50 / .54 / .55 / .56 (cloud2) · .34 / .35 / .30 / .5 / .6 / .7 / .12 (cloud3) | 6101–6118 (no 6109) |
+| Reviewer VMs (Lab VLAN 3 since 2026-12-30, C1; net0 tag=3 set by hand: out-of-band, not in tofu) | 192.168.3.24 / 192.168.3.25 | 4501–4502 |
+| dev-workers `dev-worker-5` / `dev-worker-6` (ai-node1 / ai-node2, 2026-12-27; created as `dev-worker-7` / `dev-worker-8`, renamed 2026-12-28 by owner decision; slots 7/8 are retired) — the addresses of the AI LLM LXCs retired 2026-12-08 (ADR 0044), whose rollback window the owner ended on 2026-12-27; both on the Lab VLAN 3 at `192.168.3.N` since 2026-12-30, C1 | 192.168.3.45 / 192.168.3.46 (user `c4`) | 4207, 4208 |
+| registry LXC (node3; the old CT 5004 on node1 was archived and destroyed 2026-11-22). On **Infra** (VLAN 2) since 2026-12-30 (C2) | 192.168.2.36 | 5005 |
+| Edge ingress VIP (MetalLB pool `edge-infra`, Caddy `edge-proxy`; WAN 443 forwarded here; LAN name `edge-vip.lan`; `docs/standards/edge-ingress.md`) | .2.51 | — |
+| Cloud CI runner VMs (`cloud-ci-1..18` on **cloudlab** cloud1 ×5 / cloud2 ×5 / cloud3 ×7; on cloud2, `cloud-ci-9` was retired 2026-12-27 (its `.13` is dev-operator) and on the Lab VLAN 3 (`192.168.3.N`, the same host numbers, C1) are cloud2's five (`cloud-ci-18`, created 2026-12-26, ADR 0032, since 2026-12-29; `cloud-ci-10/11/16/17` since 2026-12-30), cloud1's five and cloud3's seven (since 2026-12-30); opportunistic, offline at night by design; `../cloudlab/kubernetes/infra/ci-runners`, ailab `just cloud-runners`, ADR 0032) | 192.168.3.32 / .33 / .29 / .37 / .39 (cloud1) · 192.168.3.44 / .50 / .54 / .55 / .56 (cloud2) · 192.168.3.34 / .35 / .30 / .5 / .6 / .7 / .12 (cloud3) | 6101–6118 (no 6109) |
 | Cloud Windows 11 Pro VM `constantin-win-01` (**cloudlab** cloud3; RDP as `c4` with the `af/estate/cloudlab-win11` password, key-only SSH `ssh c4@192.168.0.38`; `../cloudlab/kubernetes/infra/windows-vm`) | .38 | 6201 |
 
 > **Renumbering a guest takes THREE edits**: the guest (netplan), the tofu variable, AND the Proxmox

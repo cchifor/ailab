@@ -19,7 +19,7 @@
 variable "lab_vlan_guests" {
   description = "C1: the reviewer_nodes names on the Lab VLAN 3 (192.168.3.<host number>/24). Every other VM stays on Home, untagged. Add one name per move (docs/runbooks/dev-workers.md, \"VLAN move (C1)\")."
   type        = list(string)
-  default     = []
+  default     = ["reviewer-2", "reviewer-1"]
   validation {
     condition     = length(distinct(var.lab_vlan_guests)) == length(var.lab_vlan_guests) && alltrue([for n in var.lab_vlan_guests : can(regex("^reviewer-[0-9]+$", n))])
     error_message = "lab_vlan_guests: each entry is a reviewer name (reviewer-N), at most once."

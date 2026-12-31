@@ -36,9 +36,6 @@ data:
         - Cloudflare:
             - abbr: CF
               href: https://one.dash.cloudflare.com
-        - Tailscale:
-            - abbr: TS
-              href: https://login.tailscale.com/admin
 
   widgets.yaml: |
     - kubernetes:
@@ -174,10 +171,6 @@ data:
             href: https://qnap.chifor.me
             description: ai-storage (ZFS) · CF Access
             icon: qnap.png
-        - Tailscale:
-            href: https://login.tailscale.com/admin
-            description: Private mesh
-            icon: tailscale.png
         - Registry (Zot):
             href: https://registry.chifor.me
             description: Private OCI images · SSO login

@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-PROM = 'http://192.168.0.41:30090'
+PROM = 'http://192.168.2.41:30090'
 
 
 class Pending(Exception):

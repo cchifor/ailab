@@ -34,6 +34,12 @@ RECORD = "relay-agent-final-cut.json"
 COORD = "/repos/chifor/reviewer-coord"
 # The rule of main as the owner decided it, with the one check that the stand-in's list of checks names.
 RULE = {**rule.RULE, "status_check_contexts": ["one check"]}
+# The first part, which reviewer-policy-edit.py wrote on 2026-12-28 and that tool has moved on from: the seven owner paths it
+# gave cchifor/ailab, and the policy.json it left, from which this act starts (reviewer-list-complete.py, FIRST_PART).
+SEVEN = ["kubernetes/apps/tofu-controller/", "kubernetes/apps/tofu-controller-proof/",
+         "kubernetes/apps/clusters/ai/tofu-controller.yaml", "kubernetes/apps/clusters/ai/tofu-controller-proof.yaml",
+         "kubernetes/infra/tofu-controller-proof/", "scripts/tests/test_tofu_controller.py", "ansible/roles/pr_reviewer/"]
+FIRST = first.policy(owner_approval_paths_by_repo={"cchifor/ailab": [".gitea/workflows/", *SEVEN], "cchifor/other": ["mise.toml"]})
 # Five that the role's list gets with #2755, and policy.json with this act.
 FIVE = ["kubernetes/apps/apps/gitea/gitea.yaml", "kubernetes/apps/apps/gitea/merge-key/", "kubernetes/apps/clusters/ai/gitea-merge-key.yaml",
         "scripts/owner-ops/ailab-merge-styles.json", "scripts/owner-ops/ailab-merge-styles.ops"]
@@ -189,25 +195,29 @@ class ReviewerListCompleteTest(unittest.TestCase):
         self.write(self.fake, "rule", json.dumps(RULE))
         self.write(self.fake, "tests", "success")
         self.write(self.tmp, "driver.py", DRIVER)
-        # chifor/reviewer-coord: the start of reviewer-policy-edit.py, and then what it wrote
+        # chifor/reviewer-coord: a start, and then what the first part wrote (FIRST_PART names that commit)
         self.coord = os.path.join(self.fake, "policy.git")
         subprocess.run(["git", "init", "-q", "--bare", self.coord], check=True, env=self.env)
         self.commit(b"the reviewers' notes\n", "README.md")
         before = first.compact(first.policy())
         edit = first.tool_for(before, self.commit(before))
         self.write(self.root, "scripts/reviewer-policy-edit.py", edit)
-        self.old = (json.dumps(first.AFTER, indent=2) + "\n").encode()
+        self.old = (json.dumps(FIRST, indent=2) + "\n").encode()
         self.start = self.commit(self.old)
         # cchifor/ailab: the list that is live, then five more paths on main, and the reviewed list with its files by a merge
         for name in ("gitea-owner-op.sh", "reviewer-list-complete.py", "relay_agent_final_cut.py", "relay_agent_merge_rule.py",
                      *(f"owner-ops/reviewer-list-{kind}.ops" for kind in ("branch", "pull", "merge"))):
             with open(os.path.join(REPO, "scripts", name), encoding="utf-8") as f:
-                self.write(self.root, f"scripts/{name}", f.read())
+                code = f.read()
+            if name == "reviewer-list-complete.py":
+                code, n = re.subn(r'^FIRST_PART = "[0-9a-f]{40}"$', f'FIRST_PART = "{self.start}"', code, flags=re.M)
+                self.assertEqual(n, 1, "FIRST_PART")
+            self.write(self.root, f"scripts/{name}", code)
         self.write(self.root, "scripts/owner-ops/required-contexts-ailab.txt", "one check\n")
-        self.list([".gitea/workflows/", *first.SEVEN])
+        self.list([".gitea/workflows/", *SEVEN])
         self.ailab("init", "-q", "-b", "main")
         self.before = self.save()
-        self.listed = [".gitea/workflows/", *FIVE, *first.SEVEN]
+        self.listed = [".gitea/workflows/", *FIVE, *SEVEN]
         self.list(self.listed)
         self.five = [path + "key.yaml" if path.endswith("/") else path for path in FIVE]
         for path in self.five:
@@ -331,7 +341,7 @@ class ReviewerListCompleteTest(unittest.TestCase):
         self.assertEqual((self.read("calls"), self.references()), ("", references), "no call, and no owner token either")
 
     # -- the way there and back ------------------------------------------------------------------------------
-    WANTED = [".gitea/workflows/", *first.SEVEN, *FIVE[:3], "new/", "one.py", *FIVE[3:]]
+    WANTED = [".gitea/workflows/", *SEVEN, *FIVE[:3], "new/", "one.py", *FIVE[3:]]
 
     def test_a_dry_run_shows_the_difference_and_every_call_and_sends_nothing(self):
         there = self.references()
@@ -368,9 +378,9 @@ class ReviewerListCompleteTest(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", f"{done}^@").decode().split(), [self.start, head], "a merge commit")
         self.assertIn(f"main is now commit {done}", out)
         policy = json.loads(self.file("policy.json"))
-        self.assertEqual(policy, {**first.AFTER, "owner_approval_paths_by_repo": {
+        self.assertEqual(policy, {**FIRST, "owner_approval_paths_by_repo": {
             "cchifor/ailab": self.WANTED, "cchifor/other": ["mise.toml"]}})
-        self.assertEqual(list(policy), list(first.AFTER), "the order of the keys stays")
+        self.assertEqual(list(policy), list(FIRST), "the order of the keys stays")
         old, new = self.rows(self.start), self.rows(done)
         self.assertEqual({name for name in old.keys() | new.keys() if old.get(name) != new.get(name)}, {"policy.json", RECORD})
         by_hand = subprocess.run([sys.executable, os.path.join(self.root, "scripts/relay_agent_final_cut.py"), "make", self.cut, self.before],
@@ -534,7 +544,7 @@ class ReviewerListCompleteTest(unittest.TestCase):
         self.assertEqual((self.posts(), self.references()), ([], there))
 
     def test_another_list_than_the_one_of_the_first_part_is_refused(self):
-        for raw in (self.old + b" ", first.compact({**first.AFTER, "epoch": "another"})):
+        for raw in (self.old + b" ", first.compact({**FIRST, "epoch": "another"})):
             main = self.commit(raw)
             there = self.references()
             self.assertIn("is not the one that reviewer-policy-edit.py wrote",

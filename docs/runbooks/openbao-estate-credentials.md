@@ -247,7 +247,7 @@ The same login by hand, on a host with the `bao` CLI (the name is not in the LAN
 address is an IP and the TLS name is set; `jwt=-` reads the token from stdin):
 
 ```bash
-export BAO_ADDR=https://192.168.0.41:30820 BAO_TLS_SERVER_NAME=openbao.lan.chifor.me \
+export BAO_ADDR=https://192.168.2.41:30820 BAO_TLS_SERVER_NAME=openbao.lan.chifor.me \
   BAO_CACERT=ansible/roles/openbao_agent/files/ailab-root-ca.crt
 BAO_TOKEN="$(kubectl --context admin@ai -n openbao-clients create token home-net-unifi \
     --duration=10m --audience=openbao-home-net-unifi \

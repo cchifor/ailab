@@ -21,7 +21,8 @@ run "with_the_list_empty_every_vm_keeps_its_home_values" {
   command = plan
   # The list as it is at the C1 merge, and as it is again once every move is undone.
   variables {
-    lab_vlan_guests = []
+    lab_vlan_guests   = []
+    infra_vlan_guests = []
   }
 
   assert {
@@ -47,7 +48,8 @@ run "with_the_list_empty_every_vm_keeps_its_home_values" {
 run "a_listed_worker_moves_and_no_other" {
   command = plan
   variables {
-    lab_vlan_guests = ["dev-worker-2"]
+    lab_vlan_guests   = ["dev-worker-2"]
+    infra_vlan_guests = []
   }
 
   assert {
@@ -97,4 +99,53 @@ run "dev_operator_never_moves" {
     lab_vlan_guests = ["dev-operator"]
   }
   expect_failures = [var.lab_vlan_guests]
+}
+
+# C2, infra-vlan.tf: the operator VM is on the Infra VLAN only when its name is in infra_vlan_guests.
+run "the_listed_operator_moves_to_infra_and_no_other" {
+  command = plan
+  variables {
+    lab_vlan_guests   = []
+    infra_vlan_guests = ["dev-operator"]
+  }
+
+  assert {
+    condition     = proxmox_virtual_environment_vm.dev_worker["dev-operator"].network_device[0].vlan_id == 2
+    error_message = "dev-operator is listed but its NIC is not tagged 2."
+  }
+  assert {
+    condition     = proxmox_virtual_environment_vm.dev_worker["dev-operator"].initialization[0].ip_config[0].ipv4[0].address == "192.168.2.13/24"
+    error_message = "dev-operator's Infra address is not 192.168.2.13/24 (its Home host number on the Infra /24)."
+  }
+  assert {
+    condition     = proxmox_virtual_environment_vm.dev_worker["dev-operator"].initialization[0].ip_config[0].ipv4[0].gateway == "192.168.2.1"
+    error_message = "dev-operator's gateway is not the Infra gateway."
+  }
+  assert {
+    condition     = output.dev_worker_vms["dev-operator"].ip == "192.168.2.13"
+    error_message = "dev_worker_vms does not report dev-operator's Infra address."
+  }
+  assert {
+    condition = alltrue([for k, vm in proxmox_virtual_environment_vm.dev_worker : k == "dev-operator" || (
+      coalesce(vm.network_device[0].vlan_id, 0) == 0 &&
+      vm.initialization[0].ip_config[0].ipv4[0].address == "${var.dev_worker_nodes[k].ip}/${var.network_prefix}" &&
+    vm.initialization[0].ip_config[0].ipv4[0].gateway == var.gateway)])
+    error_message = "a VM that is not listed has left Home."
+  }
+}
+
+run "a_dev_worker_is_never_an_infra_guest" {
+  command = plan
+  variables {
+    infra_vlan_guests = ["dev-worker-2"]
+  }
+  expect_failures = [var.infra_vlan_guests]
+}
+
+run "an_infra_name_that_is_not_a_vm_is_refused" {
+  command = plan
+  variables {
+    infra_vlan_guests = ["operator-9"]
+  }
+  expect_failures = [proxmox_virtual_environment_vm.dev_worker]
 }

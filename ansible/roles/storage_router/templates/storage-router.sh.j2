@@ -2,7 +2,7 @@
 # Managed by Ansible (storage_router). Route + SNAT Talos-VM storage traffic onto the TB/USB fabric so
 # the VM reaches the QNAP service IP without a 2nd NIC. Idempotent; run by storage-router.timer every
 # 30s so it self-heals after a Thunderbolt flap / reboot (the storage iface enumerates late). SNAT is
-# MANDATORY: the QNAP has no return route to {{ vm_subnet }}, so the VM source must be rewritten to
+# MANDATORY: the QNAP has no return route to {{ vm_subnet }} or {{ vm_subnet_infra }}, so the VM source must be rewritten to
 # this host's storage IP for replies to come back over the fabric.
 set -eu
 
@@ -15,6 +15,7 @@ IFACE="{{ storage_iface }}"          # this host's storage link (thunderbolt0 / 
 SRCNAT="{{ storage_ip }}"            # SNAT VM traffic to this host's fabric IP
 SVC="{{ storage_service_ip }}"       # QNAP NFS/iSCSI service IP
 VMNET="{{ vm_subnet }}"              # Talos VM / mgmt subnet to forward
+INFRANET="{{ vm_subnet_infra }}"     # C2: the Infra VLAN the nodes move to (same rules)
 IPT="iptables -w 5"                  # wait up to 5s for the xtables lock
 
 # Runtime forwarding (persistent drop-in is installed separately).
@@ -33,3 +34,11 @@ $IPT -C FORWARD -s "$VMNET" -d "$SVC" -o "$IFACE" -j ACCEPT 2>/dev/null \
   || $IPT -A FORWARD -s "$VMNET" -d "$SVC" -o "$IFACE" -j ACCEPT
 $IPT -C FORWARD -d "$VMNET" -i "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null \
   || $IPT -A FORWARD -d "$VMNET" -i "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+# C2: the same three rules for the Infra VLAN.
+$IPT -t nat -C POSTROUTING -s "$INFRANET" -d "$SVC" -o "$IFACE" -j SNAT --to-source "$SRCNAT" 2>/dev/null \
+  || $IPT -t nat -A POSTROUTING -s "$INFRANET" -d "$SVC" -o "$IFACE" -j SNAT --to-source "$SRCNAT"
+$IPT -C FORWARD -s "$INFRANET" -d "$SVC" -o "$IFACE" -j ACCEPT 2>/dev/null \
+  || $IPT -A FORWARD -s "$INFRANET" -d "$SVC" -o "$IFACE" -j ACCEPT
+$IPT -C FORWARD -d "$INFRANET" -i "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null \
+  || $IPT -A FORWARD -d "$INFRANET" -i "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT

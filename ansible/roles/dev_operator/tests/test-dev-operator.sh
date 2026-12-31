@@ -20,7 +20,9 @@
 #     group c4, in a root:c4 2750 directory; as c4: every file reads, and nothing can be written, chmodded,
 #     moved, removed, linked or `git init`ed there; another user reads nothing; the token reads nothing outside
 #     its one grant (af/estate/proxmox and af/estate/cloudflare included); the probe and verification bodies of
-#     tasks/openbao.yml print codes only, whatever they read; a missing field stops the agent.
+#     tasks/openbao.yml print codes only, whatever they read; a missing field stops the agent; codex's router-key
+#     helper (dev_worker's file variant, at the key file group_vars/operators.yml names) prints the rendered key
+#     alone as c4, and nothing to another user.
 # [E] tasks/admin_links.yml as c4, twice, after the render (every run but the VM's first): links into a
 #     checkout and the home, each a link and c4's; every rendered file still root:c4 0640 (no file task follows
 #     a link); a missing checkout left alone, a file of its own kept, a linked ~/.bashrc left alone.
@@ -90,7 +92,7 @@ import pathlib, sys, yaml
 tasks, listed = pathlib.Path(sys.argv[1]), open(sys.argv[2]).read()
 fleet = ["ttyd_caddy", "web_gate", "image_paste", "cloudflared", "cpu_priority", "jobs", "herdr", "restic",
          "sshd", "git_identity", "git_forge", "openbao", "openbao_switch", "openbao_rollback", "pin_gitea_username",
-         "registry_login", "qwen_agent", "subagents", "firewall"]
+         "registry_login", "qwen_agent", "subagents", "firewall", "github_credential"]
 def names(path):
     out, todo = set(), list(yaml.safe_load(path.read_text()) or [])
     while todo:
@@ -238,12 +240,13 @@ printf 'apiVersion: v1\nkind: Config\nclusters: [{name: ai, cluster: {server: "h
 printf 'context: ai\ncontexts:\n  ai:\n    endpoints: [192.0.2.1]\n' >"$T/in-talosconfig"
 printf '# created: canned\n# public key: age1canned\nAGE-SECRET-KEY-1CANNEDCANNEDCANNED\n' >"$T/in-age"
 printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\ncanned\n-----END OPENSSH PRIVATE KEY-----\n' >"$T/in-ssh"
-# The seven fields of the runbook's table, the two tokens with the newline a copy through a file may carry.
+# The eight fields of the runbook's table, the tokens with the newline a copy through a file may carry.
 put_doc() { # [field to leave out]
 	local args=(gitea_pat="canned-pat
 " kubeconfig=@"$T/in-kubeconfig" talosconfig=@"$T/in-talosconfig" sops_age_key=@"$T/in-age"
 		pve_ssh_private_key=@"$T/in-ssh" pve_api_token='root@pam!tofu=canned-uuid
 ' cloudflare_api_token="canned-cf
+" llm_router_codex_key="lrk_canned
 ") a keep=()
 	for a in "${args[@]}"; do [ "${a%%=*}" = "${1:-}" ] || keep+=("$a"); done
 	bao kv put -mount=af operator-hosts/dev-operator "${keep[@]}" >/dev/null
@@ -286,14 +289,17 @@ want = {
     "tfvars": 'pve_api_token    = "root@pam!tofu=canned-uuid"\npve_ssh_key_path = "/var/lib/ailab-admin/pve-ssh-key"\n',
     "token": "canned-cf\n",
 }
+# Two renders share the `token` check; the router key's file is told apart by its destination.
+want_by_dest = {"/var/lib/ailab-admin/llm-router-key": "lrk_canned\n"}
 bad = 0
 for r in json.load(open(f"{t}/renders.json")):
     try:
         got, st = open(r["dest"]).read(), os.lstat(r["dest"])
     except OSError as e:
         print(f"  FAIL: {r['dest']} not rendered ({e})"); bad += 1; continue
-    if got != want[r["check"]]:
-        print(f"  FAIL: {r['dest']} is {got!r}, not {want[r['check']]!r}"); bad += 1
+    expect = want_by_dest.get(r["dest"], want[r["check"]])
+    if got != expect:
+        print(f"  FAIL: {r['dest']} is {got!r}, not {expect!r}"); bad += 1
     if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o640:
         print(f"  FAIL: {r['dest']} is not a regular file of mode 0640 ({oct(st.st_mode)})"); bad += 1
     if (st.st_uid, st.st_gid) != (0, c4.pw_gid):
@@ -321,6 +327,22 @@ done
 [ "$(stat -c '%U:%G %a' $A/kubeconfig)" = "root:c4 640" ] && [ -d $A ] && [ ! -L $A ] && [ ! -e /var/lib/.git ] ||
 	bad "c4 changed the admin directory ($(stat -c '%U:%G %a' $A/kubeconfig))"
 [ "$fails" = "$before" ] && ok "c4 reads every file and can change, move or replace nothing; another user reads nothing"
+# Codex's bearer: dev_worker's file helper, which group_vars/operators.yml selects with the key file it names, run as c4
+# on the agent's render, prints the key alone; another user gets nothing.
+KEYFILE="$(sed -n 's/^dev_worker_codex_router_key_file: //p' "$ANSIBLE_DIR/group_vars/operators.yml")"
+sed -e "s#{{ dev_worker_codex_router_key_file }}#$KEYFILE#g" -e 's/{{ dev_worker_codex_router_[a-z_]* }}/x/g' \
+	"$ANSIBLE_DIR/roles/dev_worker/templates/codex-router-key-file.j2" >"$T/codex-router-key" &&
+	install -m 0755 "$T/codex-router-key" /usr/local/bin/codex-router-key || bad "cannot install the key helper"
+if [ "$KEYFILE" = "$A/llm-router-key" ] && [ "$(runuser -u c4 -- /usr/local/bin/codex-router-key 2>/dev/null | od -An -c | tr -d ' \n')" = lrk_canned ]; then
+	ok "the router-key helper, as c4, prints the rendered key alone"
+else
+	bad "the router-key helper does not print the rendered key (key file '$KEYFILE')"
+fi
+if out="$(runuser -u nobody -- /usr/local/bin/codex-router-key 2>/dev/null)" || [ -n "$out" ]; then
+	bad "another user gets a key from the helper"
+else
+	ok "another user gets no key from the helper"
+fi
 [ -s "$T/run/token" ] || bad "no token in the sink" "$(tail -n 20 "$T/agent.log")"
 TOKEN="$(cat "$T/run/token" 2>/dev/null)"
 for p in af/data/estate/proxmox af/data/estate/cloudflare af/data/dev-workers/common af/data/estate/unifi \

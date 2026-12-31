@@ -122,6 +122,23 @@ class LabVlanOptIn(unittest.TestCase):
                 self.assertIn(f"for k, v in var.{var} : k => merge(v, contains(var.lab_vlan_guests, k) ? {{", lab)
                 self.assertTrue((INFRA / module / "tests" / "lab_vlan.tftest.hcl").is_file())
 
+    def test_only_operator_vms_are_infra_guests(self):
+        # C2, dev-workers/infra-vlan.tf: the operator VM's Infra placement, beside the dev workers' Lab one.
+        text = (INFRA / "dev-workers" / "infra-vlan.tf").read_text(encoding="utf-8")
+        body = block(text, 'variable "infra_vlan_guests"')
+        m = re.search(r"(?m)^\s*default\s*=\s*\[([^\]]*)\]", body)
+        self.assertIsNotNone(m, "infra_vlan_guests has no one-line list default")
+        names = re.findall(r'"([^"]+)"', m.group(1))
+        self.assertEqual(len(names), len(set(names)))
+        for name in names:
+            self.assertRegex(name, r"^(dev-operator|operator-\d+)$")
+            self.assertIn(name, entries("dev-workers"))
+        self.assertFalse(set(names) & set(listed("dev-workers")), "a VM in both lists")
+        self.assertIn('infra_vlan = { vlan_id = 2, subnet = "192.168.2.0/24", gateway = "192.168.2.1", network_prefix = 24 }', text)
+        lab = (INFRA / "dev-workers" / "lab-vlan.tf").read_text(encoding="utf-8")
+        self.assertIn("} : contains(var.infra_vlan_guests, k) ? {", lab)
+        self.assertIn("ip             = cidrhost(local.infra_vlan.subnet, tonumber(split(\".\", v.ip)[3]))", lab)
+
     def test_the_reader_finds_what_it_must_refuse(self):
         # The checks above are not empty.
         self.assertRegex('{ ip = "192.168.3.15", vlan_id = 3 }', r"\bvlan_id\s*=")

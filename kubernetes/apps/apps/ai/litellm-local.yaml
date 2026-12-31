@@ -224,7 +224,7 @@ spec:
 # Exposure trade-off (deliberate, mirrors prometheus-lan.yaml): a NodePort cannot path-scope or
 # auth-scope, so this exposes the LiteLLM API to the LAN. Accepted because (a) the mgmt LAN is
 # single-operator/private and node IPs have no WAN route (public ingress stays
-# cloudflared/tailscale-only, see apps/edge); (b) the API still requires the litellm-local master
+# cloudflared-only, see apps/edge); (b) the API still requires the litellm-local master
 # key (its own Secret, distinct from the cloud gateway's); (c) this deployment PHYSICALLY has no
 # cloud credentials and lists only the local qwen models — worst case for a leaked key is free
 # local-token consumption, not cloud spend; (d) every path-scoped alternative adds a moving part

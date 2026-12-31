@@ -54,6 +54,10 @@ spec:
         - ipBlock: { cidr: 192.168.0.41/32 }
         - ipBlock: { cidr: 192.168.0.42/32 }
         - ipBlock: { cidr: 192.168.0.43/32 }
+        # C2 (docs/runbooks/infra-zone-move.md): the CPs' Infra addresses, beside the Home ones while they move.
+        - ipBlock: { cidr: 192.168.2.41/32 }
+        - ipBlock: { cidr: 192.168.2.42/32 }
+        - ipBlock: { cidr: 192.168.2.43/32 }
       ports:
         - { protocol: TCP, port: 443 }
         - { protocol: TCP, port: 6443 }
@@ -114,13 +118,12 @@ spec:
               - 192.168.0.0/16      # the home LAN: Proxmox hosts, k8s nodes, cloudlab, everything
               - 169.254.0.0/16      # link-local, which is also cloud-metadata
               - 127.0.0.0/8
-              # CGNAT — and on this estate that means TAILSCALE. The tailnet addresses every device
-              # on the mesh out of 100.64.0.0/10, and ts-ailab-subnet is a SUBNET ROUTER, so this
-              # range is a second path to the same private networks excluded above. Without this
-              # line the agent reached it: 100.64.0.1:443 answered from the dsh pod. Found by
-              # review after the egress change had already merged, which is the argument for
-              # listing special-purpose ranges explicitly rather than assuming RFC1918 covers
-              # "private".
+              # CGNAT: shared address space (RFC 6598), never a public address. It stays refused although the
+              # estate has no mesh in it any more. While it had one (Tailscale, removed: ADR 0007), a subnet
+              # router made this range a second path to the private networks excluded above, and without this
+              # line 100.64.0.1:443 answered from the dsh pod. Found by review after the egress change had
+              # already merged, which is the argument for listing special-purpose ranges explicitly rather
+              # than assuming RFC1918 covers "private".
               - 100.64.0.0/10
               # Not routable, but excluded so a resolver returning one cannot become a probe.
               - 0.0.0.0/8

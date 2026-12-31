@@ -2,7 +2,8 @@
 # Drives the real codex-router-key template (rendered with sed: its only Jinja is plain variables)
 # against a fake `cred`: the key comes from the vault, the last good value is cached 0600 and used
 # when the vault cannot be read, nothing but the key ever reaches stdout, and with neither the
-# helper fails with a message on stderr. CI: .gitea/workflows/dev-worker-scripts.yaml.
+# helper fails with a message on stderr. Then the file variant (codex-router-key-file.j2, the operator
+# VM's): the key comes from a rendered file, uncached. CI: .gitea/workflows/dev-worker-scripts.yaml.
 set -euo pipefail
 ROLE="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
@@ -52,6 +53,40 @@ if out="$(FAKE_VALUE= run)"; then bad "vault down without a cache must fail"; fi
 [ -z "$out" ] || bad "a failure printed to stdout: '$out'"
 grep -q "no router key" "$work/err" || bad "a failure must say why on stderr"
 ls "${cache%/*}" | grep -q tmp && bad "a temp file was left behind"
+
+# The file helper (codex-router-key-file.j2, dev_worker_codex_router_key_file set: the operator VM): the key comes
+# from the file the host's bao agent renders (one trailing newline, as admin-token.ctmpl.j2 writes it), exactly the
+# key reaches stdout, nothing is cached, and a missing, empty or unreadable file fails with a message on stderr.
+sed -e 's/{{ dev_worker_codex_router_provider }}/llm-router/g' \
+    -e 's#{{ dev_worker_codex_router_base_url }}#https://router.example/v1#g' \
+    -e 's#{{ dev_worker_codex_router_key_file }}#/var/lib/ailab-admin/llm-router-key#g' \
+    "$ROLE/templates/codex-router-key-file.j2" > "$work/codex-router-key-file"
+chmod +x "$work/codex-router-key-file"
+if grep -q '{{' "$work/codex-router-key-file"; then bad "the file template has Jinja this test does not render"; fi
+grep -q 'file="${CODEX_ROUTER_KEY_FILE:-/var/lib/ailab-admin/llm-router-key}"' "$work/codex-router-key-file" ||
+  bad "the file helper does not default to the rendered key file"
+grep -qw cred "$ROLE/templates/codex-router-key-file.j2" && bad "the file helper must not call cred (the operator VM has none)"
+# HOME was redirected to $work/home above. Refuse to delete anything if that ever stops being so.
+case "$HOME" in "$work"/*) ;; *) echo "FAIL: HOME is not under the temp dir, not deleting: '$HOME'" >&2; exit 1 ;; esac
+rm -rf "$HOME/.config/llm-router"
+keyfile="$work/llm-router-key"
+runf() { CODEX_ROUTER_KEY_FILE="$keyfile" "$work/codex-router-key-file" 2>"$work/err"; }
+printf 'lrk_fromfile\n' > "$keyfile"
+out="$(runf)" || bad "file helper: a rendered key file failed"
+[ "$out" = lrk_fromfile ] || bad "file helper: stdout is not exactly the key: '$out'"
+[ "$(runf | od -An -c | tr -d ' \n')" = lrk_fromfile ] || bad "file helper: stdout carries more than the key (a newline?)"
+[ -s "$work/err" ] && bad "file helper: a good read wrote to stderr"
+[ -e "$HOME/.config/llm-router" ] && bad "file helper: it cached the key"
+printf 'lrk_rotated2\n' > "$keyfile"
+[ "$(runf)" = lrk_rotated2 ] || bad "file helper: a re-rendered key was not picked up"
+: > "$keyfile"
+if out="$(runf)"; then bad "file helper: an empty file must fail"; fi
+[ -z "$out" ] || bad "file helper: an empty-file failure printed to stdout: '$out'"
+grep -q "no router key" "$work/err" || bad "file helper: a failure must say why on stderr"
+rm -f "$keyfile"
+if out="$(runf)"; then bad "file helper: a missing file must fail"; fi
+[ -z "$out" ] || bad "file helper: a missing-file failure printed to stdout: '$out'"
+grep -q "llm-router-key' is missing" "$work/err" || bad "file helper: the failure must name the file"
 
 if [ "$fails" -gt 0 ]; then echo "$fails failure(s)" >&2; exit 1; fi
 echo "codex-router-key: all checks passed"

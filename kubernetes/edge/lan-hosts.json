@@ -1,6 +1,6 @@
 {
   "_generated": "by scripts/edge/render.py from kubernetes/edge/hostnames.yaml; do not edit, run `just edge-render`",
-  "vip": "192.168.0.51",
+  "vip": "192.168.2.51",
   "hosts": [
     "api.chifor.me",
     "auth.specpulse.ai",

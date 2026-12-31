@@ -10,7 +10,8 @@ public dwN tunnel, no Relay connector, no dev-worker OpenBao policy). These test
   here until someone decides whether the operator VM gets it);
 - the playbook targets only `operators`, applies neither dev_worker nor pr_reviewer, and reads only this host's AppRole
   pair from the SOPS file, never the whole file;
-- dev-operator is in no dev-worker group, and group_vars/operators.yml switches the fleet features off;
+- dev-operator is in no dev-worker group, and group_vars/operators.yml switches the fleet features off and puts codex
+  on the LLM router with the VM's own key, the file the bao agent renders (owner, 2026-12-29);
 - the dev-operator policy is exactly one read, on the operator's own document (nothing under af/estate/: a grant is
   per path, and af/estate/proxmox also holds root_password), its AppRole is the reviewers' shape, it is not a slot
   anywhere in the Job, and the document's fields are exactly what the bao agent renders;
@@ -60,15 +61,16 @@ NEVER = {
     "git_forge.yml": "asserts the dev-worker OpenBao plumbing", "git_identity.yml": "the slot's bot identity",
     "openbao.yml": "the dev-worker policy and renders", "openbao_switch.yml": "the dev-worker renders",
     "openbao_rollback.yml": "the dev-worker renders", "openbao_gitea_preflight.yml": "the slot's Gitea login",
+    "github_credential.yml": "the owner's GitHub login, per dev-worker host",
     "pin_gitea_username.yml": "the slot's Gitea login", "registry_login.yml": "the fleet's pull login from cred",
-    "tep.yml": "a retired fleet cleanup", "qwen_agent.yml": "the router key", "subagents.yml": "the fleet's routing",
+    "tep.yml": "a retired fleet cleanup", "qwen_agent.yml": "the fleet's local-model agent", "subagents.yml": "the fleet's routing",
     "firewall.yml": "opens 80/443 for the web terminal's Caddy",
 }
 GRANTS = [f'path "af/data/operator-hosts/{HOST}" {{ capabilities = ["read"] }}']
 # The fields of af/operator-hosts/dev-operator: the runbook's table (docs/runbooks/openbao-dev-workers.md, "The
 # operator VM (dev-operator)"), and every one of them rendered.
 DOC_FIELDS = {"gitea_pat", "kubeconfig", "talosconfig", "sops_age_key", "pve_ssh_private_key", "pve_api_token",
-              "cloudflare_api_token"}
+              "cloudflare_api_token", "llm_router_codex_key"}
 
 
 def provision_script():
@@ -142,6 +144,19 @@ class Manifest(unittest.TestCase):
         self.assertNotIn("github.com", text)
         self.assertIn("lookup('ansible.builtin.file', 'operator-tool-manifest.json')", DEFAULTS["dev_operator_tool_manifest"])
         self.assertIn('checksum: "sha256:{{ item.value.sha256 }}"', text)
+
+
+class Packages(unittest.TestCase):
+    def test_node_ssh_gets_its_paramiko(self):
+        """scripts/node-ssh.py, the way CLAUDE.md gives to the Proxmox hosts, imports paramiko, and dev_worker's base
+        packages do not carry it (on 2026-12-29 the script failed on dev-operator with ModuleNotFoundError). The role
+        installs python3-paramiko itself, from the Ubuntu archive, with one apt task in admin_tools.yml."""
+        self.assertRegex((REPO / "scripts" / "node-ssh.py").read_text(encoding="utf-8"), r"(?m)^\s*import paramiko$")
+        self.assertIn("python3-paramiko", DEFAULTS["dev_operator_apt_packages"])
+        apt = [t for t in task_list(ROLE / "tasks" / "admin_tools.yml") if "ansible.builtin.apt" in t]
+        self.assertEqual(len(apt), 1)
+        self.assertEqual(apt[0]["ansible.builtin.apt"]["name"], "{{ dev_operator_apt_packages }}")
+        self.assertEqual(apt[0]["ansible.builtin.apt"]["state"], "present")
 
 
 class Imports(unittest.TestCase):
@@ -249,13 +264,33 @@ class Inventory(unittest.TestCase):
 
     def test_group_vars_switch_the_fleet_features_off(self):
         self.assertIs(GROUP_VARS["dev_operator_enabled"], True)
-        for name in ("dev_worker_codex_router_enabled", "dev_worker_codex_local_models_enabled", "dev_worker_enable_openbao",
+        for name in ("dev_worker_codex_local_models_enabled", "dev_worker_enable_openbao",
                      "dev_worker_enable_ttyd", "dev_worker_enable_cloudflared",
                      "dev_worker_enable_jobs", "dev_worker_enable_herdr", "dev_worker_enable_restic",
                      "dev_worker_enable_password_auth"):
             self.assertIs(GROUP_VARS[name], False, name)
         self.assertEqual(GROUP_VARS["dev_worker_admin_user"], GROUP_VARS["dev_worker_agent_user"])
         self.assertNotIn("dev_worker_enabled", GROUP_VARS)
+
+    def test_codex_runs_on_the_router_with_the_rendered_key(self):
+        """Owner, 2026-12-29: the VM reaches the models through the LLM router with its own key, as the dev workers do,
+        not with a login of its own. The router provider is on, and its helper reads the file the bao agent renders
+        from the operator's document (this VM has no `cred`): the one render of field llm_router_codex_key, a token."""
+        self.assertIs(GROUP_VARS["dev_worker_codex_router_enabled"], True)
+        renders = [r for r in DEFAULTS["dev_operator_admin_renders"] if r["field"] == "llm_router_codex_key"]
+        self.assertEqual(len(renders), 1)
+        self.assertEqual(GROUP_VARS["dev_worker_codex_router_key_file"], resolved_dest(renders[0]))
+        self.assertEqual(renders[0]["check"], "token")
+        self.assertEqual(renders[0]["template"], "admin-token.ctmpl.j2", "trimmed, so the helper prints the key alone")
+        dw_defaults = yaml.safe_load((REPO / "ansible" / "roles" / "dev_worker" / "defaults" / "main.yml").read_text(encoding="utf-8"))
+        self.assertEqual(dw_defaults["dev_worker_codex_router_key_file"], "", "the fleet keeps its cred helper")
+        self.assertEqual(dw_defaults["dev_worker_codex_router_key_field"], "llm_router_codex_key", "the dev workers' field name")
+        task = next(t for t in task_list(DW_TASKS / "codex.yml") if t.get("name") == "Install the router-key helper codex's provider auth runs")
+        self.assertEqual(task["ansible.builtin.template"]["src"],
+                         "{{ 'codex-router-key-file.j2' if dev_worker_codex_router_key_file | default('', true) | length > 0 else 'codex-router-key.j2' }}")
+        helper = (REPO / "ansible" / "roles" / "dev_worker" / "templates" / "codex-router-key-file.j2").read_text(encoding="utf-8")
+        self.assertIn('file="${CODEX_ROUTER_KEY_FILE:-{{ dev_worker_codex_router_key_file }}}"', helper)
+        self.assertNotRegex(helper, r"\bcred\b", "the operator VM has no cred")
 
 
 class Policy(unittest.TestCase):

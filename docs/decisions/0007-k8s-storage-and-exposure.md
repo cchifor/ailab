@@ -64,6 +64,13 @@ L3 reach for SSH / kubectl / API.
 *Codified now:* per-app Access session durations (8h own-auth / 30m no-native-auth) and the doc/threat-model
 sync (this ADR + `internet-exposure.md` + `cloudflare-access-apps.md`).
 
+### Amendment 2026-12-30 — Tailscale removed
+The owner's decision. The operator and its subnet router are taken out; the text above stays as the record of what was decided
+first. What follows from it:
+- What is published goes through the edge (ADR 0040). There is no second, private path from outside beside it.
+- Moving Alertmanager back onto an admin mesh (roadmap, item 1) is no longer open. The `require` rule is.
+- `100.64.0.0/10` stays refused in every network policy. It is shared address space (RFC 6598), no public address, whoever uses it.
+
 ## Observability (related)
 kube-prometheus-stack + Loki (singleBinary/filesystem) + **Grafana Alloy** (Promtail EOL). GPU metrics
 via `node_exporter` sysfs/DRM/hwmon — AMD's device-metrics-exporter reports all-N/A on gfx1151.

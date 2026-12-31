@@ -3,7 +3,7 @@
 
 Stage S20c of the VM-per-agent provider plan (relay repository,
 docs/plans/2026-12-25-vm-provider/plan.md, A5 "DNS"). The plan's measure for the stage is that
-ports 53 and 67 are bound only on agent VNet addresses and never on vmbr0. This script is that
+ports 53 and 67 are bound only on agent VNet addresses and never on a bridge of the LAN. This script is that
 read-back, so that it is the same on every host and at every later converge.
 
 What it checks:
@@ -16,7 +16,7 @@ What it checks:
      with no `--vnet` at all, any listener on those ports is a failure (the VNet is not there yet);
   3. with `--vnet`: each VNet has a UDP listener on 53 and one on 67;
   4. with `--interface`: the configuration of the service, /etc/relay-agent-vnet-dns/dnsmasq.conf, has
-     its directives, names no interface but this one and widens nothing, so vmbr0 and the LAN get
+     its directives, names no interface but this one and widens nothing, so the LAN gets
      neither DHCP nor DNS, also before it runs. It gives addresses to known cards only, and has no
      IPv6 dhcp-range (dnsmasq advertises a router only for a prefix that has one);
   5. with `--interface`: relay-agent-vnet-dns.service is active, before its VNet is there too, and is so
@@ -70,7 +70,7 @@ REQUIRED_DIRECTIVES = (
 # Word for word: who gets an address at all.
 KNOWN_ONLY = "dhcp-ignore=tag:!known"
 # Never served, whatever else a file says: `except-interface` wins over `interface`.
-EXCLUDED_INTERFACES = ("lo", "vmbr0")
+EXCLUDED_INTERFACES = ("lo", "vmbr0", "vmbr0v2")
 # What would make dnsmasq listen or relay somewhere the `interface` line does not say.
 WIDENING_DIRECTIVES = ("bind-interfaces", "listen-address", "auth-server", "dhcp-relay", "conf-dir", "conf-file")
 IFACE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}")

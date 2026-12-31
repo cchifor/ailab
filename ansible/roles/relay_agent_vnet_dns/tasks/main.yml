@@ -5,7 +5,7 @@
 # nothing else. Not listed in ansible/site.yml.
 #
 # Only `dnsmasq-base` is installed: the program without a unit. The package `dnsmasq` starts dnsmasq.service on install,
-# which listens on every interface, vmbr0 included. That unit is masked all the same, BEFORE the install, for the day
+# which listens on every interface, those of the LAN included. That unit is masked all the same, BEFORE the install, for the day
 # somebody installs the other package.
 #
 # Everything that needs a package mirror is in the state `staged`, which the pull wrapper runs BEFORE it arms the dead-man timer

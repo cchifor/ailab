@@ -34,6 +34,8 @@
 # So this Job has no `ttlSecondsAfterFinished`: when the cluster removes a Job that Flux declares, Flux makes it again. And
 # NO NEW `runs.gate` AND NO CHANGE OF THE SCRIPTS WHILE A RUN IS ON: Flux then starts a second gate beside the first, and
 # each removes the VMs of the other.
+# AND NONE WHILE THE APPLIER'S TEST VM EXISTS: the test token sees it, and `read` refuses a VM that is neither the gate's nor the
+# template (docs/runbooks/relay-agent-jobs.md, "Before a run of the gate").
 #
 # IT HAS THE TEST TOKEN AND NO OTHER, in a namespace of its own (gate-namespace.yaml).
 #

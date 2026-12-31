@@ -16,12 +16,15 @@ The stage's success measure, and where each part is pinned:
 Each refusal test changes ONE thing in a copy of the committed table and expects the validator to name it, so a
 validator that stopped checking would fail here, not pass silently.
 """
+import contextlib
 import copy
+import io
 import ipaddress
 import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -105,10 +108,11 @@ class CommittedTable(unittest.TestCase):
         self.assertEqual(sorted(r["node"] for r in rows(COMMITTED, "vnet-gateway")), NODES)
 
     def test_every_edge_row_is_the_vip_on_tcp_443(self):
-        self.assertEqual(COMMITTED["edge_vip"], "192.168.0.51")
-        self.assertEqual(REGISTRY["vip"], "192.168.0.51")
+        self.assertEqual(COMMITTED["edge_vip"], "192.168.2.51")
+        # The registry's address moves with the LAN's DNS, this one with the hosts' packet table.
+        self.assertIn(REGISTRY["vip"], ("192.168.0.51", "192.168.2.51"))
         for row in rows(COMMITTED, "edge"):
-            self.assertEqual(row["address"], "192.168.0.51")
+            self.assertEqual(row["address"], "192.168.2.51")
             self.assertEqual(row["edge_tier"], "agent")
             self.assertEqual([(s["proto"], s["port"]) for s in row["services"]], [("tcp", 443)])
 
@@ -152,7 +156,7 @@ class DeniedAddresses(unittest.TestCase):
         "192.168.1.225", "192.168.1.152", "10.55.0.254", "10.55.1.254",  # NAS, Cloud Key, NAS links
         "10.96.0.1", "10.96.0.10", "10.244.0.5",  # API service, cluster DNS, a pod
         "192.168.0.47", "192.168.0.48", "192.168.0.49", "192.168.0.52",  # Kubernetes nodes
-        "192.168.0.36", "192.168.0.20", "192.168.0.21", "192.168.0.22",  # registry LXC, cloudlab hosts
+        "192.168.0.36", "192.168.2.36", "192.168.0.20", "192.168.0.21", "192.168.0.22",  # registry LXC (both networks), cloudlab hosts
         "192.168.2.10", "192.168.50.10", "192.168.99.10",  # Lab, Trusted, Mgmt
         "192.168.20.10", "192.168.25.10", "192.168.30.10", "192.168.40.10", "192.168.60.10",  # the other VLANs
         "192.168.0.1", "100.64.0.1", "169.254.169.254",
@@ -198,6 +202,45 @@ class DeniedAddresses(unittest.TestCase):
         t = complete_table()
         t["edge_vip"] = "192.168.0.53"
         self.assertTrue(any("not the registry's vip" in e for e in errors(t)))
+
+    def test_while_the_edge_moves_edge_vip_is_one_of_its_two_addresses_and_no_third(self):
+        def moved(pinned, registered, rowed=None):
+            """The errors of a table that pins one address, against a registry with another."""
+            t = complete_table()
+            t["edge_vip"] = pinned
+            for row in rows(t, "edge"):
+                row["address"] = rowed or pinned
+            return errors(t, registry={**REGISTRY, "vip": registered}, extra_denied=estate_addresses())
+
+        home, infra = both = "192.168.0.51", "192.168.2.51"
+        for pinned in both:
+            for registered in both:
+                self.assertEqual(moved(pinned, registered), [], (pinned, registered))
+            for third in ("192.168.0.53", "192.168.2.53", "192.168.1.51", "192.168.3.51", "192.0.2.51", None):
+                with self.subTest(pinned, registered=third):
+                    self.assertTrue(any("not the registry's vip" in e for e in moved(pinned, third)))
+                    if third:
+                        self.assertTrue(any("not the registry's vip" in e for e in moved(third, pinned)))
+        # One table has one address: a row at the other of the two is refused, whichever the registry has.
+        for registered in both:
+            self.assertEqual(sum("an edge row is the edge VIP" in e for e in moved(home, registered, rowed=infra)), 3)
+            self.assertEqual(sum("an edge row is the edge VIP" in e for e in moved(infra, registered, rowed=home)), 3)
+        self.assertEqual(moved("192.0.2.51", "192.0.2.51"), [], "an address of neither network stands alone")
+
+    def test_check_says_that_the_edge_has_moved_and_the_table_has_not(self):
+        """It is planned, so the check passes. The line is there as long as the two differ, and names both."""
+        load_yaml = agent_pins.load_yaml
+        (other,) = set(agent_pins.places(COMMITTED["edge_vip"])) - {COMMITTED["edge_vip"]}
+        for vip, said in ((COMMITTED["edge_vip"], False), (other, True)):
+            with self.subTest(vip), contextlib.redirect_stdout(io.StringIO()) as out, mock.patch.object(
+                    agent_pins, "load_yaml", lambda path, vip=vip: load_yaml(path) | ({"vip": vip} if path == agent_pins.REGISTRY else {})):
+                self.assertEqual(agent_pins.main(["check", "--complete"]), 0)
+                first, *more = out.getvalue().splitlines()
+                self.assertTrue(first.startswith("agent pin table OK: "), first)
+                self.assertEqual(len(more), said, more)
+                for line in more:
+                    self.assertIn(f"edge_vip is {COMMITTED['edge_vip']}, and the registry's vip is {vip}.", line)
+                    self.assertIn("host release", line)
 
     def test_ipv6_a_prefix_and_a_name_are_refused(self):
         for bad in ("fe80::1", "fd00::51", "192.168.0.51/32", "0.0.0.0/0", "relay.chifor.me", "192.168.000.051", 51):
@@ -257,7 +300,7 @@ class OpenBao(unittest.TestCase):
     def test_an_openbao_edge_row_is_refused(self):
         t = complete_table()
         t["pins"].append({"id": "edge-openbao", "kind": "edge", "host": "openbao", "endpoint": "secrets",
-                          "address": "192.168.0.51", "edge_tier": "agent",
+                          "address": "192.168.2.51", "edge_tier": "agent",
                           "services": [{"name": "https", "proto": "tcp", "port": 443,
                                         "via": "security-group-rule"}]})
         found = errors(t)
@@ -428,7 +471,7 @@ class Views(unittest.TestCase):
     def test_group_allows_in_the_order_of_a5(self):
         t = complete_table()
         self.assertEqual(agent_pins.group_allows(t, "ai-node3"), [
-            ("192.168.0.51", "tcp", 443),  # policy content 2: the estate pin, once for the three hosts
+            ("192.168.2.51", "tcp", 443),  # policy content 2: the estate pin, once for the three hosts
             ("172.31.253.1", "udp", 53),   # policy content 3: DNS to this host's VNet gateway only
             ("172.31.253.1", "tcp", 53),
         ])
