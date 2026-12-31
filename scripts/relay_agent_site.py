@@ -501,10 +501,8 @@ def _group(root, name):
 
 def _lan_addresses(root, group):
     """{machine: its address in these files} of one group of the inventory, the Proxmox hosts or the registry: the one in the packet
-    table that the hosts have loaded (LAN_ADDRESS). A machine that moves gets its new `ansible_host` first, and these files follow
-    with the host release that brings the new table: what the network rows try and count, and where the applier, the Jobs and the
-    hub ask the Proxmox API, change together and once. In between an agent VM has no way out of a host that has moved.
-    `ansible_host` at a third address is a mistake."""
+    table that the hosts have loaded (LAN_ADDRESS). It is where the machine is reached (`ansible_host`), and another one is a
+    mistake. Both change with the host release that brings the table with the new address."""
     machines = _group(root, group)
     if not machines:
         raise Problem(f"{INVENTORY}: no host in group {group}")
@@ -516,9 +514,8 @@ def _lan_addresses(root, group):
         except ValueError:
             raise Problem(f"{INVENTORY}: {LAN_ADDRESS} of {name} is not an IPv4 address: it is the one in the hosts' packet "
                           "table") from None
-        if row.get("ansible_host") not in network_rows.places(out[name]):
-            raise Problem(f"{INVENTORY}: ansible_host of {name} is {row.get('ansible_host')!r}: neither its {LAN_ADDRESS} "
-                          f"{out[name]} nor that address in the other network of its move")
+        if row.get("ansible_host") != out[name]:
+            raise Problem(f"{INVENTORY}: ansible_host of {name} is {row.get('ansible_host')!r}, and its {LAN_ADDRESS} is {out[name]}")
     return out
 
 

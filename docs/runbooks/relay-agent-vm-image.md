@@ -299,8 +299,9 @@ merge. `relay_agent_vm_segment_cidr` (empty) is for one more range the role itse
 `ansible/relay-agent-vm-image-inputs.yml`, the digest of a relay release's guest artifact,
 `registry.chifor.me/relay/vm-guest@sha256:...`. The release's receipt names it
 (`deployment-images-<run>.json`, `vmGuest.image`). It is never a tag: relay's tag `v<X.Y.Z>-<run>` is there from the
-push on, also for a run that failed afterwards. CI does the rest, but for one case. A release that names a version of
-Codex, Pi or Claude Code without a lock in the role needs that lock in the same pull request:
+push on, also for a run that failed afterwards. CI does the rest, but for two things, which go into the same pull request. A
+person reads the two lists of targets of that release's parity probe again: `docs/runbooks/relay-agent-jobs.md`, "The network rows". And a
+release that names a version of Codex, Pi or Claude Code without a lock in the role needs that lock:
 `scripts/relay-agent-vm-npm-lock.sh`.
 
 The artifact is one OCI manifest. Its config is the list of what is in the release (the relay repository's

@@ -28,10 +28,9 @@
 # and every reader that turns this table into a rule (S21b, D14) must use the complete form.
 version: 1
 
-# The edge's address in the packet table that the hosts have loaded. It is the `vip` of kubernetes/edge/hostnames.yaml
-# or, until the next host release, the same last number in the other network of docs/network-plan.md. Do NOT change it
-# together with `vip`: the hosts compare their table by its hash, so this line and the three `edge` rows below change
-# only in the pull request of that host release.
+# The edge's address in the packet table that the hosts have loaded. It is the `vip` of kubernetes/edge/hostnames.yaml, and
+# agent_pins.py refuses another one. The hosts compare their table by its hash, so this line and the three `edge` rows
+# below change only in the pull request of a host release, and that `vip` with them.
 edge_vip: 192.168.2.51
 
 pins:

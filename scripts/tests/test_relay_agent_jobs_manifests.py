@@ -572,11 +572,10 @@ class NetworkRows(unittest.TestCase):
 
     def test_every_address_of_the_lan_is_tried_but_the_edge_on_its_port(self):
         """Acceptance point (c): the registry on the probed ports, below, and of 192.168.0.0/23 and of the part of 192.168.2.0/24 where
-        its machines are every address but 192.168.2.51:443. The address that the edge had before is denied like its neighbours."""
+        its machines are every address but 192.168.2.51:443."""
         lan = {f"{address}:443" for network in (self.LAN, self.MACHINES) for address in network.hosts()}
         self.assertEqual(lan - set(self.deny), {"192.168.2.51:443"})
         self.assertIn("192.168.2.51:443", self.allow)
-        self.assertIn("192.168.0.51:443", self.deny)
         self.assertEqual(self.address("ai-registry", "relay_agent_lan_address"), "192.168.2.36", "the one in the hosts' table")
 
     def test_no_machine_of_the_new_network_has_an_address_that_is_not_tried(self):
@@ -614,8 +613,7 @@ class NetworkRows(unittest.TestCase):
                                                                              for network in (self.LAN, self.INFRA))]
         self.assertEqual(lan, [f"{self.edge}:443"])
         self.assertNotIn(f"{self.edge}:443", self.deny)
-        for address in (self.edge, "192.168.0.51"):
-            self.assertGreaterEqual(len([t for t in self.deny if self.split(t)[0] == address]), 5, "its other ports")
+        self.assertGreaterEqual(len([t for t in self.deny if self.split(t)[0] == self.edge]), 5, "its other ports")
 
     def test_the_registry_is_tried_on_every_port_something_might_listen_on(self):
         registry = self.address("ai-registry", "relay_agent_lan_address")
@@ -626,23 +624,18 @@ class NetworkRows(unittest.TestCase):
         self.assertFalse([t for t in self.allow if registry in t])
 
     def test_the_hosts_and_the_cluster_are_tried(self):
-        def places(address, other):
-            return {f"{network}.{address.rpartition('.')[2]}" for network in ("192.168.0", other, address.rpartition(".")[0])}
-
-        # A machine that leaves the LAN keeps its last number: a guest in the VLAN 192.168.3.0/24, a host and a node of the cluster in
-        # 192.168.2.0/24. Both places are tried, whichever the inventory has.
-        wanted = {f"{address}:{port}" for node in ("ai-node1", "ai-node2", "ai-node3") for address in places(self.address(node), "192.168.2")
+        wanted = {f"{self.address(node)}:{port}" for node in ("ai-node1", "ai-node2", "ai-node3")
                   for port in (22, 111, 443, 3128, 5900, 8006, 9100)}
-        for guest in ("dev-worker-1", "ci-runner-1", "reviewer-1"):
-            wanted |= {f"{address}:22" for address in places(self.address(guest), "192.168.3")}
-        wanted |= {"192.168.3.1:443", "192.168.3.15:22"}
-        api = re.search(r'default\s+= "([0-9.]+)"', (ROOT / "kubernetes/infra/variables.tf").read_text(encoding="utf-8").split(
-            'variable "cluster_vip"')[-1])
-        wanted |= {f"{address}:{port}" for address in places(api[1], "192.168.2") for port in (22, 443, 6443, 50000)}
-        wanted |= {f"{network}.41:{port}" for network in ("192.168.0", "192.168.2") for port in (10250, 50000)}
+        wanted |= {f"{self.address(guest)}:22" for guest in ("dev-worker-1", "ci-runner-1", "ci-runner-2", "reviewer-1")}
+        wanted |= {"192.168.3.1:443"}
+        cluster = (ROOT / "kubernetes/infra/variables.tf").read_text(encoding="utf-8")
+        api = re.search(r'default\s+= "([0-9.]+)"', cluster.split('variable "cluster_vip"')[-1])
+        plane = re.search(r'\bip = "([0-9.]+)"', cluster.split('variable "control_planes"')[-1])
+        wanted |= {f"{api[1]}:{port}" for port in (22, 443, 6443, 50000)}
+        wanted |= {f"{plane[1]}:{port}" for port in (10250, 50000)}
         wanted |= {f"{network}.26:8080" for network in ("192.168.0", "192.168.2")}  # the neighbour cluster's server; no inventory has it
         wanted |= {f"{self.LAN[1]}:443", f"{self.LAN[-2]}:443"}
-        self.assertLessEqual(wanted, set(self.deny))
+        self.assertEqual(wanted - set(self.deny), set())
 
     def test_the_hosts_table_drops_every_one_of_them(self):
         """So a row that is open is a hole, and not a list that asks for too much. Two are the VM's own firewall's."""
