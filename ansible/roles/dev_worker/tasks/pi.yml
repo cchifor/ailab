@@ -14,7 +14,8 @@
 #      other settings stay), as codex.yml pins `model` and `model_reasoning_effort`.
 # The two files are the user's as well (Pi and the user write them), so they are read, changed by key and written only
 # when a value differs; never templated whole. A file that is not a JSON object stops the run and is named, never
-# replaced. They are written with `diff: false`: a provider of the user's own may hold a literal key.
+# replaced. Every task that reads or writes them has `no_log` (and the writes `diff: false`): a provider of the user's
+# own may hold a literal key, and verbose or failure output would print the whole file. Task names say which file.
 # Off removes the command, the provider, and defaultProvider/defaultModel where they name it. The runtime stays.
 - name: Whether the pi command is wanted (router provider on and pi on)
   ansible.builtin.set_fact:
@@ -137,6 +138,7 @@
     mode: "0600"
     follow: true
   diff: false
+  no_log: true
   vars:
     dev_worker_pi_have: "{{ dev_worker_pi_models_have[item.name] }}"
     dev_worker_pi_models_want: >-
@@ -158,6 +160,7 @@
     mode: "0600"
     follow: true
   diff: false
+  no_log: true
   vars:
     dev_worker_pi_have: "{{ dev_worker_pi_settings_have[item.name] }}"
   when:
@@ -179,6 +182,7 @@
     mode: "0600"
     follow: true
   diff: false
+  no_log: true
   vars:
     dev_worker_pi_have: "{{ dev_worker_pi_models_have[item.name] }}"
   when:
@@ -199,6 +203,7 @@
     mode: "0600"
     follow: true
   diff: false
+  no_log: true
   vars:
     dev_worker_pi_have: "{{ dev_worker_pi_settings_have[item.name] }}"
   when:

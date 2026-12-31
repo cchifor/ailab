@@ -8,8 +8,9 @@
 #      does not (why the command is a wrapper);
 #   2. on: models.json gets the router provider (the codex model, the Responses API, the key COMMAND, no literal key)
 #      beside the user's own provider, unchanged; settings.json gets the three defaults beside the user's own settings;
-#      files 0600, directories 0700; a user with no ~/.pi gets both files; nothing of a user's own file (a literal key
-#      in its provider) reaches the output, as text or as slurp's base64, even at -vvv;
+#      files 0600, directories 0700; a user with no ~/.pi gets both files; nothing of a user's own files (a literal key
+#      in its provider, a value in its settings) reaches the output, as text or as slurp's base64, at -vvv, in a run
+#      that only reads them, one that rewrites both (on) and one that removes the role's part (off);
 #   3. the second run reports changed=0; so does a run after Pi rewrote both files in its own key order and indent;
 #   4. a defaultModel the user changed is pinned back (as codex's `model`); a thinking level Pi lacks is left unmanaged;
 #   5. --check changes nothing;
@@ -98,8 +99,9 @@ cat >"$H/.pi/agent/models.json" <<EOF
 {"providers": {"mine": {"baseUrl": "https://example.invalid/v1", "api": "openai-completions", "apiKey": "$SECRET",
  "models": [{"id": "my-model"}]}}}
 EOF
-printf '%s\n' '{"theme": "dark", "defaultProvider": "mine", "defaultModel": "my-model", "quietStartup": true}' \
-	>"$H/.pi/agent/settings.json"
+cat >"$H/.pi/agent/settings.json" <<EOF
+{"theme": "dark", "defaultProvider": "mine", "defaultModel": "my-model", "quietStartup": true, "note": "$SECRET"}
+EOF
 chmod 644 "$H/.pi/agent/models.json" "$H/.pi/agent/settings.json"
 
 # ---- 1. the command ---------------------------------------------------------------------------------------------
@@ -150,18 +152,34 @@ if s and (s.get("theme"), s.get("quietStartup")) != ("dark", True):
 	|| bad "on: provider/defaults" "$r"
 modes="$(mode "$H/.pi") $(mode "$H/.pi/agent") $(mode "$H/.pi/agent/models.json") $(mode "$H/.pi/agent/settings.json") $(mode "$H2/.pi/agent/models.json")"
 [ "$modes" = "700 700 600 600 600" ] && ok "modes: directories 0700, files 0600" || bad "modes" "$modes"
-# Leaked how? As text, or as slurp's base64 of the file (a failed or verbose loop prints its item whole).
-leaks() { # <output> <file>...: prints what leaked, nothing when nothing did
-	local o="$1" f; shift
+# Leaked how? As text, or as slurp's base64 of a file (a failed or verbose loop prints its item whole). The base64 is
+# taken before the run, so a write run is checked against the content it read.
+b64() { base64 -w0 <"$1"; }
+leaks() { # <output> <base64 of a file>...: prints what leaked, nothing when nothing did
+	local o="$1" b; shift
 	grep -qF "$SECRET" <<<"$o" && echo "the key as text"
-	for f in "$@"; do grep -qF "$(base64 -w0 <"$f")" <<<"$o" && echo "$f as base64"; done
+	for b in "$@"; do [ -n "$b" ] && grep -qF "$b" <<<"$o" && echo "a file as base64 (${b:0:16}...)"; done
 }
-out="$(run -vvv)"
-l="$(leaks "$out" "$H/.pi/agent/models.json" "$H/.pi/agent/settings.json")"
-[ -z "$l" ] && ok "nothing of a user's own file in the output, even at -vvv" || bad "a converge at -vvv printed" "$l"
 
 # ---- 3. idempotence, also after Pi rewrote the files in its own order ----------------------------------------------
+out="$(run)"
 c="$(changed "$out")"; [ "$c" = 0 ] && ok "second run: changed=0" || bad "second run: changed=$c" "$(grep -E '^(changed|TASK)' <<<"$out" | tail -20)"
+pre=("$(b64 "$H/.pi/agent/models.json")" "$(b64 "$H/.pi/agent/settings.json")")
+out="$(run -vvv)"
+l="$(leaks "$out" "${pre[@]}" "$(b64 "$H/.pi/agent/models.json")" "$(b64 "$H/.pi/agent/settings.json")")"
+[ -z "$l" ] && ok "a run that reads the files, at -vvv: nothing of them in the output" || bad "a reading run at -vvv printed" "$l"
+# Make both writes happen: the router provider gone from models.json, another defaultModel in settings.json.
+python3 -c '
+import json, sys
+m, s = (sys.argv[1] + "/.pi/agent/" + f for f in ("models.json", "settings.json"))
+d = json.load(open(m)); del d["providers"][sys.argv[2]]; json.dump(d, open(m, "w"))
+d = json.load(open(s)); d["defaultModel"] = "my-model"; json.dump(d, open(s, "w"))' "$H" "$PROVIDER"
+pre=("$(b64 "$H/.pi/agent/models.json")" "$(b64 "$H/.pi/agent/settings.json")")
+out="$(run -vvv)"
+l="$(leaks "$out" "${pre[@]}" "$(b64 "$H/.pi/agent/models.json")" "$(b64 "$H/.pi/agent/settings.json")")"
+c="$(changed "$out")"
+if [ -z "$l" ] && [ "$c" = 2 ]; then ok "a run that rewrites both files (changed=2), at -vvv: nothing of them in the output"
+else bad "a writing run at -vvv: changed=$c" "$l"; fi
 for f in models settings; do
 	python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); json.dump(dict(reversed(list(d.items()))), open(sys.argv[1], "w"), indent=4)' \
 		"$H/.pi/agent/$f.json"
@@ -195,7 +213,7 @@ cp "$H2/.pi/agent/settings.json" "$T/settings2.orig"
 for broken in '{"theme": "'"$SECRET"'", broken' '["'"$SECRET"'"]' '{"providers": ["'"$SECRET"'"]}'; do
 	printf '%s\n' "$broken" >"$H2/.pi/agent/settings.json"
 	out="$(run -v)"
-	l="$(leaks "$out" "$H2/.pi/agent/settings.json")"
+	l="$(leaks "$out" "$(b64 "$H2/.pi/agent/settings.json")")"
 	if [ "$(failed "$out")" != 0 ] && [ -z "$l" ] && grep -qF "$H2/.pi/agent/settings.json" <<<"$out"; then
 		ok "a settings.json that is not a JSON object (${broken:0:12}...) stops the run, named, its content not in the output"
 	else bad "not a JSON object: ${broken:0:12}..." "failed=$(failed "$out") leaked=[$l]"; fi
@@ -210,7 +228,10 @@ else bad "unlisted default model" "$(tail -10 <<<"$out")"; fi
 # ---- 8. off --------------------------------------------------------------------------------------------------------
 for how in "dev_worker_pi_enabled=false" "dev_worker_codex_router_enabled=false"; do
 	out="$(run)"   # back on first
-	out="$(run -e "$how")"
+	pre=("$(b64 "$H/.pi/agent/models.json")" "$(b64 "$H/.pi/agent/settings.json")")
+	out="$(run -vvv -e "$how")"
+	l="$(leaks "$out" "${pre[@]}" "$(b64 "$H/.pi/agent/models.json")" "$(b64 "$H/.pi/agent/settings.json")")"
+	[ -z "$l" ] || bad "off ($how) at -vvv printed" "$l"
 	r="$(check off '
 if m["providers"].get(provider) or (m2 and m2["providers"].get(provider)):
     problems.append("the router provider is still there")
