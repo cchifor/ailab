@@ -28,8 +28,11 @@ An override of any of these wins over the values checked here, so every way the 
     GF_<NAME>__FILE into GF_<NAME>, so that suffix is stripped first. envFromSecrets and envFromConfigMaps
     (other Secrets and ConfigMaps), and command and args (run.sh passes args to `grafana server`, where a
     cfg:default.<section>.<key> argument overrides grafana.ini), cannot be read here, so they fail when set.
-  - Both HelmReleases: spec.valuesFrom merges values from elsewhere and spec.postRenderers can patch the
-    rendered pod, so either fails when set.
+  - Both HelmReleases: spec.postRenderers can patch the rendered pod, so it fails when set. spec.valuesFrom
+    merges values from a Secret or ConfigMap this test cannot read. For kube-prometheus-stack it fails when set.
+    For gitea an entry passes only when its targetPath is neither inside nor above a cookie input of the chart
+    (gitea.config, the two env lists above, additionalConfigSources, extraEnvSourceFile); an entry without a
+    targetPath merges into all the values, so it fails. The forge's merge-key entry writes one pod annotation.
 Fixture cases prove each check fails.
 """
 
@@ -59,9 +62,69 @@ def helmrelease(path, name):
     return docs[0]["spec"]
 
 
-def spec_problems(label, spec):
-    return [f"{label} spec.{k} is set: it can change what the pod is given, check it by hand for the cookie keys"
-            for k in ("valuesFrom", "postRenderers") if spec.get(k)]
+# The gitea values that reach app.ini, as Helm paths. A valuesFrom entry whose targetPath is one of these, below
+# one, or above one (e.g. `gitea`) could carry the cookie keys from a Secret or ConfigMap.
+GITEA_COOKIE_INPUTS = ("gitea.config", "gitea.additionalConfigFromEnvs", "gitea.additionalConfigSources",
+                       "gitea.extraEnvSourceFile", "deployment.env")
+
+
+def target_keys(path):
+    """A Flux targetPath (Helm --set syntax) as its keys: 'a.b\\.c[0].d' -> ['a', 'b.c', '0', 'd']."""
+    keys, cur, i = [], "", 0
+    while i < len(path):
+        ch = path[i]
+        if ch == "\\" and i + 1 < len(path):
+            cur += path[i + 1]
+            i += 2
+            continue
+        if ch in ".[]":
+            if cur:
+                keys.append(cur)
+            cur = ""
+        else:
+            cur += ch
+        i += 1
+    if cur:
+        keys.append(cur)
+    return keys
+
+
+def values_from_problems(label, entries, protected):
+    """Each entry needs a targetPath that neither lies under nor contains a protected path."""
+    if not isinstance(entries, list):
+        return [f"{label} spec.valuesFrom is not a list, check it by hand for the cookie keys"]
+    out = []
+    for e in entries:
+        e = e if isinstance(e, dict) else {}
+        what = f"{label} spec.valuesFrom {e.get('kind')}/{e.get('name')}"
+        tp = e.get("targetPath")
+        keys = target_keys(tp) if isinstance(tp, str) else []
+        if not keys:
+            out.append(f"{what} has no targetPath: it merges into all the values, check it by hand for the "
+                       "cookie keys")
+            continue
+        for p in protected:
+            pk = p.split(".")
+            n = min(len(pk), len(keys))
+            if keys[:n] == pk[:n]:
+                out.append(f"{what} targetPath {tp!r} reaches {p}, where the cookie settings come from")
+                break
+    return out
+
+
+def spec_problems(label, spec, protected=None):
+    """postRenderers always fail; valuesFrom fails unless `protected` names the cookie inputs it must avoid."""
+    out = []
+    if spec.get("postRenderers"):
+        out.append(f"{label} spec.postRenderers is set: it can change what the pod is given, check it by hand "
+                   "for the cookie keys")
+    if spec.get("valuesFrom"):
+        if protected is None:
+            out.append(f"{label} spec.valuesFrom is set: it can change what the pod is given, check it by hand "
+                       "for the cookie keys")
+        else:
+            out += values_from_problems(label, spec["valuesFrom"], protected)
+    return out
 
 
 def root_path_problems(label, url):
@@ -192,7 +255,7 @@ class HostPrefixCookies(unittest.TestCase):
         self.assertIn("GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET", self.grafana_env)
 
     def test_no_values_or_patches_from_outside_these_files(self):
-        self.assertEqual(spec_problems("gitea", self.gitea_spec)
+        self.assertEqual(spec_problems("gitea", self.gitea_spec, GITEA_COOKIE_INPUTS)
                          + spec_problems("kube-prometheus-stack", self.kps_spec), [])
 
 
@@ -304,11 +367,58 @@ class Fixtures(unittest.TestCase):
                 spec = copy.deepcopy(self.gitea_spec)
                 spec[key] = value
                 self.assertNotEqual(spec_problems("gitea", spec), [])
+                self.assertNotEqual(spec_problems("gitea", spec, GITEA_COOKIE_INPUTS), [])
+
+    def test_values_from(self):
+        """One more valuesFrom entry beside the real ones; each of these must fail."""
+        def entry(**target):
+            return {"kind": "Secret", "name": "x", "valuesKey": "v", **target}
+
+        cases = {
+            "no targetPath": entry(),
+            "an empty targetPath": entry(targetPath=""),
+            "a targetPath that is not a string": entry(targetPath=["gitea", "config"]),
+            "gitea.config": entry(targetPath="gitea.config"),
+            "a section of gitea.config": entry(targetPath="gitea.config.session"),
+            "the session cookie name": entry(targetPath="gitea.config.session.COOKIE_NAME"),
+            "the remember-me cookie name": entry(targetPath="gitea.config.security.COOKIE_REMEMBER_NAME"),
+            "a ConfigMap into gitea.config": {"kind": "ConfigMap", "name": "x", "targetPath": "gitea.config.server"},
+            "the whole gitea key, above gitea.config": entry(targetPath="gitea"),
+            "an env list of the chart": entry(targetPath="gitea.additionalConfigFromEnvs[0].value"),
+            "deployment.env": entry(targetPath="deployment.env[0].value"),
+            "extra config sources": entry(targetPath="gitea.additionalConfigSources"),
+            "an env source file": entry(targetPath="gitea.extraEnvSourceFile"),
+        }
+        for label, extra in cases.items():
+            with self.subTest(label):
+                spec = copy.deepcopy(self.gitea_spec)
+                spec["valuesFrom"] = list(spec.get("valuesFrom") or []) + [extra]
+                self.assertNotEqual(spec_problems("gitea", spec, GITEA_COOKIE_INPUTS), [])
+        with self.subTest("not a list"):
+            spec = copy.deepcopy(self.gitea_spec)
+            spec["valuesFrom"] = {"kind": "Secret", "name": "x", "targetPath": "gitea.podAnnotations.x"}
+            self.assertNotEqual(spec_problems("gitea", spec, GITEA_COOKIE_INPUTS), [])
+        with self.subTest("kube-prometheus-stack refuses any valuesFrom"):
+            spec = {"valuesFrom": [entry(targetPath="grafana.podAnnotations.x")]}
+            self.assertNotEqual(spec_problems("kube-prometheus-stack", spec), [])
+
+    def test_values_from_outside_the_cookie_inputs_passes(self):
+        spec = copy.deepcopy(self.gitea_spec)
+        self.assertTrue(any(e.get("targetPath") == "gitea.podAnnotations.merge-key"
+                            for e in spec.get("valuesFrom") or []), "the merge-key entry is gone; update this test")
+        spec["valuesFrom"] = list(spec["valuesFrom"]) + [
+            {"kind": "Secret", "name": "x", "valuesKey": "v", "targetPath": "gitea.podAnnotations.other"}]
+        self.assertEqual(spec_problems("gitea", spec, GITEA_COOKIE_INPUTS), [])
+
+    def test_target_keys(self):
+        self.assertEqual(target_keys("gitea.podAnnotations.merge-key"), ["gitea", "podAnnotations", "merge-key"])
+        self.assertEqual(target_keys("deployment.env[0].value"), ["deployment", "env", "0", "value"])
+        self.assertEqual(target_keys("a.b\\.c"), ["a", "b.c"])
 
     def test_the_real_values_pass(self):
         self.assertEqual(self.gitea_with(lambda v: None), [])
         self.assertEqual(self.grafana_with(lambda v: None), [])
-        self.assertEqual(spec_problems("gitea", self.gitea_spec), [])
+        self.assertEqual(spec_problems("gitea", self.gitea_spec, GITEA_COOKIE_INPUTS), [])
 
 
 if __name__ == "__main__":
