@@ -2,10 +2,10 @@
 """reviewer-policy-edit.py write|undo [--execute] | verify - one decided change of the review bots' policy.json.
 
 The policy is private (`main` of chifor/reviewer-coord). This file holds only the change:
-  - the logins in NEW_AUTHORS join the global merge authors, as the slots before them did (the role's
-    pr_reviewer_merge_authors); one that is there already stays as it is, and one in another letter case is refused.
-The change before it (live 2026-12-28, chifor/reviewer-coord d20966384a79) took dsh out and gave cchifor/ailab seven owner
-paths; a reviewed pull request gives this file each new start and change.
+  - NEW_PATH joins the paths of cchifor/ailab that need the owner's approval, as the last entry (the role's
+    pr_reviewer_owner_approval_paths_by_repo names it too); a file that has it already, in this or another spelling, is refused.
+The change before it is live and part of `before`: dev-worker-5-bot and dev-worker-6-bot are merge authors. A reviewed pull
+request gives this file each new start and change.
 It knows two files: `before`, the one the operator read (BEFORE_BLOB), and `after`, the same with the change. It gets the
 first from the forge's git repository, which keeps it, and makes the second itself. While any other policy.json is live, it
 refuses to do anything.
@@ -32,6 +32,7 @@ import hashlib
 import itertools
 import json
 import os
+import posixpath
 import re
 import shutil
 import signal
@@ -41,15 +42,15 @@ import tempfile
 from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# `before`, as the operator read it on 2026-12-30: `git rev-parse main`, then `git rev-parse main:policy.json`. The first is the
+# `before`, as the operator read it on 2026-12-31: `git rev-parse main`, then `git rev-parse main:policy.json`. The first is the
 # id of the COMMIT, the second that of the FILE. They look the same, and neither is accepted in the other's place.
-BEFORE_COMMIT = "2f2f185d31ba3584f80ae76c524f8668bb224042"
-BEFORE_BLOB = "e6ef7cba8cd940dad9a10f8dd81f94d273980c01"
-BEFORE_SHA256 = "e5f2b508beca33714aeef7d6a0a19418577b43d3e124a5381e3a8af4f2f3b1c5"
-# Slots 5 and 6 (owner decision 2026-12-27: the new slots' bots become merge authors, same as slots 1-4). The role's
-# pr_reviewer_merge_authors has named both since; this policy, which the packaged reviewers read, did not.
-NEW_AUTHORS = ["dev-worker-5-bot", "dev-worker-6-bot"]
-MESSAGE = "dev-worker-5-bot and dev-worker-6-bot join the merge authors, as slots 1 to 4"
+BEFORE_COMMIT = "34102e331455452ba129a44e9ee66144ce624552"
+BEFORE_BLOB = "01b71f6f2deca9793ae5ee97b597f3fbb34c0b06"
+BEFORE_SHA256 = "be4e393265910f454e16dddf59a573ac41fb0fb248d63e53512efe606fc6cf89"
+# The alerts on the age of the image that new agent VMs are made from (#3028). The role's list of the repository names it too.
+LISTS, PATHS_OF = "owner_approval_paths_by_repo", "cchifor/ailab"
+NEW_PATH = "kubernetes/apps/infrastructure/monitoring/relay-agent-image-rules.yaml"
+MESSAGE = f"{NEW_PATH} joins the owner's paths of {PATHS_OF}"
 REPOSITORY = "/data/git/gitea-repositories/chifor/reviewer-coord.git"  # in the forge's pod
 STOPS = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)]
 STOP_BOUND = 400  # seconds: the longest call and the deletion, with every call at the time limit it has in gitea-owner-op.sh
@@ -65,16 +66,22 @@ def need(ok, why):
 
 
 # -- the change ----------------------------------------------------------------------------------------------
-def workers_join(policy):
-    authors = policy["merge_authors"]
-    need(isinstance(authors, list) and all(isinstance(a, str) for a in authors), "merge_authors is not a list of logins")
-    # Only an exact entry counts as there. A case variant is refused, not taken as done: whether the reviewer matches the
-    # author's login exactly or not, such a file is not the one this change was decided on, and a person looks at it.
-    variants = [a for a in authors if a not in NEW_AUTHORS and a.lower() in {n.lower() for n in NEW_AUTHORS}]
-    need(not variants, f"merge_authors holds {', '.join(variants)} in another letter case: decide that file by hand")
-    new = [a for a in NEW_AUTHORS if a not in authors]
-    need(new, f"{', '.join(NEW_AUTHORS)} are merge authors already: there is nothing to change")
-    authors.extend(new)
+def plain(path):
+    """One spelling for all of a path: lower case, no white space or / at its ends, no ./ and no doubled / in it."""
+    return posixpath.normpath(path.strip()).strip("/").lower()
+
+
+def path_joins(policy):
+    lists = policy[LISTS]
+    need(isinstance(lists, dict), f"{LISTS} does not name repositories")
+    paths = lists[PATHS_OF]
+    need(isinstance(paths, list) and all(isinstance(p, str) for p in paths), f"the entry of {PATHS_OF} is not a list of paths")
+    # Only an exact entry counts as there. Another spelling is refused, neither taken as done nor added beside: such a file is
+    # not the one this change was decided on, and a person looks at it.
+    variants = [p for p in paths if p != NEW_PATH and plain(p) == plain(NEW_PATH)]
+    need(not variants, f"the list of {PATHS_OF} holds {json.dumps(variants)}, another spelling: decide that file by hand")
+    need(NEW_PATH not in paths, f"{NEW_PATH} is in the list of {PATHS_OF} already: there is nothing to change")
+    paths.append(NEW_PATH)
 
 
 def parse(raw):
@@ -89,13 +96,18 @@ def changed(raw):
     old = parse(raw)
     new = copy.deepcopy(old)
     try:
-        workers_join(new)
+        path_joins(new)
     except KeyError as e:
         raise Refused(f"the file has no {e}") from e
     # `epoch` above all: another value stops both reviewers until each is restarted. `v` and the rest stay as well.
-    allowed = {"merge_authors"}
+    allowed = {LISTS}
     other = {key for key in old.keys() | new.keys() if old.get(key) != new.get(key)} - allowed
     need(not other, f"the change would also touch {', '.join(sorted(other))}")
+    # The one key that may change holds the lists of all repositories: one of them gets one entry, at its end.
+    was, now = dict(old[LISTS]), dict(new.get(LISTS, {}))
+    wanted, got = [*was.pop(PATHS_OF), NEW_PATH], now.pop(PATHS_OF, None)
+    need(now == was, "the change would also touch the list of another repository")
+    need(got == wanted, f"the list of {PATHS_OF} would not be the former one with {NEW_PATH} at its end")
     return (json.dumps(new, indent=2) + "\n").encode()  # the layout the reviewer's own command writes
 
 
