@@ -9,16 +9,16 @@ inventory, logout/reboot and fresh hub heartbeat checks pass.
 
 ## Release and inventory
 
-**Relay v0.31.3** (release workflow run GAP, GAP, source
-`GAP`) is the default connector release:
+**Relay v0.31.3** (release workflow run 221360, 2026-12-31, source
+`45ff4081d1155bf2960bd1c3cb9d2a5a13a3eda9`) is the default connector release:
 
 | Field | Pin |
 |---|---|
-| Source | `GAP` |
-| Linux amd64 SHA-256 | `GAP` |
-| Linux arm64 SHA-256 | `GAP` |
+| Source | `45ff4081d1155bf2960bd1c3cb9d2a5a13a3eda9` |
+| Linux amd64 SHA-256 | `6f7f0da26391b4ecae25202c05c3b0085989730d65a41258b0a77e951fcaf256` |
+| Linux arm64 SHA-256 | `a7ef337109c72efae4c674884a3d285bded950a714d7fbba1457b6b9ca58d596` |
 
-The hashes are the `connectorHashes` of the release run's receipt, `deployment-images-GAP.json`: the run writes them
+The hashes are the `connectorHashes` of the release run's receipt, `deployment-images-221360.json`: the run writes them
 after it has downloaded the published files and compared them with the release's `manifest.json`. The file that is
 fetched for a worker must have the pinned hash ([below](#converge-one-worker)). No worker runs arm64.
 
