@@ -992,6 +992,8 @@ class RealGit(Tree):
         self.assertEqual(ask("back-to-the-repaired", {"sha256": "e" * 64}, "sample-host-12"), [], "the role is of 13 already")
         self.assertIn(refused.format(11), ask("back-to-the-failed", {"sha256": "e" * 64}, "sample-host-11")[0])
         self.assertEqual(ask("back-to-the-first", first, "sample-host-10"), [])
+        self.assertIn(refused.format(11), ask("the-first-from-11", first, "sample-host-11")[0], "its own commit has these lines")
+        self.assertEqual(ask("only-a-release", release="sample-host-12"), [], "and that is no other Ubuntu image")
 
     def test_a_tag_that_is_missing_or_not_on_main_is_refused(self):
         real = site.Git(self.root)
