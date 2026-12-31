@@ -1295,7 +1295,7 @@ the session scratchpad clone — hand the tfstate to the main checkout and verif
 > scheduler does: `wsl.exe -e bash -lc "~/.ailab-converge/fleet-converge-daily.sh"`. The
 > tolerant-diff-decode fix once went 22 hours undeployed while platform#1074 failed 66 times on
 > both personas — that is the cost of assuming deployment happened. If you suspect drift:
-> `ssh c4@192.168.0.24 md5sum /usr/local/lib/reviewbot/reviewbot.py` against
+> `ssh c4@192.168.3.24 md5sum /usr/local/lib/reviewbot/reviewbot.py` against
 > `md5sum ansible/roles/pr_reviewer/files/reviewbot.py` on main.
 
 ### Stage the packaged reviewer or roll back
@@ -3297,7 +3297,7 @@ staged ones. The `seats` tag provisions WITHOUT touching reviewbot.py or restart
    `/etc/sudoers.d/reviewbot-llm` with every seat user (active and staged) in one validated file.
 3. **Log in DIRECTLY as the seat user** — no scratch HOME, no copy, nothing to delete:
    ```
-   ssh c4@192.168.0.25
+   ssh c4@192.168.3.25
    sudo -n -u codexrunN HOME=/home/codexrunN setsid nohup /usr/bin/codex login --device-auth \
        > /tmp/seat-N-login.log 2>&1 < /dev/null &
    sleep 10 && cat /tmp/seat-N-login.log    # prints the URL and a one-time code, then polls
@@ -3393,12 +3393,12 @@ Three things differ from the codex seats:
    **Logging a seat in** — the CLI prompts for a pasted code on stdin, so the flow runs detached
    with its stdin held open on a fifo (`/home/c4/seat-login.sh`, kept on the host):
    ```
-   ssh c4@192.168.0.24 '/home/c4/seat-login.sh start clauderun2'      # prints the URL to open
+   ssh c4@192.168.3.24 '/home/c4/seat-login.sh start clauderun2'      # prints the URL to open
    # sign in as THE SEAT'S ACCOUNT in a private window (a warm browser session reuses the
    # wrong account silently - it did, on the first attempt), then:
-   ssh c4@192.168.0.24 '/home/c4/seat-login.sh code clauderun2 <pasted code>'
-   ssh c4@192.168.0.24 'sudo -n rm -f /home/clauderun2/.claude/oauth-token'     # BEFORE the check
-   ssh c4@192.168.0.24 'sudo -n -u clauderun2 HOME=/home/clauderun2 /usr/local/lib/reviewbot/claude-usage.py'
+   ssh c4@192.168.3.24 '/home/c4/seat-login.sh code clauderun2 <pasted code>'
+   ssh c4@192.168.3.24 'sudo -n rm -f /home/clauderun2/.claude/oauth-token'     # BEFORE the check
+   ssh c4@192.168.3.24 'sudo -n -u clauderun2 HOME=/home/clauderun2 /usr/local/lib/reviewbot/claude-usage.py'
    ```
    The last line is the check that matters: `"ok": true` with the expected `email`. The
    token file is removed first because both the wrapper and the probe PREFER it when present —

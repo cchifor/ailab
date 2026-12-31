@@ -8,7 +8,8 @@ moves the Kubernetes nodes from Home to Infra 192.168.2.0/24. Each guest has two
 - its Home source (a string), on every service port: the workstation (in Home's DHCP range), dev-operator .13, and any
   node still on Home;
 - its cluster source (a list, one rule per CIDR), the nodes' zone, on the ports the cluster calls only: pods egress as
-  their node (Prometheus scrapes, Gitea webhooks, edge-proxy, cloudflared, Gatus). Never SSH or the HTTP redirect.
+  their node (Prometheus scrapes, Gitea webhooks, edge-proxy, cloudflared, Gatus). Never SSH or the HTTP redirect;
+- on a guest the operator SSHes to, its operator source (a list of /32s): the operator VM on Infra, on SSH (22) only.
 
 The rules: no source reaches into Lab or is broader than a /24; a guest's Home source admits dev-operator; its Home and
 cluster sources together admit every node; every ufw allow rule takes its source from one of them.
@@ -50,9 +51,17 @@ UFW_TASKS = (
     "ansible/roles/pr_reviewer/tasks/remove-legacy.yml",
     "ansible/reviewers.yml",
 )
+# The operator sources (lists of /32s, SSH only): {list: (its file, the Home source of the same guest)}. The operator VM
+# moves to Infra in C2 (192.168.2.13) and keeps the SSH reach it had from Home, and nothing else.
+OPERATOR_SOURCES = {
+    "dev_worker_operator_cidrs": ("ansible/roles/dev_worker/defaults/main.yml", "dev_worker_lan_cidr"),
+    "reviewer_operator_cidrs": ("ansible/reviewers.yml", "reviewer_lan_cidr"),
+}
+OPERATOR_INFRA = "192.168.2.13"  # dev-operator on Infra (C2)
+OPERATOR_PORTS = ("22",)
 # Who every Home source must admit.
 OPERATOR = {
-    "192.168.0.13": "dev-operator (stays on Home): SSH and the Ansible converge",
+    "192.168.0.13": "dev-operator on Home (held for the undo of its C2 move): SSH and the Ansible converge",
 }
 # The Kubernetes nodes after C2's S4 (docs/network-plan.md): pods egress as their node. relay-worker-1 is still on Home.
 NODES = {
@@ -92,7 +101,7 @@ def lan_cidr():
 
 def definitions():
     """{var: [(where, raw value)]}: the default and every override in group_vars and host_vars, for both kinds."""
-    files = {**SOURCES, **{var: rel for var, (rel, _home) in CLUSTER.items()}}
+    files = {**SOURCES, **{var: rel for var, (rel, _home) in {**CLUSTER, **OPERATOR_SOURCES}.items()}}
     out = {var: [] for var in files}
     for var, rel in files.items():
         doc = load(rel)
@@ -116,6 +125,11 @@ def resolve(raw):
     if "{{" in str(raw):
         raise AssertionError(f"{raw!r}: a template this test cannot resolve; give it a literal or lan_cidr")
     return [raw]
+
+
+def only_32(cidr):
+    """True for one host: an operator source admits single addresses only."""
+    return ipaddress.ip_network(cidr).prefixlen == 32
 
 
 def admits(raw, ip):
@@ -151,6 +165,10 @@ def source_of(ufw, task):
     if match and match.group(1) in SOURCES:
         return "home", match.group(1), (str(ufw.get("to_port", "")),)
     loop = LOOP_OVER.match(str(task.get("loop", "")).strip())
+    if loop and loop.group(1) in OPERATOR_SOURCES and not loop.group(2):
+        if source != "{{ item }}":
+            return None, "an operator rule must use item as the source", ()
+        return "operator", loop.group(1), (str(ufw.get("to_port", "")),)
     if not loop or loop.group(1) not in CLUSTER:
         return None, f"allows from {source or 'ANY'} (loop {task.get('loop')!r})", ()
     if loop.group(2):
@@ -172,7 +190,7 @@ class GuestFirewallSources(unittest.TestCase):
     def test_the_kinds_have_their_shapes(self):
         for var, defs in definitions().items():
             for where, raw in defs:
-                if var in CLUSTER:
+                if var in CLUSTER or var in OPERATOR_SOURCES:
                     self.assertIsInstance(raw, list, f"{where}: {var} must be a list (a ufw task loops over it)")
                     self.assertTrue(raw, f"{where}: {var} is empty")
                 else:
@@ -204,18 +222,29 @@ class GuestFirewallSources(unittest.TestCase):
                         self.assertTrue(ok, f"{hwhere}: {home} = {hraw} and {cwhere}: {var} = {craw} refuse {ip} ({why})")
 
     def test_every_ufw_allow_rule_takes_its_source_from_one_of_them(self):
-        found = {"home": 0, "cluster": 0}
+        found = {"home": 0, "cluster": 0, "operator": 0}
         for rel in UFW_TASKS:
             for name, ufw, task in ufw_allow_tasks(rel):
                 kind, var, ports = source_of(ufw, task)
                 self.assertIsNotNone(kind, f"{rel}: {name!r} {var}; take the source from one of {sorted(SOURCES)}, "
-                                           f"or loop over one of {sorted(CLUSTER)}")
+                                           f"or loop over one of {sorted(CLUSTER)} or {sorted(OPERATOR_SOURCES)}")
                 found[kind] += 1
                 if kind == "cluster":
                     self.assertFalse(set(ports) & NOT_FROM_CLUSTER,
                                      f"{rel}: {name!r} opens {sorted(set(ports) & NOT_FROM_CLUSTER)} to {var}")
+                if kind == "operator":
+                    self.assertEqual(ports, OPERATOR_PORTS, f"{rel}: {name!r} opens {ports} to {var}: SSH (22) only")
         self.assertGreaterEqual(found["home"], 5, "the Home rules were not read")
         self.assertGreaterEqual(found["cluster"], 4, "the cluster rules were not read")
+        self.assertEqual(found["operator"], len(OPERATOR_SOURCES), "one operator SSH rule per operator source")
+
+    def test_an_operator_source_holds_only_32s_and_admits_the_operator(self):
+        defs = definitions()
+        for var in OPERATOR_SOURCES:
+            for where, raw in defs[var]:
+                for cidr in raw:
+                    self.assertTrue(only_32(cidr), f"{where}: {var} holds {cidr}: an operator source is /32s only")
+                self.assertTrue(any(admits(c, OPERATOR_INFRA) for c in raw), f"{where}: {var} = {raw} refuses {OPERATOR_INFRA}")
 
     def test_the_rules_refuse_what_they_should(self):
         # The checks above are not empty: a Lab source, a source that drops dev-operator or a node, a cluster rule on
@@ -232,6 +261,14 @@ class GuestFirewallSources(unittest.TestCase):
         self.assertEqual(source_of(ssh, task), ("cluster", "dev_worker_cluster_cidrs", ("22",)))
         self.assertIsNone(source_of({"from_ip": "{{ item }}", "to_port": "1"}, {"loop": "{{ dev_worker_lan_cidr }}"})[0])
         self.assertIsNone(source_of({"from_ip": "{{ item }}", "to_port": "1"}, {"loop": "{{ x | map('y') }}"})[0])
+        # an operator source that is not a /32, and an operator rule on another port than SSH
+        self.assertFalse(only_32("192.168.2.0/24"))
+        self.assertFalse(only_32("192.168.2.12/31"))
+        self.assertTrue(only_32("192.168.2.13/32"))
+        op = source_of({"from_ip": "{{ item }}", "to_port": "443"}, {"loop": "{{ dev_worker_operator_cidrs }}"})
+        self.assertEqual(op, ("operator", "dev_worker_operator_cidrs", ("443",)))
+        self.assertNotEqual(op[2], OPERATOR_PORTS)
+        self.assertIsNone(source_of({"from_ip": "192.168.2.13", "to_port": "22"}, {"loop": "{{ dev_worker_operator_cidrs }}"})[0])
 
 
 if __name__ == "__main__":
