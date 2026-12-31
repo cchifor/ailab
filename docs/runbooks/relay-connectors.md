@@ -7,8 +7,10 @@ rewrite its identity/token/service settings, approve access, enable ACP launches
 or start an agent. Relay's R0 rollout remains incomplete until the actual worker
 inventory, logout/reboot and fresh hub heartbeat checks pass.
 
-On a host the program is `/opt/relay/connector/<sha>/relay-connector`, with the hash of its release as `<sha>`.
-Nothing puts it on `PATH`: where this page writes `relay-connector` alone, it means that file.
+On a host the program is `/opt/relay/connector/<sha>/relay-connector`. `<sha>` is the whole SHA-256 of that file, all 64
+characters as `sha256sum` prints them, and the role names the directory in the same way. (The 16 characters in a state
+path, `f765a05a957da5b4`, are something else: the start of the SHA-256 of the hub's address.) Nothing puts the program on
+`PATH`: where this page writes `relay-connector` alone, it means that file.
 
 ## Release and inventory
 
@@ -434,8 +436,8 @@ The role adopts an identity and never makes one. A new host gets its identity on
 start: the hub's `/downloads/connector/` holds only the connector of the hub's own release, so the file comes from the
 pinned release in the forge. A connected host shares the tmux sessions of the account on the configured sockets.
 
-1. **The binary.** On the controller, `sha256sum` of the file named above must print the pinned amd64 hash (`<sha>`
-   below). Put it where the role puts it, from `ansible/`:
+1. **The binary.** On the controller, `sha256sum` of the file named above must print the pinned amd64 hash: `<sha>`
+   below, with all its 64 characters. Put it where the role puts it, from `ansible/`:
 
    ```sh
    ansible <host> -b -m ansible.builtin.file -a "path=/opt/relay/connector/<sha> state=directory owner=root group=root mode=0755"
