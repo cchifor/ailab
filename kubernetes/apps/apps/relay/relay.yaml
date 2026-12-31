@@ -142,13 +142,14 @@ spec:
       # Same schema 149 (no migration in v0.31.2), release file, bundled Buses artifact and pinned worker images.
       #   v0.31.1 starts on it: its own schema is 149 (server/schema.ts:6), and its session-release-floor init
       #   (server/session-release-floor.ts:10-14) refuses only a candidate below the installed schema (line 12) or
-      #   below 122 once the installed schema is 118 or later (line 13). Keep the release floor. v0.31.1 does not read
-      #   the new marks on the Assistant's changes: one that was done in part reads "Applied" again, and Auto does not
-      #   ask because of an earlier turn.
+      #   below 122 once the installed schema is 118 or later (line 13). Keep the release floor. v0.31.1 takes the
+      #   Assistant's stored changes and lines as they are (server/assistant-store.ts:244-301,
+      #   server/catalog-replay.ts:211-246). It refuses no new mark, it does not read it: a change that was done in part
+      #   reads "Applied" again, its line still says what is missing, and Auto does not ask because of an earlier turn.
       # Pre-roll backup SET for v0.31.2: REQUIRED, because the release driver passed no "no backup". A coordinated set
       #   with its Velero copy, VERIFIED, taken before this pin merges; its ID, completedAt and Velero backup name are
-      #   recorded on the request of the branch relay/hub-v0312. Every hub Pod start also runs the backup-database
-      #   init (backup.yaml), and migrate runs only on its marker.
+      #   recorded on ailab #3018. Every hub Pod start also runs the backup-database init (backup.yaml), and migrate
+      #   runs only on its marker.
       # The older v0.31.1 rollback below applies only when going further back.
       # Rollback from v0.31.1: a HUB-ONLY revert, without a restore. A reviewed revert of its pin is enough, and the
       #   hub is not held down for it. It takes the three CP image pins, both hub annotations (chifor.me/release,
@@ -887,7 +888,7 @@ spec:
       # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
       # v0.31.2's seven images are signed after publication (receipt: ailab #2124), and a second host verifies all
-      # seven before this pin merges (results on the request of the branch relay/hub-v0312). They are not pinned;
+      # seven before this pin merges (results on ailab #3018). They are not pinned;
       # v0.26.0's stay (fleets are dormant).
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
@@ -1046,7 +1047,7 @@ spec:
       # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
       # v0.31.2's seven images are signed after publication (receipt: ailab #2124), and a second host verifies all
-      # seven before this pin merges (results on the request of the branch relay/hub-v0312). They are not pinned;
+      # seven before this pin merges (results on ailab #3018). They are not pinned;
       # v0.26.0's stay (fleets are dormant).
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
