@@ -394,6 +394,21 @@ class RegistryZotScopedPushAccessTest(unittest.TestCase):
                      "strive/ci/x", "specpulse/specpulse", "library/alpine"):
             self.assertEqual(_effective_actions(self.access, repo, "relay-signer"), set(), repo)
 
+    def test_tracerig_and_nibe_ci_reach_only_their_own_images(self):
+        # The image each publish workflow pushes, read on main on 2026-12-31: cchifor/tracerig
+        # .gitea/workflows/publish.yml pushes tracerig/console, cchifor/nibe .github/workflows/build.yml nibe/nibe.
+        rw = {"read", "create", "update"}
+        for user, mine, foreign in (
+            ("tracerig-ci", "tracerig/console", ("nibe/nibe", "tracerigx/console", "specpulse/specpulse", "library/node")),
+            ("nibe-ci", "nibe/nibe", ("tracerig/console", "nibex/nibe", "specpulse/specpulse", "library/node")),
+        ):
+            self.assertEqual(_effective_actions(self.access, mine, user), rw, user)
+            for repo in foreign:
+                self.assertEqual(_effective_actions(self.access, repo, user), set(), (user, repo))
+            # The shared ci keeps its full grant there, and pulls stay anonymous.
+            self.assertIn("delete", _effective_actions(self.access, mine, "ci"), mine)
+            self.assertEqual(_effective_actions(self.access, mine), {"read"}, mine)
+
 
 # Every repository any Relay release line signs, in first-seen order: v0.17's three, then v0.18's Pi
 # runtime, v0.30's guest artifact, and v0.31's VM site agent and its installer. Read from the signer itself so the zot
@@ -1070,6 +1085,11 @@ class RegistryZotStriveCiPushAccessTest(unittest.TestCase):
         self.assertNotIn(_CI_BUILD_REPOS, self.baseline["http"]["accessControl"]["repositories"])
 
 
+# Scoped push users merged with `password_optional: true` before the operator adds their SOPS keys. The change
+# that adds the keys drops the flags and empties this tuple (test_an_optional_user_has_no_key_yet enforces it).
+_AWAITING_SOPS_KEY = ("tracerig-ci", "nibe-ci")
+
+
 def _ansible_bool(value):
     # ansible's `bool` filter, not Python's: strings are parsed ("no" is False).
     if value is None or isinstance(value, bool):
@@ -1122,17 +1142,20 @@ class RegistryZotScopedPushPasswordTaskTest(unittest.TestCase):
             "write": self._eval(self.htpasswd_task["when"], item, passwords),
         }
 
-    def test_no_real_user_is_optional(self):
-        # strive-ci-push's key is in SOPS (ailab#1839), so its password_optional flag is gone: every real
-        # scoped user, strive-ci-push included, must fail the play without its key.
+    def test_only_the_users_awaiting_their_sops_key_are_optional(self):
+        # strive-ci-push's key is in SOPS (ailab#1839), so its password_optional flag is gone. tracerig-ci and
+        # nibe-ci merged before the operator's SOPS sitting: the change that adds their keys drops their flags
+        # and empties _AWAITING_SOPS_KEY. Every other real scoped user must fail the play without its key.
         optional = [u for u, p in self.users.items() if p.get("password_optional")]
-        self.assertEqual(optional, [])
+        self.assertCountEqual(optional, _AWAITING_SOPS_KEY)  # the set, not the order of defaults/main.yml
         self.assertIn(_STRIVE_CI_USER, self.users)
 
     def test_assert_fails_without_key_unless_optional(self):
         that = self.assert_task["ansible.builtin.assert"]["that"]
         for passwords in (None, {}, {"unrelated": "x"}):
             self.assertTrue(self._eval(that, self.optional, passwords))
+            for user in _AWAITING_SOPS_KEY:
+                self.assertTrue(self._eval(that, self.users[user], passwords), user)
             self.assertFalse(self._eval(that, self.users[_STRIVE_CI_USER], passwords))
             self.assertFalse(self._eval(that, self.users["trueswarm-ci"], passwords))
             self.assertFalse(self._eval(that, self.users["workbricks-ci"], passwords))
@@ -1140,6 +1163,24 @@ class RegistryZotScopedPushPasswordTaskTest(unittest.TestCase):
         present = {u: "x" for u in self.users}
         for item in self.users.values():
             self.assertTrue(self._eval(that, item, present))
+
+    def test_a_user_awaiting_its_key_cannot_log_in_until_the_key_exists(self):
+        # A converge before the operator's SOPS sitting: the other users' keys exist, this one's does not. The
+        # play reports SKIPPED and removes the user's htpasswd line instead of failing; once the key exists, the
+        # line is written and STALE FLAG asks for the flag to be dropped.
+        for user in _AWAITING_SOPS_KEY:
+            item = self.users[user]
+            others = {u: "x" for u in self.users if u not in _AWAITING_SOPS_KEY}
+            self.assertEqual(
+                self._actions(item, others),
+                {"assert_ok": True, "skip_msg": True, "stale_msg": False, "remove": True, "write": False},
+                user,
+            )
+            self.assertEqual(
+                self._actions(item, {**others, user: "x"}),
+                {"assert_ok": True, "skip_msg": False, "stale_msg": True, "remove": False, "write": True},
+                user,
+            )
 
     def test_present_key_then_absent_key(self):
         # Run 1: the operator added the key -> the line is written, nothing removed.
@@ -1214,6 +1255,16 @@ class RegistryZotScopedPushPasswordTaskTest(unittest.TestCase):
                 continue
             self.assertIn(p["user"], passwords, f"{p['user']} has no key in registry.sops.yaml")
             self.assertTrue(str(passwords[p["user"]]).startswith("ENC[AES256_GCM,"), f"{p['user']} is not encrypted")
+
+    def test_an_optional_user_has_no_key_yet(self):
+        # The inverse, on key names only: the change that adds a user's key must drop its password_optional flag
+        # (docs/runbooks/registry-cache.md). A flag left beside its key would turn a later loss of the key into a
+        # silent removal of the user instead of a failed play.
+        doc = yaml.safe_load((REPO_ROOT / "ansible/secrets/registry.sops.yaml").read_text())
+        passwords = doc["registry_scoped_push_passwords"]
+        for p in _load_defaults()["registry_zot_scoped_push_users"]:
+            if p.get("password_optional"):
+                self.assertNotIn(p["user"], passwords, f"{p['user']} has its key: drop password_optional")
 
 
 # The keepTags strive/** had until 2026-11-20 (the live config at that date): 100 sha- builds, every ailab-<digest>.
