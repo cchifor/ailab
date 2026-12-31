@@ -30,9 +30,9 @@ fetched for a worker must have the pinned hash ([below](#converge-one-worker)). 
 - **The unit says `KillMode=mixed`.** A stop signals the connector alone, which ends its tmux clients itself, and
   systemd ends what is left of them. The template follows the pin, so an older pin keeps `control-group`.
 - **The log often says what tmux said** when a watched pane or a Full tmux view ends because a tmux command failed. Some
-  failures still come without it: an input, a paste or a resize that tmux refused, and some steps of a Full tmux view. At
-  every start the log also names a unit that still has `KillMode=control-group`; the role writes the unit together with
-  the binary, so a converged worker never logs that.
+  failures still come without it: an input, a paste, a resize or a capture of the screen that tmux refused, and some
+  steps of a Full tmux view. At every start the log also names a unit that still has `KillMode=control-group`; the role
+  writes the unit together with the binary, so a converged worker never logs that.
 - **`HTTPS_PROXY` and `NO_PROXY` now count for the connection that carries the panes too**, and so do `https_proxy` and
   `no_proxy`. The role writes none of the four, so nothing changes on a worker where `systemctl --user show-environment`
   lists none of them. A proxy is `http://host:port`; without a port it means port 80. An `https://` proxy, or one with a
@@ -40,8 +40,9 @@ fetched for a worker must have the pinned hash ([below](#converge-one-worker)). 
 - **What stays:** the state file (either connector reads what the other one wrote), the approval, the name, the sockets
   and what `status --json` says. The connector and the hub can be updated in either order.
 
-**Not covered yet: a Full tmux view.** Close it in the browser. Do not detach inside it (tmux's prefix, then `d`) or
-from the worker (`detach-client`): that can still end the tmux server, until the view gets its own change.
+**Not covered yet: a Full tmux view.** Close it in the browser. Do not suspend it (tmux's prefix, then Ctrl+z): that
+ends the tmux server every time. Do not detach inside it either (tmux's prefix, then `d`) or from the worker
+(`detach-client`): that can still end the server, until the view gets its own change.
 
 **Roll out one worker at a time**, dev-worker-1, then -2, -3 and -4. The connector that runs until then still ends its
 tmux clients in the old way, also when the role restarts it, so nobody may watch a pane at that moment:
