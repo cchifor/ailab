@@ -2968,13 +2968,19 @@ request of the pin:
 
 ```sh
 K() { kubectl --context admin@ai -n specpulse-hosted "$@"; }
+K get deploy specpulse-hosted -o jsonpath='{range .spec.template.spec.containers[*]}{.name} {.image}{"\n"}{end}'
 K rollout status deploy/specpulse-hosted --timeout=600s
 K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}'
-sleep 120; K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*]}{.metadata.name}{range .status.containerStatuses[*]} {.name}={.ready}/{.restartCount}{end}{"\n"}{end}'
+end=$(($(date +%s) + 120)); while s=$(K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*]}{.metadata.name}{range .status.containerStatuses[*]} {.name}={.ready}/{.restartCount}{end}{"\n"}{end}'); do case "$s" in *' web=true/0'*) ;; *) echo "NOT STEADY: $s"; break ;; esac; case "$s" in *' provision=true/0'*) ;; *) echo "NOT STEADY: $s"; break ;; esac; [ "$(date +%s)" -ge "$end" ] && { echo "STEADY: $s"; break; }; sleep 5; done
 K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].status.containerStatuses[*]}{.name}={.restartCount}{"\n"}{end}' && logs=$(K logs deploy/specpulse-hosted -c web) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /NotAvailable/ {n++} /Request failed/ {r++} /Traceback/ {t++} END {print "UnsupportedSQL", u+0, "NotAvailable", n+0, "Request failed", r+0, "Traceback", t+0}'
 ```
 
-1. `rollout status` follows the new ReplicaSet, so it cannot be answered by the old pod, and it waits through the
+1. The first command says whether Flux has applied the merge: it prints `web` and `provision`, each with the
+   digest `679ecf76...`. While it still prints `c44c86b9...`, the merge is not applied yet (the Flux Kustomization
+   `specpulse-hosted` is not Ready at the merge commit): that is no failed roll and no reason to go back. Wait, and
+   begin again with this command; nothing below is run before it prints the new digest, because until then
+   `rollout status` would answer for the old pod, at once. With the new digest in the Deployment, `rollout status`
+   follows the new ReplicaSet, so the old pod cannot answer it, and it waits through the
    gap in which a Recreate has no pod. It ends with `deployment "specpulse-hosted" successfully rolled out`. When
    it ends with a timeout instead, `K get pod -l app.kubernetes.io/name=specpulse-hosted` says which case it is.
    A pod in `Init:0/2`, `Init:1/2`,
@@ -2987,19 +2993,22 @@ K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[
    `K logs deploy/specpulse-hosted -c provision` and `K logs deploy/specpulse-hosted -c web --previous`, the last
    of which prints the start that failed once the container has restarted), then go back (below). A refusal of the
    library's release is a message there that names both numbers.
-2. The second command prints `prepare`, `migrate`, `web` and `provision`, each with
+2. The third command prints `prepare`, `migrate`, `web` and `provision`, each with
    `registry.chifor.me/specpulse/specpulse@sha256:679ecf765c9cbd48750177225745f4009a23ea8ceda19a432e102c5a904530c7`,
    and one pod alone.
-3. The third waits two minutes and prints that pod's name with `web=true/0` and `provision=true/0`: both
-   containers Ready (Ready is the answer of `/healthz`) and neither restarted since the roll. A `false` or a
-   count above 0 is read as the timeout of step 1 is.
+3. The fourth asks every 5 seconds for two minutes and ends with `STEADY:` and the pod's name with `web=true/0`
+   and `provision=true/0`: at every one of those reads both containers were Ready (Ready is the answer of
+   `/healthz`) and neither had restarted since the roll. It ends at once with `NOT STEADY:` and what it read when a
+   container is not Ready or has restarted: that is read as the timeout of step 1 is. Between
+   two reads 5 seconds pass, so a lapse shorter than that can go unseen here; the restart counts and the log of
+   step 5 would still show a container that fell.
 4. A member of a workspace signs in and opens the dashboard, **Iterations**, and one feature set with its **History**
    and **Code** tabs, so that the log holds requests of this start.
-5. Only then the fourth command: it prints `web=0` and `provision=0`, then
+5. Only then the fifth command: it prints `web=0` and `provision=0`, then
    `UnsupportedSQL 0 NotAvailable 0 Request failed 0 Traceback 0`. When the log cannot be read it prints kubectl's
    error and no counts: that is no result. The log is of the latest start alone: when `web` is above 0, the start
    before it is read first, as it is, with `K logs deploy/specpulse-hosted -c web --previous`, and then counted the
-   same way with `--previous` on the fourth command's `K logs`. Asked once more, a kubectl error that stays means
+   same way with `--previous` on the fifth command's `K logs`. Asked once more, a kubectl error that stays means
    the pod is read as in step 1, not asked again.
 6. The query times, read as before the merge and written into the same comment: the three pages, the next run, and
    the data server's CPU. A page whose middle value is more than twice its reading before the merge and over one
@@ -3007,11 +3016,13 @@ K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[
    stays above twice its reading while nobody runs anything, is looked at the same day: the data server keeps no
    statistics per statement, so the look is the slow page's requests in the log of `web` and the plan of its
    statements on a copy. Going back (below) is the answer when the site is slow for its members and the cause is
-   not found that day. The fourth command is run again after that run.
+   not found that day. The fifth command is run again after that run.
 7. The first copy of the registry on the new image: either a copy by hand right after step 3 ("Run a copy of the
    registry by hand" below: `condition met` and a last log line `COPY_OK /copies/<time>`), or, the morning after
-   the roll, `K get job -l batch.kubernetes.io/cronjob-name=sp-registry-copy` shows the night's Job with
-   `1/1` completions and the checks of "Nightly copy of the registry" answer `OK` for the newest copy. A copy that
+   the roll, `K get cronjob sp-registry-copy -o jsonpath='{.status.lastSuccessfulTime}'` prints a time after
+   23:15 UTC of the night before, `K get job` lists a Job `sp-registry-copy-<number>` of that night with `1/1`
+   completions (the Jobs carry no label of their CronJob, so they are found by their name), and the checks of
+   "Nightly copy of the registry" answer `OK` for the newest copy. A copy that
    failed on the new image and not on the old one is a reason to go back.
 
 **Going back to `c44c86b9` is a re-pin**: put
