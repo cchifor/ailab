@@ -438,10 +438,12 @@ spec:
                 - { name: BAO_CACERT, value: "/tls/ca.crt" }
                 - { name: BAO_ROLE, value: "k8stoken-sync" }
                 - { name: BAO_KV_MOUNT, value: "af" }
-                # The endpoint a DEV-WORKER can reach — .40 is the Talos API VIP. Must match
-                # ansible dev_worker_kube_server; a ClusterIP here would render kubeconfigs that
-                # work nowhere.
-                - { name: KUBE_PUBLIC_SERVER, value: "https://192.168.0.40:6443" }
+                # The endpoint a DEV-WORKER can reach — .40 is the Talos API VIP, the Infra one
+                # (192.168.2.40) since the zone move: the Home VIP 192.168.0.40 goes dark when cp1
+                # leaves Home (S4). Must match ansible dev_worker_kube_server; a ClusterIP here
+                # would render kubeconfigs that work nowhere. The token audience stays
+                # https://192.168.0.40:6443 (a string, see the comment at the top).
+                - { name: KUBE_PUBLIC_SERVER, value: "https://192.168.2.40:6443" }
                 - { name: TOKEN_TTL_SECONDS, value: "2592000" } # 30d REQUESTED; the API server may cap it
                 - { name: TOKEN_FLOOR_SECONDS, value: "259200" } # 72h — fail rather than publish below this
               volumeMounts:
@@ -521,10 +523,8 @@ spec:
             - { name: BAO_CACERT, value: "/tls/ca.crt" }
             - { name: BAO_ROLE, value: "k8stoken-sync" }
             - { name: BAO_KV_MOUNT, value: "af" }
-            # The endpoint a DEV-WORKER can reach — .40 is the Talos API VIP. Must match
-            # ansible dev_worker_kube_server; a ClusterIP here would render kubeconfigs that
-            # work nowhere.
-            - { name: KUBE_PUBLIC_SERVER, value: "https://192.168.0.40:6443" }
+            # The same value as the CronJob's above: the Infra API VIP, 192.168.2.40.
+            - { name: KUBE_PUBLIC_SERVER, value: "https://192.168.2.40:6443" }
             - { name: TOKEN_TTL_SECONDS, value: "2592000" } # 30d REQUESTED; the API server may cap it
             - { name: TOKEN_FLOOR_SECONDS, value: "259200" } # 72h — fail rather than publish below this
           volumeMounts:

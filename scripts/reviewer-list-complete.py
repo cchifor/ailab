@@ -12,8 +12,8 @@ merge commit, because the date of that commit is the date of the act.
   undo-open   --main C --policy B                    a pull request that takes the act back
   undo-merge  --main C --policy B --head C           merge exactly that commit
 
-  --main    the commit that main of chifor/reviewer-coord is at: for open and merge the one that `reviewer-policy-edit.py write`
-            left, for the undo the merge commit of the act
+  --main    the commit that main of chifor/reviewer-coord is at: for open and merge one whose policy.json is the one that
+            `reviewer-policy-edit.py write` left on 2026-12-28 (FIRST_PART), for the undo the merge commit of the act
   --policy  the blob id of policy.json in that commit
   --cut     the commit of cchifor/ailab with the reviewed list and files. Another one gives another branch and another pull
             request; the earlier pull request stays open and is not to be merged
@@ -59,6 +59,14 @@ need, say = edit.need, edit.say
 
 POLICY, RECORD, LIST = "policy.json", cut.FILE, "owner_approval_paths_by_repo"
 MAIN = "refs/heads/main"
+# The commit that `reviewer-policy-edit.py write` left on 2026-12-28 (dsh leaves, seven owner paths). The act starts from its
+# policy.json, and the undo puts that file back. Pinned here, because reviewer-policy-edit.py has moved on to its next change.
+FIRST_PART = "d20966384a79749345092b3b123adcac3291521a"
+
+
+def first_part(git):
+    """The bytes of policy.json that the first part wrote."""
+    return git("cat-file", "blob", f"{FIRST_PART}:{POLICY}")
 
 
 # -- what the act changes ----------------------------------------------------------------------------------------
@@ -122,7 +130,7 @@ def start(git, args):
 
 def the_act(git, args):
     old = start(git, args)
-    need(old == edit.known_files(git)["after"], f"the list at {args.main} is not the one that reviewer-policy-edit.py wrote")
+    need(old == first_part(git), f"the list at {args.main} is not the one that reviewer-policy-edit.py wrote")
     need(RECORD not in edit.entries(git, args.main), f"{RECORD} is there already")
     reviewed = cut.listed_at(args.cut)
     new = completed(old, sorted(reviewed))
@@ -149,7 +157,7 @@ def the_undo(git, args):
     changed = {name for name in then.keys() | now.keys() if then.get(name) != now.get(name)}
     need(changed == {POLICY, RECORD} and RECORD not in then, f"{args.main} is not the act: it changed {', '.join(sorted(changed))}")
     new = git("cat-file", "blob", f"{merged[0]}:{POLICY}")
-    need(new == edit.known_files(git)["after"], f"the list before {args.main} is not the one that reviewer-policy-edit.py wrote")
+    need(new == first_part(git), f"the list before {args.main} is not the one that reviewer-policy-edit.py wrote")
     only_the_list(old, new)
     record = git("cat-file", "blob", f"{args.main}:{RECORD}")
     return Act(git, args.main, {POLICY: (old, new), RECORD: (record, None)}, "list-undo", f"policy: undo {args.main[:12]}",

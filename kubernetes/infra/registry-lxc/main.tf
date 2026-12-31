@@ -63,8 +63,9 @@ resource "proxmox_virtual_environment_container" "registry_n3" {
   }
 
   network_interface {
-    name   = "eth0"
-    bridge = var.bridge
+    name    = "eth0"
+    bridge  = var.bridge
+    vlan_id = var.vlan_id # Infra (VLAN 2) since the C2 move, 2026-12-30
   }
 
   initialization {

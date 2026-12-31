@@ -2401,7 +2401,7 @@ the ids of the two runs whose rows count as `current` (`none` when there is no s
 ## Dependencies to keep in mind
 - **The Router seat hairpins through Cloudflare.** `https://router.chifor.me` resolves from pods to Cloudflare public addresses
   (checked 2026-11-26), which the NetworkPolicy's 443 egress allows; it excludes 10/8, 172.16/12, 192.168/16 and
-  169.254/16. If the cluster resolver ever returned the edge VIP (192.168.0.51) for it, every Router call would fail.
+  169.254/16. If the cluster resolver ever returned the edge VIP (192.168.2.51) for it, every Router call would fail.
   The Router admits only its own edge component, so an in-cluster path would be an architected Router change
   (a policy plus a cluster-local URL), not a specpulse one.
 - **Changing the seats patch:** update the `checksum/seats` value in `kustomization.yaml` in the same change (the comment

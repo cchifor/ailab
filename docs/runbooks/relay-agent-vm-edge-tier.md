@@ -11,8 +11,8 @@ This is stage S20d of the VM-per-agent provider plan (relay repository,
 ## Why
 
 A Relay agent VM sits on a Proxmox SDN VNet with no LAN address. Its host SNATs its traffic, so the
-edge proxy sees an agent on `ai-node1` as `192.168.0.2`, on `ai-node2` as `.3` and on `ai-node3` as
-`.4`. Before this change those three addresses were in the LAN tier, so an agent VM would have been served
+edge proxy sees an agent on `ai-node1` as `192.168.2.2`, on `ai-node2` as `.3` and on `ai-node3` as
+`.4` (`192.168.0.2` to `.4` before the hosts moved). Before this change those three addresses were in the LAN tier, so an agent VM would have been served
 every tunnel-mode host the LAN is served: `sso`, `grafana`, `ntfy`, `vault`, `api`, `chat` and the rest.
 The guest is root and runs code we did not write.
 
@@ -41,7 +41,7 @@ pairing from one side: an `agent_sources` address that is still inside the LAN t
 
 ## What each source gets, before and after
 
-On the direct listener (the VIP `192.168.0.51`, port 443). The tunnel listener answers as before. Its
+On the direct listener (the VIP `192.168.2.51`, port 443). The tunnel listener answers as before. Its
 text changes in one line, the list of LAN addresses, and nothing on that listener refuses by it. The
 HTTP redirect (port 80) does refuse by that list, so the three addresses get 403 there, where they got
 308. A unit test holds that the flags and `agent_sources` change neither of the two blocks; the
@@ -52,7 +52,7 @@ exclusion does.
 | A person's device, the owner's Windows VM (admin tier) | everything | unchanged |
 | Dev-workers, CI runners, reviewers, cloudlab runners (LAN tier) | every tunnel-mode host that is not Access-gated | unchanged |
 | Pods (cluster tier) | `relay`, `router`, the two specpulse.ai names | unchanged |
-| `192.168.0.2`, `.3`, `.4`: a Proxmox host, **and every agent VM on it** | every tunnel-mode host that is not Access-gated (LAN tier) | `relay`, `git`, `router` only. 403 on every other tunnel-mode host, on every private and Access-gated host, on restricted paths, and on the HTTP redirect (port 80) |
+| `192.168.2.2`, `.3`, `.4`: a Proxmox host, **and every agent VM on it** | every tunnel-mode host that is not Access-gated (LAN tier) | `relay`, `git`, `router` only. 403 on every other tunnel-mode host, on every private and Access-gated host, on restricted paths, and on the HTTP redirect (port 80) |
 | Anyone else | 403, except direct-mode hosts | unchanged |
 
 Three consequences to read before approving:
@@ -139,7 +139,8 @@ Nobody logs in on a host for this. The edge's access log names the peer of every
 ```logql
 sum by (request_remote_ip, request_host, status) (
   count_over_time({namespace="edge", container="caddy"} | json
-    | request_remote_ip="192.168.0.2" or request_remote_ip="192.168.0.3" or request_remote_ip="192.168.0.4" [7d]))
+    | request_remote_ip="192.168.0.2" or request_remote_ip="192.168.0.3" or request_remote_ip="192.168.0.4"
+      or request_remote_ip="192.168.2.2" or request_remote_ip="192.168.2.3" or request_remote_ip="192.168.2.4" [7d]))
 ```
 
 Compare for equality, as here, and not with a regular expression: one with alternatives matched parts of other addresses.
@@ -155,7 +156,8 @@ HTTP), whose redirect writes the same log and answers these addresses 403 after 
 `https://` first.
 
 **No row at all** means "none found" only when the query itself works: with the address of a CI runner,
-`request_remote_ip="192.168.0.14"`, and `[1d]`, it has to show `git.chifor.me`.
+`request_remote_ip="192.168.3.14"`, and `[1d]`, it has to show `git.chifor.me`. That runner had `192.168.0.14` until 2026-12-30: a query
+over a time before that day needs that one.
 
 **Result of 2026-12-26: no row** for `.2`, `.3` and `.4` in seven days (the oldest line of the log was of 2026-12-19T10:30Z). The query for
 `192.168.0.14` showed `git` and `router`, so the names of the labels are right, and the log has the address of the LAN client itself.
@@ -193,7 +195,7 @@ host (`AgentTier.test_the_registry_as_committed`, and `test_agent_pins` once the
 ## Step 3. The rollout (operator, after OA3)
 
 1. Announce it at least ten minutes ahead, to the dev-workers and wherever Relay windows are
-   announced: "the edge proxy rolls at HH:MM UTC; long calls through `192.168.0.51` may be cut once
+   announced: "the edge proxy rolls at HH:MM UTC; long calls through `192.168.2.51` may be cut once
    per proxy pod". A request in flight is given the proxy's 90 s grace period.
 2. Re-check preconditions 3 and 5 at HH:MM.
 3. On the pull request's head, from a clean checkout (the other commands pass on `main` too, so read the commit first):
@@ -316,7 +318,7 @@ Read it at the end of the window that the operator names; for the first rollout 
 
 ```bash
 # read-only; [220m] is the time from "Live" to the end of the window. In Git Bash put MSYS_NO_PATHCONV=1 in front of kubectl
-Q='sum by (request_remote_ip, request_host, request_tls_version, status) (count_over_time({namespace="edge", container="caddy"} | json | msg="handled request" | request_remote_ip="192.168.0.2" or request_remote_ip="192.168.0.3" or request_remote_ip="192.168.0.4" [220m]))'
+Q='sum by (request_remote_ip, request_host, request_tls_version, status) (count_over_time({namespace="edge", container="caddy"} | json | msg="handled request" | request_remote_ip="192.168.0.2" or request_remote_ip="192.168.0.3" or request_remote_ip="192.168.0.4" or request_remote_ip="192.168.2.2" or request_remote_ip="192.168.2.3" or request_remote_ip="192.168.2.4" [220m]))'
 kubectl --context admin@ai get --raw "/api/v1/namespaces/monitoring/services/loki:3100/proxy/loki/api/v1/query?time=2026-12-27T17:00:00Z&query=$(jq -rn --arg q "$Q" '$q|@uri')" |
   jq -r '.data.result[] | [.metric.request_remote_ip, .metric.request_host, .metric.request_tls_version // "-", .metric.status, .value[1]] | @tsv'
 ```
@@ -333,7 +335,7 @@ request on port 80 has none, and the command prints `-`.
 | `edge-canary`, with a TLS version | 200 (a direct-mode host serves every source) |
 | Any other name, with a TLS version | 403. 404 only for a name that the edge does not have, or for the VIP by address |
 | Any name without a TLS version: port 80 | 403, for the three names too. 404 for a name that the edge does not have |
-| No row at all | No host asked the edge in that time. **Write that down; it is no failure,** as long as the same query with `192.168.0.14` has rows for `git` in the same window. Without those the log is missing, and "no row" says nothing |
+| No row at all | No host asked the edge in that time. **Write that down; it is no failure,** as long as the same query with `192.168.3.14` (`192.168.0.14` for a window before 2026-12-30, as in step 1) has rows for `git` in the same window. Without those the log is missing, and "no row" says nothing |
 
 **What a row can show:** a served row looks the same without the change, and so does `edge-canary`. Only a 403 for another name, or on
 port 80, shows the new tier at work. Without such a row the log contradicts nothing and confirms nothing, and "Live" is the proof.

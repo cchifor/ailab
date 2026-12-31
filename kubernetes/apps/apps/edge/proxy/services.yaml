@@ -26,6 +26,33 @@ spec:
     - { name: https, port: 443, targetPort: direct, protocol: TCP }
     - { name: http, port: 80, targetPort: redirect, protocol: TCP }
 ---
+# C2 (docs/runbooks/infra-zone-move.md): the same proxy at the Infra VLAN's edge VIP, 192.168.2.51, beside
+# edge-proxy while the nodes move from Home. MetalLB announces it only from a CP labelled ailab.io/net-zone=infra
+# (infrastructure/metallb-config/pool.yaml, edge-infra), and with externalTrafficPolicy: Local only from one that
+# has a ready edge-proxy pod (a DaemonSet on every CP). LAN DNS and the WAN forward move to it after the moved CPs
+# serve it; edge-proxy is removed in the cleanup, after the last CP has moved.
+apiVersion: v1
+kind: Service
+metadata:
+  name: edge-proxy-infra
+  namespace: edge
+  labels:
+    app.kubernetes.io/name: edge-proxy
+    app.kubernetes.io/part-of: edge
+  annotations:
+    metallb.io/address-pool: edge-infra
+    metallb.io/loadBalancerIPs: 192.168.2.51
+spec:
+  type: LoadBalancer
+  loadBalancerClass: metallb.io/metallb
+  externalTrafficPolicy: Local
+  allocateLoadBalancerNodePorts: false
+  selector:
+    app.kubernetes.io/name: edge-proxy
+  ports:
+    - { name: https, port: 443, targetPort: direct, protocol: TCP }
+    - { name: http, port: 80, targetPort: redirect, protocol: TCP }
+---
 # The tunnel listener: cloudflared's only target (apps/edge/cloudflared.yaml, from P5). ClusterIP
 # only; the NetworkPolicy admits nothing but the cloudflared pods on this port, which is what makes
 # trusting CF-Connecting-IP here safe.

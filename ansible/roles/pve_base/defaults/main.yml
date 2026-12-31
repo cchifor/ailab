@@ -131,6 +131,14 @@ pve_base_writeback_sysctl:
   vm.dirty_background_bytes: 268435456 # 256 MiB: background writeback starts here
   vm.dirty_bytes: 2147483648 # 2 GiB: writers are throttled above this
 
+# Seconds a panicked host kernel waits before it reboots itself; 0 = wait forever (the stock value). On
+# 2026-12-29 ai-node2's NVMe dropped off the bus, the kernel panicked, and with 0 the host HALTED: its CP and every
+# guest stayed down until someone power-cycled it. Rebooting brings pve-guests back (the onboot guests and the
+# NFS-disk gate below). 10 s leaves time for the panic to reach pstore and the console. Read
+# /sys/fs/pstore (or `journalctl -b -1`) after an unexplained reboot. kernel.panic_on_oops stays at its default:
+# an oops is often survivable. C2 wants it before the hosts move (a halted host during the move has no BMC).
+pve_base_kernel_panic_timeout: 10
+
 # Boot-order guard for onboot VMs whose disks live on NFS (tag nfs_disk_gate; files/pve-nfs-disk-gate.sh).
 # Since 2026-11-20 the three Talos control-plane disks are on qnap-nfs (ADR 0043). pve-guests starts the onboot
 # guests once per boot and never retries, and PVE refuses a VM whose storage is offline. The storage link comes

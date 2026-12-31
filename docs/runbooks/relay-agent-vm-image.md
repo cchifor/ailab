@@ -129,7 +129,7 @@ Decisions about the content:
   image fails on any other version, a newer one too. A release that names others changes the image with the pull
   request that pins it, and the only edit in the role is the npm lock of the new version
   ([What is fixed, and how it moves](#what-is-fixed-and-how-it-moves)). The dev-workers keep the tool manifest's versions
-  (Codex 0.177.4 as a floor, Pi 1.8.0). What it costs: a model that the vendor serves only to a newer Codex is not
+  (Codex 0.180.0 as a floor, Pi 1.8.0). What it costs: a model that the vendor serves only to a newer Codex is not
   served to an agent VM. `gpt-6.3-astra` is one: it needs 0.177.4 (`docs/runbooks/dev-workers.md`).
 - **Claude Code is exactly the tool manifest's version** (2.1.311 on 2026-12-26). **Its screen has not been captured
   yet**: no release names a version, so nothing shows that the turn driver reads this one. That comes before the

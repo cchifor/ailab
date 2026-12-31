@@ -17,7 +17,7 @@ variable "tunnel_id" {
 variable "registry_ip" {
   description = "LAN IP of the Zot registry LXC (kubernetes/infra/registry-lxc). registry.chifor.me is an A record pointing here, DNS-only (grey-cloud) so Talos nodes resolve it to the LAN IP and pull directly over its LE cert — NOT via the tunnel (Cloudflare can't reach a private IP)."
   type        = string
-  default     = "192.168.0.36"
+  default     = "192.168.2.36" # Infra (VLAN 2) since the C2 move, 2026-12-30; 192.168.0.36 before
 }
 
 variable "enable_api_access_gate" {

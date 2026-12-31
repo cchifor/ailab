@@ -18,12 +18,20 @@ variable "relay_worker_nodes" {
     vlan_id        = optional(number)
     gateway        = optional(string)
     network_prefix = optional(number)
+    # Power (C2, docs/runbooks/infra-zone-move.md): started = the VM runs, on_boot = Proxmox starts it when the host
+    # boots. Both default to true, bpg's own defaults and what state holds, so leaving them out plans nothing. To take
+    # the worker out for a while: drain it, `talosctl shutdown` (an ACPI stop does not stop Talos), then set both to
+    # false in relay-workers.auto.tfvars and apply with -target on this VM only. Back: set both to true (or remove
+    # them) and apply the same target.
+    started = optional(bool, true)
+    on_boot = optional(bool, true)
   }))
   default = {}
   validation {
     condition = alltrue([for k, v in var.relay_worker_nodes :
       k == "relay-worker-1" && v.node_name == "ai-node3" && v.vm_id == 4304 &&
-      v.ip == "192.168.0.52" && v.host_ip == "192.168.0.4" &&
+      # host_ip: ai-node3 on Home, or on Infra since C2 S3 (2026-12-30); the worker itself stays on .52 until its move.
+      v.ip == "192.168.0.52" && contains(["192.168.0.4", "192.168.2.4"], v.host_ip) &&
       v.cores == 12 && v.memory_mib == 24576 && v.disk_gb == 200
     ])
     error_message = "Only the measured ai-node3 pilot (4304, .52, 12 CPU/24 GiB/200 GiB) is approved by this capacity proposal; widening requires a reviewed change."
@@ -68,6 +76,8 @@ resource "proxmox_virtual_environment_vm" "relay_worker" {
   tags      = ["talos", "k8s", "worker", "relay-worker"]
   agent { enabled = true }
   stop_on_destroy = true
+  started         = each.value.started
+  on_boot         = each.value.on_boot
   cpu {
     cores = each.value.cores
     type  = "host"

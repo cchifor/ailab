@@ -4,3 +4,8 @@
 storage_router_enabled: false
 # The Talos VM / mgmt subnet whose storage traffic this host forwards + SNATs onto the fabric.
 vm_subnet: "192.168.0.0/24"
+# C2 (docs/runbooks/infra-zone-move.md): the Infra VLAN the nodes move to (same host numbers), with its own SNAT and
+# FORWARD rules beside vm_subnet's, so a node moved there reaches the QNAP through its host from its first boot. A
+# separate variable, not a list: scripts/relay_agent_outer_filter.py reads the script's rules line by line (its
+# "before" rule set). The reconcile only adds rules: the Home rules stay until the host reboots after the cleanup.
+vm_subnet_infra: "192.168.2.0/24"
