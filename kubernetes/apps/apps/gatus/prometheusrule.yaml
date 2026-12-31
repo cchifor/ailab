@@ -202,7 +202,7 @@ spec:
               EVIDENCE BEFORE RESTARTING, because the restart is the fix and it destroys the only
               record of whether this was an illegal memory access, an Xid or a silent NaN:
               `pct exec 5103 -- tail -80 /models-local/vllm/serve.log`, `nvidia-smi -q | grep -iE
-              'Xid|Pending|Retired|Remapp'` and `dmesg -T | grep -iE 'xid|nvrm'` on 192.168.0.21.
+              'Xid|Pending|Retired|Remapp'` and `dmesg -T | grep -iE 'xid|nvrm'` on 192.168.2.21.
               A 401 here is NOT this fault: it means the engine was given --api-key and the probe in
               gatus configmap.yaml needs one too. Root cause on 2026-09-10 was an xgrammar FSM
               failure on a single response_format request, so check for one before blaming the
