@@ -12,6 +12,7 @@ It talks to nothing else: no Proxmox, no cluster, no estate address. It needs Li
 """
 import ast
 import base64
+import calendar
 import contextlib
 import copy
 import datetime
@@ -55,6 +56,7 @@ PROBE_PATH, PROBE_SHA256 = "/opt/relay/guest/fleet-parity-probe.mjs", "5c" * 32
 RELAY_COMMIT = "b" * 40
 DIGEST = hashlib.sha256(b"manifest").hexdigest()
 IMAGE_SHA256 = hashlib.sha256(b"cloud image").hexdigest()
+UBUNTU = "https://cloud-images.ubuntu.com/releases/noble/release-{}/ubuntu-24.04-server-cloudimg-amd64.img"
 SEED_VERSION = "seed-1"
 # What kubernetes/infra/relay-agent-template writes: sha256(jsonencode({image_sha256, seed_version, source_commit})).
 MARKER = "relay-image-inputs=" + hashlib.sha256(
@@ -830,7 +832,7 @@ class JobCase(unittest.TestCase):
             "notice": {"guard_query": "sample_guard_ready", "guard_hosts_expected": 3},
             "build": {"template_name_prefix": "relay-agent-vm", "token_file": str(self.token_file),
                       "result_file": RESULT_FILE, "ack_file": ACK_FILE, "deadline_seconds": 5,
-                      "poll_seconds": 0.01, "wait_vm_seconds": 0.05, "configmap": IMAGE_MAP},
+                      "poll_seconds": 0.01, "wait_vm_seconds": 0.05, "max_age_days": 30, "configmap": IMAGE_MAP},
             "probe": {**probe, "configmap": R0_MAP, "max_attempts": 2, "host_release": 5,
                       "image_relay_commit_file": str(self.work / "image_relay_commit"), "tools_seconds": 5,
                       "network": {"probe_config_file": str(self.work / "network.json"), "mode": "agent",
@@ -852,7 +854,8 @@ class JobCase(unittest.TestCase):
         }
         site = {
             "template": {"pve_endpoint": f"https://127.0.0.1:{self.server.server_address[1]}/", "node_name": NODE,
-                         "build_pool_id": POOL, "template_vmid": str(BUILD_VMID), "image_sha256": IMAGE_SHA256,
+                         "build_pool_id": POOL, "template_vmid": str(BUILD_VMID),
+                         "image_url": UBUNTU.format("20261213"), "image_sha256": IMAGE_SHA256,
                          "source_commit": COMMIT, "seed_version": SEED_VERSION, "protection": "true"},
             "pool": {"test_vm_id": str(TEST_VMID)},
         }
@@ -912,6 +915,22 @@ class JobCase(unittest.TestCase):
         """What the labels of the image's ConfigMap say: (state, the host release it is said of)."""
         labels = json.loads((self.state / f"configmap-{IMAGE_MAP}.json").read_text())["metadata"].get("labels") or {}
         return labels.get(job.IMAGE_STATE), labels.get(job.IMAGE_RELEASE)
+
+    def image_age(self):
+        """And what they say of its age: (the day of the Ubuntu image in it, the word that the alerts read)."""
+        labels = json.loads((self.state / f"configmap-{IMAGE_MAP}.json").read_text())["metadata"].get("labels") or {}
+        return labels.get(job.IMAGE_UBUNTU), labels.get(job.IMAGE_AGE)
+
+    def of_ubuntu(self, day, word="fresh"):
+        """The image that is there has an Ubuntu image of that day, and the last run said this word. None: nobody said it yet."""
+        path = self.state / f"configmap-{IMAGE_MAP}.json"
+        document = json.loads(path.read_text())
+        labels = document["metadata"]["labels"]
+        for label, value in ((job.IMAGE_UBUNTU, day), (job.IMAGE_AGE, word)):
+            labels.pop(label, None)
+            if value is not None:
+                labels[label] = value
+        path.write_text(json.dumps(document))
 
     def replaced(self):
         """What the driver last wrote whole."""
@@ -1033,7 +1052,7 @@ class Build(JobCase):
             "metadata": {
                 "name": IMAGE_MAP, "namespace": "relay-agent-vm",
                 "labels": {"app.kubernetes.io/part-of": "relay-agent-jobs", job.IMAGE_STATE: "template",
-                           job.IMAGE_RELEASE: SEED_VERSION},
+                           job.IMAGE_RELEASE: SEED_VERSION, job.IMAGE_UBUNTU: "2026-12-13"},
                 "annotations": {"kustomize.toolkit.fluxcd.io/ssa": "IfNotPresent"},
             },
             "data": {
@@ -1068,6 +1087,127 @@ class Build(JobCase):
         self.assertEqual(self.run_job("build", self.config())[0], 0)
         self.assertEqual(self.data(IMAGE_MAP), {**written, "build_result": '{"recovered": true}'})
         self.assertEqual(self.image_state(), ("template", SEED_VERSION))
+        self.assertEqual(self.image_age()[0], "2026-12-13", "the template is still of the image that the applier applies")
+
+    @staticmethod
+    def day(ago):
+        """The day so many days ago, in UTC. The cases keep a day away from their limit, so that no midnight changes them."""
+        return time.strftime("%Y-%m-%d", time.gmtime(time.time() - ago * 86400))
+
+    def test_each_scheduled_run_says_how_old_the_image_is(self):
+        """The alerts read the word, and the day for their text (relay-agent-image-rules.yaml)."""
+        self.assertEqual(self.image_age(), (None, None), "no image, and no word on its age")
+        self.assertEqual(self.run_job("build", self.config())[0], 0)
+        for day, limit, word in ((self.day(0), 30, "fresh"), (self.day(28), 30, "fresh"), (self.day(31), 30, "old"),
+                                 (self.day(3), 1, "old"), (self.day(-2), 30, "unknown"), ("yesterday", 30, "unknown")):
+            with self.subTest(day, limit=limit):
+                self.of_ubuntu(day, "fresh" if word == "old" else "old")
+                replaced = len([call for call in self.kubectl_calls() if "replace" in call])
+                code, events = self.run_job("build", self.config(build__max_age_days=limit, build__scheduled=True))
+                self.assertEqual((code, events[-1]["event"]), (0, "build_done"), self.stdout)
+                self.assertEqual(self.image_age(), (day, word))
+                self.assertEqual(self.image_state(), ("template", SEED_VERSION))
+                self.assertEqual(len([call for call in self.kubectl_calls() if "replace" in call]), replaced, "labels alone")
+
+    def test_the_day_is_that_of_the_ubuntu_image_that_was_built_and_not_of_the_one_that_main_names(self):
+        self.assertEqual(self.run_job("build", self.config())[0], 0)
+        old = self.day(31)
+        newer = {"site__template__image_url": UBUNTU.format(self.day(1).replace("-", "")), "site__template__image_sha256": "d" * 64}
+        # A newer one is named, and the applier has not made its VM yet. The run waits, and the word on the old one is still renewed.
+        self.of_ubuntu(old, "fresh")
+        code, events = self.run_job("build", self.config(build__scheduled=True, **newer))
+        self.assertEqual((code, events[-1]), (0, {"event": "build_waiting", "reason": "marker_missing"}))
+        self.assertEqual((self.image_state(), self.image_age()), (("template", SEED_VERSION), (old, "old")))
+        # Another address for the same file is not another image: what is written stays.
+        self.of_ubuntu(old, "old")
+        self.assertEqual(self.run_job("build", self.config(site__template__image_url=newer["site__template__image_url"]))[0], 0)
+        self.assertEqual(self.image_age(), (old, "old"))
+
+    def test_a_build_for_another_release_makes_the_ubuntu_image_no_younger(self):
+        def build(url, sha256, release):
+            self.fresh_vm()
+            marker = job.image_inputs_marker(sha256, COMMIT, release)
+            self.fake.vms[BUILD_VMID]["config"]["description"] = BUILD_DESCRIPTION.replace(MARKER, marker)
+            self.fake.results, self.fake.after_ack = [dict(GOOD_RESULT)], [dict(SEALED_RESULT)]
+            code, _ = self.run_job("build", self.config(site__template__image_url=url, site__template__image_sha256=sha256,
+                                                        site__template__seed_version=release))
+            self.assertEqual((code, self.image_state()), (0, ("template", release)), self.stdout)
+
+        old, new = self.day(31), self.day(1)
+        for release in (SEED_VERSION, "relay-agent-host-9"):
+            build(UBUNTU.format(old.replace("-", "")), IMAGE_SHA256, release)
+            self.assertEqual(self.image_age(), (old, "old"), release)
+        build(UBUNTU.format(new.replace("-", "")), "d" * 64, "relay-agent-host-9")
+        self.assertEqual(self.image_age(), (new, "fresh"))
+
+    def test_a_template_of_another_record_does_not_keep_its_day(self):
+        """The run that made a template was cut off before its record: the labels are still those of the image before."""
+        self.assertEqual(self.run_job("build", self.config())[0], 0)
+        self.of_ubuntu(self.day(1))
+        path = self.state / f"configmap-{IMAGE_MAP}.json"
+        document = json.loads(path.read_text())
+        document["data"].update(template_name="relay-agent-vm-000000000000", image_digest="0" * 64)
+        path.write_text(json.dumps(document))
+        self.assertEqual(self.run_job("build", self.config(build__scheduled=True))[0], 0)
+        self.assertEqual((self.data(IMAGE_MAP)["image_digest"], self.image_age()[0]), (DIGEST, "2026-12-13"))
+
+    def test_an_image_whose_day_nobody_wrote_gets_it_from_the_address_that_it_was_built_from(self):
+        """As the image that was built before there was such a label."""
+        self.assertEqual(self.run_job("build", self.config())[0], 0)
+        day = self.day(1)
+        for address, expected in ((UBUNTU.format("current"), ("unknown", "unknown")),
+                                  (UBUNTU.format(day.replace("-", "")), (day, "fresh"))):
+            for said in (None, "unknown"):
+                self.of_ubuntu(said, said)
+                self.assertEqual(self.run_job("build", self.config(site__template__image_url=address))[0], 0, self.stdout)
+                self.assertEqual(self.image_age(), expected, address)
+
+    def test_a_day_that_cannot_be_read_is_never_a_fresh_image(self):
+        now = calendar.timegm(time.strptime("2027-02-11T00:00:00Z", job.STAMP))
+        for seconds, words in ((0, ("fresh", "fresh", "unknown")), (1, ("old", "fresh", "unknown"))):
+            with mock.patch.object(job.time, "time", return_value=now + seconds):
+                self.assertEqual(tuple(job.image_age(day, 60) for day in ("2026-12-13", "2027-02-11", "2027-02-12")), words)
+                for day in (None, "", "unknown", "20261213", "2026-12-13T10:40:00Z", "2026-13-01", 7):
+                    self.assertEqual(job.image_age(day, 60), "unknown", day)
+
+    def test_the_day_comes_from_a_dated_directory_of_ubuntu_and_from_nothing_else(self):
+        for url, day in ((UBUNTU.format("20261213"), "2026-12-13"), (UBUNTU.format("20261213.1"), "2026-12-13"),
+                         (UBUNTU.format("20261301"), "unknown"), (UBUNTU.format("20260230"), "unknown"),
+                         (UBUNTU.format("2026121"), "unknown"), (UBUNTU.format("20261213-beta"), "unknown"),
+                         ("https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img", "unknown"),
+                         ("https://images.example.com/releases/noble/release-20261213/ubuntu.img", "unknown"),
+                         ("https://images.example.com/?" + UBUNTU.format("20261213"), "unknown"),
+                         (UBUNTU.format("20261213") + "?release-20270101", "unknown"), ("20261213", "unknown"), ("", "unknown")):
+            self.assertEqual(job.image_day({"image_url": url}), day, url)
+
+    def test_a_run_that_cannot_say_the_age_does_not_end_well(self):
+        """Another alert counts the runs that ended well. Without this the last word would stand, and it can be `fresh`."""
+        self.assertEqual(self.run_job("build", self.config())[0], 0)
+        self.of_ubuntu("2026-11-01")
+        (self.state / f"patch-fails-{IMAGE_MAP}").touch()
+        code, events = self.run_job("build", self.config(build__scheduled=True))
+        self.assertEqual((code, events[-1]["code"]), (1, "image_age_not_written"), self.stdout)
+        (self.state / f"patch-fails-{IMAGE_MAP}").unlink()
+        self.assertEqual(self.run_job("build", self.config(build__scheduled=True))[0], 0)
+        self.assertEqual(self.image_age(), ("2026-11-01", "old"))
+
+    def test_a_new_build_leaves_the_word_on_the_last_image_until_there_is_another(self):
+        self.assertEqual(self.run_job("build", self.config())[0], 0)
+        self.of_ubuntu("2026-11-01")
+        self.assertEqual(self.failing_result(state="failed", step="role")[0], 1)
+        self.assertEqual(self.run_job("build", self.config(build__scheduled=True))[0], 0)
+        self.assertEqual((self.image_state(), self.image_age()), (("failed", SEED_VERSION), ("2026-11-01", "old")))
+        self.fresh_vm()
+        self.fake.results = [dict(GOOD_RESULT)]
+        self.fake.after_ack = [dict(SEALED_RESULT)]
+        self.assertEqual(self.run_job("build", self.config())[0], 0, self.stdout)
+        self.assertEqual((self.image_state(), self.image_age()[0]), (("template", SEED_VERSION), "2026-12-13"))
+
+    def test_a_limit_that_is_no_number_of_days_starts_nothing(self):
+        for value in (0, -30, "30", None, True):
+            code, events = self.run_job("build", self.config(build__max_age_days=value))
+            self.assertEqual((code, events[-1]["code"]), (2, "config_incomplete" if value is None else "config_invalid"), value)
+        self.assertEqual(self.fake.calls, [])
 
     def test_the_image_says_what_it_is_from_the_start_of_its_build(self):
         """Labels, which kube-state-metrics exports: the notice may not read this ConfigMap, and has to report it."""
@@ -1084,9 +1224,14 @@ class Build(JobCase):
         self.fake.results = [dict(GOOD_RESULT)]
         (self.state / f"patch-fails-{IMAGE_MAP}").touch()
         code, events = self.run_job("build", self.config())
-        self.assertEqual(code, 0, self.stdout)
+        # After the build, this run ends red for the word on the age.
+        self.assertEqual((code, events[-2]["event"], events[-1]["code"]), (1, "build_done", "image_age_not_written"), self.stdout)
         self.assertIn({"event": "image_state_not_written", "state": "building"}, events)
-        self.assertEqual(self.image_state(), ("template", SEED_VERSION))
+        self.assertEqual((self.image_state(), self.image_age()), (("template", SEED_VERSION), ("2026-12-13", None)))
+        self.assertEqual(self.data(IMAGE_MAP)["image_digest"], DIGEST)
+        (self.state / f"patch-fails-{IMAGE_MAP}").unlink()
+        self.assertEqual(self.run_job("build", self.config())[0], 0, self.stdout)
+        self.assertIn(self.image_age()[1], ("fresh", "old"))
 
     def test_a_template_that_still_has_a_drive_of_the_build_is_refused(self):
         self.assertEqual(self.run_job("build", self.config())[0], 0)
@@ -1268,7 +1413,7 @@ class Build(JobCase):
         self.assertEqual(self.fake.calls, [])
 
     def test_every_unset_site_value_refuses_before_any_request(self):
-        for variable in ("pve_endpoint", "node_name", "build_pool_id", "template_vmid", "image_sha256",
+        for variable in ("pve_endpoint", "node_name", "build_pool_id", "template_vmid", "image_url", "image_sha256",
                          "source_commit", "seed_version", "protection"):
             for placeholder in ("", "UNSET"):
                 with self.subTest(variable=variable, placeholder=placeholder):

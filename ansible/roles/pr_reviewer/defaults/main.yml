@@ -584,6 +584,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - kubernetes/apps/infrastructure/monitoring/relay-agent-controller-rules.yaml
     - kubernetes/apps/infrastructure/monitoring/relay-agent-host-heat-rules.yaml
     - kubernetes/apps/infrastructure/monitoring/relay-agent-host-pull-rules.yaml
+    - kubernetes/apps/infrastructure/monitoring/relay-agent-image-rules.yaml
     - kubernetes/apps/infrastructure/monitoring/relay-agent-store-rules.yaml
     - kubernetes/apps/infrastructure/monitoring/relay-agent-vm-guard-rules.yaml
     #   the three checks the merge rule of main waits for, the scripts that ARE two of them, and the machines every check

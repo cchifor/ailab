@@ -169,6 +169,32 @@ class Committed(unittest.TestCase):
         inputs = yaml.safe_load((ROOT / site.INPUTS).read_text(encoding="utf-8"))
         self.assertEqual(set(inputs) - {"version"}, set(site.INPUT_SHAPES))
 
+    def test_the_files_that_make_the_image_are_the_ones_that_its_build_reads(self):
+        """A file that the build takes from its release and BUILD_FILES does not name could differ, and nobody would see it."""
+        def text(rel):
+            return (ROOT / rel).read_text(encoding="utf-8")
+
+        def below(base, found):
+            return {(ROOT / base / path).resolve().relative_to(ROOT.resolve()).as_posix() for path in found}
+
+        role, seed = "ansible/roles/relay_agent_vm", "ansible/roles/relay_agent_vm_build_seed"
+        beside = below(role, re.findall(r"\{\{ role_path \}\}/(\.\./[A-Za-z0-9_./-]+)", text(f"{role}/defaults/main.yml")))
+        self.assertGreaterEqual(len(beside), 4)
+        program = text("scripts/relay-agent-vm-build-guest.sh")
+        inside = {rel.rstrip("/") for rel in re.findall(r"\$WORK/ailab/([a-z][A-Za-z0-9_./-]+)", program)}
+        self.assertLessEqual({"scripts/relay_agent_guest_units.py", "ansible"}, inside)
+        play = re.search(r'-i "\$WORK/inventory" (\S+\.yml)', program)[1]
+        roles = {f"ansible/roles/{one['role']}" for one in yaml.safe_load(text(f"ansible/{play}"))[0]["roles"]}
+        seeded = below("ansible", re.findall(r'"\{\{ playbook_dir \}\}/([A-Za-z0-9_./-]+)"', text(f"{seed}/defaults/main.yml")))
+        self.assertEqual(len(seeded), 2)
+        read = beside | (inside - {"ansible", "ansible/roles"}) | roles | seeded | {f"ansible/{play}", seed, "ansible/ansible.cfg"}
+        missing = [rel for rel in sorted(read) if not any(rel == own or rel.startswith(own + "/") for own in site.BUILD_FILES)]
+        self.assertEqual(missing, [])
+        for rel in (*site.BUILD_FILES, *(one.removeprefix(":(exclude)") for one in site.NOT_BUILT)):
+            self.assertTrue((ROOT / rel).exists(), rel)
+        # Of site.yaml the play takes the one file that the comparison takes too.
+        self.assertEqual(set(re.findall(r"relay_agent_vm_site\.([a-z_.]+)", text(f"ansible/{play}"))), {"hub.ca_file"})
+
     def test_the_hubs_ca_is_a_file_of_this_repository_with_certificates_and_no_key(self):
         text = (ROOT / yaml.safe_load((ROOT / site.INPUTS).read_text(encoding="utf-8"))["hub"]["ca_file"]).read_text(encoding="utf-8")
         self.assertIn("-----BEGIN CERTIFICATE-----", text)
@@ -803,6 +829,169 @@ class RealGit(Tree):
         self.git("checkout", "-q", "main")
         self.assertEqual(site.behind(self.root, site.Git(self.root)), self.git("rev-parse", "HEAD"))
         self.assertEqual(self.check(), 0)
+
+    def test_another_ubuntu_image_is_asked_for_only_when_its_release_has_the_files_of_the_request(self):
+        """The trial takes the role of the request, the build that of the release, and the template is gone before the build begins."""
+        real = site.Git(self.root)
+
+        def write(rel, text):
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / rel).write_text(text, encoding="utf-8")
+
+        def refused():
+            differ, problems = site.stale(self.root, real)
+            wrong = [line for line in problems if "names another Ubuntu image" in line]
+            self.assertEqual((wrong, self.check()), (problems, 1 if problems or differ else 0))
+            return wrong
+
+        ask = {"sha256": "b" * 64}
+        inside = {path: path if pathlib.PurePath(path).suffix or "/files/" in path else f"{path}/tasks/main.yml"
+                  for path in site.BUILD_FILES}
+        self.assertEqual(set(inside) - set(inside.values()), {"ansible/roles/relay_agent_vm", "ansible/roles/relay_agent_vm_build_seed"})
+        ca = INPUTS["hub"]["ca_file"]
+        for rel in (*inside.values(), ca, "ansible/roles/relay_agent_vm/tests/x.sh"):
+            write(rel, "of the release\n")
+        self.commit("the role")
+        self.git("tag", "sample-host-8")
+        self.facts(image_release_tag="sample-host-8")
+        site.render(self.root, real)
+        self.commit("the image is built from it")
+        self.assertEqual(refused(), [])
+
+        # The same files: the three lines are enough. Tests are no part of an image.
+        self.git("checkout", "-q", "-b", "ask")
+        write("ansible/roles/relay_agent_vm/tests/x.sh", "of the request\n")
+        self.edit(site.INPUTS, lambda doc: doc["image"].update(ask))
+        site.render(self.root, real)
+        self.assertEqual(refused(), [])
+        asked = self.commit("a newer Ubuntu image")
+        self.assertEqual(refused(), [])
+        # Each of them that differs is named, committed or not, and nothing is rendered.
+        for rel in (*inside.values(), ca):
+            with self.subTest(rel):
+                write(rel, "of the request\n")
+                (said,) = refused()
+                self.assertIn(f"sample-host-8 (image_release_tag of {site.HOST_FACTS}), which differs from this branch in {rel}. ", said)
+                with self.assertRaises(site.Problem):
+                    site.render(self.root, real)
+                self.git("checkout", "-q", "--", ".")
+        self.edit(site.INPUTS, lambda doc: doc["hub"].update(ca_file="kubernetes/sample/other-ca.crt"))
+        write("kubernetes/sample/other-ca.crt", "of the release\n")
+        (said,) = refused()
+        self.assertIn(f"{site.INPUTS} (hub)", said)
+        self.git("checkout", "-q", "--", ".")
+        for rel in inside.values():
+            write(rel, "of the request\n")
+        self.assertRegex(refused()[0], r" and [0-9]+ more\. A trial")
+        self.git("checkout", "-q", "--", ".")
+
+        # The role moves on main. That alone is no request, on main or on a branch; with the three lines it is refused.
+        self.git("checkout", "-q", "main")
+        write("ansible/roles/relay_agent_vm/tasks/main.yml", "of today\n")
+        role = self.commit("the role moves on")
+        self.assertEqual(refused(), [])
+        self.git("checkout", "-q", "-b", "other")
+        self.edit(site.INPUTS, lambda doc: doc["template"].update(cores=8))
+        site.render(self.root, real)
+        self.assertEqual(refused(), [])
+        self.git("checkout", "-q", "--", ".")
+        self.git("merge", "-q", "--no-ff", "-m", "ask on today's main", asked)
+        self.assertEqual(len(refused()), 1)
+        # Until the same request names a release with that role.
+        self.git("tag", "sample-host-9", role)
+        self.facts(image_release_tag="sample-host-9")
+        site.render(self.root, real)
+        self.assertEqual(refused(), [])
+        self.commit("and the release that has it")
+        self.assertEqual(refused(), [])
+        # Merged, it is no request any more: the role may go on.
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "merged", "other")
+        write("ansible/roles/relay_agent_vm/tasks/main.yml", "of tomorrow\n")
+        self.commit("the role moves on again")
+        self.assertEqual(refused(), [])
+
+    def test_a_merged_request_for_another_ubuntu_image_can_always_be_taken_back(self):
+        """Its plan may wait for an approval that nobody gives, with the template's protection off. The role has moved on since."""
+        real, role = site.Git(self.root), self.root / "ansible/roles/relay_agent_vm/tasks/main.yml"
+
+        def moves_on(words, tag=None):
+            role.parent.mkdir(parents=True, exist_ok=True)
+            role.write_text(words, encoding="utf-8")
+            self.commit(words)
+            if tag:
+                self.git("tag", tag)
+
+        def ask(branch, image=None, release=None):
+            """On a branch of its own: these lines of `image`, that release. -> what the check says of it, and it ends as the check does."""
+            self.git("checkout", "-q", "-b", branch, "main")
+            if image:
+                self.edit(site.INPUTS, lambda doc: doc["image"].update(image))
+            if release:
+                self.facts(image_release_tag=release)
+            differ, problems = site.stale(self.root, real)
+            if not problems:
+                site.render(self.root, real)
+                self.commit(branch)
+                differ, problems = site.stale(self.root, real)
+                self.assertEqual((differ, self.check()), ([], 0))
+            else:
+                self.assertEqual(self.check(), 1)
+                self.git("checkout", "-q", "--", ".")
+            self.git("checkout", "-q", "main")
+            return problems
+
+        def merged(branch):
+            self.git("merge", "-q", "--no-ff", "-m", f"merge {branch}", branch)
+            return self.git("rev-parse", "HEAD")
+
+        def taken_back(merge, branch):
+            self.git("checkout", "-q", "-b", branch, "main")
+            self.git("revert", "--no-edit", "-m", "1", merge)
+            self.assertEqual((site.stale(self.root, real), self.check()), (([], []), 0), branch)
+            self.git("checkout", "-q", "main")
+            merged(branch)
+            self.assertEqual(self.check(), 0)
+
+        first, second = dict(INPUTS["image"]), {"sha256": "b" * 64, "file_name": "newer.qcow2"}
+        moves_on("one", "sample-host-8")
+        self.assertEqual(ask("from-8", release="sample-host-8"), [])
+        merged("from-8")
+        moves_on("two", "sample-host-9")
+        # The request also names a release. Main has the role of that one; and then it goes on once more.
+        self.assertEqual(ask("newer", second, "sample-host-9"), [])
+        newer = merged("newer")
+        taken_back(newer, "newer-back-at-once")
+        self.assertEqual(ask("newer-again", second, "sample-host-9"), [])
+        newer = merged("newer-again")
+        moves_on("three", "sample-host-10")
+        taken_back(newer, "newer-back")
+        # It names none, and the role goes on.
+        self.assertEqual(ask("from-10", release="sample-host-10"), [])
+        merged("from-10")
+        self.assertEqual(ask("third", {"sha256": "c" * 64}), [])
+        third = merged("third")
+        moves_on("four")
+        taken_back(third, "third-back")
+
+        # What main asked for once may be asked for anew, from the release that it was asked for with and from no other one.
+        self.assertEqual(ask("newer-a-third-time", second, "sample-host-9"), [])
+        refused = "names another Ubuntu image, and the image is built from sample-host-{} "
+        self.assertIn(refused.format(9), ask("third-from-9", {"sha256": "c" * 64}, "sample-host-9")[0])
+        self.assertIn(refused.format(10), ask("never-asked-for", {"sha256": "d" * 64})[0])
+        # A release that main left for a later one of the same Ubuntu image is none to go back to: that is how a failed build is replaced.
+        moves_on("five", "sample-host-11")
+        self.assertEqual(ask("failed", {"sha256": "e" * 64}, "sample-host-11"), [])
+        merged("failed")
+        moves_on("six", "sample-host-12")
+        self.assertEqual(ask("repaired", release="sample-host-12"), [])
+        merged("repaired")
+        moves_on("seven", "sample-host-13")
+        self.assertEqual(ask("another", {"sha256": "f" * 64}, "sample-host-13"), [])
+        merged("another")
+        self.assertEqual(ask("back-to-the-repaired", {"sha256": "e" * 64}, "sample-host-12"), [], "the role is of 13 already")
+        self.assertIn(refused.format(11), ask("back-to-the-failed", {"sha256": "e" * 64}, "sample-host-11")[0])
+        self.assertEqual(ask("back-to-the-first", first, "sample-host-10"), [])
 
     def test_a_tag_that_is_missing_or_not_on_main_is_refused(self):
         real = site.Git(self.root)

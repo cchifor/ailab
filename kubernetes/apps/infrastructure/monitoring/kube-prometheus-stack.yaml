@@ -511,10 +511,12 @@ spec:
       # SDN plan is ever offered for approval: the notice Job waits until Prometheus says the alert fires.
       # image-state and image-release: what the VM image's ConfigMap says about its build (relay_agent_vm_job.py). The
       # notice Job puts them into its report; without them no replacement of a failed build is ever proposed.
+      # image-ubuntu and image-age: the day of the Ubuntu image in it, and whether that is `fresh`, `old` or `unknown`, for the two
+      # alerts of relay-agent-image-rules.yaml. Without them the one on an unknown age fires.
       # r0-passed: the checksum of the record of a passed network probe. The gate of the first release reads it here.
       metricLabelsAllowlist:
         - secrets=[velero.io/exclude-from-backup]
-        - configmaps=[relay-agent-jobs/change-before,relay-agent-jobs/change-after,relay-agent-jobs/image-state,relay-agent-jobs/image-release,relay-agent-jobs/r0-passed]
+        - configmaps=[relay-agent-jobs/change-before,relay-agent-jobs/change-after,relay-agent-jobs/image-state,relay-agent-jobs/image-release,relay-agent-jobs/image-ubuntu,relay-agent-jobs/image-age,relay-agent-jobs/r0-passed]
       rbac:
         extraRules:
           - apiGroups: ["kustomize.toolkit.fluxcd.io"]
