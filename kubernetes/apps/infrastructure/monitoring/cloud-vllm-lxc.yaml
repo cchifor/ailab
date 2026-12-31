@@ -1,5 +1,6 @@
 # vLLM on the llama-swap LXCs: cloud3 CT 5101 (192.168.0.26) and cloud1 CT 5102 (192.168.2.27, Infra since C2).
-# Scraped by the ailab Prometheus over the shared mgmt LAN, same off-cluster pattern as cloudlab's
+# Scraped by the ailab Prometheus directly (no NetworkPolicy selects it): cloud1's CT is on Infra (VLAN 2), the cluster
+# nodes' own zone since C2, and cloud3's is on the Home LAN until its move. The same off-cluster pattern as cloudlab's
 # cloud-vllm.yaml (cloud2's direct engine, job cloud-vllm, :18020; that file lives in the cloudlab repo
 # and Flux applies it from there, kubernetes/apps/clusters/ai/cloudlab.yaml).
 #

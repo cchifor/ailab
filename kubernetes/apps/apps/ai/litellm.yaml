@@ -439,7 +439,9 @@ data:
       # llama-swap holds it through the load for up to its healthCheckTimeout (900 s). The 22.5 s / 4.8 s
       # figures below are WARM renders on cloud2; cloud1's cold path is measured by its phase-2 gates.
       # No NetworkPolicy selects LiteLLM (namespace ai has only text-embeddings'), so its egress to
-      # 192.168.2.27:8080 needs no rule. Until 2026-11-07 this was cloud2's 192.168.0.28:8190 on
+      # 192.168.2.27:8080 needs no rule in the cluster. Since C2 (2026-12) the CT and the cluster's nodes are both on
+      # Infra (VLAN 2), so the path stays in that zone and no inter-VLAN gateway rule is involved.
+      # Until 2026-11-07 this was cloud2's 192.168.0.28:8190 on
       # GPU-db1d635e, a card that now serves cloud2's qwen.
       #   qwen-image-2.1       Comfy-Org template, INT8, 40 steps (edits 25)   1024² warm 22.5 s, edit 24.5 s
       #   qwen-image-2.1-fast  Viggle turbo v0.2.1 LoRA unmerged, 6 steps      1024² warm  4.8 s, edit 12.7 s
@@ -982,7 +984,9 @@ spec:
         # config LiteLLM parses changes; one rolling restart.
         # BUMPED 2026-11-06: cloud3 rejoins qwen3.8-27b-vllm-cloud as its second deployment.
         # BUMPED 2026-11-07: the two image routes move to cloud1's llama-swap (192.168.0.27:8080).
-        checksum/config: "81dd892717ca"
+        # BUMPED 2026-12-31: the two image routes follow cloud-exec-1 (CT 5102) to its Infra address
+        # (192.168.2.27:8080, C2).
+        checksum/config: "b8c66096f34a"
         # Rolls the pod when chatgpt_chat.py changes. That file is merged into the litellm-config
         # ConfigMap by kustomization.yaml (kustomize configMapGenerator, behavior: merge, no name
         # hash), so like config.yaml it updates IN PLACE and nothing else rolls the Deployment on an
