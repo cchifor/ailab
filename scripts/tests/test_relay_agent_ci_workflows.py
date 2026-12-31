@@ -693,7 +693,9 @@ class ShortWay(unittest.TestCase):
                 ("a command", "`echo a\nb\n`"), ("a command in three backticks", "```\necho a\nb\n```"),
                 ("with a command of one backtick in it", "```echo `date`\nb\n```"),
                 ("a string in three quotes", "'''it's\nb\n'''"), ("the same with a letter before it", "x'''\nb\n'''"),
-                ("a string in three double quotes", "\"\"\"say \"a\nb\n\"\"\"")):
+                ("a string in three double quotes", "\"\"\"say \"a\nb\n\"\"\""),
+                ("the same with an escaped quote before two more", "\"\"\"say \\\"\"\"\nb\n\"\"\""),
+                ("a second one", "\"\"\"a\"\"\" + \"\"\"\nb\n\"\"\""), ("a second one in single quotes", "'''a''' + '''\nb\n'''")):
             with self.subTest(name):
                 before = f"relay-agent-args := {value}\n"
                 self.assertEqual(before.count("\nb\n"), 1)
@@ -705,8 +707,8 @@ class ShortWay(unittest.TestCase):
                 self.on_main({rel: "swap: 1\n" + ours})
                 self.assertEqual(self.way({rel: "swap: 2\n" + ours}), (False, said))
         # A line of a recipe that ends in a backslash: the next one is a line of the recipe too, so it stands under the name.
-        before = ("a := 'a' + \\\n'b'\nrelay-agent-a := '''it's''' + `echo \"a` + ```echo `date` | wc``` # it is not \\\n"
-                  "relay-agent-b := \"\"\"it is \"a\" now\"\"\"\n"
+        before = ("a := 'a' + \\\n'b'\nrelay-agent-a := '''it's \\''' + `echo \"a` + ```echo `date` | wc``` # it is not \\\n"
+                  "relay-agent-b := \"\"\"it is \"a\" now\"\"\"\nrelay-agent-c := \"\"\"it is \\\"a\\\"\"\"\"\n"
                   "relay-agent-look:\n    bash look.sh \\\n      --all\n\nanother:\n    true\n")
         self.on_main({"justfile": before})
         self.assertEqual(self.way({"justfile": before.replace("true", "false")}), (True, f"only justfile changed, {self.UNNAMED}"))

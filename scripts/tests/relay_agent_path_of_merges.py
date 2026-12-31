@@ -23,9 +23,9 @@ file which has the name in it. Where the file system keeps no access times every
 
 THE SHORT WAY. Some files this work shares with the rest of the repository (`COMMON`), and the path changes only lines there
 that have its name, relay_agent or relay-agent. So a pull request has no part of the path in it when it changes no other file of
-this work, and touches no line of those with the name in it or in a key, a list entry or a recipe above it. Then every merge is
-still made, and each part runs its share of the tests after the last one alone. On the tree as it is they run for the same pull
-request in the offline check, and those of `NEIGHBOURS` in script-tests. The log of each part says what it left out.
+this work, and touches no line of those with the name in it, in a key, a list entry or a recipe above it, or in a line under it.
+Then every merge is still made, and each part runs its share of the tests after the last one alone. On the tree as it is they run
+for the same pull request in the offline check, and those of `NEIGHBOURS` in script-tests. The log of each part says what it left out.
 It is the name that counts, and not whose line it is. The reviewers' owner-only list has entries for this work without it, and a
 change of one is tested the short way. The tests that ask whether that list is complete run on the last commit too.
 `short_way` decides by the changed files, and everything that it cannot read or does not know is tested whole. A commit of
@@ -635,8 +635,8 @@ COMMON = ("ansible/host_vars/ai-node*.yml", "ansible/roles/pr_reviewer/defaults/
           "justfile")
 OURS = re.compile(r"relay[-_]agent", re.IGNORECASE)
 # A string or a command that ends on its line. An apostrophe in a word does not begin one. Three quotes or backticks in a row, as the
-# justfile has them, end only at three more.
-CLOSED = re.compile(r"""("{3}|'{3}|`{3}).*?\1|(?<!\w)(?!"{3}|'{3})(?:"(?:\\.|[^"\\])*"|'[^']*')|`[^`]+`""")
+# justfile has them, end only at three more. An escaped quote ends no string in double quotes, neither one nor three.
+CLOSED = re.compile(r"""('{3}|`{3}).*?\1|"{3}(?:\\.|[^\\])*?"{3}|(?<!\w)(?!"{3}|'{3})(?:"(?:\\.|[^"\\])*"|'[^']*')|`[^`]+`""")
 
 
 def goes_on(line):
