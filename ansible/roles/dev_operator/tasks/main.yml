@@ -115,6 +115,18 @@
   ansible.builtin.import_role: { name: dev_worker, tasks_from: codex.yml }
   tags: [codex]
 
+# `pi` on PATH, as on the dev workers (owner, 2026-12-31: "add pi in the command path on all dev workers and
+# operator"), on the router with this VM's key through codex.yml's helper (its two helper tasks carry `pi`). The Pi
+# runtime alone: the recipe and the local-agent shim are qwen_agent.yml's, which this role never imports (no
+# local-model agents here, group_vars/operators.yml). Own tag, as on the fleet: just dev-operator -t pi.
+- name: The Pi runtime (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: pi_runtime.yml }
+  tags: [pi]
+
+- name: The pi command and its router provider (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: pi.yml }
+  tags: [pi]
+
 - name: Codex sandbox prerequisites (dev_worker)
   ansible.builtin.import_role: { name: dev_worker, tasks_from: codex_sandbox.yml }
   tags: [codex, codex-sandbox]

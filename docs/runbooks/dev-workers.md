@@ -146,6 +146,8 @@ Infra VLAN 2 since C2 (user `c4`). The same tofu module and base image as the de
   agent renders to `/var/lib/ailab-admin/llm-router-key`. There is no `cred` here, so
   `dev_worker_codex_router_key_file` selects the helper that reads that file (`codex-router-key-file.j2`, no cache:
   the file keeps its last render through an OpenBao outage). `just dev-operator -t openbao,codex`.
+  `pi` runs on the same key and route ("Pi on PATH" below; the Pi runtime only, no `local-agent`):
+  `just dev-operator -t pi`.
   Claude Code has no model access here yet, because the router refuses unmodified Claude Code (2.1.358). Probed on
   2026-12-29 with this key through `pool-claude`
   (`ANTHROPIC_BASE_URL=https://router.chifor.me`, `X-Router-Route: pool-claude`, `apiKeyHelper`):
@@ -1171,8 +1173,9 @@ skill (each user's `~/.claude/skills/`) and a block in `~/.claude/CLAUDE.md` tel
 - the AGENTS.md and CLAUDE.md blocks (marker `local models`);
 - the skill;
 - `/usr/local/bin/local-agent` (`files/local-agent`), `/etc/qwen-agent.env` and `/etc/tmpfiles.d/qwen-agent.conf`
-  (`tasks/qwen_agent.yml`, tag `qwen-agent`). The same tasks install the Pi runtime and the recipe under
-  `/opt/qwen-pi`, which are kept when the local models are off.
+  (`tasks/qwen_agent.yml`, tag `qwen-agent`). The same file installs the recipe, and imports `tasks/pi_runtime.yml`
+  (tag `pi`), which installs the Pi runtime under `/opt/qwen-pi`. Both are kept when the local models are off; the
+  runtime is also installed while `pi` on PATH is on (next section).
 
 All are removed when either is false. `dev_worker_codex_local_models_enabled: false` retires only the local models
 and keeps the router and `dw-N`. List: `dev_worker_codex_local_profiles` in `defaults/main.yml`; a profile dropped
@@ -1196,6 +1199,43 @@ from it is removed too. Apply with `ansible-playbook dev-workers.yml -t codex`.
 | `400 UNSUPPORTED_INPUT: custom_tool_call …` | the conversation started on a GPT model with custom tools; start a new one on the local model |
 | `429 ... busy` on `qwen-27b` | both boxes are at their concurrency (4 each); with one box down, its sibling's queue holds the request up to 80 s first. Retry later |
 | `413 PAYLOAD_TOO_LARGE … Responses subset` | the 2 MiB cap; start a fresh session (or `/compact`) |
+
+#### Pi on PATH (since 2026-12-31)
+Owner, 2026-12-31: "add pi in the command path on all dev workers and operator". On every dev worker and on the
+operator VM, `pi` runs the Pi coding agent (`@earendil-works/pi-coding-agent`, the version pinned in
+`files/tool-manifest.json`) on the LLM router, with the host's own router key, the way codex does:
+- `/usr/local/bin/pi` is a small wrapper (`templates/pi-command.j2`) that runs `/opt/qwen-pi/current/bin/pi`. It is
+  not a symlink, because `bin/pi` finds its release, and that release's own Node, from its own path.
+- Each user's `~/.pi/agent/models.json` gets one provider, `llm-router`: `https://router.chifor.me/v1`, the Responses
+  API, and `apiKey: "!/usr/local/bin/codex-router-key"`. That is codex's key command; Pi runs it on every request and
+  caches nothing. Its one model is codex's (`dev_worker_codex_model`, `gpt-6.3-astra`). There is no route header, so
+  the key's own route applies (`dw-N`, the codex pool), as for codex.
+- `~/.pi/agent/settings.json` gets `defaultProvider: llm-router`, `defaultModel: <codex's model>` and
+  `defaultThinkingLevel: <codex's effort>` (`xhigh`). A level Pi does not know (`ultra`) is left unset.
+- Everything else in both files is the user's own and stays: other providers, other settings. The role rewrites a
+  file only when its own part differs, so Pi's own rewrites cause no churn. The files are 0600, `~/.pi` and
+  `~/.pi/agent` are 0700. A file that is not a JSON object stops the converge, which names the file and never prints
+  its content.
+- On the operator VM: the Pi runtime and these files only (`roles/dev_operator` imports `pi_runtime.yml` and `pi.yml`).
+  It gets no `local-agent`, no recipe and no Qwen model, following its no local-model agents decision.
+
+Use: `pi` (interactive), `pi -p "<prompt>"` (one answer, then exit). `pi --model llm-router/<id>` needs the id in
+`dev_worker_pi_router_models`.
+
+**Managed by** role `dev_worker`, `tasks/pi_runtime.yml` and `tasks/pi.yml`, tag `pi`, while
+`dev_worker_codex_router_enabled` and `dev_worker_pi_enabled` are both true (`defaults/main.yml`; the operator VM sets
+it in `group_vars/operators.yml`). The router-key helper's two tasks in `tasks/codex.yml` carry the tag too, so
+`-t pi` alone gives a host the key command and changes nothing else of codex's. Turn either off and the command, the
+`llm-router` provider and the two defaults that name it go. The runtime is never removed, as before.
+- Dev workers: `ansible-playbook dev-workers.yml -l dev-worker-N -t pi` (first with `--check --diff`).
+- Operator VM: `just dev-operator -t pi`.
+
+| symptom | cause / fix |
+|---|---|
+| `pi: command not found` | the host has not converged since 2026-12-31: `-t pi` as above |
+| a missing-key error or `401` from `llm-router` | `/usr/local/bin/codex-router-key` fails: run it as the user (it prints the key, so pipe it to `wc -c`); see "Codex through the router" |
+| converge fails, `not a JSON object ... ~/.pi/agent/<file>` | that file is broken: fix or remove it, then `-t pi` again |
+| `pi` runs an older version | the runtime follows the manifest's pin; `-t pi` installs the new release and switches `current` |
 
 ### Optional: sandboxed separate agent account
 To isolate the headless agent from `c4`'s sudo, set `dev_worker_agent_user: claude-agent` in

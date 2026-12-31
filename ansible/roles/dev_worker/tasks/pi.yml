@@ -1,0 +1,209 @@
+---
+# `pi` on PATH (owner, 2026-12-31: "add pi in the command path on all dev workers and operator"): the Pi coding agent of
+# the runtime (tasks/pi_runtime.yml), and each user's Pi on the LLM router the way codex is (tasks/codex.yml). Imported by
+# tasks/main.yml and by dev_operator, after the runtime, both with tag `pi`:
+#   ansible-playbook dev-workers.yml -l dev-worker-N -t pi        just dev-operator -t pi
+# While the router provider AND dev_worker_pi_enabled are on (defaults/main.yml):
+#   1. dev_worker_pi_command (/usr/local/bin/pi): a wrapper that execs <runtime>/current/bin/pi. Not a link: bin/pi
+#      (files/qwen-pi-bin) finds its release from its own path, so through a link it would look for Node in /usr/local.
+#   2. ~/.pi/agent/models.json: the provider dev_worker_codex_router_provider, and only it (the user's own providers
+#      stay): the router's base URL, the OpenAI Responses API, the codex model, and the key from
+#      `!/usr/local/bin/codex-router-key`, the command codex's provider runs for its bearer (tasks/codex.yml installs
+#      it; its two tasks there carry `pi` too). No key on disk, in argv or in the environment.
+#   3. ~/.pi/agent/settings.json: defaultProvider, defaultModel and defaultThinkingLevel, pinned in place (the user's
+#      other settings stay), as codex.yml pins `model` and `model_reasoning_effort`.
+# The two files are the user's as well (Pi and the user write them), so they are read, changed by key and written only
+# when a value differs; never templated whole. A file that is not a JSON object stops the run and is named, never
+# replaced. They are written with `diff: false`: a provider of the user's own may hold a literal key.
+# Off removes the command, the provider, and defaultProvider/defaultModel where they name it. The runtime stays.
+- name: Whether the pi command is wanted (router provider on and pi on)
+  ansible.builtin.set_fact:
+    dev_worker_pi_on: "{{ (dev_worker_codex_router_enabled | bool) and (dev_worker_pi_enabled | bool) }}"
+
+- name: Validate the Pi defaults (the default model is one Pi lists)
+  ansible.builtin.assert:
+    that:
+      - dev_worker_pi_default_model | length > 0
+      - dev_worker_pi_default_model in (dev_worker_pi_router_models | map(attribute='id') | list)
+    fail_msg: dev_worker_pi_default_model must be the (non-empty) id of one of dev_worker_pi_router_models.
+    quiet: true
+  when: dev_worker_pi_on | bool
+
+# The thinking level is pinned only when Pi has that level: codex's efforts include some Pi does not (`ultra`).
+- name: The defaults pinned in each user's settings.json
+  ansible.builtin.set_fact:
+    dev_worker_pi_settings_pins: >-
+      {{ {'defaultProvider': dev_worker_codex_router_provider, 'defaultModel': dev_worker_pi_default_model}
+         | combine({'defaultThinkingLevel': dev_worker_pi_thinking_level}
+                   if dev_worker_pi_thinking_level in ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] else {}) }}
+
+- name: The pi command (a wrapper that runs the runtime's bin/pi)
+  ansible.builtin.template:
+    src: pi-command.j2
+    dest: "{{ dev_worker_pi_command }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when: dev_worker_pi_on | bool
+
+- name: No pi command while pi is off
+  ansible.builtin.file:
+    path: "{{ dev_worker_pi_command }}"
+    state: absent
+  when: not (dev_worker_pi_on | bool)
+
+- name: Each user's ~/.pi and ~/.pi/agent (the user's, 0700, as Pi makes them)
+  ansible.builtin.file:
+    path: "{{ item.0.home }}/{{ item.1 }}"
+    state: directory
+    owner: "{{ item.0.name }}"
+    group: "{{ item.0.name }}"
+    mode: "0700"
+  when: dev_worker_pi_on | bool
+  loop: "{{ dev_worker_users | product(['.pi', '.pi/agent']) | list }}"
+  loop_control:
+    label: "{{ item.0.name }}: {{ item.1 }}"
+
+# Checked on the host, before anything reads them into the play: a file that is not a JSON object stops the run, named,
+# never with its content (Ansible prints a failed loop item whole, and the files may hold a key of the user's own).
+# Absent or empty is {}. Runs in --check too: it only reads.
+- name: Each user's Pi models.json and settings.json are JSON objects, or absent (names only, never content)
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -I
+      - -c
+      - |
+        import json, os, sys
+        bad = []
+        for name in ("models.json", "settings.json"):
+            path = os.path.join(sys.argv[1], name)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    text = f.read().strip()
+                doc = json.loads(text) if text else {}
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                doc = None
+            if not isinstance(doc, dict) or not isinstance(doc.get("providers", {}), dict):
+                bad.append(path)
+        if bad:
+            sys.exit("not a JSON object, or its providers is not one: %s. Fix or remove it, then converge again (-t pi)."
+                     % ", ".join(bad))
+      - "{{ item.home }}/.pi/agent"
+  changed_when: false
+  check_mode: false
+  loop: "{{ dev_worker_users }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# Read in both states: off removes what on wrote. no_log, and parsed into facts keyed by user, so that no loop below
+# carries a file's content in its item: a provider of the user's own may hold a literal key.
+- name: Read each user's Pi models.json
+  ansible.builtin.slurp:
+    src: "{{ item.home }}/.pi/agent/models.json"
+  register: dev_worker_pi_models_file
+  failed_when: false
+  no_log: true
+  loop: "{{ dev_worker_users }}"
+
+- name: Read each user's Pi settings.json
+  ansible.builtin.slurp:
+    src: "{{ item.home }}/.pi/agent/settings.json"
+  register: dev_worker_pi_settings_file
+  failed_when: false
+  no_log: true
+  loop: "{{ dev_worker_users }}"
+
+- name: Each user's Pi files, parsed (user name -> JSON object; absent or empty is {})
+  ansible.builtin.set_fact:
+    dev_worker_pi_models_have: >-
+      {{ dict(dev_worker_users | map(attribute='name') | zip(dev_worker_pi_models_file.results
+         | map(attribute='content', default='') | map('b64decode') | map('trim') | map('default', '{}', true)
+         | map('from_json'))) }}
+    dev_worker_pi_settings_have: >-
+      {{ dict(dev_worker_users | map(attribute='name') | zip(dev_worker_pi_settings_file.results
+         | map(attribute='content', default='') | map('b64decode') | map('trim') | map('default', '{}', true)
+         | map('from_json'))) }}
+  no_log: true
+
+- name: The router provider in each user's Pi models.json (that provider only; the user's own providers stay)
+  ansible.builtin.copy:
+    dest: "{{ item.home }}/.pi/agent/models.json"
+    content: "{{ dev_worker_pi_models_want | to_nice_json(indent=2) }}\n"
+    owner: "{{ item.name }}"
+    group: "{{ item.name }}"
+    mode: "0600"
+    follow: true
+  diff: false
+  vars:
+    dev_worker_pi_have: "{{ dev_worker_pi_models_have[item.name] }}"
+    dev_worker_pi_models_want: >-
+      {{ dev_worker_pi_have | combine({'providers': (dev_worker_pi_have.providers | default({}))
+         | combine({dev_worker_codex_router_provider: dev_worker_pi_router_provider})}) }}
+  when:
+    - dev_worker_pi_on | bool
+    - dev_worker_pi_models_want != dev_worker_pi_have
+  loop: "{{ dev_worker_users }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Pi's defaults per user (the router provider, the codex model and effort; the other settings stay)
+  ansible.builtin.copy:
+    dest: "{{ item.home }}/.pi/agent/settings.json"
+    content: "{{ dev_worker_pi_have | combine(dev_worker_pi_settings_pins) | to_nice_json(indent=2) }}\n"
+    owner: "{{ item.name }}"
+    group: "{{ item.name }}"
+    mode: "0600"
+    follow: true
+  diff: false
+  vars:
+    dev_worker_pi_have: "{{ dev_worker_pi_settings_have[item.name] }}"
+  when:
+    - dev_worker_pi_on | bool
+    - (dev_worker_pi_have | combine(dev_worker_pi_settings_pins)) != dev_worker_pi_have
+  loop: "{{ dev_worker_users }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# ---- off: the command went above; the provider and the defaults that name it go here ----
+- name: No router provider in the users' Pi models.json while pi is off (the user's own providers stay)
+  ansible.builtin.copy:
+    dest: "{{ item.home }}/.pi/agent/models.json"
+    content: >
+      {{ dev_worker_pi_have | combine({'providers': dev_worker_pi_have.providers | dict2items
+         | rejectattr('key', 'eq', dev_worker_codex_router_provider) | items2dict}) | to_nice_json(indent=2) }}
+    owner: "{{ item.name }}"
+    group: "{{ item.name }}"
+    mode: "0600"
+    follow: true
+  diff: false
+  vars:
+    dev_worker_pi_have: "{{ dev_worker_pi_models_have[item.name] }}"
+  when:
+    - not (dev_worker_pi_on | bool)
+    - dev_worker_codex_router_provider in (dev_worker_pi_have.providers | default({}))
+  loop: "{{ dev_worker_users }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: No Pi defaults that name the router provider while pi is off (the user's other settings stay)
+  ansible.builtin.copy:
+    dest: "{{ item.home }}/.pi/agent/settings.json"
+    content: >
+      {{ dev_worker_pi_have | dict2items | rejectattr('key', 'in', ['defaultProvider', 'defaultModel'])
+         | items2dict | to_nice_json(indent=2) }}
+    owner: "{{ item.name }}"
+    group: "{{ item.name }}"
+    mode: "0600"
+    follow: true
+  diff: false
+  vars:
+    dev_worker_pi_have: "{{ dev_worker_pi_settings_have[item.name] }}"
+  when:
+    - not (dev_worker_pi_on | bool)
+    - (dev_worker_pi_have.defaultProvider | default('')) == dev_worker_codex_router_provider
+  loop: "{{ dev_worker_users }}"
+  loop_control:
+    label: "{{ item.name }}"

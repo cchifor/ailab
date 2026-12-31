@@ -16,6 +16,9 @@ dev_worker_codex_router_enabled: true
 dev_worker_codex_router_key_file: /var/lib/ailab-admin/llm-router-key
 # - no local-model agents: their `local-agent` comes from qwen_agent.yml, a fleet file dev_operator never imports;
 dev_worker_codex_local_models_enabled: false
+# - `pi` on PATH, on the router with the key above (owner, 2026-12-31: "add pi in the command path on all dev workers and
+#   operator"): the Pi runtime alone (pi_runtime.yml) and the command with each user's router provider (pi.yml);
+dev_worker_pi_enabled: true
 # - none of the toggles whose task files dev_operator never imports (held by scripts/tests/test_dev_operator_role.py;
 #   set here as well, so a dev_worker task that reads one sees the operator's answer).
 dev_worker_enable_openbao: false
