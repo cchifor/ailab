@@ -2961,12 +2961,22 @@ K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[
 - The first prints `prepare`, `migrate`, `web` and `provision`, each with
   `registry.chifor.me/specpulse/specpulse@sha256:679ecf765c9cbd48750177225745f4009a23ea8ceda19a432e102c5a904530c7`,
   then `web=0` and `provision=0`. The pod stays 2/2 Ready for at least 2 minutes: Ready is the answer of `/healthz`.
+  Readiness is read, not taken from the lines above, which a pod that never came up prints too:
+  `K wait --for=condition=Ready pod -l app.kubernetes.io/name=specpulse-hosted --timeout=180s` ends with
+  `condition met`. When it ends with a timeout, the pod did not come up and nothing below is a result: read why,
+  each as a command of its own (`K describe pod -l app.kubernetes.io/name=specpulse-hosted`,
+  `K logs deploy/specpulse-hosted -c migrate`, `K logs deploy/specpulse-hosted -c web` and
+  `K logs deploy/specpulse-hosted -c web --previous`, the last of which prints the start that failed once the
+  container has restarted), then go back (below). A refusal of the library's release is a message there that
+  names both numbers.
 - A member of a workspace signs in and opens the dashboard, **Iterations**, and one feature set with its **History**
   and **Code** tabs, so that the log holds requests of this start.
 - Only then the second command: it prints `web=0` and `provision=0` again, then
   `UnsupportedSQL 0 NotAvailable 0 Request failed 0 Traceback 0`. When the log cannot be read it prints kubectl's
   error and no counts: that is no result. The log is of the latest start alone: when `web` is above 0, the start
-  before it is counted the same way with `--previous` on `K logs`, and what stopped it is read there first.
+  before it is read first, as it is, with `K logs deploy/specpulse-hosted -c web --previous`, and then counted the
+  same way with `--previous` on the second command's `K logs`. Asked once more, a kubectl error that stays means
+  the pod is read as above, not asked again.
 - The query times: the same pages take about as long as before the merge, the next run ends as the runs before it
   did and in about the same time, and the CPU of the data server's pod stays where it was. The second command is run
   again after that run.
