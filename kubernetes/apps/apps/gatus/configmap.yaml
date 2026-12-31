@@ -207,7 +207,8 @@ data:
       # because neither evidences the other half:
       #   - kubernetes/apps/apps/ai/litellm.yaml, read 2026-09-10, is the source for the CLIENT
       #     side: both routes onto this engine (qwen3.8-27b-vllm-cloud and
-      #     qwen3.8-27b-vllm-fast-cloud, both api_base http://192.168.2.28:18020/v1) send
+      #     qwen3.8-27b-vllm-fast-cloud, both api_base http://192.168.0.28:18020/v1 when read, and
+      #     http://192.168.2.28:18020/v1 since the 2026-12-31 move to Infra) send
       #     api_key: "sk-noauth", a placeholder the OpenAI client library demands. That file says
       #     NOTHING about how the engine was started, and must not be cited for it.
       #   - that the ENGINE enforces nothing is a dated live observation, 2026-09-10: an
