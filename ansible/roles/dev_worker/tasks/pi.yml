@@ -12,11 +12,15 @@
 #      it; its two tasks there carry `pi` too). No key on disk, in argv or in the environment.
 #   3. ~/.pi/agent/settings.json: defaultProvider, defaultModel and defaultThinkingLevel, pinned in place (the user's
 #      other settings stay), as codex.yml pins `model` and `model_reasoning_effort`.
-# The two files are the user's as well (Pi and the user write them), so they are read, changed by key and written only
-# when a value differs; never templated whole. A file that is not a JSON object stops the run and is named, never
-# replaced. Every task that reads or writes them has `no_log` (and the writes `diff: false`): a provider of the user's
-# own may hold a literal key, and verbose or failure output would print the whole file. Task names say which file.
 # Off removes the command, the provider, and defaultProvider/defaultModel where they name it. The runtime stays.
+#
+# The two files are the user's as well (Pi and the user write them): they are changed by key and written only when a
+# value differs, never templated whole. Everything under a home runs AS THAT USER (become_user), in one step per user,
+# so the kernel decides what it may touch: root follows nothing a user controls (a link to a root-owned file, or a
+# directory, fails as the user would). That step prints names only, never content: a provider of the user's own may
+# hold a literal key. A file it cannot use (not a JSON object, unreadable, unwritable) is left as it is and recorded;
+# the rest of the converge goes on, and the run fails at its end, naming the files (tasks/main.yml's last task, and
+# dev_operator's). Off ignores such a file: there is nothing of the role's to remove from it.
 - name: Whether the pi command is wanted (router provider on and pi on)
   ansible.builtin.set_fact:
     dev_worker_pi_on: "{{ (dev_worker_codex_router_enabled | bool) and (dev_worker_pi_enabled | bool) }}"
@@ -53,162 +57,124 @@
     state: absent
   when: not (dev_worker_pi_on | bool)
 
-- name: Each user's ~/.pi and ~/.pi/agent (the user's, 0700, as Pi makes them)
-  ansible.builtin.file:
-    path: "{{ item.0.home }}/{{ item.1 }}"
-    state: directory
-    owner: "{{ item.0.name }}"
-    group: "{{ item.0.name }}"
-    mode: "0700"
-  when: dev_worker_pi_on | bool
-  loop: "{{ dev_worker_users | product(['.pi', '.pi/agent']) | list }}"
-  loop_control:
-    label: "{{ item.0.name }}: {{ item.1 }}"
-
-# Checked on the host, before anything reads them into the play: a file that is not a JSON object stops the run, named,
-# never with its content (Ansible prints a failed loop item whole, and the files may hold a key of the user's own).
-# Absent or empty is {}. Runs in --check too: it only reads.
-- name: Each user's Pi models.json and settings.json are JSON objects, or absent (names only, never content)
+# One step per user, as the user. Arguments: on|off, apply|check (--check reads and reports, writes nothing), the agent
+# directory, the provider id, the provider (JSON), the settings pins (JSON); none of them secret. On: ~/.pi and
+# ~/.pi/agent 0700, the provider in models.json, the pins in settings.json. Off: the provider and the defaults that name
+# it go. A file is replaced atomically (a temporary file in its directory, then rename; through a link, at the link's
+# target, as the user), mode 0600, key order kept. Output: {"changed": [paths], "bad": ["path: reason"]}.
+- name: Each user's Pi models.json and settings.json, as the user (names only in the output, never content)
   ansible.builtin.command:
     argv:
       - python3
       - -I
       - -c
       - |
-        import json, os, sys
-        bad = []
-        for name in ("models.json", "settings.json"):
-            path = os.path.join(sys.argv[1], name)
+        import json, os, sys, tempfile
+        state, run, agent, pid, provider, pins = sys.argv[1:7]
+        on, apply = state == "on", run == "apply"
+        provider, pins = json.loads(provider), json.loads(pins)
+        out = {"changed": [], "bad": []}
+
+        def load(path, models):
             try:
                 with open(path, encoding="utf-8") as f:
                     text = f.read().strip()
-                doc = json.loads(text) if text else {}
             except FileNotFoundError:
+                return None, None
+            except (OSError, ValueError) as e:
+                return None, "unreadable (%s)" % type(e).__name__
+            try:
+                doc = json.loads(text) if text else {}
+            except ValueError:
+                return None, "not JSON"
+            if not isinstance(doc, dict):
+                return None, "not a JSON object"
+            if models and not isinstance(doc.get("providers", {}), dict):
+                return None, "its providers is not a JSON object"
+            return doc, None
+
+        def save(path, doc):
+            target = os.path.realpath(path)
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix="." + os.path.basename(target) + ".")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(doc, f, indent=2, ensure_ascii=False)
+                    f.write("\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, target)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+
+        def models_want(have):
+            providers = dict(have.get("providers", {}))
+            if on:
+                providers[pid] = provider
+            else:
+                providers.pop(pid, None)
+            return dict(have, providers=providers) if (on or "providers" in have) else have
+
+        def settings_want(have):
+            if on:
+                return dict(have, **pins)
+            if have.get("defaultProvider") != pid:
+                return have
+            return {k: v for k, v in have.items() if k not in ("defaultProvider", "defaultModel")}
+
+        def act(path, change):
+            # Changed once done (or, in --check, due); a refusal (the user may not) is recorded, never raised.
+            try:
+                if apply:
+                    change()
+                out["changed"].append(path)
+            except OSError as e:
+                out["bad"].append("%s: not changed (%s)" % (path, type(e).__name__))
+                return False
+            return True
+
+        if on:
+            for d in (os.path.dirname(agent), agent):
+                if not os.path.isdir(d):
+                    if not act(d, lambda d=d: os.mkdir(d, 0o700)):
+                        break
+                elif os.stat(d).st_mode & 0o7777 != 0o700:
+                    if not act(d, lambda d=d: os.chmod(d, 0o700)):
+                        break
+        for name, want in (("models.json", models_want), ("settings.json", settings_want)):
+            path = os.path.join(agent, name)
+            have, err = load(path, name == "models.json")
+            if err:
+                if on:
+                    out["bad"].append("%s: %s" % (path, err))
                 continue
-            except (OSError, ValueError):
-                doc = None
-            if not isinstance(doc, dict) or not isinstance(doc.get("providers", {}), dict):
-                bad.append(path)
-        if bad:
-            sys.exit("not a JSON object, or its providers is not one: %s. Fix or remove it, then converge again (-t pi)."
-                     % ", ".join(bad))
+            if have is None and not on:
+                continue
+            new = want(have or {})
+            if have is None or new != have:
+                act(path, lambda path=path, new=new: save(path, new))
+        print(json.dumps(out))
+      - "{{ 'on' if dev_worker_pi_on | bool else 'off' }}"
+      - "{{ 'check' if ansible_check_mode else 'apply' }}"
       - "{{ item.home }}/.pi/agent"
-  changed_when: false
+      - "{{ dev_worker_codex_router_provider }}"
+      - "{{ dev_worker_pi_router_provider | to_json }}"
+      - "{{ dev_worker_pi_settings_pins | to_json }}"
+  become: true
+  become_user: "{{ item.name }}"
   check_mode: false
+  register: dev_worker_pi_config
+  changed_when: (dev_worker_pi_config.stdout | from_json).changed | length > 0
   loop: "{{ dev_worker_users }}"
   loop_control:
     label: "{{ item.name }}"
 
-# Read in both states: off removes what on wrote. no_log, and parsed into facts keyed by user, so that no loop below
-# carries a file's content in its item: a provider of the user's own may hold a literal key.
-- name: Read each user's Pi models.json
-  ansible.builtin.slurp:
-    src: "{{ item.home }}/.pi/agent/models.json"
-  register: dev_worker_pi_models_file
-  failed_when: false
-  no_log: true
-  loop: "{{ dev_worker_users }}"
-
-- name: Read each user's Pi settings.json
-  ansible.builtin.slurp:
-    src: "{{ item.home }}/.pi/agent/settings.json"
-  register: dev_worker_pi_settings_file
-  failed_when: false
-  no_log: true
-  loop: "{{ dev_worker_users }}"
-
-- name: Each user's Pi files, parsed (user name -> JSON object; absent or empty is {})
+# Failed at the end of the run (tasks/main.yml's last task, and dev_operator's), so one user's broken file does not stop
+# what comes after this file.
+- name: The users' Pi files left as they were (named; the run fails at its end while any is listed)
   ansible.builtin.set_fact:
-    dev_worker_pi_models_have: >-
-      {{ dict(dev_worker_users | map(attribute='name') | zip(dev_worker_pi_models_file.results
-         | map(attribute='content', default='') | map('b64decode') | map('trim') | map('default', '{}', true)
-         | map('from_json'))) }}
-    dev_worker_pi_settings_have: >-
-      {{ dict(dev_worker_users | map(attribute='name') | zip(dev_worker_pi_settings_file.results
-         | map(attribute='content', default='') | map('b64decode') | map('trim') | map('default', '{}', true)
-         | map('from_json'))) }}
-  no_log: true
-
-- name: The router provider in each user's Pi models.json (that provider only; the user's own providers stay)
-  ansible.builtin.copy:
-    dest: "{{ item.home }}/.pi/agent/models.json"
-    content: "{{ dev_worker_pi_models_want | to_nice_json(indent=2) }}\n"
-    owner: "{{ item.name }}"
-    group: "{{ item.name }}"
-    mode: "0600"
-    follow: true
-  diff: false
-  no_log: true
-  vars:
-    dev_worker_pi_have: "{{ dev_worker_pi_models_have[item.name] }}"
-    dev_worker_pi_models_want: >-
-      {{ dev_worker_pi_have | combine({'providers': (dev_worker_pi_have.providers | default({}))
-         | combine({dev_worker_codex_router_provider: dev_worker_pi_router_provider})}) }}
-  when:
-    - dev_worker_pi_on | bool
-    - dev_worker_pi_models_want != dev_worker_pi_have
-  loop: "{{ dev_worker_users }}"
-  loop_control:
-    label: "{{ item.name }}"
-
-- name: Pi's defaults per user (the router provider, the codex model and effort; the other settings stay)
-  ansible.builtin.copy:
-    dest: "{{ item.home }}/.pi/agent/settings.json"
-    content: "{{ dev_worker_pi_have | combine(dev_worker_pi_settings_pins) | to_nice_json(indent=2) }}\n"
-    owner: "{{ item.name }}"
-    group: "{{ item.name }}"
-    mode: "0600"
-    follow: true
-  diff: false
-  no_log: true
-  vars:
-    dev_worker_pi_have: "{{ dev_worker_pi_settings_have[item.name] }}"
-  when:
-    - dev_worker_pi_on | bool
-    - (dev_worker_pi_have | combine(dev_worker_pi_settings_pins)) != dev_worker_pi_have
-  loop: "{{ dev_worker_users }}"
-  loop_control:
-    label: "{{ item.name }}"
-
-# ---- off: the command went above; the provider and the defaults that name it go here ----
-- name: No router provider in the users' Pi models.json while pi is off (the user's own providers stay)
-  ansible.builtin.copy:
-    dest: "{{ item.home }}/.pi/agent/models.json"
-    content: >
-      {{ dev_worker_pi_have | combine({'providers': dev_worker_pi_have.providers | dict2items
-         | rejectattr('key', 'eq', dev_worker_codex_router_provider) | items2dict}) | to_nice_json(indent=2) }}
-    owner: "{{ item.name }}"
-    group: "{{ item.name }}"
-    mode: "0600"
-    follow: true
-  diff: false
-  no_log: true
-  vars:
-    dev_worker_pi_have: "{{ dev_worker_pi_models_have[item.name] }}"
-  when:
-    - not (dev_worker_pi_on | bool)
-    - dev_worker_codex_router_provider in (dev_worker_pi_have.providers | default({}))
-  loop: "{{ dev_worker_users }}"
-  loop_control:
-    label: "{{ item.name }}"
-
-- name: No Pi defaults that name the router provider while pi is off (the user's other settings stay)
-  ansible.builtin.copy:
-    dest: "{{ item.home }}/.pi/agent/settings.json"
-    content: >
-      {{ dev_worker_pi_have | dict2items | rejectattr('key', 'in', ['defaultProvider', 'defaultModel'])
-         | items2dict | to_nice_json(indent=2) }}
-    owner: "{{ item.name }}"
-    group: "{{ item.name }}"
-    mode: "0600"
-    follow: true
-  diff: false
-  no_log: true
-  vars:
-    dev_worker_pi_have: "{{ dev_worker_pi_settings_have[item.name] }}"
-  when:
-    - not (dev_worker_pi_on | bool)
-    - (dev_worker_pi_have.defaultProvider | default('')) == dev_worker_codex_router_provider
-  loop: "{{ dev_worker_users }}"
-  loop_control:
-    label: "{{ item.name }}"
+    dev_worker_pi_bad_files: >-
+      {{ dev_worker_pi_config.results | map(attribute='stdout') | map('from_json') | map(attribute='bad') | flatten }}

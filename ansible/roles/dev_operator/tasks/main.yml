@@ -176,3 +176,13 @@
 - name: The admin set from OpenBao (bao agent, workstation-bot's Gitea login)
   ansible.builtin.import_tasks: openbao.yml
   tags: [openbao]
+
+# After everything: a user's Pi file that dev_worker's pi.yml left as it was fails the run here, as on the dev workers
+# (dev_worker/tasks/main.yml's last task).
+- name: Every user's Pi files converged (dev_worker pi.yml)
+  ansible.builtin.fail:
+    msg: >-
+      Pi files left as they were: {{ dev_worker_pi_bad_files | join('; ') }}. Fix or remove each (as its user), then
+      converge again with -t pi.
+  when: dev_worker_pi_bad_files | default([]) | length > 0
+  tags: [pi]
