@@ -426,6 +426,30 @@ class Pods(unittest.TestCase):
                 self.assertRegex(re.sub(r"\n#?\s*", " ", text), rf"`ended_by: {word}` stands there while the run is on, .*"
                                                                 r"it is a verdict only once the Job has ended\.")
 
+    def test_the_runbook_says_how_a_run_without_its_rights_or_beside_the_test_vm_ends(self):
+        """Such a run waits, with one of two words in its log. After a vain wait it goes on, and `read` ends it: neither word is an
+        end. They stand where the rights are, where the steps are and where the stops are."""
+        page = (ROOT / "docs/runbooks/relay-agent-jobs.md").read_text(encoding="utf-8")
+        page = re.sub(r"^```.*?^```$", "", page, flags=re.M | re.S)  # a comment in a block of commands is no heading
+        both = {job.TEMPLATE_NOT_GRANTED, job.OTHER_VM_SEEN}
+        for title, words in (("### The rights on the template", both), ("## The R1 gate", both),
+                             ("### Before a run of the gate", {job.OTHER_VM_SEEN})):
+            with self.subTest(title):
+                (section,) = re.findall(rf"^{re.escape(title)}$\n(.*?)(?=^#{{1,6}} |\Z)", page, re.M | re.S)
+                text = " ".join(section.split())
+                self.assertEqual({word for word in words if f"`{word}`" in text}, words)
+                self.assertIn("fails at `read`", text)
+                self.assertNotRegex(text, rf"ends with `({'|'.join(both)})`")
+                for sentence in text.split(". "):
+                    if "`ended_by`" in sentence:
+                        self.assertNotRegex(sentence, rf"`({'|'.join(both)})`")
+
+    def test_the_rights_that_the_gate_waits_for_are_those_that_its_token_gets(self):
+        """Without this a right that the role loses, or that gets another name, would make every run wait for its hour."""
+        identity = yaml.safe_load(IDENTITY.read_text(encoding="utf-8"))
+        rows = [row for row in identity["acl"] if row["token"] == "provider-test" and row["path"] == "/pool/{build_pool}"]
+        self.assertEqual([sorted(identity["roles"][row["role"]]) for row in rows], [sorted(job.TEMPLATE_RIGHTS)])
+
     def test_the_gate_waits_for_a_cooler_host_for_longer_than_one_warm_moment_counts(self):
         """The APU is judged by its mean of five minutes: a wait below that fails a run for a peak that is over."""
         self.assertGreaterEqual(JOBS["gate"]["wait_start_seconds"], job.host_heat.WINDOW_SECONDS + 60)

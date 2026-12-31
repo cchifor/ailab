@@ -121,10 +121,37 @@ case "$NETWORK_OWNER" in
 esac
 
 # ---- the probes: "label|METHOD|path|form data" ----
-# The form data are pairs name=value, joined by "&". A value stands here as Proxmox shall read it: `status` encodes it. No
-# value holds "&" or "|". A query in a path is sent as it stands, so no value in one holds "=", "&", ";", "%" or "+".
+# The form data are pairs name=value, joined by "&". A value stands here as Proxmox shall read it, never encoded: `status`
+# encodes it. A path and the query in it are sent as they stand. `add` ends the script, also with --list, on a row that would
+# arrive differently from how it is written: a pair without "=", a "|" or a line break anywhere, a "#", a brace, a bracket, white
+# space or a character outside ASCII in a path, in a query everything but the characters that QUERY names, and in the name of a
+# form's pair everything but those of a name there: `status` encodes the value and not the name. What it cannot see is an "&"
+# inside a value when the rest of that value reads as another pair.
+FORM='^[A-Za-z0-9_-]+=[^&]*(&[A-Za-z0-9_-]+=[^&]*)*$'
+QUERY='^[A-Za-z0-9_-]+=[A-Za-z0-9._~/:,-]*(&[A-Za-z0-9_-]+=[A-Za-z0-9._~/:,-]*)*$'
 PROBES=()
-add() { PROBES+=("$1|$2|$3|${4:-}"); }
+add() {
+  local wrong="" LC_ALL=C # a range of characters is then one of ASCII, in every environment
+  case "$1$2$3${4:-}" in
+    *'|'* | *$'\n'*) wrong='holds a "|" or a line break' ;;
+  esac
+  if [ -n "${4:-}" ] && ! [[ "$4" =~ $FORM ]]; then
+    wrong='has a form that is not name=value, joined by "&", with names of letters, digits, "_" and "-"'
+  fi
+  case "$3" in
+    *[!!-~]* | *'#'* | *'{'* | *'}'* | *'['* | *']'*)
+      wrong='has a path that holds a "#", a brace, a bracket, white space or a character outside ASCII'
+      ;;
+  esac
+  if [[ "$3" == *'?'* ]] && ! [[ "${3#*\?}" =~ $QUERY ]]; then
+    wrong='has a query that is not name=value, joined by "&", of letters, digits, "_" and "-", in a value also ".", "~", "/", ":" and ","'
+  fi
+  if [ -n "$wrong" ]; then
+    echo "pve-403-proof: the probe \"$1\" $wrong" >&2
+    exit 2
+  fi
+  PROBES+=("$1|$2|$3|${4:-}")
+}
 
 vm="/nodes/$NODE/qemu/$SCRATCH_VMID"
 tpl="/nodes/$NODE/qemu/$TEMPLATE_VMID"

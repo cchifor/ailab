@@ -16,9 +16,14 @@ ROOTFS="${RELAY_GUEST_ROOTFS:?the rootfs.tar of the pinned relay release}"
 [ -f "$ROOTFS" ] || { echo "RELAY_GUEST_ROOTFS=$ROOTFS is not there"; exit 2; }
 [ -c /dev/kvm ] || { echo "this machine has no /dev/kvm: nothing was tested. The check needs a machine that has it."; exit 1; }
 
-name="${CONTAINER_PREFIX:-relay-agent-vm}-build-$$"
+# One name for the container and its image, and no process id in it: what a killed run left is removed by the next one. So one
+# run at a time on a machine. The workflow keeps to it: `concurrency` in .gitea/workflows/relay-agent-vm-build-trial.yaml is
+# one group for every branch, and a second run waits.
+name="${CONTAINER_PREFIX:-relay-agent-vm}-build"
+remove() { docker rm -f "$name" > /dev/null 2>&1 || true; docker rmi -f "$name" > /dev/null 2>&1 || true; }
+remove
 work="$(mktemp -d)"
-trap 'docker rm -f "$name" > /dev/null 2>&1 || true; docker rmi -f "$name" > /dev/null 2>&1 || true; rm -rf "$work"' EXIT
+trap 'remove; rm -rf "$work"' EXIT
 
 commit="$(git -C "$ROOT" rev-parse HEAD)"
 # `docker cp` keeps owner and mode, and root without capabilities reads only what everybody may read.
