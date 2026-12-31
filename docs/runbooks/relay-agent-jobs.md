@@ -204,9 +204,10 @@ ConfigMap `relay-agent-vm-image`.
    `relay_commit` and `build_result`.
 
 **Off is not finished.** A build VM becomes a template only with the word `sealed` in its description, which the Job
-writes when the guest itself said so. One that is off with the word `started` was switched off by a hand, by the host, by
-the heat, or by its own build program while no run was there to see why: it is closed (`vm_powered_off`), and it is not
-started again, because its build cannot be repeated in it.
+writes when the guest itself said so. One that is off with the word `started` was switched off by a hand, by the host, or
+by its own build program while no run was there to see why: it is closed (`vm_powered_off`), and it is not started
+again, because its build cannot be repeated in it. After a stop for heat the code is `build_was_stopped_for_heat`, once
+that stop is acknowledged ([After a heat stop](#after-a-heat-stop)).
 
 The pool object reads `template_vmid` and `image_digest` from that ConfigMap, so no VM can be cloned before a
 verified build.
