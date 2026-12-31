@@ -91,8 +91,10 @@ STORAGE_ROUTER = ROOT / "ansible/roles/storage_router"
 
 FAMILY = "inet"
 TABLE = "relay_agent_outer"
-# The LAN bridge of every host: the only interface agent traffic may leave through (plan A5 "Outer layer").
-UPLINK = "vmbr0"
+# The bridge with every host's own address in the network Infra: the only interface agent traffic may leave through (plan A5
+# "Outer layer"). The other bridge of the same card carries other guests of the host, and no address of the host.
+UPLINK = "vmbr0v2"
+LAN_BRIDGES = ("vmbr0", UPLINK)
 # The inventory's key for the address that this table has of a machine: of each host, with which its agents leave it, and of the
 # LAN registry, which they may not reach. Not `ansible_host`: the hosts compare the table by its hash, so an address in it changes
 # only with the host release that brings the new table. A machine of the two groups without the key is an error.
@@ -157,7 +159,7 @@ BASE_CHAINS = {
 # VNet guards would see it: with pve-firewall stopped it would reach 8006 and 22 on the host, and be routed to
 # the LAN wherever the host forwards. That is the very case this table exists for. So:
 #   input    everything the host receives ON a firewall bridge is dropped. Such a bridge carries no host
-#            address; what a guest sends to the host goes through it, to the VNet or to vmbr0, and arrives there;
+#            address; what a guest sends to the host goes through it, to another bridge, and arrives there;
 #   forward  everything ROUTED from a firewall bridge is dropped. A frame that is only bridged across one
 #            (with bridge-nf-call-iptables on, bridged frames pass this hook) has the same bridge as its
 #            outgoing interface and is not matched.
@@ -211,7 +213,7 @@ DHCP_RULE = "udp sport 68 udp dport 67 counter accept"
 # The second names the firewall bridge of EVERY guest of the host, the control planes' included, and an SDN apply would
 # add it. So kubernetes/infra/relay-agent-sdn keeps `snat = false`, Proxmox writes neither, and the same two things are
 # done here, for the agents alone:
-#   snat_from_agent   what an agent /24 sends out of vmbr0 leaves with that host's own LAN address. Without this table
+#   snat_from_agent   what an agent /24 sends out of UPLINK leaves with that host's own LAN address. Without this table
 #                     there is no translation either, so a VNet whose table is gone gets no answer from the LAN side;
 #   ct_zone_agent     a packet on an AGENT VM's firewall bridge is tracked in zone 1. With bridge-nf-call-iptables on,
 #                     the same packet passes conntrack twice, bridged and then routed; in one zone the first pass would
@@ -317,8 +319,8 @@ def build_model(subnets: dict, pins: dict, vmids, addresses: dict, registry) -> 
         if not ID.match(row["vnet"]):
             errors.append(f"{where}.vnet: {row['vnet']!r} is not {ID.pattern}")
             continue
-        if row["vnet"] == UPLINK:
-            errors.append(f"{where}.vnet: {UPLINK} is the LAN bridge")
+        if row["vnet"] in LAN_BRIDGES:
+            errors.append(f"{where}.vnet: {row['vnet']} is a bridge of the LAN")
             continue
         try:
             net = ipaddress.IPv4Network(row["cidr"], strict=True)
@@ -437,7 +439,7 @@ def build_chains(model: Model) -> dict:
     ]
     for v in model.vnets:
         from_agent.append(f'iifname "{v.name}" ip saddr != {v.cidr} {drop}')
-    # What conntrack calls invalid is not translated: it would leave vmbr0 with the VM's own address. In the other direction
+    # What conntrack calls invalid is not translated: it would leave the host with the VM's own address. In the other direction
     # it is not "established", and the last rule drops it.
     from_agent += [f"ct state invalid {drop}", count_rule()]
     for address, _proto, port in model.edge:
@@ -503,7 +505,7 @@ HEADER = """\
 # (@agent_tap), and then nothing but a jump for packets that enter or leave an agent VNet bridge. No other packet of the host
 # is judged here. `ct count over` keeps the agents from
 # filling the one connection table of the host.
-# `snat_from_agent` gives what an agent /24 sends out of vmbr0 the host's own address, and `ct_zone_agent` tracks an
+# `snat_from_agent` gives what an agent /24 sends out of vmbr0v2 the host's own address, and `ct_zone_agent` tracks an
 # agent VM's firewall bridge in a zone of its own. Proxmox's SDN would do both with rules of its own, one of them for
 # every guest of the host; its `snat` is off for that reason.
 # `drop_registry` drops what an agent VNet sends toward the LAN registry, before any other IPv4 rule: the counter of the
@@ -638,7 +640,7 @@ def render_rule_sets(model: Model, nft: str, hosts: dict) -> str:
         "\"unchanged\", one for each of the two changes:",
         "",
         "- **the table's load.** `relay-agent-outer-filter deadman arm` records every other rule and the forwarding switches",
-        f"  of the whole host, of `{UPLINK}` and of each network card, and the table is taken out again by the timer unless the",
+        "  of the whole host, of `vmbr0` and of each network card, and the table is taken out again by the timer unless the",
         "  same reading is equal after the load and no rule of the table has counted a packet;",
         "- **the SDN apply**, which Proxmox makes on every host. `relay-agent-sdn-guard` keeps a reading of the host's full",
         "  nftables and iptables rules, this table and the conntrack-zone rules included, and of every forwarding switch, and",
@@ -658,7 +660,7 @@ def render_rule_sets(model: Model, nft: str, hosts: dict) -> str:
         f"- in `input` alone, the tap devices `tap<vmid>i*` of the same VMIDs, in the set `{TAP_SET}`: what a bridge does not",
         "  forward but hands to the host itself",
         "",
-        f"`{UPLINK}`, the storage links, the bridges of every other guest and the host's own traffic meet none of its rules.",
+        f"`{'`, `'.join(LAN_BRIDGES)}`, the storage links, the bridges of every other guest and the host's own traffic meet none of its rules.",
         f"Its two other chains are as narrow: `{SNAT_CHAIN}` translates packets from an agent /24 that leave through",
         f"`{UPLINK}`, and `{CT_CHAIN}` gives the firewall bridges of the same set a conntrack zone of their own. It has no",
         "`output` chain and sets no forwarding switch.",

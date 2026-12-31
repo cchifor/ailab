@@ -231,8 +231,10 @@ Source trust is decided by the **TCP peer only**, never by a header. There are f
   own authentication is the boundary. Each caller in a namespace that restricts egress needs a grant to edge-proxy
   TCP 8443. `just edge-callers-audit` checks every name in `cluster_access_hosts`.
 
-- **Agent**: the addresses Relay agent VMs arrive from (`agent_sources`: 192.168.0.2, .3 and .4, the
-  Proxmox hosts, which SNAT their agent VNets; ADR 0040, amendment 2026-12-25). A host with
+- **Agent**: the addresses Relay agent VMs arrive from (`agent_sources`: 192.168.2.2, .3 and .4, the
+  Proxmox hosts, which SNAT their agent VNets; ADR 0040, amendment 2026-12-25). The hosts' former addresses,
+  192.168.0.2, .3 and .4, stay listed there until the clean-up (`docs/runbooks/relay-agent-jobs.md`,
+  "The network rows"). A host with
   `agent_access: true` admits LAN **or** agent sources on the **direct listener only**
   (`@not_lan_or_agent`; with `cluster_access` as well, `@not_lan_or_cluster_or_agent`); every other
   tunnel-mode host, every private or Access-gated host, every restricted path and the HTTP redirect

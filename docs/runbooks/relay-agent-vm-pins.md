@@ -25,11 +25,11 @@ the pin table. Everything else on the estate is in the hard-deny set, which has 
 | Kind | Rows | Address | Ports | Edge tier |
 | --- | --- | --- | --- | --- |
 | `vnet-gateway` | one per Proxmox host: `ai-node1`, `ai-node2`, `ai-node3` | `null` in the table; the loader takes the `gateway` of that host in `vnets.yaml` | DNS udp/53 and tcp/53 (a group rule); DHCP udp/67 (the VM-level `dhcp` option, not a rule) | none |
-| `edge` | `relay`, `git`, `router` | `192.168.0.51`, the edge VIP | tcp/443 only | `agent` (added by S20d) |
+| `edge` | `relay`, `git`, `router` | `192.168.2.51`, the edge VIP | tcp/443 only | `agent` (added by S20d) |
 
 A `vnet-gateway` row applies only to agent VMs on its own host. Another host's gateway is not a pin.
 
-The three `edge` rows are one firewall allow, `192.168.0.51/32` tcp 443: the edge decides by host
+The three `edge` rows are one firewall allow, `192.168.2.51/32` tcp 443: the edge decides by host
 name which of its hosts an agent reaches. `scripts/edge/agent_pins.py` gives each reader its view:
 
 | Reader | Stage | Call | Gets |
@@ -92,8 +92,8 @@ For merging this stage:
 
 1. The pull request shows `script-tests` green. On this forge a run that never started shows no
    check at all: if there is none, re-trigger it before merging.
-2. `vip` in `kubernetes/edge/hostnames.yaml` is `192.168.0.51` or, once the edge has moved,
-   `192.168.2.51`, and `relay`, `git` and `router` are still public, `auth: native`, not Access-gated,
+2. `vip` in `kubernetes/edge/hostnames.yaml` is `192.168.2.51` (the check takes `192.168.0.51`
+   too, until nothing has the old addresses any more), and `relay`, `git` and `router` are still public, `auth: native`, not Access-gated,
    with `lan_dns: true`. The test fails otherwise; a failure here means the edge changed, not that the
    test is wrong.
 
@@ -142,7 +142,7 @@ validator refuses a difference in either direction once any host carries that fl
 | After | Command | Expected |
 | --- | --- | --- |
 | Step 1 | `python scripts/edge/agent_pins.py check` | exit 0; `agent pin table OK: 6 rows; edge hosts git, relay, router; every VNet gateway address set`. A second line only while the edge has moved and the hosts' packet table has not |
-| Step 1 | `python scripts/edge/agent_pins.py show` | six lines: three `vnet-gateway` rows with the gateways of `vnets.yaml`, three `edge` rows with `192.168.0.51` and `tcp/443` |
+| Step 1 | `python scripts/edge/agent_pins.py show` | six lines: three `vnet-gateway` rows with the gateways of `vnets.yaml`, three `edge` rows with `192.168.2.51` and `tcp/443` |
 | Step 1 | the `script-tests` run on the pull request | green, with `test_agent_pins` in its log |
 | Step 2 | `python scripts/edge/agent_pins.py check --complete` | exit 0; `every VNet gateway address set` |
 | Step 2 | `python scripts/edge/agent_pins.py show` | each `vnet-gateway` row shows the gateway of the /24 that S20b's plan output shows for the same host |

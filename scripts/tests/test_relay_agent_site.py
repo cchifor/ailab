@@ -353,7 +353,7 @@ class RelayFiles(Tree):
                 "firewall": {"bridge": {identity["node"]: "vagent3"}, "group": "relay-agent-egress"}}})
         self.assertEqual(egress.pop("digest"), site.egress_digest(egress))
         self.assertEqual({key: egress[key] for key in ("pins", "internet", "resolvers", "ingress")}, {
-            "pins": [{"address": "192.168.0.51", "port": 443, "protocol": "tcp"}],
+            "pins": [{"address": "192.168.2.51", "port": 443, "protocol": "tcp"}],
             "internet": {"allowed": True, "exceptPorts": [25, 465, 587, 853]}, "resolvers": ["198.51.100.1"], "ingress": "deny-all"})
 
     def relay_site(self):

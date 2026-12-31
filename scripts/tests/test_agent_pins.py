@@ -108,11 +108,11 @@ class CommittedTable(unittest.TestCase):
         self.assertEqual(sorted(r["node"] for r in rows(COMMITTED, "vnet-gateway")), NODES)
 
     def test_every_edge_row_is_the_vip_on_tcp_443(self):
-        self.assertEqual(COMMITTED["edge_vip"], "192.168.0.51")
+        self.assertEqual(COMMITTED["edge_vip"], "192.168.2.51")
         # The registry's address moves with the LAN's DNS, this one with the hosts' packet table.
         self.assertIn(REGISTRY["vip"], ("192.168.0.51", "192.168.2.51"))
         for row in rows(COMMITTED, "edge"):
-            self.assertEqual(row["address"], "192.168.0.51")
+            self.assertEqual(row["address"], "192.168.2.51")
             self.assertEqual(row["edge_tier"], "agent")
             self.assertEqual([(s["proto"], s["port"]) for s in row["services"]], [("tcp", 443)])
 
@@ -156,7 +156,7 @@ class DeniedAddresses(unittest.TestCase):
         "192.168.1.225", "192.168.1.152", "10.55.0.254", "10.55.1.254",  # NAS, Cloud Key, NAS links
         "10.96.0.1", "10.96.0.10", "10.244.0.5",  # API service, cluster DNS, a pod
         "192.168.0.47", "192.168.0.48", "192.168.0.49", "192.168.0.52",  # Kubernetes nodes
-        "192.168.0.36", "192.168.0.20", "192.168.0.21", "192.168.0.22",  # registry LXC, cloudlab hosts
+        "192.168.0.36", "192.168.2.36", "192.168.0.20", "192.168.0.21", "192.168.0.22",  # registry LXC (both networks), cloudlab hosts
         "192.168.2.10", "192.168.50.10", "192.168.99.10",  # Lab, Trusted, Mgmt
         "192.168.20.10", "192.168.25.10", "192.168.30.10", "192.168.40.10", "192.168.60.10",  # the other VLANs
         "192.168.0.1", "100.64.0.1", "169.254.169.254",
@@ -300,7 +300,7 @@ class OpenBao(unittest.TestCase):
     def test_an_openbao_edge_row_is_refused(self):
         t = complete_table()
         t["pins"].append({"id": "edge-openbao", "kind": "edge", "host": "openbao", "endpoint": "secrets",
-                          "address": "192.168.0.51", "edge_tier": "agent",
+                          "address": "192.168.2.51", "edge_tier": "agent",
                           "services": [{"name": "https", "proto": "tcp", "port": 443,
                                         "via": "security-group-rule"}]})
         found = errors(t)
@@ -471,7 +471,7 @@ class Views(unittest.TestCase):
     def test_group_allows_in_the_order_of_a5(self):
         t = complete_table()
         self.assertEqual(agent_pins.group_allows(t, "ai-node3"), [
-            ("192.168.0.51", "tcp", 443),  # policy content 2: the estate pin, once for the three hosts
+            ("192.168.2.51", "tcp", 443),  # policy content 2: the estate pin, once for the three hosts
             ("172.31.253.1", "udp", 53),   # policy content 3: DNS to this host's VNet gateway only
             ("172.31.253.1", "tcp", 53),
         ])
