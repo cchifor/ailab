@@ -3216,12 +3216,15 @@ class Gate(GateCase):
                 self.assertEqual(self.data(R1_MAP), record)
 
     def test_it_ends_there_with_the_committed_settings_too(self):
-        """The settings, the network list and the two runs as probe-config.yaml has them; only where the list lies is the test's own."""
+        """The settings, the network list and the two runs as probe-config.yaml has them. The test's own are where the list lies, and what
+        is not set there yet: the runs, and the pin of the relay release."""
         maps = {document["metadata"]["name"]: document["data"] for document in yaml.safe_load_all(
             (SCRIPT.parent / "probe-config.yaml").read_text(encoding="utf-8")) if document and document.get("data")}
         committed, site = maps["relay-agent-jobs-config"], maps["relay-agent-jobs-site"]
         run, r0_run = (site[key].replace(job.UNSET_RUN_ID, unset) for key, unset in (("gate_run", "r1-1"), ("probe_run", "r0-1")))
         config = json.loads(committed["jobs.json"])
+        if config["relay"] == {"probe_commit": "", "probe_path": "", "probe_sha256": ""}:  # the gate refuses that: a test of its own, below
+            config["relay"] = {"probe_commit": RELAY_COMMIT, "probe_path": PROBE_PATH, "probe_sha256": PROBE_SHA256}
         network = config["gate"]["network"]
         (self.work / "network.json").write_text(committed[pathlib.PurePosixPath(network["probe_config_file"]).name], encoding="utf-8")
         network["probe_config_file"] = str(self.work / "network.json")
