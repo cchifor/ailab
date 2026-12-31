@@ -73,8 +73,9 @@ GATEWAY_SERVICES = frozenset({
 
 # Addresses that are never a pin, each with why. Sources: plan S25a "Negative" and S20a's success measure;
 # the owners of the addresses are in docs/network-plan.md and inventory/hosts.yml. The test also reads the live
-# registry and inventory, so an address added there later is refused without an edit here. An address that nobody has any more
-# is refused all the same, by its network below.
+# registry and inventory, so an address added there later is refused without an edit here. In a row, an address that nobody has
+# any more is refused all the same, by its network below. `edge_vip` lies in such a network itself: it has to be the registry's
+# `vip`, and none of these names.
 DENIED_ADDRESSES = {
     "192.168.0.1": "the LAN gateway (UXG)",
     "192.168.2.2": "hypervisor ai-node1",
