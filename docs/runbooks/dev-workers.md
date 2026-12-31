@@ -490,10 +490,10 @@ module also sets `reboot_after_update = false`. What differs:
 - **The first tag per host.** cloud1, cloud2 and cloud3 each get `vmbr0v3` and the bond's `bond0.3` at their first
   tagged start: `cloud-ci-18` makes cloud2's, and the first runner moved on cloud1 and on cloud3 makes theirs. On
   each, read the bridge first as above (`vlan_filtering` → `0`; the C1 spec read it on 2026-12-29), then step 8: `ip
-  -br link | grep -E 'vmbr0v3|\.3@'`, and the host's own address unchanged (`ip -br addr show vmbr0v2` = `192.168.2.20/24`, `.21/24` or `.22/24` since C3,
-  2026-12-31; before it, `vmbr0` held `192.168.0.2N/23`). After a
-  later `just network <host>` (cloudlab's `converge-network.sh`) on a host with tagged guests, check that `vmbr0v3`
-  is still there.
+  -br link | grep -E 'vmbr0v3|\.3@'`, and the host's own address unchanged: since C3 (2026-12-31), `ip -br addr
+  show vmbr0` shows no IPv4 address and `ip -br addr show vmbr0v2` shows `192.168.2.20/24`, `.21/24` or `.22/24`
+  (before C3, `vmbr0` held `192.168.0.2N/23`). After a later `just network <host> <primary> <mac>` (cloudlab's
+  `converge-network.sh`) on a host with tagged guests, check that `vmbr0v3` is still there.
 - **The MAC check and the keys.** Steps 9 and 10 as above, on the cloud host (`tap<vmid>i0`) and the UniFi client list,
   then re-pin `192.168.3.N` on the workstation and in the WSL converge clone, from which ailab's `just cloud-runners`
   configures the pool. Remove the `192.168.0.N` line when the Home row is released.

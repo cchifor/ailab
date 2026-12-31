@@ -145,7 +145,7 @@ data:
       # NOT help either, because the process never dies -- it keeps serving 200s. Only a restart or a
       # CONTENT-validating check ends it. RECOVERY -- note WHERE it runs: the engine is LXC 5103
       # (192.168.2.28), so the command is `pct exec 5103 -- systemctl restart vllm-qwen38` on the
-      # cloud2 HOST (192.168.2.21), i.e. `python scripts/node-ssh.py 192.168.2.21 "pct exec 5103 --
+      # cloud2 HOST (192.168.0.21), i.e. `python scripts/node-ssh.py 192.168.0.21 "pct exec 5103 --
       # systemctl restart vllm-qwen38"` from cloudlab. Run against .28 it does not exist. THE RESTART
       # IS NOT THE FIRST ACTION: runbook §11 makes the capture mandatory first (serve.log tail,
       # `nvidia-smi -q | grep -iE 'Xid|Pending|Retired|Remapp'`, `dmesg -T | grep -iE 'xid|nvrm'`),
