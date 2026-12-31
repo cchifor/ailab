@@ -177,16 +177,25 @@ a row below still says **Open** (`scripts/tests/test_relay_agent_automation_inde
 | 10 | The provision script has run against a real OpenBao | Met by `scripts/tests/test-openbao-relay-agent-iac-provision.sh`, a step of `.gitea/workflows/manifests.yaml`: under the Job's own image and user, without a network, for this work's script and for the controller's. It is green in CI |
 | 11 | DNS is no way out | Met by `kubernetes/apps/relay-agent-iac/networkpolicy.yaml`: the runner looks up the four names of the provider and the cluster's own names, and nothing else. **Not proved**: no policy with names has run on this cluster |
 
-**Condition 2.** The runner of v0.17.0 bundles OpenTofu 1.12.1. Read on 2026-12-25 on the project's advisory page, and
-GHSA-9jm2-7fph-28cr of 28 December, the only newer one, on 2026-12-31:
+**Condition 2.** The runner of v0.17.0 bundles OpenTofu 1.12.1. Read on 2026-12-25 on
+[the project's advisory page](https://github.com/opentofu/opentofu/security/advisories). GHSA-9jm2-7fph-28cr was
+published on 2026-12-28, the only one after that reading, and was read on 2026-12-31:
 
-- GHSA-6v8p-grxf-g7q5 (fixed in 1.12.14), GHSA-3mc8-9hxh-qf8w (fixed in 1.12.15) and GHSA-9jm2-7fph-28cr (fixed in
-  1.12.16) need a module that `init` installs from somewhere else. Each of the last two gets around the fix before it. The
-  three modules call no `module` at all, and the source is a commit of `main`;
-- GHSA-q7j3-v8qv-22vq (fixed in 1.12.3) reads a file through a crafted Git address of a module: there is none;
-- GHSA-fcgm-g35j-h6rw is in the SSH connection of provisioners: there is none;
-- GHSA-vxp5-g6gx-r4j2 and GHSA-22w5-2fxg-vrwx cost memory or time when `init` talks to a server an attacker controls. The
-  runner reaches the provider registry and the archive's hosts only.
+- [GHSA-6v8p-grxf-g7q5](https://github.com/opentofu/opentofu/security/advisories/GHSA-6v8p-grxf-g7q5) (fixed in
+  1.12.14), [GHSA-3mc8-9hxh-qf8w](https://github.com/opentofu/opentofu/security/advisories/GHSA-3mc8-9hxh-qf8w)
+  (fixed in 1.12.15) and
+  [GHSA-9jm2-7fph-28cr](https://github.com/opentofu/opentofu/security/advisories/GHSA-9jm2-7fph-28cr) (fixed in
+  1.12.16) need a module that `init` installs from somewhere else. The three modules call no `module` at all, and the
+  source is a commit of `main`;
+- [GHSA-q7j3-v8qv-22vq](https://github.com/opentofu/opentofu/security/advisories/GHSA-q7j3-v8qv-22vq) (fixed in
+  1.12.3) reads a file through a crafted Git address of a module: there is none;
+- [GHSA-fcgm-g35j-h6rw](https://github.com/opentofu/opentofu/security/advisories/GHSA-fcgm-g35j-h6rw) is in the SSH
+  connection of provisioners: there is none;
+- [GHSA-vxp5-g6gx-r4j2](https://github.com/opentofu/opentofu/security/advisories/GHSA-vxp5-g6gx-r4j2) and
+  [GHSA-22w5-2fxg-vrwx](https://github.com/opentofu/opentofu/security/advisories/GHSA-22w5-2fxg-vrwx) cost memory or
+  time when OpenTofu talks to a server an attacker controls, the second one also through the server of the Kubernetes
+  state backend. That server is this cluster's own API server. For the provider, the runner reaches the registry and
+  the archive's hosts only.
 
 A module that starts to call another one ends this reasoning. The next controller release with a fixed OpenTofu is
 taken by ADR 0052's own upgrade rule, and `render` carries it into the two instances.
