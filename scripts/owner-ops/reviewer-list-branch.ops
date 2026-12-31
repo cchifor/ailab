@@ -1,0 +1,8 @@
+# reviewer-list-branch: one commit on a new branch of the private chifor/reviewer-coord. `main` there does not change.
+# NOT BEFORE THE OWNER'S YES.
+# Do not run this file by hand: scripts/reviewer-list-complete.py does, for `open` and for `undo-open`. The request holds the
+# whole policy, so it is not in this repository; the tool builds it in a private directory and removes it afterwards.
+# The request names the blob id of every file it replaces or deletes. The forge refuses it when one is another file by then.
+# The whole procedure: dev-workers.md, "Protected files and the reviewer policy".
+# scopes: write:repository
+POST /repos/chifor/reviewer-coord/contents reviewer-list-branch.json 201

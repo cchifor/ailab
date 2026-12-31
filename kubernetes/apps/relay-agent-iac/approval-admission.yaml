@@ -1,0 +1,192 @@
+# AN APPROVAL REACHES THE CONTROLLER ONLY FOR THE SPEC IT NAMES. The API server refuses every other one.
+#
+# WHY THE REPOSITORY'S CHECK IS NOT ENOUGH. tofu-controller compares the plan's ID, and the id names the pin only:
+# every plan of one pin has the same id. A commit that changes a workspace's spec (a site value) under the same pin,
+# merged just before an approval pull request that shows the OLD plan, would leave an approval that names the new
+# plan's id too. scripts/relay_agent_approval.py `check` fails on main then, but main is already what Flux applies.
+# Here the object itself is judged, twice. `approved-spec-sha256` (written by the approval) must equal `spec-sha256`
+# (generated for the spec and the pin as committed). Both are texts of the same commit, so the spec is compared too: while
+# an approval stands, the spec without `approvePlan`, and `spec-sha256`, are the ones that the cluster already had. A spec
+# or a pin that comes together with its approval, or under one that stands, is refused: nobody can have read its plan.
+# Then the server denies the object, Flux applies nothing of that unit, and nobody's approval is used for a plan that was
+# not read. The unit reports the denial until the approval is cleared; a clearing may bring a new spec with it.
+#
+# It also holds the rules of ADR 0052 that a field could undo, for everybody who may write these objects, a person with
+# kubectl included: nothing is applied without an approval (never "auto", no `force`, no destroy when the object is deleted),
+# no reference out of the namespace, no way into a runner.
+#
+# THE PIN IS IN ANOTHER OBJECT, the source beside this one, so here only the commit's own word for it can be compared. The
+# second rule below reads the source itself.
+#
+# AND AN APPROVAL IS USED ONCE. The public mirror could be moved back to an older commit of main: its signature is good, and
+# it may hold an approval that was used and cleared. So `approval-serial` never goes down, an approval that changes needs a
+# higher one, and no object is made with an approval in it. What was approved once needs a new commit to be approved again.
+# The number is on the object alone, so the three workspaces say `prune: disabled` as well: a commit that drops one leaves it.
+#
+# AND A COMMIT REACHES THE OBJECT. Flux leaves an object as it is while it has `kustomize.toolkit.fluxcd.io/reconcile: disabled` or
+# `kustomize.toolkit.fluxcd.io/ssa: Ignore`, as a label or as an annotation, and its unit says Ready all the same. A clearing is a
+# commit, so neither key is admitted here, whatever its value and whoever brings it. For these objects alone: the emergency stop sets
+# the first one on the HelmRelease and the chart of a controller (docs/runbooks/relay-agent-applier.md), and that stays possible.
+#
+# `prune: disabled`, like the guards (relay-agent-guards/guards.yaml): a line that goes out of Git takes no rule out of the
+# cluster while the workspaces exist. Stage 4 of the teardown changes the word.
+#
+# A policy has no namespace and grants nothing. `status` is another resource and is not matched, so the controller is
+# never held up. failurePolicy Fail: an object that cannot be judged is not admitted.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-agent-iac-approval
+  labels:
+    app.kubernetes.io/part-of: relay-agent-iac
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [infra.contrib.fluxcd.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [terraforms]
+  variables:
+    - name: approve
+      expression: "has(object.spec.approvePlan) ? object.spec.approvePlan : ''"
+    - name: notes
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: labels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: approved
+      expression: "'relay-agent-iac/approved-spec-sha256' in variables.notes ? variables.notes['relay-agent-iac/approved-spec-sha256'] : ''"
+    - name: committed
+      expression: "'relay-agent-iac/spec-sha256' in variables.notes ? variables.notes['relay-agent-iac/spec-sha256'] : ''"
+    - name: serial
+      expression: >-
+        'relay-agent-iac/approval-serial' in variables.notes &&
+        variables.notes['relay-agent-iac/approval-serial'].matches('^[0-9]{1,9}$') ?
+        int(variables.notes['relay-agent-iac/approval-serial']) : -1
+    - name: old
+      expression: "oldObject != null && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: before
+      expression: >-
+        'relay-agent-iac/approval-serial' in variables.old &&
+        variables.old['relay-agent-iac/approval-serial'].matches('^[0-9]{1,9}$') ?
+        int(variables.old['relay-agent-iac/approval-serial']) : -1
+    - name: unchanged
+      expression: >-
+        oldObject != null && variables.approve == (has(oldObject.spec.approvePlan) ? oldObject.spec.approvePlan : '') &&
+        variables.approved == ('relay-agent-iac/approved-spec-sha256' in variables.old ?
+        variables.old['relay-agent-iac/approved-spec-sha256'] : '')
+    - name: waited
+      expression: >-
+        oldObject != null &&
+        variables.committed == ('relay-agent-iac/spec-sha256' in variables.old ?
+        variables.old['relay-agent-iac/spec-sha256'] : '') &&
+        object.spec.all(k, k == 'approvePlan' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&
+        oldObject.spec.all(k, k == 'approvePlan' || k in object.spec)
+  validations:
+    - expression: "variables.approve == '' || variables.approve.matches('^plan-main-[0-9a-f]{10}$')"
+      message: "approvePlan must be empty or the id of one plan, plan-main-<10 hex>; never auto"
+    - expression: "(variables.approve == '') == (variables.approved == '')"
+      message: "approvePlan and relay-agent-iac/approved-spec-sha256 must be both empty or both set"
+    - expression: "variables.approve == '' || (variables.committed.matches('^[0-9a-f]{64}$') && variables.approved == variables.committed)"
+      message: "the approval names another spec than this object's: the plan that was read is not the plan that waits"
+    - expression: "variables.approve == '' || variables.waited"
+      message: "an approval changes nothing else: this spec, or the pin in its relay-agent-iac/spec-sha256, was not in the cluster before it"
+    - expression: "variables.serial >= 0 && variables.serial >= variables.before"
+      message: "relay-agent-iac/approval-serial must be a number that never goes down: this is an older commit"
+    - expression: "variables.unchanged || (oldObject == null ? variables.approve == '' : variables.serial > variables.before)"
+      message: "an approval changes only with a higher relay-agent-iac/approval-serial, and no object is made with one: this one was used before"
+    - expression: "!has(object.spec.sourceRef.namespace) || object.spec.sourceRef.namespace == object.metadata.namespace"
+      message: "sourceRef may not leave the namespace (ADR 0052)"
+    - expression: "!has(object.spec.breakTheGlass) || object.spec.breakTheGlass == false"
+      message: "no interactive runner (ADR 0052)"
+    - expression: >-
+        (!has(object.spec.force) || object.spec.force == false) &&
+        (!has(object.spec.destroyResourcesOnDeletion) || object.spec.destroyResourcesOnDeletion == false)
+      message: "nothing is applied without an approval: no force, and no destroy when the object is deleted (ADR 0052)"
+    - expression: >-
+        !['kustomize.toolkit.fluxcd.io/reconcile', 'kustomize.toolkit.fluxcd.io/ssa'].exists(k,
+        k in variables.notes || k in variables.labels)
+      message: "a commit has to reach this object: neither kustomize.toolkit.fluxcd.io/reconcile nor /ssa on it, as a label or as an annotation"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-agent-iac-approval
+  labels:
+    app.kubernetes.io/part-of: relay-agent-iac
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  policyName: relay-agent-iac-approval
+  validationActions: [Deny]
+  matchResources:
+    # By name. The API server sets this label itself at every write, while the label `part-of` can be taken off.
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            - relay-agent-sdn
+            - relay-agent-vm
+            - relay-agent-sdn-controller
+            - relay-agent-vm-controller
+---
+# AN APPROVAL NAMES A PLAN OF THE PIN THAT THE CLUSTER HAS. A plan's id is the beginning of its pin. `params` is the source of this
+# namespace as the cluster has it (source/source.yaml), so a pin that moves in the commit that approves is not there yet, and
+# no plan at it either. Only an approval that is new is compared (`matchConditions`): nothing that is written under a standing
+# approval waits for this. What is no plan's id is refused by the rule above. `parameterNotFoundAction` is Allow, because the
+# API server looks for the source before it reads `matchConditions`, and the objects are made, without an approval, before
+# their source is there.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-agent-iac-approval-pin
+  labels:
+    app.kubernetes.io/part-of: relay-agent-iac
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: source.toolkit.fluxcd.io/v1
+    kind: GitRepository
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [infra.contrib.fluxcd.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [terraforms]
+  matchConditions:
+    - name: a-new-approval
+      expression: >-
+        has(object.spec.approvePlan) && object.spec.approvePlan.startsWith('plan-main-') &&
+        (oldObject == null || !has(oldObject.spec.approvePlan) || oldObject.spec.approvePlan != object.spec.approvePlan)
+  validations:
+    - expression: >-
+        object.spec.sourceRef.kind == 'GitRepository' && object.spec.sourceRef.name == params.metadata.name &&
+        has(params.spec.ref) && has(params.spec.ref.commit) &&
+        object.spec.approvePlan == 'plan-main-' + params.spec.ref.commit.substring(0, 10)
+      message: "the approval names no plan of the pin that the source relay-agent-iac has in the cluster: the pin comes first, alone"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-agent-iac-approval-pin
+  labels:
+    app.kubernetes.io/part-of: relay-agent-iac
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  policyName: relay-agent-iac-approval-pin
+  validationActions: [Deny]
+  paramRef:
+    name: relay-agent-iac # in the namespace of the object
+    parameterNotFoundAction: Allow
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            - relay-agent-sdn
+            - relay-agent-vm
+            - relay-agent-sdn-controller
+            - relay-agent-vm-controller

@@ -118,7 +118,7 @@ done
 # The workbricks-release roles' own shape (the cell roles keep theirs, checked in 3).
 signer_shape() {
   [ "$(field workbricks-c1-image-signer audience)" = openbao-workbricks-image-signer ] || fail "image-signer: audience"
-  for want in token_ttl=600 token_max_ttl=0 token_explicit_max_ttl=600 token_period=0 token_num_uses=40 \
+  for want in token_ttl=600 token_max_ttl=0 token_explicit_max_ttl=600 token_period=0 token_num_uses=13 \
     token_type=default token_no_default_policy=true; do
     [ "$(field workbricks-c1-image-signer "${want%%=*}")" = "${want#*=}" ] || fail "image-signer: ${want%%=*}"
   done

@@ -1,0 +1,18 @@
+# NOT USED BY THE APPLIER. This module is applied by the in-cluster applier from merged main, never from a
+# workstation, and it reads no tfvars file there. This file only documents the four inputs and where each
+# comes from (docs/runbooks/relay-agent-sdn.md):
+#
+#   pve_endpoint    the applier's Terraform object (kubernetes/apps/relay-agent-iac/sdn/terraform-sdn.yaml)
+#   pve_insecure    the same, and always false: the certificate of the API is verified
+#   apply_nodes     the same, as `vars`: the hosts whose row in vnets.yaml has `apply: true`
+#   pve_api_token   the object's `varsFrom`: the Secret that External Secrets makes from OpenBao (af/relay-agent-iac/pve-sdn).
+#                   It is T-sdn, minted by the one-time owner bootstrap. There is NO line for it below on purpose: no file of
+#                   this repository or of a workstation ever holds the token.
+#
+# The network itself is vnets.yaml, which is committed and reviewed.
+#
+# For `tofu validate` (CI, .gitea/workflows/relay-agent-sdn.yaml) no value is needed at all.
+
+pve_endpoint = "https://<a Proxmox host>:8006/"
+pve_insecure = false
+apply_nodes  = ["<the hosts with apply: true>"]

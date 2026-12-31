@@ -32,6 +32,50 @@ def reject_duplicate_keys(pairs):
     return dict(pairs)
 
 
+def _path_matches(path, pattern):
+    """Whether a matchFileNames entry might match a repo path. Renovate uses minimatch; where this cannot model
+    it, the answer is True (a negation `!...`, or a brace set `{a,b}`), so could_apply() never drops a rule that
+    might apply."""
+    if pattern.startswith('!') or '{' in pattern:
+        return True
+    pure = pathlib.PurePosixPath(path)
+    if hasattr(pure, 'full_match'):  # Python 3.13+: '**' matches zero or more segments, as in minimatch
+        return pure.full_match(pattern)
+    # Older Pythons: fnmatch's '*' also crosses '/', which widens the match; '/**/' needs a directory there, so
+    # the zero-directory form is tried too.
+    return fnmatch.fnmatchcase(path, pattern) or fnmatch.fnmatchcase(path, pattern.replace('/**/', '/'))
+
+
+def _name_matches(package, pattern):
+    """Whether a matchPackageNames entry might match a package: '/regex/' (with an `i` flag or none), a glob, or
+    an exact name; a glob or an exact name in any case, as Renovate matches them case-insensitively. A negation
+    (`!name`, `!/regex/`) or a regex with any other flag is answered True, so could_apply() never drops a rule
+    that might apply."""
+    if pattern.startswith('!'):
+        return True
+    regex = re.fullmatch(r'/(.+)/([a-z]*)', pattern)
+    if regex:
+        if regex.group(2) not in ('', 'i'):
+            return True
+        return re.search(regex.group(1), package, re.IGNORECASE if regex.group(2) else 0) is not None
+    if any(c in pattern for c in '*?['):
+        return fnmatch.fnmatchcase(package.lower(), pattern.lower())
+    return package.lower() == pattern.lower()
+
+
+def could_apply(rule, path, package=None):
+    """Whether a packageRule can apply to `path` (and `package`, when given), judged by its file and package
+    matchers only. Any other matcher (managers, update types, ...) can only narrow a rule, and a pattern this
+    cannot model counts as a match, so a rule dropped here is one that cannot apply."""
+    files = rule.get('matchFileNames')
+    if files and not any(_path_matches(path, f) for f in files):
+        return False
+    names = rule.get('matchPackageNames')
+    if package is not None and names and not any(_name_matches(package, n) for n in names):
+        return False
+    return True
+
+
 class GlobalConfigTest(unittest.TestCase):
     def test_single_host_rules_key(self):
         # A JS object literal keeps only the LAST of two equal keys, so a second `hostRules:` would
@@ -137,6 +181,150 @@ class RepoConfigTest(unittest.TestCase):
         self.assertIsNone(pattern.search('1.110.3'), 'the hold must exclude the unaudited 1.110 line')
         self.assertIsNone(pattern.search('v1.110.3'), 'the hold must exclude the unaudited 1.110 line')
 
+    def test_negative_tests_follow_the_probe_freeze(self):
+        # The cell's negative admission tests run the S2S probe's python image (test_workbricks_c1_images requires the
+        # two equal), and the probe's image is frozen, so Renovate must not move the negative tests alone (#2709).
+        package = 'mirror.gcr.io/library/python'
+        rules = self.config['packageRules']
+        for path in ('kubernetes/apps/infrastructure/s2s-phase4-probe/job.yaml',
+                     'kubernetes/apps/infrastructure/workbricks-c1-images/negative-tests.yaml'):
+            images = re.findall(r'(?m)^\s*image:\s*(\S+)', (REPO / path).read_text(encoding='utf-8'))
+            self.assertTrue(images, path)
+            for image in images:
+                self.assertTrue(image.startswith(package + ':'), (path, image))
+            holds = [i for i, r in enumerate(rules)
+                     if r.get('matchFileNames') == [path] and r.get('matchPackageNames') == [package]]
+            self.assertEqual(len(holds), 1, path)
+            rule = rules[holds[0]]
+            self.assertEqual(set(rule), {'description', 'matchFileNames', 'matchPackageNames', 'enabled'}, path)
+            self.assertIs(rule['enabled'], False, path)
+            self.assertTrue(could_apply(rule, path, package), path)
+            # Later packageRules win: no later rule that can apply to this file and package may turn updates back on.
+            self.assertEqual([r.get('description', '')[:80] for r in rules[holds[0] + 1:]
+                              if r.get('enabled') is True and could_apply(r, path, package)], [], path)
+
+    def test_vendored_agent_sandbox_tree_is_never_edited(self):
+        # ADR 0050 (Upgrades) moves an agent-sandbox release only by re-vendoring its manifest and updating the sha256
+        # and digest pins together. Renovate's bump of the manifest's image tag alone broke the byte-for-byte pin
+        # (test_agent_sandbox) and changed nothing that runs (#2691).
+        tree = 'kubernetes/apps/infrastructure/agent-sandbox/**'
+        rules = self.config['packageRules']
+        holds = [i for i, r in enumerate(rules) if tree in r.get('matchFileNames', [])]
+        self.assertEqual(len(holds), 1)
+        rule = rules[holds[0]]
+        self.assertEqual(rule, {'description': rule['description'], 'matchFileNames': [tree], 'enabled': False})
+        # The pattern covers the vendored manifest whose image line Renovate edited.
+        directory = REPO / tree[:-len('/**')]
+        manifests = sorted(p.name for p in directory.glob('sandbox-v*.yaml'))
+        self.assertEqual(len(manifests), 1, manifests)
+        self.assertIn('/agent-sandbox-controller:v', (directory / manifests[0]).read_text(encoding='utf-8'))
+        # Every file of the tree is held, and later packageRules win: no later rule that can apply to one of them
+        # (any package) may turn updates back on.
+        files = sorted(p.relative_to(REPO).as_posix() for p in directory.rglob('*') if p.is_file())
+        self.assertIn(directory.relative_to(REPO).as_posix() + '/' + manifests[0], files)
+        for path in files:
+            self.assertTrue(could_apply(rule, path), path)
+            self.assertEqual([r.get('description', '')[:80] for r in rules[holds[0] + 1:]
+                              if r.get('enabled') is True and could_apply(r, path)], [], path)
+
+    def _hold(self, paths, package, keys):
+        """The one rule that holds `package` in exactly `paths`, with nothing but `keys`, and the versions it allows."""
+        rules = self.config['packageRules']
+        holds = [i for i, r in enumerate(rules)
+                 if r.get('matchPackageNames') == [package] and set(paths) & set(r.get('matchFileNames', []))]
+        self.assertEqual(len(holds), 1, 'renovate.json needs exactly one rule that holds %s in %s' % (package, paths))
+        rule = rules[holds[0]]
+        files = rule['matchFileNames']
+        self.assertEqual(sorted(files), sorted(paths), 'matchFileNames of the rule that holds %s lacks %s and has too many: %s'
+                         % (package, sorted(set(paths) - set(files)), sorted(set(files) - set(paths))))
+        self.assertEqual(set(rule), {'description', 'matchFileNames', 'matchPackageNames', 'allowedVersions'} | keys)
+        for path in paths:
+            # Later packageRules win: none that can apply here may allow other versions. And none switches the updates
+            # off, so what the hold allows still comes.
+            self.assertEqual([r.get('description', '')[:80] for r in rules[holds[0] + 1:]
+                              if 'allowedVersions' in r and could_apply(r, path, package)], [], path)
+            self.assertEqual([r.get('description', '')[:80] for r in rules
+                              if r.get('enabled') is False and could_apply(r, path, package)], [], path)
+        self.assertTrue(rule['allowedVersions'].startswith('/') and rule['allowedVersions'].endswith('/'))
+        return rule, re.compile(rule['allowedVersions'][1:-1])
+
+    def test_opentofu_in_ci_stays_in_the_series_of_the_appliers_runner(self):
+        # CI validates the modules and writes the lock files for the in-cluster applier, so it stays in the OpenTofu series
+        # of the applier's runner. #2987 proposed 1.13.14 while that runner had 1.12.1.
+        workflows = sorted(p for p in (REPO / '.gitea/workflows').glob('*.y*ml')
+                           if 'opentofu/setup-opentofu@' in p.read_text(encoding='utf-8'))
+        self.assertTrue(workflows)
+        # The package is the name that Renovate's github-actions manager gives `tofu_version` (its depName is `opentofu`,
+        # which matchPackageNames does not look at). A new workflow that installs OpenTofu belongs into the rule too.
+        rule, allowed = self._hold([p.relative_to(REPO).as_posix() for p in workflows], 'opentofu/opentofu',
+                                   {'extractVersion'})
+        # The OpenTofu of an image cannot be read here, so the comment above the runner's tag says it. Both are held
+        # together: a new runner is red until somebody has read what it has.
+        runner = re.search(r'bundles OpenTofu (\d+\.\d+\.\d+)\.\s+tag: "([^"@]+)@sha256:[0-9a-f]{64}"',
+                           (REPO / 'kubernetes/apps/tofu-controller/helmrelease.yaml').read_text(encoding='utf-8'))
+        self.assertIsNotNone(runner, "helmrelease.yaml says right above the runner's tag which OpenTofu that image has")
+        self.assertEqual((runner[2], runner[1]), ('v0.17.0', '1.12.1'),
+                         "another runner image, or another OpenTofu in it: read ARG TOFU_VERSION in runner.Dockerfile at the "
+                         "runner's tag, correct the comment in helmrelease.yaml and this pair, and move or lift the rule in "
+                         "renovate.json if the series is a new one")
+        major, minor = (int(part) for part in runner[1].split('.')[:2])
+
+        def offered(tag):
+            """What Renovate writes for a release: its tag without the `v`, which these files do not have."""
+            found = re.search(rule['extractVersion'].replace('(?<', '(?P<'), tag)
+            return found['version'] if found and allowed.search(found['version']) else None
+
+        self.assertEqual(offered('v%d.%d.16' % (major, minor)), '%d.%d.16' % (major, minor))
+        for other in ('v%d.%d.0' % (major, minor + 1), 'v%d.%d0.0' % (major, minor), 'v%d.0.0' % (major + 1)):
+            self.assertIsNone(offered(other), other)
+        for path in workflows:
+            pins = re.findall(r'(?m)^\s*tofu_version:\s*"([^"]+)"', path.read_text(encoding='utf-8'))
+            self.assertTrue(pins, path.name)
+            for pin in pins:
+                self.assertRegex(pin, allowed, path.name)
+
+    def test_the_host_run_containers_python_stays_in_its_tested_series(self):
+        # scripts/relay_agent_host_run.py was tested with Python 3.13 (its test runs in Debian 13). #3015 proposed 3.15.
+        path, package = 'scripts/relay-agent-host-run/compose.yaml', 'docker.io/library/python'
+        # No matcher for update types and no `enabled`: new digests of the held tag go on coming.
+        _, allowed = self._hold([path], package, set())
+        tags = re.findall(r'(?m)^\s*image:\s*%s:([^@\s]+)@sha256:[0-9a-f]{64}\s*$' % re.escape(package),
+                          (REPO / path).read_text(encoding='utf-8'))
+        self.assertTrue(tags)
+        for tag in tags + ['3.13.9-bookworm']:
+            self.assertRegex(tag, allowed)
+        for tag in ('3.14-bookworm', '3.15-bookworm', '3.130-bookworm', '4.13-bookworm'):
+            self.assertNotRegex(tag, allowed)
+
+    def test_could_apply_reads_file_and_package_matchers(self):
+        # The precedence checks above are only as good as this filter: it must keep a rule that names the path or
+        # the package by glob, regex or exact name, and drop one scoped elsewhere.
+        path = 'kubernetes/apps/infrastructure/agent-sandbox/sandbox-v1.0.7.yaml'
+        package = 'mirror.gcr.io/library/python'
+        self.assertTrue(could_apply({'enabled': True}, path, package))
+        self.assertTrue(could_apply({'matchFileNames': ['kubernetes/apps/infrastructure/**']}, path))
+        self.assertTrue(could_apply({'matchFileNames': [path], 'matchPackageNames': ['/^mirror\\.gcr\\.io\\//']},
+                                    path, package))
+        self.assertTrue(could_apply({'matchPackageNames': ['mirror.gcr.io/**']}, path, package))
+        self.assertTrue(could_apply({'matchPackageNames': [package]}, path, package))
+        self.assertFalse(could_apply({'matchFileNames': ['kubernetes/apps/apps/relay/**']}, path))
+        self.assertFalse(could_apply({'matchPackageNames': ['docker.io/library/node']}, path, package))
+        self.assertFalse(could_apply({'matchPackageNames': ['/^ghcr\\.io\\//']}, path, package))
+        # What it cannot model counts as a match: negations, brace sets, regexes with flags other than `i`.
+        self.assertTrue(could_apply({'matchPackageNames': ['!docker.io/library/node']}, path, package))
+        self.assertTrue(could_apply({'matchPackageNames': ['!/^ghcr\\.io\\//']}, path, package))
+        self.assertTrue(could_apply({'matchPackageNames': ['/^MIRROR\\.GCR/i']}, path, package))
+        self.assertTrue(could_apply({'matchPackageNames': ['/^ghcr/m']}, path, package))
+        self.assertTrue(could_apply({'matchFileNames': ['!kubernetes/apps/apps/relay/**']}, path))
+        self.assertTrue(could_apply({'matchFileNames': ['kubernetes/apps/{apps,infrastructure}/**']}, path))
+        # '/**/' also matches zero directories, as in minimatch.
+        self.assertTrue(could_apply({'matchFileNames': ['kubernetes/**/agent-sandbox/sandbox-v1.0.7.yaml']},
+                                    'kubernetes/agent-sandbox/sandbox-v1.0.7.yaml'))
+        self.assertFalse(could_apply({'matchPackageNames': ['/^ghcr/i']}, path, package))
+        # Globs and exact names match in any case.
+        self.assertTrue(could_apply({'matchPackageNames': ['Mirror.GCR.io/Library/Python']}, path, package))
+        self.assertTrue(could_apply({'matchPackageNames': ['MIRROR.gcr.io/**']}, path, package))
+
 
 class ProxmoxProviderGroupTest(unittest.TestCase):
     def test_proxmox_provider_moves_as_one_reviewed_group(self):
@@ -167,7 +355,9 @@ class ProxmoxProviderGroupTest(unittest.TestCase):
         modules = sorted({str(pathlib.PurePosixPath(f).parent) for f in tracked
                           if re.search(r'source\s*=\s*"bpg/proxmox"', (REPO / f).read_text(encoding='utf-8'))})
         self.assertEqual(modules, ['kubernetes/infra', 'kubernetes/infra/agent-nodes', 'kubernetes/infra/dev-workers',
-                                   'kubernetes/infra/registry-lxc', 'kubernetes/infra/reviewers',
+                                   'kubernetes/infra/registry-lxc', 'kubernetes/infra/relay-agent-firewall',
+                                   'kubernetes/infra/relay-agent-pool', 'kubernetes/infra/relay-agent-sdn',
+                                   'kubernetes/infra/relay-agent-template', 'kubernetes/infra/reviewers',
                                    'kubernetes/infra/runners', 'tofu'])
         # No ignorePaths glob may hide a module's files from Renovate (matched like Renovate's minimatch globs).
         for module in modules:

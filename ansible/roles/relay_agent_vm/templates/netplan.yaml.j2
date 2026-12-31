@@ -1,0 +1,17 @@
+# Managed by ansible (role: relay_agent_vm). The image has no cloud-init, so this is the guest's whole
+# network configuration: an address from the agent segment's DHCP server and nothing else.
+network:
+  version: 2
+  ethernets:
+    relay-agent:
+      match:
+        name: "en*"
+      dhcp4: true
+      dhcp6: false
+      accept-ra: false
+{% if relay_agent_vm_network_dhcp_identifier_mac | bool %}
+      dhcp-identifier: mac
+{% endif %}
+{% if relay_agent_vm_network_optional | bool %}
+      optional: true
+{% endif %}

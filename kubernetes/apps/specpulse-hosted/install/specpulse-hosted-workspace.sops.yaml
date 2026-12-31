@@ -1,0 +1,30 @@
+apiVersion: v1
+kind: Secret
+metadata:
+    name: specpulse-hosted-workspace
+    namespace: specpulse-hosted
+    annotations:
+        kustomize.toolkit.fluxcd.io/prune: disabled
+type: Opaque
+stringData:
+    workspace-a: ENC[AES256_GCM,data:PAiNy2FrgJFBDyx6djMM0aQaEGE3t9C74l4GElTsGbYdPDI=,iv:c6Pz82eBrcYQPjMr02dsFo+Xwj4HhOzeEq9jgEK6HEM=,tag:eHrsN5MVOIqXcIzfWNa4PA==,type:str]
+sops:
+    kms: []
+    gcp_kms: []
+    azure_kv: []
+    hc_vault: []
+    age:
+        - recipient: age1g0exjqgq9l52m8g7hqkqelc3kcam4wwlkngzjhn5wv6dzxfjdceqdyfl4t
+          enc: |
+            -----BEGIN AGE ENCRYPTED FILE-----
+            YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSB4dkplWld6WnQ4REhvbnRP
+            aVU0Um03NUdra1hEQjQxTVljMkdzck9uUHpFClVSZXJkZXZpL0UvWk95cVFSOERS
+            WjZQWkpiL2h5WllucWNSZnl5RDRNTzgKLS0tIEd5UmFLYWxwYWpUWFpGNU9veTVJ
+            L2RKOUk5Nk5ReHJPYzFmOGgrTkMyaG8KlalOijcSXMvzcZl1/l5SpookQirw7O9p
+            ZKg26nkxaEi7z+e+froQRet7IDiZW1Bp9Tnhbivg8k4VdzyU3Vr+Fw==
+            -----END AGE ENCRYPTED FILE-----
+    lastmodified: "2026-12-27T10:33:39Z"
+    mac: ENC[AES256_GCM,data:fcy8yvoRv9sMn4z7asBZwQcBQPEMM1GSXSvsFu1Jq9isKFMbrtPNXWs7bnRmn8qSl4sckzsGZdzzKUFISV/r2EXdP9RfOXKW/EdIa984wfGJYCpYK071Jls5KF6/FGfw+gSxFLae719rx2MVHepglUBiZ5GS8Xr3T3bz3TPHDOI=,iv:pc4VY1sL/PxGO1gXWnDU6IWANBuXettga+3GdpU3ca8=,tag:hpDEdrMnJvtQWzOSg+lrLA==,type:str]
+    pgp: []
+    encrypted_regex: ^(data|stringData)$
+    version: 3.9.4

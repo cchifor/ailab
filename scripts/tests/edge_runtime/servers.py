@@ -11,9 +11,13 @@ with a Location and a Set-Cookie carrying fixed sentinels (REPLY_SENTINELS), the
 callback's answer, so the harness can assert they reach the client and never the proxy's logs.
 `X-Test-Reply: no-store` / `cacheable` answer with that Cache-Control, and every answer carries
 X-Test-Seq, a per-server counter, so two identical requests are seen to reach the backend twice.
+`X-Test-Reply: clear-site-data` answers 200 with a Clear-Site-Data (CLEAR_SITE_DATA), which an App host must never
+pass to the browser. `X-Test-Reply: csp` answers 200 with a Content-Security-Policy of its own (OWN_POLICY, the shape
+of sandbox-router's), and `weak-csp` with one that allows workers (WEAK_POLICY): an App host passes either unchanged,
+with worker-src 'none' beside it as a field of its own. The harness imports both from here.
 `X-Test-Reply: upgrade` answers 101 Switching Protocols (Upgrade: websocket) with the same Set-Cookie and
-X-Test-Cookie naming whether a Cookie header arrived, then closes: a 101 has no echo body, so the harness reads what
-reached the backend from that header.
+Clear-Site-Data and X-Test-Cookie naming whether a Cookie header arrived, then closes: a 101 has no echo body, so the
+harness reads what reached the backend from that header.
 
 The auth stand-in answers by the request's `X-Test-Auth` header:
   allow -> 200 with Remote-* identity headers. Remote-Name carries what the auth service itself
@@ -29,10 +33,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SNI = {}
 REPLY_SENTINELS = ["SENTINEL-LOC-4b1d", "SENTINEL-STATE-8e2f", "SENTINEL-SETCOOKIE-6a0c"]
+CLEAR_SITE_DATA = '"cookies", "storage"'  # its "cookies" clears every cookie of the registrable domain
+OWN_POLICY = "default-src 'none'; script-src 'self'; worker-src 'none'"  # an upstream's own policy
+WEAK_POLICY = "script-src 'self'"  # one under which worker-src falls back to script-src: same-origin workers allowed
 REPLIES = {**{str(n): (n, []) for n in (502, 503, 504)},
            "oauth": (303, [("Location", f"https://app.example/auth/ready?code={REPLY_SENTINELS[0]}"
                                         f"&state={REPLY_SENTINELS[1]}"),
                            ("Set-Cookie", f"sp_session={REPLY_SENTINELS[2]}; Path=/; Secure; HttpOnly")]),
+           "clear-site-data": (200, [("Clear-Site-Data", CLEAR_SITE_DATA)]),
+           "csp": (200, [("Content-Security-Policy", OWN_POLICY)]),
+           "weak-csp": (200, [("Content-Security-Policy", WEAK_POLICY)]),
            # an upstream's own cache policy: the proxy must pass it unchanged
            "no-store": (200, [("Cache-Control", "no-store")]),
            "cacheable": (200, [("Cache-Control", "public, max-age=3600")])}
@@ -58,6 +68,7 @@ class Echo(BaseHTTPRequestHandler):
             self.send_header("Upgrade", "websocket")
             self.send_header("Connection", "Upgrade")
             self.send_header("Set-Cookie", f"sp_session={REPLY_SENTINELS[2]}; Path=/; Secure; HttpOnly")
+            self.send_header("Clear-Site-Data", CLEAR_SITE_DATA)
             self.send_header("X-Test-Cookie", "present" if "Cookie" in self.headers else "absent")
             self.end_headers()
             self.wfile.flush()

@@ -6,8 +6,8 @@
 #
 # Exposure trade-off (deliberate, same shape as monitoring/prometheus-lan.yaml): a NodePort cannot
 # path-scope, so the whole OpenBao API is reachable from the LAN. Accepted because (a) the mgmt LAN is
-# single-operator/private and node IPs have no WAN route (public ingress stays cloudflared/tailscale-
-# only, see apps/edge); (b) every request still needs TLS plus a valid token, and the dev-worker
+# single-operator/private and node IPs have no WAN route (public ingress stays cloudflared-only,
+# see apps/edge); (b) every request still needs TLS plus a valid token, and the dev-worker
 # AppRoles get read-only policies scoped to their own KV subtree (devworker-provision-job.yaml);
 # (c) the alternative exposure — a Cloudflare tunnel — would route vault traffic through a third
 # party, rejected in ADR 0020. If LAN trust ever changes, put an authenticating proxy in front of

@@ -49,9 +49,9 @@ Mount `af` (KV v2), prefix `estate/`, one path per system:
 
 | Path | Fields | Where the value came from | Other live homes (rotation must touch ALL) |
 |---|---|---|---|
-| `af/estate/proxmox` | `root_password`, `api_token` | `.env` `NODE_ROOT_PASSWORD`; `pve_api_token` in `terraform.tfvars` | root password: `.env` + typed into the registry-lxc tfvars (root@pam gate; the ai-lxc module that used it was retired 2026-12-08, ADR 0044); api_token: **five** gitignored tfvars files (`tofu/`, `kubernetes/infra{,/agent-nodes,/dev-workers,/runners}`) |
+| `af/estate/proxmox` | `root_password`, `api_token` | `.env` `NODE_ROOT_PASSWORD`; `pve_api_token` in `terraform.tfvars` | root password: `.env` + typed into the registry-lxc tfvars (root@pam gate; the ai-lxc module that used it was retired 2026-12-08, ADR 0044); api_token: **five** gitignored tfvars files (`tofu/`, `kubernetes/infra{,/agent-nodes,/dev-workers,/runners}`), and the operator VM's copy, field `pve_api_token` of `af/operator-hosts/dev-operator` (its bao agent renders it; [openbao-dev-workers.md, "The operator VM (dev-operator)"](openbao-dev-workers.md#the-operator-vm-dev-operator)) |
 | `af/estate/qnap` | `admin_user`, `admin_password` | `.env` `QNAP_SSH_USER` / `QNAP_ADMIN_PASSWORD` | `.env`; possibly the same account as Trident's `kubernetes/apps/qnap-storage/backend-secret.sops.yaml` — VERIFY before rotating, Trident breaks on the next PVC op otherwise |
-| `af/estate/cloudflare` | `api_token` | `.env` `CLOUDFLARE_API_TOKEN` (verified identical to `cloudflare_dns_api_token` in `ansible/secrets/registry.sops.yaml`) | `.env` (tofu provider reads env only); `ansible/secrets/registry.sops.yaml` (certbot on the registry LXC); `kubernetes/apps/infrastructure/cert-manager/cloudflare-api-token.sops.yaml` (DNS-01) — **three consumers, one token** |
+| `af/estate/cloudflare` | `api_token` | `.env` `CLOUDFLARE_API_TOKEN` (verified identical to `cloudflare_dns_api_token` in `ansible/secrets/registry.sops.yaml`) | `.env` (tofu provider reads env only); `ansible/secrets/registry.sops.yaml` (certbot on the registry LXC); `kubernetes/apps/infrastructure/cert-manager/cloudflare-api-token.sops.yaml` (DNS-01) — **three consumers, one token**; and the operator VM's copy, field `cloudflare_api_token` of `af/operator-hosts/dev-operator` (same page as the line above) |
 | `af/estate/registry` | `ci_password`, `oidc_client_secret`, `pull_password`, `trueswarm_ci_password`, `workbricks_ci_password` | `ansible/secrets/registry.sops.yaml` | same SOPS file (zot htpasswd + OIDC); the OIDC secret's pbkdf2 **hash** is separately committed in `kubernetes/apps/apps/auth/authelia-config.yaml`; `pull_password` (read-only user `pull`) is also projected to dev-workers as `af/dev-workers/common` `registry_pull_password` — rotate both; `trueswarm_ci_password` (zot user `trueswarm-ci`, push to `trueswarm/**` only) has a second home, the `cchifor/trueswarm` Gitea Actions secret `REGISTRY_PASSWORD` — rotate both; `workbricks_ci_password` (zot user `workbricks-ci`, push to `workbricks/**` only) likewise lives in the `cchifor/workbricks` Actions secret `REGISTRY_PASSWORD` — rotate both |
 | `af/estate/gitea` | `runner_registration_token` | `ansible/secrets/gitea-runner.sops.yaml` | same SOPS file (5 VM act_runners); the KEDA pool uses its own `operator/ci/runner-registration` |
 | `af/estate/github` | `app_private_key` | `ansible/secrets/github-runner.sops.yaml` | same SOPS file (`github_runner` role → runner VMs) |
@@ -61,7 +61,8 @@ Mount `af` (KV v2), prefix `estate/`, one path per system:
 | `af/estate/strive-realm` | `keycloak_admin_user`, `keycloak_admin_password`, `e2e_worker_usernames`, `e2e_worker_password`, `load_persona_username`, `load_persona_password`, `ops_admin_username`, `ops_admin_password` | live cluster Secrets in ns `strive-ailab`: `keycloak-secrets/admin-password`, `e2e-secrets/worker-password`, `load-secrets/persona-password`, `ops-admin-secrets/persona-password` | **the load persona password: nowhere else at all; the e2e persona password: ONE more home, the SOPS-encrypted worker projection `strive_test_password` in `devworker-seeds.sops.yaml` → `af/dev-workers/common` (docs/runbooks/openbao-dev-workers.md) — rotate it there too** — `e2e-secrets` and `load-secrets` themselves are hand-created (no Flux labels, no owner, in no git repo); **`keycloak_admin_password` and `ops_admin_password`: a SECOND home each** — the platform repo's `deploy/secrets/ailab/keycloak-secrets.enc.yaml` and `deploy/secrets/ailab/ops-admin-secrets.enc.yaml` (Flux SOPS → the live Secrets), so rotation must touch that file AND this seed in the same change, or the escrow silently goes stale (the Job writes the vault only — it cannot revert the live credential). `ops_admin_*` (added 2026-09-22) is the dedicated App-upgrade administrator `ops-admin@localhost` (realm role `admin`, operator tenant) behind the platform repo's `scoped-app-upgrade.yml` lane; its password has a THIRD consumer home, the Gitea Actions secret `STRIVE_ADMIN_TEST_PASSWORD` on `cchifor/platform` (variable `STRIVE_ADMIN_TEST_USER`), set by hand through the Gitea API — rotate all three |
 | `af/estate/cloudlab-win11` | `admin_user`, `admin_password`, `product_key`, `bitlocker_recovery_password`, `bitlocker_recovery_id` | password generated 2026-09-30; `product_key` (the Windows 11 Pro retail key installed on the VM) from the operator's `win.license` file, added the same day for the cloudlab Windows 11 Pro VM `constantin-win-01` (`192.168.0.38`, vmid 6201 on cloud3; `../cloudlab/kubernetes/infra/windows-vm`) — this seed is its ORIGIN, not a copy | **the live Windows account `c4`** (RDP login, local Administrators; the password is set to never expire). `cloudlab/scripts/windows-setup-iso.py` reads it from here at build time into the setup ISO, which is deleted after the install. Rotating = change it in the guest (`Set-LocalUser c4 -Password …`, over the key-only SSH path) AND here, same change — the Job writes only the vault, so a guest-only change leaves this copy stale. `product_key`: no other home in git; the guest holds it installed (`SoftwareLicensingService`). `bitlocker_recovery_*`: the C: RecoveryPassword protector (the VM is sealed to a Proxmox vTPM - a restore without `tpmstate0` or a firmware change asks for it at boot); written by `cloudlab/scripts/windows-bitlocker.py`, which escrows BEFORE enabling protection. A rebuild or protector rotation changes it: re-run that script AND update this seed in the same change, or seed-wins reverts the vault to the dead value |
 | `af/estate/strive-fleet` | `apply_client_secret`, `plan_client_secret` | generated 2026-12-04 (32 random bytes, hex, in memory) for the platform's fleet App upgrade (platform `docs/specs/fleet-app-upgrade`, T09); this seed is their ORIGIN | **their argon2id hashes**, in the platform repo's `deploy/secrets/ailab/strive-gatekeeper/gatekeeper-secrets.enc.yaml` (`stringData.service-registry`, clients `svc-fleet-plan` / `svc-fleet-apply`). Rotating = a new secret here AND a new hash there AND `gatekeeper.serviceRegistry.checksum`, which is a Gatekeeper-rolling change (platform runbook `fleet-app-upgrade.md`, "Rollout, rotation and emergency disablement"). Owner-only on purpose: decision D1 keeps the apply secret off every worker, and the plan secret stays here too because no worker can reach Gatekeeper's `/auth/token` (its IngressRoute does not expose it; the worker grant excludes `strive-gatekeeper`). Consumer: the owner-op host only, injected into `FLEET_PLAN_CLIENT_SECRET` / `FLEET_APPLY_CLIENT_SECRET` of the platform's `scripts/ops/fleet-app-upgrade.py` through the ceremony below or `sops -d` of this seed. Each mint of the apply client fires `GatekeeperFleetApplyTokenMinted` (`strive-edge-rules.yaml`) |
-| `af/estate/unifi` | `api_token` | hand-placed in the vault 2026-09-08 (a UniFi Network API key on the Cloud Key at `192.168.1.152`); seeded from 2026-10-27 so a vault wipe no longer loses it (ADR 0040) | **the UniFi controller itself** (the key is created and revoked in UniFi OS, Settings → Control Plane → Integrations). Read by `scripts/edge/gateway.py` (`just edge-gateway-plan/apply`): `UNIFI_API_KEY`, else this path through the operator ceremony below, else `sops -d` of this seed file (offline, when OpenBao or the cluster is down). Rotating = create the new key in UniFi, update this seed, then revoke the old key — the Job writes only the vault |
+| `af/estate/unifi` | `api_token` | hand-placed in the vault 2026-09-08 (a UniFi Network API key on the Cloud Key at `192.168.1.152`); seeded from 2026-10-27 so a vault wipe no longer loses it (ADR 0040) | **the UniFi controller itself** (the key is created and revoked in UniFi OS, Settings → Control Plane → Integrations). Read by `scripts/edge/gateway.py` (`just edge-gateway-plan/apply`): `UNIFI_API_KEY`, else this path through the scoped login `home-net-unifi` (policy `home-net-unifi-read`, owner decision 2026-12-26; "The UniFi key from the workstation" below), else `sops -d` of this seed file (offline, when OpenBao or the cluster is down). Never with the breakglass token. A second field added here would reach that login too (a grant is per path): `scripts/tests/test_openbao_home_net_unifi.py` holds this path to `api_token` alone. Rotating = create the new key in UniFi, update this seed, then revoke the old key — the Job writes only the vault |
+| `af/estate/unifi-guest-wifi` | `ssid`, `network`, `vlan`, `passphrase` | written 2026-12-25 by the home-network session when it made the guest SSID (before the scoped login existed; the SSID itself is in the document); the field names are as that write made them, and `unifi_key.py put-guest-wifi` prints the live names before it writes | **the UniFi controller itself**: the guest WLAN's passphrase lives there, and this is the copy to hand out. NOT seeded (no SOPS file, not in the estate Job's MATRIX): a vault wipe loses the copy, never the controller's value. Kept current by `python scripts/edge/unifi_key.py put-guest-wifi` through the scoped login `home-net-unifi` (policy `home-net-unifi-guest-wifi`, `read` and `update` on this path alone; owner decision 2026-12-26; "The UniFi key from the workstation" below). Never with the breakglass token. Rotating = set the new passphrase on the controller, then `put-guest-wifi`. After a vault wipe (no snapshot restored) the copy is gone and `put-guest-wifi` cannot create it: the owner re-creates it once with their own login, the four fields with the controller's current passphrase, and `put-guest-wifi` keeps it current from then on. A soft-deleted current version is not gone: the owner restores it with their own login, `bao kv undelete -mount=af -versions=N estate/unifi-guest-wifi`, and does not re-create it |
 | `af/estate/llm-router-sessions` | `session_key` | generated 2026-12-18 inside OpenBao (`sys/tools/random`, 32 bytes as 64 hex digits), never on a disk or in a transcript; this seed is its ESCROW (owner decision 2026-12-18), the first write was the live path ([llm-router-session-key.md](llm-router-session-key.md)) | `af/llm-router/claude-sessions` field `session_key`, projected by ESO into Secret `llm-router/llm-router-sessions` key `session-key` for the router (ailab #2437). The estate Job restores only `af/estate/*`: after a wipe, copy it back to the live path (same page). Rotation must change both and re-encrypt the seed in one change |
 
 **Verified-and-REJECTED candidates (2026-09-10, ADR 0021).** Every `*.sops.yaml` in the repo (57
@@ -81,15 +82,25 @@ split-brain this page exists to prevent:
 > **decrypts nothing**, so it is not a DR artifact and must not be treated as one. Before deleting
 > it, establish whether any *retained* snapshot predates a key change and was encrypted to it.
 
-**Access:** **one** policy grants anything under `estate/*`, and it is deliberately narrow —
-`af-app-dsh` has `read` on `af/data/estate/litellm` (+ its metadata) and nothing else
-(`dsh-provision-job.yaml`, where that grant is pinned into the BASELINE/DESIRED strings so a
-policy rewrite cannot silently drop it). Everything else here is root-tokens-only: no dev-worker
-AppRole and no ESO SecretStore has a grant, and the `cred` helper is denied by design. Widening
-further is a deliberate decision, not a default. Since 2026-09-19 a second ESO SecretStore exists
-(`litellm-store` in ns `ai`, policy `af-app-litellm`, `chatgpt-provision-job.yaml`, ADR 0026), and
-it reads exactly one NON-estate path, `af/litellm/chatgpt` — `estate/*` itself still has the
-single reader this paragraph names.
+**Access:** **three** policies grant anything under `estate/*`, each deliberately narrow and each
+on one path:
+- `af-app-dsh` has `read` on `af/data/estate/litellm` (+ its metadata) and nothing else
+  (`dsh-provision-job.yaml`, where that grant is pinned into the BASELINE/DESIRED strings so a
+  policy rewrite cannot silently drop it).
+- `home-net-unifi-read` has `read` on `af/data/estate/unifi` and nothing else, not even its
+  metadata (`home-net-unifi-provision-job.yaml`, pinned the same way; owner decision 2026-12-26).
+  Its only login is the workstation's, k8s-auth role `home-net-unifi`: see "The UniFi key from
+  the workstation" below.
+- `home-net-unifi-guest-wifi` has `read` and `update` on `af/data/estate/unifi-guest-wifi` (four
+  fields, the guest Wi-Fi passphrase's copy) and nothing else: no create, patch, delete, list or
+  metadata (same Job, pinned the same way; owner decision 2026-12-26). It is the only grant under
+  `estate/*` that writes, and the same login as the line above carries it.
+
+Everything else here is root-tokens-only: no dev-worker AppRole and no ESO SecretStore has a
+grant, and the `cred` helper is denied by design. Widening further is a deliberate decision, not
+a default. Since 2026-09-19 a second ESO SecretStore exists (`litellm-store` in ns `ai`, policy
+`af-app-litellm`, `chatgpt-provision-job.yaml`, ADR 0026), and it reads exactly one NON-estate
+path, `af/litellm/chatgpt` — `estate/*` itself still has only the three grants this paragraph names.
 
 > *Corrected 2026-09-12 — this paragraph previously read "no policy grants `estate/*` to
 > anything", which had been false since before `dsh-provision-job.yaml` landed. It was quoted
@@ -150,8 +161,10 @@ live KV on every run; a key absent from the seed survives. So:
   seed did not restore, so the two must move together. Merge; to make it converge immediately:
   `kubectl --context admin@ai -n openbao delete job openbao-estate-provision` then reconcile the
   `openbao` Kustomization.
-- **After a wipe**: nothing to do — the Job re-seeds the whole subtree (path class in
-  `openbao-recovery.md`); there are no logins against these paths, so nothing needs re-minting.
+- **After a wipe**: nothing to do for the seeded paths — the Job re-seeds every path in its
+  matrix (path class in `openbao-recovery.md`); there are no logins against these paths, so nothing
+  needs re-minting. The unseeded ones are lost: `estate/unifi-guest-wifi` among them, which comes
+  back only as its table row says.
 
 Editing the seeds safely (never through the terminal): from the **main checkout**, current on main —
 a stale `.sops.yaml` is how the 2026-08-31 plaintext near-miss happened —
@@ -175,6 +188,110 @@ BAO_TOKEN="$(kubectl --context admin@ai -n openbao get secret openbao-breakglass
 ```
 
 Pipe the field straight into its consumer; `wc -c` it if you only need to confirm it exists.
+**Not for `estate/unifi`:** that path has its own scoped login, next section.
+
+## The UniFi key from the workstation (scoped login)
+
+Owner decision 2026-12-26. The workstation session that manages the home network reads the UniFi
+controller API key (`af/estate/unifi`, field `api_token`) with a login of its own, and **no longer
+with the breakglass token**. What it holds:
+
+| Piece | What it is | Life |
+|---|---|---|
+| ServiceAccount `openbao-clients/home-net-unifi` (`openbao-clients.yaml`) | the identity; no RBAC, nothing runs in the namespace | until removed from git |
+| its token, minted by `kubectl --context admin@ai create token` for the audience `openbao-home-net-unifi` | the login credential; useless for any other OpenBao role and for the Kubernetes API | **10 minutes** (the API's minimum) |
+| the login's OpenBao token | a **batch** token: not renewable, no child tokens, no `default` policy; its policies are `home-net-unifi-read` and `home-net-unifi-guest-wifi`, no other | **15 minutes** (`token_ttl` = `token_max_ttl`) |
+
+`home-net-unifi-read` is `read` on `af/data/estate/unifi`. Nothing else: no metadata, no list, no
+write, no other path, no `sys/`, not even a lookup of its own token. `home-net-unifi-guest-wifi`
+(owner decision 2026-12-26) is `read` and `update` on `af/data/estate/unifi-guest-wifi`, the copy
+of the guest Wi-Fi passphrase: it rewrites that one document and cannot create it or any other,
+patch or list, or call the delete, destroy, undelete or metadata endpoints. What it does not stop:
+each update adds a version and KV v2 keeps only `max_versions` of them (OpenBao's documented
+default of 10, as nothing here sets it),
+so updates push the oldest out; and `read` reaches every version still kept, so earlier guest
+passphrases too, besides the current one the UniFi key reads from the controller anyway. Both
+policies and the k8s-auth
+role `home-net-unifi` are owned by `home-net-unifi-provision-job.yaml` (Flux, daily); nobody writes
+them by hand. A policy change lands when that Job next runs (it re-runs once a day, when the
+finished Job is reaped), so `check` fails until then. A change that must land at its merge bumps
+the Job's name suffix (`-r2` for the guest policy): a Job of a new name runs as soon as Flux
+applies it.
+
+**The login, stdin only.** Each credential passes on a pipe or stays in memory, never on a command
+line, in a file or in the transcript; print names and lengths, never a value:
+
+```bash
+python scripts/edge/unifi_key.py check            # after a merge or a change: names, lengths, HTTP statuses
+just edge-gateway-plan                            # gateway.py logs in on its own (UNIFI_API_KEY still wins)
+python scripts/edge/unifi_key.py run -- CMD ...   # any other tool: UNIFI_API_KEY in CMD's environment only
+python scripts/edge/unifi_key.py put-guest-wifi --dry-run   # the guest document's field names, nothing written
+<passphrase on stdin> | python scripts/edge/unifi_key.py put-guest-wifi   # or no pipe: a prompt that does not echo
+```
+
+**`put-guest-wifi`** keeps the guest passphrase's copy current after the passphrase changes on the
+controller. It reads `af/estate/unifi-guest-wifi` and prints its version and field NAMES; it writes
+the one field whose name holds `passphrase`, `password` or `psk` (another count refuses: name it
+with `--field NAME`, which must already exist and picks only among passphrase-like fields, so the
+secret never lands in a field such as `ssid`), writes every other field back as it read it, as a
+**check-and-set on the version it read** (a writer in between makes OpenBao refuse it), then reads
+the document back and compares: version one higher, the passphrase field the new value, every other
+field unchanged. It prints booleans, never a value; the passphrase comes from stdin (one line, 8 to
+63 printable ASCII characters) or a prompt, never from argv; a prompt that cannot turn echo off
+is refused before it reads. The same value again writes nothing. A 404 on the read is told apart:
+a document gone after a wipe the owner re-creates once; a soft-deleted current version the owner
+restores with `bao kv undelete -mount=af -versions=N estate/unifi-guest-wifi`; a destroyed one the
+owner writes again.
+
+The same login by hand, on a host with the `bao` CLI (the name is not in the LAN DNS, so the
+address is an IP and the TLS name is set; `jwt=-` reads the token from stdin):
+
+```bash
+export BAO_ADDR=https://192.168.2.41:30820 BAO_TLS_SERVER_NAME=openbao.lan.chifor.me \
+  BAO_CACERT=ansible/roles/openbao_agent/files/ailab-root-ca.crt
+BAO_TOKEN="$(kubectl --context admin@ai -n openbao-clients create token home-net-unifi \
+    --duration=10m --audience=openbao-home-net-unifi \
+  | bao write -field=token auth/kubernetes/login role=home-net-unifi jwt=-)" \
+  bao kv get -mount=af -field=api_token estate/unifi | <consumer>
+```
+
+Apart from the login itself, `check` changes nothing in the vault. It expects: policies
+`[home-net-unifi-guest-wifi, home-net-unifi-read]`, a batch token, not renewable, 900 s, identity
+`home-net-unifi@openbao-clients`. If the login's token is not a batch token with those two policies
+alone, the check stops there and nothing more is sent: such a token might be able to write more or
+to mint children. The token that login minted is not revoked (that would be one more call) and
+stays valid until its TTL ends: tell the owner. Then: `af/estate/unifi` readable with the fields
+`[api_token]`, the key a string that is not empty once stripped, as `fetch()` takes it (its length
+is shown); `af/estate/unifi-guest-wifi` readable (its field names shown, and the field
+`put-guest-wifi` would write; its update is not tried, since that would change it; a 404, a read
+the policy allowed since a refused one answers 403, is a document gone after a wipe, or one whose
+current version is soft-deleted or destroyed, and each is reported as such); 403
+for `estate/proxmox`, `estate/wifi`, the metadata of both, a list, a write to `estate/unifi`,
+`sys/policy`, `sys/auth`, `sys/mounts`, the role, `lookup-self` and `token/create`. The write and
+the token creation cannot change anything, even where a drifted policy allows them
+(`test-home-net-unifi-provision.sh` shows both against a real server): the write is a
+check-and-set at `cas=9007199254740991`, a version no document reaches, which OpenBao refuses
+(400) whether the document exists or not; and a batch token may not create tokens (400,
+`batch tokens cannot create more tokens`). Last, a refused login for a token minted without the
+audience. Any other answer: stop using the login and tell the owner. A field other than
+`api_token` under `estate/unifi` means the grant reads more than the key.
+
+A CA file that is missing or does not load, a NodePort that does not answer with a verified
+certificate, or a broken HTTP exchange is a failed login, never a weaker TLS check: `check`
+reports it, and `gateway.py` goes on to the SOPS estate seeds (the offline fallback, `sops -d`).
+
+**How to cut it off**, fastest first; each is a git change, merged by PR:
+1. Remove the ServiceAccount from `openbao-clients.yaml`. Flux prunes it within the hour (or at a
+   reconcile of the `openbao` Kustomization), and from then on no token minted for it passes
+   TokenReview, the 10-minute ones already minted included. A login token already issued lives on
+   until its 15 minutes are up: batch tokens cannot be revoked.
+2. To retire the role and policies too, change the Job's script to delete the role, then both
+   policies, and keep it for a run (the workbricks-c1 retirement shape). Deleting the Job's file
+   alone undoes nothing in the vault.
+
+The session still holds the cluster-admin kubeconfig, so the breakglass Secret stays within its
+reach: what changed is the use, and the kube-apiserver audit log shows each `create token` and
+each Secret read.
 
 ## Workstation cleanup ceremony (ADR 0021 Phase 5)
 
@@ -234,7 +351,7 @@ it.
   token via the vault provider, scripts via a helper) is the second half of this work.
 - The Proxmox api_token exists in five tfvars copies; collapsing those to one sourced location
   would shrink the rotation surface from six edits to two.
-- The pve/cloud GPU cluster (cloud1–3, 192.168.0.20–.22) has no credential here — it is outside the
+- The pve/cloud GPU cluster (cloud1–3, 192.168.2.20–.22 on Infra since 2026-12-31) has no credential here — it is outside the
   estate's IaC entirely (no tofu root, no ansible group); onboarding it is its own task.
 - `.env` `SSO_PASSWORD` has zero consumers in the repo and is not in `.env.example` — confirm and
   delete rather than escrow.

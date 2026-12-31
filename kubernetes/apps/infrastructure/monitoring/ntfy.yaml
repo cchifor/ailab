@@ -103,12 +103,14 @@ spec:
         # subPath mounts never refresh, and ntfy reads server.yml and the templates only at
         # startup: bump this whenever server.yml OR ailab-alertmanager.yml changes, so the pod
         # restarts onto them (Recreate: a few seconds without ntfy; Alertmanager retries).
-        # 3 = upstream-base-url (2026-12-15).
-        ailab.io/ntfy-template-rev: "3"
+        # Bump it too when ntfy-auth's password changes: the postStart hook sets the `ailab` user's
+        # password from NTFY_ADMIN_PASSWORD, an env var that is read only when the pod starts.
+        # 3 = upstream-base-url (2026-12-15). 4 = the owner's new `ailab` password (2026-12-28).
+        ailab.io/ntfy-template-rev: "4"
     spec:
       containers:
         - name: ntfy
-          image: binwiederhier/ntfy:v2.39.0
+          image: binwiederhier/ntfy:v2.41.0
           args: ["serve"]
           ports:
             - { name: http, containerPort: 80 }

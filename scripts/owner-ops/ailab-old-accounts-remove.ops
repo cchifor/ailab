@@ -1,0 +1,32 @@
+# ailab-old-accounts-remove: conductor-bot and the eight accounts of the AgentForge time that may still write lose their
+# access to cchifor/ailab (owner decision 2026-12-26). With write access each of them can merge an approved change, approve
+# one, and post a false test result.
+#   scripts/gitea-owner-op.sh scripts/owner-ops/ailab-old-accounts-remove.ops             # dry run
+#   scripts/gitea-owner-op.sh scripts/owner-ops/ailab-old-accounts-remove.ops --execute
+# The names are the read-out of 2026-12-26 (ailab-old-accounts-readout.sql): every account of that time with write, and no
+# other. agentforge-ci-bot and agentforge-infra-bot may only read and stay. Run the read-out again right before --execute,
+# and stop when it shows another set.
+# Each DELETE is followed by a GET that must answer 404: Gitea answers a DELETE with 204 also for a name that is no
+# collaborator, so the DELETE alone proves nothing.
+# It deletes the direct collaborator entry and nothing else: the accounts and their access to other repositories stay.
+# Side effect: Gitea takes an account without access off the open issues it is assigned to (planner-bot: #1197).
+# The inverse, one account at a time: ailab-old-accounts-restore.ops.
+# scopes: write:repository
+DELETE /repos/cchifor/ailab/collaborators/conductor-bot - 204
+GET /repos/cchifor/ailab/collaborators/conductor-bot - 404
+DELETE /repos/cchifor/ailab/collaborators/af-reviewer - 204
+GET /repos/cchifor/ailab/collaborators/af-reviewer - 404
+DELETE /repos/cchifor/ailab/collaborators/agentforge-bootstrap-bot - 204
+GET /repos/cchifor/ailab/collaborators/agentforge-bootstrap-bot - 404
+DELETE /repos/cchifor/ailab/collaborators/agentforge-reviewer-bot - 204
+GET /repos/cchifor/ailab/collaborators/agentforge-reviewer-bot - 404
+DELETE /repos/cchifor/ailab/collaborators/impl-bot - 204
+GET /repos/cchifor/ailab/collaborators/impl-bot - 404
+DELETE /repos/cchifor/ailab/collaborators/ops-bot - 204
+GET /repos/cchifor/ailab/collaborators/ops-bot - 404
+DELETE /repos/cchifor/ailab/collaborators/planner-bot - 204
+GET /repos/cchifor/ailab/collaborators/planner-bot - 404
+DELETE /repos/cchifor/ailab/collaborators/reviewer-bot - 204
+GET /repos/cchifor/ailab/collaborators/reviewer-bot - 404
+DELETE /repos/cchifor/ailab/collaborators/tester-bot - 204
+GET /repos/cchifor/ailab/collaborators/tester-bot - 404

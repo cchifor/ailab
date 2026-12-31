@@ -1,0 +1,167 @@
+# The image build driver (relay#1051; docs/runbooks/relay-agent-jobs.md, "The image build").
+# `relay_agent_vm_job.py build`, from the generated ConfigMap. A CronJob: this file keeps its name.
+#
+# What it does, all through the Proxmox API and the guest agent: looks for the build VM the applier's
+# template object creates (in the build pool, with the `relay-image-inputs=` word of THESE inputs in its
+# description), starts it, waits for the verdict the VM writes about its own build, checks it, acknowledges
+# it, waits until the VM says that it is sealed and powers off, takes the cloud-init drive and the relay release's
+# disk (scsi3) off, reads back that they are gone, converts the VM to the template and publishes ConfigMap
+# relay-agent-vm-image. A build that failed, or a VM that went off without saying that it is sealed, is never converted.
+#
+# IT RUNS ON A SCHEDULE, SO NOBODY RE-RUNS IT. Every 5 minutes. One run at a time drives the VM: it holds the lease
+# `build` in ConfigMap relay-agent-vm-watch, and a run that finds it held ends 0. `concurrencyPolicy` is `Allow` for
+# that reason: a run whose node died would otherwise block every later one for as long as the cluster remembers it.
+#   * no build VM of these inputs yet (the plan is not approved, or the image inputs changed and the old
+#     template is still there): the run says `build_waiting` and ends 0, having changed nothing. The next
+#     run looks again. (`"scheduled": true` in jobs.json is what makes "not there yet" an end and not a failure.)
+#   * the template of these inputs exists: the run recognises it, repairs the ConfigMap if it was lost, and
+#     ends 0 after three reads;
+#   * the host is too hot to start a VM: `build_waiting`, reason `heat`, ends 0; the next run asks again;
+#   * a run that was cut off (the node died, the pod was evicted) leaves a VM that builds on. The next run that finds
+#     the lease free takes it over, with the time that the build has left. NOBODY WATCHES THE VM FOR AT MOST EIGHT
+#     MINUTES: a lease of two, a period of five, the start of a pod;
+#   * a run that failed because an API was unreachable: the next one goes on from what Proxmox shows. No `kubectl
+#     delete job`, no TTL to wait out, no attempt counter in Git.
+# The name carries no image version: the driver computes the inputs' marker from what the applier applies.
+#
+# A FAILED BUILD STAYS A FAILURE. backoffLimit 0, and a verdict is never retried into a pass: the run that sees the
+# failure writes it into the VM's description, powers the VM off and fails, which is the alert. Its Job object, and with
+# it the alert, stays for a week; the later runs say `build_closed` and why, and end 0. The repair is a commit: new image
+# inputs (a new release tag), which the template object turns into a new build VM at its next approved plan.
+#
+# READ THE VERDICT (dev worker, read-only):
+#   platform kubectl -n relay-agent-vm logs -l app.kubernetes.io/name=relay-agent-vm-image-build --tail=50
+#   platform kubectl -n relay-agent-vm get configmap relay-agent-vm-image -o yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: relay-agent-vm-image-build
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/name: relay-agent-vm-image-build
+    app.kubernetes.io/part-of: relay-agent-jobs
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Allow # the lease decides, see above
+  startingDeadlineSeconds: 120
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      # Three hours of build, fifteen minutes to make the template of it, and slack for a stop that takes its time.
+      activeDeadlineSeconds: 13200
+      ttlSecondsAfterFinished: 604800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: relay-agent-vm-image-build
+            app.kubernetes.io/part-of: relay-agent-jobs
+            relay-agent-jobs/reaches: proxmox
+        spec:
+          serviceAccountName: relay-agent-image-build
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          enableServiceLinks: false
+          hostNetwork: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          initContainers:
+            # kubectl is one static binary: copied out of the image the estate already pins.
+            - name: kubectl
+              image: docker.io/alpine/k8s:1.34.13@sha256:4011c68d73de6803987509ad1ab9520124a27e31484e3f0e45f95a74ecac7a45
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "-ec", 'cp "$(command -v kubectl)" /tools/kubectl']
+              volumeMounts:
+                - { name: tools, mountPath: /tools }
+              resources:
+                requests: { cpu: 10m, memory: 32Mi }
+                limits: { memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                privileged: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+            # The token goes from the ESO Secret onto the memory-backed volume, and only that volume is
+            # mounted into the container that talks to Proxmox. The value is never an argument or a variable.
+            - name: token
+              image: mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
+              imagePullPolicy: IfNotPresent
+              command:
+                - python3
+                - -B
+                - -c
+                - |
+                  import os
+                  data = open("/secret/pve_api_token", "rb").read()
+                  fd = os.open("/run/relay-agent-token/pve-vm", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o400)
+                  os.write(fd, data)
+                  os.close(fd)
+              volumeMounts:
+                - { name: pve-vm-secret, mountPath: /secret, readOnly: true }
+                - { name: token, mountPath: /run/relay-agent-token }
+              resources:
+                requests: { cpu: 10m, memory: 32Mi }
+                limits: { memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                privileged: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+          containers:
+            - name: build
+              image: mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
+              imagePullPolicy: IfNotPresent
+              command: [python3, -u, -B, /scripts/relay_agent_vm_job.py, build, --config, /config/jobs.json]
+              env:
+                - { name: PATH, value: "/tools:/usr/local/bin:/usr/bin:/bin" }
+                - { name: PYTHONDONTWRITEBYTECODE, value: "1" }
+              volumeMounts:
+                - { name: scripts, mountPath: /scripts, readOnly: true }
+                - { name: config, mountPath: /config, readOnly: true }
+                - { name: tools, mountPath: /tools, readOnly: true }
+                - { name: token, mountPath: /run/relay-agent-token, readOnly: true }
+              resources:
+                requests: { cpu: 10m, memory: 48Mi }
+                limits: { cpu: 200m, memory: 192Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                privileged: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+          volumes:
+            - name: scripts
+              configMap:
+                name: relay-agent-jobs-scripts
+                defaultMode: 0555
+            - name: config
+              configMap:
+                name: relay-agent-jobs-config
+            - name: tools
+              emptyDir:
+                sizeLimit: 128Mi
+            # Memory-backed: the driver refuses a token file on any other file system.
+            - name: token
+              emptyDir:
+                medium: Memory
+                sizeLimit: 1Mi
+            - name: pve-vm-secret
+              secret:
+                secretName: relay-agent-iac-pve-vm
+                defaultMode: 0440
+                items:
+                  - { key: pve_api_token, path: pve_api_token }

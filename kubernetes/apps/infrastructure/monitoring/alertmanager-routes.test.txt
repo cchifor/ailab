@@ -2,7 +2,8 @@
 # scripts/alertmanager-routes-lint.sh (CI: rules-lint) through `amtool config routes test`. Not a kustomize resource.
 #
 # One case per line: the receiver the label set must reach, then the labels. A `#` at the start of a line
-# or after whitespace starts a comment (so a `#` inside a URL stays part of it).
+# or after whitespace starts a comment (so a `#` inside a URL stays part of it). Where a route has `continue`, a
+# label set reaches several receivers: all of them, joined by commas, in the order of the routes.
 # The receivers: `ntfy` is topic ailab-alerts, the owner's phone. `ntfy-low` is topic ailab-alerts-low, the
 # operators' feed. `null` drops the alert. An alert is first-match: a case that lands on the wrong receiver fails CI.
 # Add a case when you add an alert to the phone routes. Add one too when an alert must stay off the phone.
@@ -57,6 +58,21 @@ ntfy      alertname=VLLMContentProbeMissing severity=warning name=vllm-cloud2
 ntfy      alertname=SpecPulseProvisioningSignalMissing severity=warning namespace=specpulse-hosted name=sp-deferred group=SpecPulse
 ntfy      alertname=DevWorkerDiskCritical severity=critical job=dev-worker-node instance=192.168.0.10:9100 mountpoint=/workspace
 
+# RelayAgentSourceNotChecked is a max by (name), RelayAgentControllerStopped a min by (namespace). They go to both: the
+# operators' stream at any hour, the phone from 06:00 to 20:00 UTC, so at 10:00 and not at 03:00. The critical alert after them
+# rings at both. amtool knows no time: those hours, and that no other route has any, are held by
+# scripts/tests/test-alertmanager-config.py.
+ntfy-low,ntfy  alertname=RelayAgentSourceNotChecked severity=warning name=relay-agent-source
+ntfy-low,ntfy  alertname=RelayAgentControllerStopped severity=warning namespace=relay-agent-sdn-controller
+ntfy-low,ntfy  alertname=RelayAgentControllerStopped severity=warning namespace=relay-agent-vm-controller
+ntfy           alertname=RelayAgentSourceUnverified severity=critical name=relay-agent-verified
+ntfy-low       alertname=RelayAgentSourceNotReady severity=warning customresource_kind=GitRepository name=relay-agent-verified
+# A host whose pull of signed releases has not ended well for a day: the operators' stream, by the default route.
+ntfy-low       alertname=RelayAgentHostPullNotCurrent severity=warning job=proxmox-node instance=192.168.0.4:9100
+# The image of the agent VMs is old, or nobody knows how old: the same stream. It has waited for weeks and is no reason to ring.
+ntfy-low       alertname=RelayAgentVmImageOld severity=warning namespace=relay-agent-vm configmap=relay-agent-vm-image
+ntfy-low       alertname=RelayAgentVmImageAgeUnknown severity=warning namespace=relay-agent-vm cronjob=relay-agent-vm-image-build
+
 # A paging name is not enough: the named routes also require severity=warning.
 ntfy-low  alertname=KubeNodeNotReady
 ntfy-low  alertname=KubeNodeNotReady severity=none
@@ -74,7 +90,18 @@ ntfy-low  alertname=McpParamsConsentVisibilityUnconfirmed severity=warning names
 ntfy-low  alertname=McpParamsConsentScrapeMissing severity=warning namespace=strive-ailab
 ntfy-low  alertname=SomethingWithoutSeverity
 
-# Dropped: info, and the inhibition-only alerts.
+# The one info alert that is delivered: the notice of a host network change (relay#1051), with the labels it
+# really carries (host-network-change-rules.test.yaml): from a host's textfile, and from kube-state-metrics for an SDN
+# apply. amtool knows no inhibition: that the InfoInhibitor rule leaves this name out is held by
+# scripts/tests/test-alertmanager-config.py; scripts/tests/test_relay_agent_network_change_alert.py, which runs the labels
+# through routes and inhibitions, comes with the programs that raise the alert.
+ntfy      alertname=HostNetworkChange severity=info phase=before tier=host change_id=ai-node3-v1-20261226T0100Z namespace=monitoring job=proxmox-node instance=192.168.0.4:9100
+ntfy      alertname=HostNetworkChange severity=info phase=after tier=host outcome=applied change_id=ai-node3-v1-20261226T0100Z namespace=monitoring job=proxmox-node instance=192.168.0.4:9100
+ntfy      alertname=HostNetworkChange severity=info phase=before tier=api change_id=sdn-plan-main-0123456789-20261226T0100Z namespace=relay-agent-vm
+ntfy      alertname=HostNetworkChange severity=info phase=after tier=api change_id=sdn-plan-main-0123456789-20261226T0100Z namespace=relay-agent-vm
+null      alertname=HostNetworkChangeX severity=info namespace=monitoring
+
+# Dropped: every other info, and the inhibition-only alerts.
 null      alertname=AiNodeNvmeWearHigh severity=info namespace=monitoring
 null      alertname=KubeNodeNotReady severity=info
 null      alertname=Watchdog severity=none

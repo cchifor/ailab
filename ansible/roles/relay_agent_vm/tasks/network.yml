@@ -1,0 +1,23 @@
+---
+# The guest's network configuration. On the Ubuntu cloud image cloud-init writes it at every boot, into
+# /etc/netplan/50-cloud-init.yaml, and what it wrote on the build machine names that machine's MAC address.
+# cloud-init is purged and that file removed (tasks/exclusions.yml), so without this file a clone would have no
+# network at all. DHCP only: no address, gateway or resolver is written here (the agent segment is operator
+# decides (O1), docs/network-plan.md).
+# Not applied on the build machine (no `netplan apply`): the build keeps the network it has.
+- name: The netplan directory
+  ansible.builtin.file:
+    path: "{{ relay_agent_vm_netplan_file | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# 0600: netplan warns about a configuration that others can read.
+- name: DHCP on the guest's interface (netplan)
+  ansible.builtin.template:
+    src: netplan.yaml.j2
+    dest: "{{ relay_agent_vm_netplan_file }}"
+    owner: root
+    group: root
+    mode: "0600"

@@ -1,0 +1,40 @@
+#cloud-config
+# Managed by ansible (role: relay_agent_vm_build_seed) on the Proxmox host, from a signature-verified release of
+# ailab. docs/runbooks/relay-agent-host-pull.md, "The build seed".
+#
+# The user-data of the Relay agent VM image BUILD VM. NO SECRET is in this file and none may be added: no key,
+# no password, no token, no address. Nobody logs in to the build VM; it converges itself and reports through
+# the guest agent.
+ssh_pwauth: false
+disable_root: true
+package_update: true
+package_upgrade: false
+packages:
+{% for package in relay_agent_vm_build_seed_packages %}
+  - {{ package }}
+{% endfor %}
+write_files:
+  # What the wrapper builds: ailab at the exact commit the host verified, and the image inputs of that commit.
+  - path: /etc/relay-agent-vm-build/build.env
+    owner: root:root
+    permissions: "0644"
+    content: |
+      RELAY_AGENT_BUILD_AILAB_URL={{ relay_agent_vm_build_seed_repo_url_effective }}
+      RELAY_AGENT_BUILD_AILAB_COMMIT={{ relay_agent_vm_build_seed_commit }}
+      RELAY_AGENT_BUILD_INPUTS={{ relay_agent_vm_build_seed_inputs_path }}
+  # scripts/relay-agent-vm-build-guest.sh of the same release, byte for byte.
+  - path: /usr/local/sbin/relay-agent-vm-build-guest
+    owner: root:root
+    permissions: "0755"
+    encoding: b64
+    content: {{ relay_agent_vm_build_seed_wrapper_b64 }}
+runcmd:
+  - [systemctl, start, --no-block, qemu-guest-agent.service]
+  # A transient unit of its own, outside cloud-init's control group: the image role purges cloud-init, and
+  # that must not end the build.
+  - - systemd-run
+    - --unit=relay-agent-vm-build
+    - --no-block
+    - --property=EnvironmentFile=/etc/relay-agent-vm-build/build.env
+    - --property=StandardOutput=journal+console
+    - /usr/local/sbin/relay-agent-vm-build-guest

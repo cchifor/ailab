@@ -10,7 +10,16 @@ written for 1.26.1 → 1.27.3 (chart 12.6.0 → 12.7.0, 2026-11-08); the plan an
 
 - **No rollback remediation.** `kubernetes/apps/apps/gitea/gitea.yaml` sets `upgrade.strategy.name: RetryOnFailure`:
   a failed or slow upgrade is retried and never rolled back.
-- **Pinned image.** The release pins `image.tag`, so the chart's default appVersion never slips in unreviewed.
+- **Pinned image, in two places.** The release pins `image.tag`, so the chart's default appVersion never slips in unreviewed.
+  The Job that makes the key of the merges runs the same image, by tag and digest:
+  `kubernetes/apps/apps/gitea/merge-key/merge-key.yaml`. The change that upgrades Gitea moves both. The digest is the one of the
+  index, the first `Digest:` line of `docker buildx imagetools inspect docker.gitea.com/gitea:<version>-rootless`.
+  `scripts/tests/test_gitea_merge_key.py` fails when the two tags differ, and `scripts/tests/test-gitea-merge-signing.sh` when the
+  digest is not the one that the registry gives for the tag: a wrong one, or one that stayed behind.
+- **The key of the merges comes first.** Helm changes nothing of the forge while Secret `gitea-merge-key` has no fingerprint
+  (HelmRelease `gitea` says `ValuesError`). So look before you freeze anything, and start no upgrade without it:
+  `kubectl -n gitea get secret gitea-merge-key -o jsonpath='{.data.fingerprint}' | wc -c` is 56 with a key and 0 without one.
+  CI runs the signing under the new image before the merge: `docs/runbooks/gitea-merge-signing.md`.
 - **No native database backup.** infra-pg has no WAL archive or Barman, and Velero skips its data volumes. The upgrade
   backup is therefore a `pg_dump` taken during a write freeze, kept off-cluster.
 - **`app.ini` is merged, never rewritten.** The chart's `init-app-ini` container runs
@@ -169,7 +178,8 @@ Tools: `kubectl --context admin@ai`, `helm` 4.x, Docker. Owner-only API steps us
      Ready for its current generation (HelmRelease revisions name charts, not Git commits);
    - `scripts/gitea-api.sh GET /user`;
    - clone and push a scratch branch, and a CI run on it goes green (runner pick-up, logs, artifacts);
-   - a merged PR mirrors to GitHub;
+   - a merged PR mirrors to GitHub, and an approved one still has the forge's signature
+     (`docs/runbooks/gitea-merge-signing.md`, "The check afterwards");
    - a real OIDC login through Authelia (the owner);
    - the reviewer bots post a review;
    - the credential-inventory metrics are present.

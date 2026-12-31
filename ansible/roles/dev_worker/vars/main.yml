@@ -12,8 +12,23 @@ dev_worker_openbao_switch_files:
   - helmtest-kubeconfig.ctmpl
   - platform-kubeconfig.ctmpl
   - platform-pgpass.ctmpl
+  - github-hosts.ctmpl
+
+# The first line of every ~/.config/gh/hosts.yml the agent renders (templates/github-hosts.ctmpl.j2), and the
+# content of the record the switch keeps while it renders them. Without that record, it is how
+# tasks/github_credential.yml tells a rendered file from a login made by hand with `gh auth login`, which has
+# no such line, when a host stops rendering the GitHub login.
+dev_worker_github_hosts_marker: "# Rendered by the OpenBao agent (ansible role dev_worker) from af/dev-workers: do not edit"
+# gh as the git credential helper for github.com (tasks/github_credential.yml): the cli.github.com apt
+# package's path (tasks/tooling_extras.yml).
+dev_worker_github_gh_bin: /usr/bin/gh
 
 # Ranges no dev_worker_docker_address_pools entry may overlap (tasks/docker.yml): the home LAN, which
 # is a /23 (docs/network-plan.md). A Docker network on it makes the LAN unreachable from every container.
+# And the Lab VLAN (C1, 2026-12-29): the worker's own network and gateway once it has moved there, so a
+# Docker network on it would cut the worker's containers off their own gateway. Forbidden, never allocated.
 dev_worker_docker_pool_forbidden_cidrs:
   - 192.168.0.0/23
+  - 192.168.3.0/24
+  # The Infra VLAN (C2): the operator VM's network once it has moved, and the lab's infrastructure.
+  - 192.168.2.0/24

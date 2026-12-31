@@ -7,10 +7,105 @@ rewrite its identity/token/service settings, approve access, enable ACP launches
 or start an agent. Relay's R0 rollout remains incomplete until the actual worker
 inventory, logout/reboot and fresh hub heartbeat checks pass.
 
+On a host the program is `/opt/relay/connector/<sha>/relay-connector`. `<sha>` is the whole SHA-256 of that file, all 64
+characters as `sha256sum` prints them, and the role names the directory in the same way. (The 16 characters in a state
+path, `f765a05a957da5b4`, are something else: the start of the SHA-256 of the hub's address.) Nothing puts the program on
+`PATH`: where this page writes `relay-connector` alone, it means that file.
+
 ## Release and inventory
 
+**Relay v0.31.3** (release workflow run 221360, 2026-12-31, source
+`45ff4081d1155bf2960bd1c3cb9d2a5a13a3eda9`) is the default connector release:
+
+| Field | Pin |
+|---|---|
+| Source | `45ff4081d1155bf2960bd1c3cb9d2a5a13a3eda9` |
+| Linux amd64 SHA-256 | `6f7f0da26391b4ecae25202c05c3b0085989730d65a41258b0a77e951fcaf256` |
+| Linux arm64 SHA-256 | `a7ef337109c72efae4c674884a3d285bded950a714d7fbba1457b6b9ca58d596` |
+
+The hashes are the `connectorHashes` of the release run's receipt, `deployment-images-221360.json`: the run writes them
+after it has downloaded the published files and compared them with the release's `manifest.json`. The file that is
+fetched for a worker must have the pinned hash ([below](#converge-one-worker)). No worker runs arm64.
+
+**What changes on a worker since v0.10.11:**
+
+- **Leaving a watched pane no longer ends the worker's tmux server** (Relay #1109). The connector ended its own tmux
+  client at once, whatever tmux was doing, and at some moments that ended the tmux server with every session on it.
+  Now it first waits for tmux's answer, and for another client that is just attaching, each for at most 2 seconds.
+- **The unit says `KillMode=mixed`.** A stop signals the connector alone. It ends its tmux clients itself, all together
+  and within about 7 seconds (`TimeoutStopSec` is 15), and systemd kills what is left of them. The template follows the
+  pin, so an older pin keeps `control-group`.
+- **Not covered: a connector that crashes or is killed** (by the watchdog or `MemoryMax`, for example). It cannot end
+  its tmux clients in an orderly way, so that moment carries the old risk for the tmux server. systemd kills those
+  clients as soon as the connector is gone (checked with systemd 257), at the latest after `TimeoutStopSec`, and starts
+  the connector again 10 seconds later.
+- **The log often says what tmux said** when a watched pane or a Full tmux view ends because a tmux command failed. Some
+  failures still come without it: an input, a paste, a resize or a capture of the screen that tmux refused, and some
+  steps of a Full tmux view. At every start the log also names a unit that still has `KillMode=control-group`; the role
+  writes the unit together with the binary, so a converged worker never logs that.
+- **`HTTPS_PROXY` and `NO_PROXY` now count for the connection that carries the panes too**, and so do `https_proxy` and
+  `no_proxy`. The role writes none of the four, so nothing changes on a worker where `systemctl --user show-environment`
+  lists none of them. A proxy is `http://host:port`; without a port it means port 80. An `https://` proxy, or one with a
+  login, a path or a query, is an error.
+- **What stays:** the state file (either connector reads what the other one wrote), the approval, the name, the sockets
+  and what `status --json` says. The connector and the hub can be updated in either order.
+
+**Not covered yet: a Full tmux view.** Close it in the browser. Do not suspend it (tmux's prefix, then Ctrl+z): that
+ends the tmux server every time. Do not detach inside it either (tmux's prefix, then `d`) or from the worker
+(`detach-client`): that can still end the server, until the view gets its own change.
+
+**Roll out one worker at a time**, dev-worker-1, then -2, -3 and -4. The connector that runs until then still ends its
+tmux clients in the old way, also when the role restarts it, so nobody may watch a pane at that moment:
+
+1. **Nobody watches a pane of this worker.** Before anything is closed or left, ask on the worker, as the execution
+   user:
+
+   ```sh
+   tmux list-sessions -F '#{pid} #{start_time}'
+   tmux list-clients -F '#{client_control_mode} #{session_name}'
+   ```
+
+   The first command prints the tmux server, the same line once for each session. Note that line: it has to be the same
+   one until the end. If the lines differ, stop. In what the second command prints, Relay's client for a watched pane is
+   a line that begins with `1`; a Full tmux view is a line with a `relay-view-` session. Each worker has one tmux
+   server, on the default socket; on a host with more sockets, ask each one with `tmux -S <socket>`.
+
+   - **Best is a moment without such a line.** Then nothing has to be left, and leaving carries no risk.
+   - **If there is one,** close the Full tmux views in the browser. Leave the panes in Relay one at a time, for a page
+     without a terminal and not for the next pane. Leave a pane only once its screen has appeared, and while nothing
+     prints in **any** window of its tmux session: output in any window of the session counts, not only in the pane
+     itself. Every login on a worker joins the one session `main`, so that session is often busy. Then this one leave
+     carries the old connector's risk, as every leave did until now.
+   - **After leaving,** `tmux list-sessions` as above must print the line you noted, and no other one. If it does not,
+     stop, and look at the agents on this worker before going on: their tmux server ended. A new one can have the old
+     names and screens, because tmux-continuum restores them.
+2. **Converge this worker** as in [Converge one worker](#converge-one-worker), with
+   `~/.ailab-converge/artifacts/relay-connector/v0.31.3/relay-connector-linux-amd64` as `relay_connector_source`. After
+   the `--check` run and right before the real one, ask as in step 1 once more: somebody may have opened a pane. The
+   role loads the new unit and then restarts the connector once: a short gap in the console. systemd already stops the
+   old connector by the new unit's `KillMode` (checked with systemd 252), but that connector ends its tmux clients
+   itself then, in the old way. A host that `service install` set up restarts once too, although its `--check` run says
+   that nothing changes.
+3. **Look at it.** `/opt/relay/connector/<sha>/relay-connector --state <state file> status --json`, with the amd64 hash
+   above as `<sha>`, says `"state": "fresh"` at the top level, and inside `"status"` it says `"connected": true` and
+   `"version": "0.31.3"`. `systemctl --user show relay-connector-<UUID>.service -p KillMode` says `KillMode=mixed`, its
+   log has no line about `KillMode=control-group`, and the tmux server is the one noted. Open a pane in Relay and leave
+   it: it is still the same tmux server.
+
+**Roll back** to v0.10.11 with one change on main: `relay_connector_release` in
+`ansible/roles/relay_connector/defaults/main.yml` gets that version and the three values below. Nothing else changes,
+this page neither: `scripts/tests/test_relay_connector_release.py` accepts the pin of this release and that of the one
+below. The owner approves a change of that file, as for every pin, so the way back waits for that yes. Then converge one
+worker at a time, with the v0.10.11 binary.
+
+Here too nobody may watch a pane at the real run. So ask as in step 1, note the tmux server first, and ask once more
+after the `--check` run: the role loads the older unit before it stops the new connector, and that unit signals the tmux
+clients together with it. A pane that is open can be left at any time before that, because v0.31.3 waits for tmux. The
+tmux server must be the same one after leaving and after the run, as in step 1. After the way back, every leave carries
+the old connector's risk again.
+
 **Relay v0.10.11** (release workflow run 145909, 2026-11-22, source
-`12ea8d52cda75fe67519ffd700c5e43ea9116ef0`) is the default connector release:
+`12ea8d52cda75fe67519ffd700c5e43ea9116ef0`), the previous connector release and the rollback target:
 
 | Field | Pin |
 |---|---|
@@ -35,7 +130,7 @@ the hub pin. Mixed versions are safe both ways: a v0.10.10 hub ignores the Claud
 connector sends none. **Roll back** by repinning v0.10.10 (below) and converging.
 
 **Relay v0.10.10** (release workflow run 145785, 2026-11-22, source
-`716c2ed8a8090cd5b38799adb39d99cf89550026`), the previous connector release and the rollback target:
+`716c2ed8a8090cd5b38799adb39d99cf89550026`), the connector release before that one:
 
 | Field | Pin |
 |---|---|
@@ -87,7 +182,7 @@ files and the tagged sources. What it changes:
 Roll out the hub first (Flux), then `just relay-agent-skill` one worker at a time. The hook command
 does not change, and no connector converge is needed.
 
-The previous connector release, and the rollback target, is the v0.9.0 connector manifest from Relay release
+The connector release before v0.10.10 is the v0.9.0 connector manifest from Relay release
 [v0.9.0](https://git.chifor.me/cchifor/relay/releases/tag/v0.9.0) (release
 workflow run 120163, 2026-11-04). The upgraded hub serves the same manifest at
 `https://relay.chifor.me/downloads/connector/v0.9.0/manifest.json`:
@@ -138,9 +233,10 @@ full plan is `docs/plans/2026-11-03-agent-bus-skill/plan.md` in the relay reposi
   - limits `MemoryMax=1G`, `TasksMax=1024` and `LimitNOFILE=8192`, sized by a soak with 500 agents and
     64 Full tmux views.
 
-  Changing the unit makes the role restart the connector service. That restart never touches the agents'
-  tmux servers: `KillMode=control-group` covers only the connector and its own tmux clients, as
-  qualified under a real `systemd --user`.
+  Changing the unit makes the role restart the connector service. `KillMode=control-group` covers only
+  the connector and its own tmux clients, not the agents' tmux servers, as qualified under a real
+  `systemd --user`. How a tmux client ends can still matter to its tmux server, so before v0.31.3
+  nobody may watch a pane of the worker then (step 1 of the roll out at the top).
 
 **Roll out in this order**, and stop at any step whose check fails. No agent or tmux session is ever restarted.
 
@@ -250,8 +346,9 @@ each of these was checked on 2026-10-15 against an isolated database:
 - v0.7.1's real-tmux end-to-end suite passes with the 0.7.2 connector. The v0.7.1
   hub ignores the new start-time, position and server-report fields.
 
-The connector role only changes the content-addressed binary pin. Its service
-unit, identity checks and activation gates are unchanged.
+The connector role only changes the content-addressed binary pin, and the service unit
+where the pinned release has another one. Its identity checks and activation gates are
+unchanged.
 
 Obtain the versioned binary on the controller from that reviewed release and
 compare the manifest/source/digest. Pass its local absolute path; workers never
@@ -290,13 +387,15 @@ unsupported by this role; establish approval through the existing connector/hub
 workflow before adoption rather than inferring it from a missing field. Do not copy a worker token
 into Ansible variables, logs or operator handoff files.
 
-## Current inventory (2026-10-14)
+## Current inventory
 
 Each dev-worker has its pin in `ansible/host_vars/dev-worker-N.yml`. The pins record each
-identity's `service` block as read back on the host. The owner approved all four account-scope
-identities in Relay on 2026-10-14 at 13:33 UTC, before the pins merged. Each identity's local
-`phase` was `approved` when the pin was written, so the role's phase check passes. The installed
-version is whatever the role last applied (`/opt/relay/connector/applied-<UUID>.json`), not this table.
+identity's `service` block as read back on the host. The owner approved the account-scope
+identities of dev-worker-1 to -4 in Relay on 2026-10-14 at 13:33 UTC, before the pins merged. Those of
+dev-worker-5 and -6 were approved on 2026-12-31 at 20:11 and 20:12 UTC. Each identity's local `phase` was
+`approved` before its pin merged, so the role's phase check passes. The installed version is whatever the
+role last applied (`/opt/relay/connector/applied-<UUID>.json`), not this table.
+`scripts/tests/test_relay_connector_hosts.py` holds the pins and this table together.
 
 | Worker | Installation UUID | State file | Sockets | Origin of the installation |
 |---|---|---|---|---|
@@ -304,6 +403,8 @@ version is whatever the role last applied (`/opt/relay/connector/applied-<UUID>.
 | dev-worker-2 | `14123362-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['']` (default) | new 2026-10-14 |
 | dev-worker-3 | `47405392-…` | `~/.local/state/relay/relay.chifor.me/connector.json` | `['']` (default) | migrated from the v0.2.2 `join` runner in tmux session `relay-chifor` (removed) |
 | dev-worker-4 | `a7366b7a-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['/tmp/tmux-1000/default']` | service mode since 2026-10-04. Its install recorded the default socket's explicit path |
+| dev-worker-5 | `95347d33-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['']` (default) | new 2026-12-31 |
+| dev-worker-6 | `2dcb4728-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['']` (default) | new 2026-12-31 |
 
 dev-worker-1 and dev-worker-3 kept their original state paths: `service install --state` on the
 existing identity keeps the UUID and credential, and only the scope change needed a fresh approval.
@@ -328,6 +429,72 @@ The controller binary lives in the WSL converge clone's sibling directory,
 Windows (WSL has no internet) and checked against the pinned SHA-256. Pass it with
 `-e relay_connector_source=…`; it is not committed.
 
+## Enrol a new host
+
+The role adopts an identity and never makes one. A new host gets its identity once, with the pinned connector's own
+`service install`, and a Relay administrator approves it. Do one host at a time, and use the pinned binary from the
+start: the hub's `/downloads/connector/` holds only the connector of the hub's own release, so the file comes from the
+pinned release in the forge. A connected host shares the tmux sessions of the account on the configured sockets.
+
+1. **The binary.** On the controller, `sha256sum` of the file named above must print the pinned amd64 hash: `<sha>`
+   below, with all its 64 characters. Put it where the role puts it, from `ansible/`:
+
+   ```sh
+   ansible <host> -b -m ansible.builtin.file -a "path=/opt/relay/connector/<sha> state=directory owner=root group=root mode=0755"
+   ansible <host> -b -m ansible.builtin.copy -a "src=<file> dest=/opt/relay/connector/<sha>/relay-connector owner=root group=root mode=0755"
+   ```
+
+   On the host, `sha256sum /opt/relay/connector/<sha>/relay-connector` prints `<sha>` again. Do not start it otherwise.
+2. **What the host needs**, read as the execution user: `tmux -V` says 3.2 or later, `loginctl show-user "$USER"
+   --property=Linger --value` says `yes`, `systemctl --user is-system-running` answers `running` or `degraded`,
+   `curl -sS https://relay.chifor.me/health` answers `{"status":"ok"}` and not the edge's 403 page, and
+   `ls ~/.local/state/relay ~/.config/relay-connector` finds neither directory (an identity that is there is adopted,
+   not replaced).
+3. **What Relay needs:** Settings > Connect > "Anonymous host requests" is "Allow". With "Require a connect code", an
+   operator or administrator gets a code first (Connect host > Linux host > "Get connect code"; it is good for 15
+   minutes). As the execution user, `/opt/relay/connector/<sha>/relay-connector claim save --url https://relay.chifor.me`
+   asks for it without showing it and prints the path of its file, which step 4 needs. Without a code `service install`
+   still ends well, and the journal says "This Relay takes new hosts only with a connect code from the console"; the
+   connector asks again every 5 minutes.
+4. **Ask**, as the execution user, with one of the two:
+
+   ```sh
+   # "Allow":
+   /opt/relay/connector/<sha>/relay-connector service install --url https://relay.chifor.me --name <host>
+   # "Require a connect code":
+   /opt/relay/connector/<sha>/relay-connector service install --url https://relay.chifor.me --name <host> --claim-file <path that claim save printed>
+   ```
+
+   It prints the unit `relay-connector-<UUID>.service`, the state file and "Boot persistence verified". The UUID is the
+   installation id. The credential stays in the state file (0600) and is never printed.
+5. **Approve**, as a Relay administrator, at `https://relay.chifor.me/#/fleet?selected=host:<UUID>` (the connector prints
+   the same page without the host). Compare the installation id, the account and the sockets with step 4, then "Approve
+   host…" and "Approve host". A request expires after 24 hours; the connector then asks again by itself, for 7 days,
+   with the same installation id. When its journal says "No approval in 7 days", a restart of the unit
+   (`systemctl --user restart relay-connector-<UUID>.service`) asks again. The requests of dev-worker-5 and -6 were approved
+   without the browser, with `approve-host` ([relay.md](relay.md#operator-automation-identity-just-in-time-admin-2026-11-16),
+   "Approving a host an owner decision names"), under a decision for these two names alone.
+6. **Check**, as the execution user:
+
+   ```sh
+   /opt/relay/connector/<sha>/relay-connector --state <state file> status --json | jq -c '{state, connected: .status.connected, version: .status.version}'
+   jq -c '{id, phase, service}' <state file>
+   ```
+
+   The first says `fresh`, `true` and the pinned version, the second `approved` with the name, the sockets and the
+   account. Never print the whole state file: it holds the credential.
+7. **Pin:** the UUID goes into `ansible/host_vars/<host>.yml` and the table above. Once that is merged, converge as below.
+   The first converge finds the unit as the role writes it, and changes at most its mode or its directory's. It restarts
+   the connector once all the same, because the role has no receipt of this host yet. The state file stays as it is, and
+   a second converge reports `changed=0`. If `--check --diff` shows a line of the unit, stop there: `service install`
+   writes a proxy from its environment or its options into the unit, and a CA bundle, and the role's unit has neither.
+
+**Back out** at any step: `/opt/relay/connector/<sha>/relay-connector --state <state file> service uninstall`, as the
+execution user, stops and removes the unit and keeps the identity. After step 7, first take the block out of
+`ansible/host_vars/<host>.yml` and the row out of the table, in one request, and uninstall when it is merged; a converge
+would install the unit again. In Relay, "Block…" refuses a request that waits, and "Revoke…" cuts an approved host off;
+"Unblock host" there makes a new request of the same identity. A new identity starts with the state directory removed.
+
 ## Converge one worker
 
 On the existing Ansible control node, use its normal reviewed inventory:
@@ -340,7 +507,8 @@ ansible-playbook relay-connectors.yml --limit <reviewed-worker> -e @<host-vars-f
 
 Staging requires a reachable user manager and the selected connector service
 inactive/dead with no pending job. It never stops a running service for you.
-For an intentional online upgrade, review the reconnect window, set
+For an intentional online upgrade, review the reconnect window, see that nobody watches
+a pane of the worker (step 1 under [Release and inventory](#release-and-inventory)), set
 `relay_connector_manage_service: true` and rerun. Linger must already be enabled
 by the worker account bootstrap; the role checks it and never silently grants it.
 Only the selected service is enabled/restarted. Tmux sessions, other connectors,

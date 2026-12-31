@@ -1,0 +1,13 @@
+---
+galaxy_info:
+  role_name: dev_operator
+  # author and license: ansible-lint's schema[meta] requires both (as in relay_agent_vm). Not published.
+  author: ailab
+  license: proprietary
+  description: The operator VM - the dev-worker tool set, the operator tools and the admin set from OpenBao (Ubuntu 24.04)
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - noble
+dependencies: []

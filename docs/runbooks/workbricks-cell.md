@@ -24,7 +24,8 @@ DNS and GitOps change, is requested by the Workbricks team in their `operator-re
 | OR-11 | VAPs `workbricks-c1-{gateway-attachment,service-exposure,no-sa-token-secrets,scrape-scope,secret-store-scope,operator-owned}`: the paths other controllers would carry outside the cell | `infrastructure/workbricks-c1-operator/cell-admission-guards.yaml` |
 | OR-12 | zot push user `workbricks-ci` (`workbricks/**`, no delete); Actions secrets on `cchifor/workbricks` | `ansible/roles/registry_zot/defaults/main.yml`, `docs/runbooks/registry-cache.md` |
 | ADR 0051 | Image signing, vault side: transit keys `workbricks-c1-image` and `-standby` (the Job logs both public keys), k8s-auth roles `workbricks-c1-image-signer` (SA `workbricks-image-signer`, audience `openbao-workbricks-image-signer`) and `workbricks-release-secrets` (KV `af/workbricks/release/*`) | `infrastructure/security/openbao/workbricks-c1-provision-job.yaml` |
-| ADR 0051 | Namespace `workbricks-release` for the image signer Job: PSA `restricted`, default deny, no `workbricks/cell` label; VAPs `workbricks-release-{workloads,tokens,no-sa-token-secrets,secret-stores}` decide who may run pods, mint tokens or define secret stores there. **Cluster-wide:** `workbricks-release-secret-stores` also lets only Flux create a ClusterSecretStore or ClusterGenerator anywhere in the cluster (none existed when it merged); a future one from helm-controller, an operator or an impersonating Kustomization is refused until the policy says otherwise | `infrastructure/workbricks-release/`, `clusters/ai/workbricks-release.yaml` |
+| ADR 0051 | Namespace `workbricks-release` for the image signer Job: PSA `restricted`, default deny, no `workbricks/cell` label; VAPs `workbricks-release-{workloads,tokens,no-sa-token-secrets,secret-stores,configmaps}` decide who may run pods, mint tokens, define secret stores or write ConfigMaps (the signer's code) there. **Cluster-wide:** `workbricks-release-secret-stores` also lets only Flux create a ClusterSecretStore or ClusterGenerator anywhere in the cluster (none existed when it merged); a future one from helm-controller, an operator or an impersonating Kustomization is refused until the policy says otherwise | `infrastructure/workbricks-release/`, `clusters/ai/workbricks-release.yaml` |
+| ADR 0051 | Image admission: Kyverno `ImageValidatingPolicy` `workbricks-c1-images` (and `-ephemeral`, the same checks on the `pods/ephemeralcontainers` subresource) on every `workbricks/cell=c1` namespace: every container, init and ephemeral image (Pods, and the pod templates of Deployments, StatefulSets, DaemonSets, Jobs and CronJobs) is `registry.chifor.me/workbricks/{sandbox,sandbox-router}@sha256:` signed by the active or standby key (legacy `.sig`, offline), or, in `workbricks-c1-data` only, a digest on the policy's allowlist: the cell's database `registry.chifor.me/cloudnative-pg/postgresql:17.11@sha256:70664ebc…` (the CloudNativePG Cluster's `imageName`; the tag stays because CloudNativePG reads the major version from it), pooler `registry.chifor.me/cloudnative-pg/pgbouncer@sha256:9bce905b…` and object store `registry.chifor.me/rustfs/rustfs@sha256:9ca95595…`, third-party images pinned and reviewed, unsigned by design, through the zot mirror by digest (full digests in `policy/image-policy.yaml`, pinned by `scripts/tests/test_workbricks_c1_images.py`); one per-container exception (ADR 0051, decision 3 as amended): CloudNativePG's `bootstrap-controller` init container with an image on `cnpgImages`, in `workbricks-c1-data` only, in writes by the operator's ServiceAccount and the controllers acting for it. Its negative tests: one dry-run Job per cell namespace in `workbricks-release`, shipped by the `workbricks-release` Flux unit (its guards admit a Flux-written Job only from that unit; it depends on `workbricks-c1-images`, so the policies are in place first), as the reconciler (SA `workbricks-c1-images-test` holds one grant, impersonating it; **that is the reconciler's full write power in the cell**: only the runner's `dryRun=All` keeps the tests from storing anything, and `workbricks-release`'s guards decide who may run as the SA or mint its token), over the case list `cases.json` that CI's kind run (`.gitea/workflows/workbricks-c1-images.yaml`) also runs. Public keys: `docs/keys/workbricks-c1-image{,-standby}.pub` | `infrastructure/workbricks-c1-images/` (the policies in `policy/`), `clusters/ai/workbricks-c1-images.yaml`, `clusters/ai/workbricks-release.yaml` |
 | OR-13 | Cilium socket LB pinned off | `kubernetes/infra/bootstrap/cilium-values.yaml` |
 | interim | `*.c1.sandbox.chifor.me` reaches `sandbox-router` (`workbricks-c1`, 8080) through the edge proxy: the LAN admin tier only, no public record, cookies dropped both ways, until a cell Gateway replaces it. The cell's default-deny must admit `edge/edge-proxy` (`app.kubernetes.io/name: edge-proxy`) to the router's 8080 | `kubernetes/edge/hostnames.yaml` `sandbox-c1-apps`, `docs/runbooks/edge-ingress.md` § Workbricks Apps |
 
@@ -43,6 +44,173 @@ of the table above), and goes straight from `sops` into the script. `REGISTRY_US
 **Do not set these until the release signer (#2683) and the Kyverno image policy are live and verified. CI's push
 credential is acceptable only because admission refuses any image the in-cluster signer didn't sign (owner,
 2026-12-25).**
+
+"Live and verified" means, at the intended main revision `REV` (read-only; it must print `OK` and exit 0):
+
+```bash
+git fetch https://git.chifor.me/cchifor/ailab main && REV="$(git rev-parse FETCH_HEAD)"
+python3 kubernetes/apps/infrastructure/workbricks-c1-images/live_gate.py --context admin@ai --revision "$REV"
+```
+
+`live_gate.py` requires the `workbricks-c1-images` Flux Kustomization (the policies) and the `workbricks-release`
+one (it ships the Jobs) Ready for their current generation with `lastAppliedRevision` at `REV` (a delayed or failed
+reconciliation leaves one at an older revision, and the gate fails), both ImageValidatingPolicies ready, CloudNativePG's
+operator Deployment (`cnpg-system/cnpg-operator-cloudnative-pg`) with its `OPERATOR_IMAGE_NAME` on both policies'
+`cnpgImages` and its ServiceAccount equal to their requester string, the ReplicaSet guard enforcing and every
+ReplicaSet in `workbricks-c1-data` that carries `bootstrap-controller` created after it began to (each with replicas
+above 0 with a template the live policy still admits; see the ReplicaSet check below), and the three Jobs Complete with a `RESULT` line that is `"ok": true`,
+`"reasons_checked": true`, and whose `inputs` (the sha256 of `admission_cases.py`, `cases.json`, `image-policy.yaml` and `live-images.json` as
+the Job mounted them) equal those files at `REV`. So the Jobs tested the policy that revision holds, not an older
+one. Check this AND that the latest `workbricks-c1-images` CI run on main carries the artifact `workbricks-c1-images-kind` whose
+`summary.json` is `"ok": true` (there, an unsigned image that the registry serves is refused, and a signed one is
+admitted). Until a signed release exists, the live Jobs skip their signed admit cases (`signed-active`,
+`signed-standby`): the registry serves no workbricks image, so live proves the refusals and the kind run proves the
+rest. The allowlist's case `allowlisted-digests` (admitted in `workbricks-c1-data`, refused with `[digest]` in the
+other cell namespaces) runs live: Kyverno never fetches a reference outside
+`registry.chifor.me/workbricks/`, so it needs no served image. The Jobs check each denial's REASON
+(`--check-reasons`): a case passes only on its own `reason` in `cases.json`, the policy rule's whole validation
+message (pinned to `policy/image-policy.yaml` by `scripts/tests/test_workbricks_c1_images.py`, so a changed message
+fails CI, not the cell) or RBAC's exact forbidden text. Any other reason fails it. Kyverno fetches every
+`registry.chifor.me/workbricks` image before its rules run, so a case holding a reference that `live-images.json`
+declares `unserved` is refused "for a missing image": that proves the refusal, not the rule, and the case is `skip`
+("unprovable", listed in `RESULT` `reasons_unproven`), never `pass`. So is a refusal case whose signed helper image
+the runner lacks: the helper falls back to the unsigned image, whose container alone draws a signature refusal (or
+its own missing image), so `init-container` and `pod-init-unsigned` prove their init container only with a signed
+helper. A declared-unserved reference refused by a rule
+fails (the declaration is stale), and so does a served one refused for a missing image, any other Kyverno error
+(registry unreachable, auth, a CEL error) and a 404 from anything but the registry's manifest lookup of that
+reference. A
+change to `policy/image-policy.yaml` (keys, allowlist, rules) re-runs the three Jobs once Flux applies it; `live_gate.py`
+is what shows that it has.
+
+**The ReplicaSet guard is verified enforcing before the bootstrap-controller exception (#2732) merges.** The
+ValidatingAdmissionPolicy `workbricks-c1-data-replicasets` (`policy/replicaset-guard.yaml`, in the
+`workbricks-c1-images` unit; ADR 0051, decision 3) admits a ReplicaSet in `workbricks-c1-data` whose template carries an
+init container named `bootstrap-controller` only from the deployment-controller (an UPDATE of one that already carried
+it also from the replicaset-controller and the garbage collector); Kyverno never sees a ReplicaSet (its
+`resourceFilters` drop them). It ships alone, ahead of the exception that relies on it. Once Flux has applied it, and
+before the exception's PR merges, the operator confirms all four (read-only, the third a server dry run; bash or zsh):
+
+```bash
+k() { kubectl --context admin@ai "$@"; }
+# 1. the binding enforces: prints  workbricks-c1-data-replicasets ["Deny"]
+k get validatingadmissionpolicybinding workbricks-c1-data-replicasets -o jsonpath='{.spec.policyName} {.spec.validationActions}{"\n"}'
+# 2. the policy is type-checked: two equal generations, and no expressionWarnings
+k get validatingadmissionpolicy workbricks-c1-data-replicasets -o jsonpath='{.metadata.generation} {.status.observedGeneration} {.status.typeChecking}{"\n"}'
+# 3. a carrying ReplicaSet is refused: prints the guard's message (nothing printed = not enforcing)
+k -n workbricks-c1-data create --dry-run=server -o name -f - <<'EOF' 2>&1 | grep -F 'comes only from the deployment-controller'
+{"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": {"name": "guard-probe"}, "spec": {"replicas": 0,
+ "selector": {"matchLabels": {"guard-probe": "x"}}, "template": {"metadata": {"labels": {"guard-probe": "x"}},
+ "spec": {"initContainers": [{"name": "bootstrap-controller", "image": "busybox"}], "containers": [{"name": "c", "image": "busybox"}]}}}}
+EOF
+# 4. none is stored: prints  true  and exits 0; a failed read or a carrying ReplicaSet exits non-zero
+rs="$(k -n workbricks-c1-data get replicasets -o json)" && jq -e '[.items[]
+  | select(any(.spec.template.spec.initContainers[]?; .name == "bootstrap-controller")) | .metadata.name]
+  | if length == 0 then true else error("carrying bootstrap-controller: \(join(", "))") end' <<<"$rs"
+```
+
+Each must read as its comment says; the fourth must also exit 0 (`echo $?` right after it): an empty answer from a
+failed read is not an empty namespace. No ReplicaSet there may carry the init container, also none scaled to 0 (one
+stored before the guard never met it). A ReplicaSet the fourth names is deleted by hand, reviewed, before the exception
+merges. A dev worker cannot read `workbricks-c1-data`, so the operator runs these. Later, a write refused with the
+guard's message is the guard working: that ReplicaSet was not made by the deployment-controller.
+
+**The allowlist's third-party images come through the mirror, by digest.** The cell's data runs RustFS
+(`registry.chifor.me/rustfs/rustfs`, under the docker.io sync allowlist's `rustfs/**`) and CloudNativePG: the database
+(`cloudnative-pg/postgresql`) and the pooler (`cloudnative-pg/pgbouncer`). The two CloudNativePG names are in zot's
+one `ghcr.io` sync entry (`ansible/roles/registry_zot`), which a `just registry` run applies with a zot
+restart (see condition 3 below). The allowlist takes a digest only once that digest answers 200 through the mirror.
+Check it with a GET, which starts zot's on-demand sync of a digest it has never served (a GET is also what refreshes the
+digest's last-pull time): `curl -sS -o /dev/null -w '%{http_code}\n' -H 'Accept: application/vnd.oci.image.index.v1+json,
+application/vnd.oci.image.manifest.v1+json' https://registry.chifor.me/v2/<repository>/manifests/sha256:<hex>`. The
+digest to check and to allowlist is the one the cell's manifest names, the multi-platform index, never a per-platform
+manifest. These repositories fall under the retention catch-all, which keeps untagged manifests, so a digest pulled
+without a tag is not collected.
+
+**Upgrading the CloudNativePG operator (the platform repository's `cnpg-operator` HelmRelease):** first add the new
+`OPERATOR_IMAGE_NAME` string to `cnpgImages` in both policies (`policy/image-policy.yaml`) and merge it, then upgrade the
+operator, then remove the old string; otherwise every pod the new operator makes there is refused with `[digest]`.
+Remove the old string only when nothing in `workbricks-c1-data` names it any more, templates included: no Pod, no
+Deployment (also one scaled to zero), no ReplicaSet (also an old one kept for a rollback) and no Job (also a suspended
+one); `$K -n workbricks-c1-data get pods,deployments,replicasets,jobs -o json | grep -c '<old string>'` must read 0. A
+template that still names it is refused when it next makes a pod (a scale-up, a resume, a rollback), and so is
+every later UPDATE of an object that still carries it (the job-controller's job-tracking finalizer removal, so that Job
+never completes; the deployment-controller's update of the Pooler Deployment). `live_gate.py` prints a `NOTE:` for each
+string on `cnpgImages` that is not the live `OPERATOR_IMAGE_NAME`, until it is removed. To roll the
+operator back, first put the old string back on `cnpgImages` (merged, applied, `live_gate.py` green), then roll back.
+
+**The ReplicaSet check: the bootstrap-controller exception may be relied on only once it passes, and the cell's unit
+`workbricks-c1` stays suspended until then** (it is suspended today; ADR 0051, decision 3 as amended). The policies
+trust the replicaset-controller's pods in `workbricks-c1-data` because a ReplicaSet there that carries the init
+container is admitted only as the deployment-controller's write: the ReplicaSet guard above, merged and verified
+enforcing before the exception. A ReplicaSet stored before the guard took effect never met it, and an ownerReference
+proves nothing (whoever wrote it could set a real Deployment's name and uid by hand). So `live_gate.py` takes the
+guard's own word, by time: it reads the guard's ValidatingAdmissionPolicy and binding (a missing one is a read
+failure, exit 2) and requires them enforcing (binding `validationActions: [Deny]` for that policy, not narrowed; policy
+`failurePolicy: Fail`, its current generation type-checked without warnings), and every ReplicaSet in
+`workbricks-c1-data` that carries an init container named `bootstrap-controller`, also one scaled to 0 (a `/scale`
+request does not reach the guard), created more than 60 seconds after the later `creationTimestamp` of the two (the API
+server enforces a new policy once its informer has it). On the first run there is none, which is the expected state:
+**before the exception's PR merges, the operator confirms the guard enforcing and that `workbricks-c1-data` holds no
+ReplicaSet carrying `bootstrap-controller`, also none scaled to 0** (the four commands under "The ReplicaSet guard is
+verified enforcing" above). Re-creating the guard moves that time forward, so a ReplicaSet made while it was gone
+fails. A ReplicaSet that fails it is deleted (by hand, reviewed; a Deployment's is re-created by the
+deployment-controller, under the guard) before the unit is unsuspended. The operator runs this check: `live_gate.py
+--context admin@ai` reads that namespace's ReplicaSets and the guard, and a dev worker cannot read
+`workbricks-c1-data`. A write refused with "A ReplicaSet in workbricks-c1-data that carries the init container
+bootstrap-controller comes only from the deployment-controller" is the guard working: that ReplicaSet was not made
+for the operator's Deployment.
+
+**Retire an admitted value only after every ReplicaSet that carries it has scaled to 0.** No ReplicaSet write is
+image-checked (Kyverno never sees one, and the guard checks no image), so a rollout's scale-down of the OLD
+ReplicaSet never stalls. But the replicaset-controller's pods are: removing a `cnpgImages` string, an allowlist digest
+or a signing key while a ReplicaSet with replicas still carries it (for a key: images signed by that key alone) gets
+its next pod refused (`[digest]`, or `[signature]` for a key), so a pod lost to a node drain or an eviction is not
+replaced. The order: add the new value next to the old one (a second `cnpgImages` string or allowlist digest; for a
+key, the active/standby overlap the attestors already have: sign with the other key first), roll out, wait until
+every ReplicaSet that carries the old value reads 0 in both `spec.replicas` and `status.replicas`
+(`$K -n <namespace> get replicasets -o json`), then remove it. `live_gate.py` fails for a ReplicaSet in
+`workbricks-c1-data` with replicas above 0 whose template the live policy no longer admits: it re-evaluates the
+`[annotation]` and `[digest]` rules from the live policy's own allowlist, `cnpgImages` and pattern. The `[signature]`
+rule needs the registry, so check a key's retirement by hand. Putting the old value back (merged, applied) lets the
+replicaset-controller make the missing pods again.
+
+**workbricks-release not Ready: check the dependencies and the three Jobs' RESULT first.** `workbricks-release` depends
+on `workbricks-c1-images` (so on `platform-kyverno`) and on `workbricks-c1-operator`, and while one of them is broken Flux
+stops reconciling `workbricks-release`, its admission guards included; a failed Job (a case admitted that must be
+refused) leaves it not Ready too.
+
+```bash
+K="kubectl --context admin@ai"
+$K -n flux-system get kustomization workbricks-release workbricks-c1-images platform-kyverno workbricks-c1-operator
+$K -n workbricks-release get jobs -l app.kubernetes.io/name=workbricks-c1-images-test
+for j in c1 data sandbox; do $K -n workbricks-release logs job/workbricks-c1-images-test-$j | grep '^RESULT '; done
+```
+
+Failure mode, by design: the policy fails closed on every UPDATE of a cell Pod too. A label or annotation patch, a
+finalizer or ownerReference change by a controller or the garbage collector re-verifies the Pod's
+`registry.chifor.me/workbricks` images, so while the registry is unreachable, or after a signature is pruned or a key
+leaves the attestors, those writes to running pods are refused (each may wait the 15 s webhook timeout); for
+example a Pod with a finalizer stays Terminating. The pods keep running and their status updates are not matched.
+Recovery is to restore the registry or the signature, never to relax the policy. The kind run measures this
+(`registry-down.json` in its artifact).
+
+**The REGISTRY_* step needs more than the live gate.** The gate above stays green while a reason is unprovable live.
+Setting `REGISTRY_USERNAME`/`REGISTRY_PASSWORD` also requires the signature rule proven live: `unsigned-digest`,
+`statefulset-unsigned` and `daemonset-unsigned` must read `pass`, not `skip`, in all three Jobs, at the current
+policy and test-input revision, with both policies in Deny mode. It must print `OK` and exit 0 (an empty or
+malformed `--require-pass`, such as an unset variable, is a usage error, exit 2):
+
+```bash
+python3 kubernetes/apps/infrastructure/workbricks-c1-images/live_gate.py --context admin@ai --revision "$REV" --require-pass unsigned-digest,statefulset-unsigned,daemonset-unsigned
+```
+
+Today it cannot pass: the three cases are on the `unsigned` role, which `live-images.json` declares `unserved` (the
+registry serves no unsigned `workbricks/sandbox` digest), so they are skipped until the owner decides how one gets
+served. Then set `unsigned` to that digest and drop it from `unserved`. Only a unit repository (`workbricks/sandbox`
+or `sandbox-router`) reaches the signature rule: an image in any other repository is refused by the digest rule
+first, so those cases would fail. A wrong-key signature and the admission of a signed image are proven on kind only
+(the CI artifact above), never live.
 
 ```bash
 printf workbricks-ci | scripts/gitea-owner-op.sh scripts/owner-ops/actions-secret-set.ops \
@@ -164,7 +332,13 @@ The image signer pushes signatures as the zot user `workbricks-ci`, so its passw
 | SOPS `registry_scoped_push_passwords[workbricks-ci]` (`ansible/secrets/registry.sops.yaml`), zot's htpasswd | the operator; `just registry` applies it |
 | OpenBao `af/estate/registry` field `workbricks_ci_password` (the escrow) | the operator |
 | Actions secret `REGISTRY_PASSWORD` on `cchifor/workbricks` | the operator |
-| OpenBao `af/workbricks/release/registry` field `password`, read by C7 (`workbricks-release-secrets`) | **DERIVED**: the provision Job copies it from `af/estate/registry` (section 7). Never set it by hand: the next run puts the source back |
+| OpenBao `af/workbricks/release/registry` field `password`, readable by C7 (`workbricks-release-secrets`) | **DERIVED**: the provision Job copies it from `af/estate/registry` (section 7). Never set it by hand: the next run puts the source back |
+
+**Nothing in the cluster reads the copy yet.** Its ExternalSecret (`workbricks-release-registry`) is HELD until the
+unsuspend PR, which adds it. The copy already exists, so an ExternalSecret for it would go Ready about a minute after
+it merged and put `workbricks-ci`'s password, write on `workbricks/**`, in the cluster, against the operator's hold
+on the registry push credential. `RegistryCredentialHeld` in `scripts/tests/test_workbricks_image_signer.py` fails
+while anything in the repository makes that Secret or reads the copy; the unsuspend PR removes or flips it.
 
 The copy exists because a KV policy grants a whole secret, and `af/estate/registry` also holds the global
 `ci` password: no role in `workbricks-release` may read it. To rotate: set the new password in SOPS, run
@@ -176,6 +350,143 @@ the log then says `registry copy ... rewritten`. A run whose source field is mis
 leaves the copy as it was. Every write of the copy is check-and-set on the version the run read: a copy
 whose current version was deleted (`bao kv delete`) or destroyed gets a new version, and a run that
 cannot read the copy's metadata fails rather than overwrite a document it did not read.
+
+## ADR 0051: the image signer
+
+CronJob `workbricks-image-signer` in `workbricks-release` (`infrastructure/workbricks-release/signer-cronjob.yaml`,
+the checks in `signer.py` beside it). Every 10 minutes its Job takes the oldest push run of Workbricks' `release.yml`
+on main, among the newest 20, whose job `build` succeeded and whose images carry no signature that verifies under the
+pinned keys (`keys/`). It signs that run only if:
+
+- its commit is on main's first-parent chain;
+- the commit is a merge of a PR whose head is its second parent, merged by a review bot or the owner;
+- both review bots approved that head;
+- main's protection is no weaker than the pinned form;
+- the build's log has exactly one `IMAGE`/`MANIFEST` pair per unit, with the commit as each manifest's revision;
+- the registry serves each digest.
+
+It then logs in to OpenBao (role `workbricks-c1-image-signer`, the pod's projected token), checks that the vault's
+public keys are the pinned ones, and runs Workbricks' `publish_image.py sign`. It fetches that script and the modules
+it loads at the commit `signer.py` pins, runs it only if each file's sha256 matches and the script loads, and revokes
+its token at the end. One run signs at most one release, so one token covers it: 13 uses, 5 per unit plus 3 (measured;
+the role's `token_num_uses`). A token that allows fewer uses than the run needs, or more than one run of both units
+needs (13), is refused before anything is signed. A digest counts as signed only when its attestation is of that
+run's build manifest. The script keeps its own time budget (420 s) inside the Job's `activeDeadlineSeconds` (540 s),
+so the revoke and the JSON line always happen. A refused run, whatever the error, is in the Job's JSON line, and the
+Job fails, until a newer run is signed or found signed: the refusal then carries `"supersededBy": <that run>` and no
+longer fails the Job. So a release refused for good (an unreviewed merge, say) fails the Job until the next release is
+signed, not on every schedule while it stays among the newest 20. A failed signing attempt, a short time budget or a
+check before the runs (protection, a listing) always fails the Job.
+
+The C6 and C7 rows below are Flux unit `workbricks-release-credentials` (`workbricks-release/credentials/`,
+`wait: false`), not `workbricks-release`: the forge ExternalSecret is not Ready until C6 exists, and that unit waits
+for health. C5 is held: its ExternalSecret joins that unit in the unsuspend PR.
+
+| Credential | Where |
+| --- | --- |
+| C5, registry login `workbricks-ci` | **Held until the unsuspend PR**, which adds ExternalSecret `workbricks-release-registry`, from `af/workbricks/release/registry` `password` (the derived copy above). Until then no Secret by that name exists, and the CronJob's `registry` volume names it |
+| C6, forge reader `workbricks-release-reader` (`read:repository` only, read collaborator on `cchifor/workbricks` only; the signer refuses a credential that can push to or administer that repository) | ExternalSecret `workbricks-release-forge`, from `af/workbricks/release/forge` `token`, which the operator writes |
+| C7, the store's login | SecretStore `workbricks-release-store`, SA `release-secrets`, audience `openbao-workbricks-release-secrets` |
+
+**It stays suspended until all of these hold. Then a reviewed change sets `suspend: false`:**
+
+1. Workbricks P1 (the `publish_image.py` build-push/sign split) and `release.yml` are on main. The unsuspend PR
+   re-pins `signer.py`'s `PIN` to P1's merge commit, with the files' sha256 at that commit. Until then `PIN` names
+   P1's local head `56be2cb1`, which is not on the forge, so a reviewer cannot check its six sha256; P1's `sign`
+   subcommand signs in cosign's legacy format (`LEGACY_FORMAT`), which admission needs. When the pinned code changes,
+   measure the vault requests per unit again (`USES_PER_UNIT`).
+2. The cell's ImageValidatingPolicy (PR ii) is live and refused an unsigned image.
+3. A `just registry` run has applied the `ghcr.io` sync entry (`sigstore/cosign/cosign` only), so the init
+   container's image comes through the mirror. **Since #2688 merged (2026-12-26), the NEXT `just registry` run
+   restarts zot, whether or not `registry_zot_config_allow_restart` is set**, whoever runs it and for whatever
+   change: the config helper's `classify()` returns `restart` for any difference under `extensions.sync` (a sync
+   entry is not on `zot-config-apply.py`'s `RELOADABLE` list), as for ADR 0050's `registry.k8s.io` entry. The flag
+   does not decide that restart. It only turns a reload the same run cannot prove (`blocked`: a detached watch, a
+   broken live config; or an htpasswd change it cannot prove) into that same restart instead of failing the play. So
+   give the operator's 10-minute notice before ANY `just registry` run after #2688, and run it as ADR 0050 did, `just
+   registry -e registry_zot_config_allow_restart=true` (the `registry` recipe passes its arguments on since
+   #2693): pulls and pushes fail for about 43 s while zot rebuilds its metaDB. That first run is probably the
+   one for #2710 (relay/vm-guest), not one for this unit: whichever change it is for, it restarts zot and applies
+   this entry too. The operator plans ONE run, with notice, after the owner's answer, and every registry change
+   merged by then (#2685's `accessControl`, a reload on its own, and #2710's) goes in it: one restart applies them
+   all. Then check the pinned digest answers 200 through the mirror:
+   `curl -sSI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json'
+   https://registry.chifor.me/v2/sigstore/cosign/cosign/manifests/sha256:3b1a2e2742351ab440255626f079a337e6c263249644800a52f5eaa389a5b730`.
+4. C6 exists and ExternalSecret `workbricks-release-forge` is `Ready` (unit `workbricks-release-credentials`). The
+   unsuspend PR adds ExternalSecret `workbricks-release-registry` to that unit and removes or flips
+   `RegistryCredentialHeld`; after it merges, that ExternalSecret is `Ready` too before the first scheduled Job.
+5. The provision Job has run with `token_num_uses=13`.
+6. `WORKBRICKS_GIT=<clone> bash scripts/tests/test-workbricks-signer-offline.sh` passes for the `PIN` and the cosign
+   digest being unsuspended (its docker network is 10.251.151.0/24; on a host where something else holds that, set
+   `WB_OFFLINE_SUBNET` to a free 10.251.x.0/24). The policy lets the pod reach DNS, OpenBao, the forge and the
+   registry only, so a cosign call that fetched the Sigstore TUF root, Rekor or Fulcio would hang to its timeout and
+   nothing would be signed. The check runs PIN's `publish_image.py sign` and `signer.py`'s verifies with every other
+   packet dropped, and fails on any DNS query or dropped packet. It passed on 2026-12-25 for PIN `56be2cb1` and
+   cosign v3.1.3 (`3b1a2e27`).
+7. One end-to-end sign and one more signer pass, with egress limited to this NetworkPolicy's destinations
+   (`signer-network-policy.yaml`: DNS, OpenBao, the forge, the registry) and nothing else, at the `PIN` and images
+   being unsuspended: `signer.py` itself, not only cosign, lists the forge, reads the registry, logs in to the vault,
+   signs one reviewed release through `publish_image.py sign` and revokes its token (`"signed"`), and the next pass
+   finds that release signed (`"skipped"`, its verifies pass) and exits 0. Condition 6 covers cosign's part of this
+   (sign, attest and the verifies with every other packet dropped); this one adds the signer's own forge, registry
+   and vault calls and the policy's real destinations. The unsuspend PR records both JSON lines.
+8. The signer reads the forge over an authenticated, encrypted channel: TLS to the forge (`FORGE_URL` on https,
+   verified against the ailab CA), or Cilium's WireGuard encryption of pod traffic. Today it reads runs, job logs,
+   PRs, reviews and main's branch protection from `http://gitea-http.gitea.svc.cluster.local:3000` in plain HTTP,
+   with the C6 token in the request. Pod traffic between nodes crosses the LAN unencrypted, so L2 access to the
+   nodes' segment (`192.168.0.0/23`, one L2 segment, `docs/network-plan.md`) is enough for a man in the middle: it
+   could present an unreviewed run as reviewed, and the signer would sign it (ADR 0051, R7).
+9. ConfigMaps in `workbricks-release` come only from Flux (VAP `workbricks-release-configmaps`; `kube-root-ca.crt`
+   also from the controller-manager's root-ca-cert-publisher): the signer's code and pinned keys are a ConfigMap,
+   so whoever writes one there chooses what runs with the signing token. Check it is live: this must be refused
+   with "ConfigMaps in workbricks-release come only from Flux":
+   `$K -n workbricks-release create configmap probe --from-literal=x=y --dry-run=server` (ADR 0051, R4).
+10. The live signature refusal is proven: at the intended main revision, `live_gate.py --require-pass
+    unsigned-digest,statefulset-unsigned,daemonset-unsigned` (the flag comes with ailab#2708) prints `OK`, so
+    the live Jobs saw Kyverno refuse an unsigned Deployment, StatefulSet and DaemonSet for its signature. #2685's
+    reader-token mint (C6) waits for this, as `REGISTRY_*` do. The operator sets the Workbricks repository
+    variable `WORKBRICKS_RELEASE_PUSH=on` only after (i) the owner approves `REGISTRY_*`, (ii) the repository-level
+    `workbricks-ci` Actions pair (`REGISTRY_USERNAME`, `REGISTRY_PASSWORD`) is set, and (iii) this refusal has
+    passed (ADR 0051, R8).
+
+```bash
+$K -n workbricks-release get cronjob,jobs,externalsecret,secretstore
+$K -n workbricks-release logs job/<newest> -c signer        # {"refused": [], "signed": [...], "skipped": [...]}
+cosign verify --key kubernetes/apps/infrastructure/workbricks-release/keys/workbricks-c1-image.pub \
+  --insecure-ignore-tlog registry.chifor.me/workbricks/sandbox@<digest>   # annotations commit, run, ref
+```
+
+No one can start a Job by hand, the operator included (`admission-guards.yaml`). A missed release is signed by the
+next scheduled run.
+
+### RELEASE_BOT_TOKEN (Workbricks' `release-publish.yml`)
+
+The release-publish workflow writes the release record and opens the deploy PR with the Actions secret
+`RELEASE_BOT_TOKEN` of `cchifor/workbricks`.
+
+- **Account:** the dedicated `workbricks-release-bot`: a write collaborator on `cchifor/workbricks` only, not an admin,
+  in no team, and NOT on main's merge or approval whitelists.
+- **Token:** scope `write:repository` only.
+- **When:** the operator creates it once the signer and the keys are in.
+
+1. Create the user in the Gitea pod: `gitea admin user create --username workbricks-release-bot --email <...>
+   --random-password --restricted`. Check the flags against the running version, and discard the password.
+2. Add the user as a write collaborator on `cchifor/workbricks` with an owner operation.
+3. Mint the token in the Gitea pod and pipe it straight into the stdin-secret owner tool (ailab#2681). It never lands
+   in a file or a terminal:
+
+   ```bash
+   gitea admin user generate-access-token --username workbricks-release-bot \
+     --token-name workbricks-release-publish-<YYYYMMDD> --scopes write:repository --raw \
+     | scripts/gitea-owner-op.sh scripts/owner-ops/actions-secret-set.ops \
+         --var REPO=workbricks --var SECRET=RELEASE_BOT_TOKEN --execute
+   ```
+
+**Rotation** (as for `mirror-reader-bot` in `docs/runbooks/owner-credentials.md`):
+
+1. Mint a new token under a new dated name and `PUT` it over the secret the same way.
+2. Check that the next release-publish run opens its PR.
+3. Only then delete the old token by name on the infra-pg primary, and confirm that its next use answers 401.
 
 ## Rules that protect the platform
 
@@ -199,7 +510,8 @@ cannot read the copy's metadata fails rather than overwrite a document it did no
   4 Roles and 4 RoleBindings were admitted; a ResourceQuota Role, a RoleBinding to `admin` and a
   Deployment in `default` were refused. A kind the cell needs later is requested in its
   `operator-requests.md` and added here. Resuming the unit (dropping `suspend: true`) is a reviewed
-  change, made once `deploy/cells/c1` exists in cchifor/workbricks.
+  change, made once `deploy/cells/c1` exists in cchifor/workbricks and `live_gate.py`'s ReplicaSet check passes
+  (above).
 - **What RBAC does not bound.** The unit can run pods as any ServiceAccount in the cell, so its
   reach includes those accounts' bindings (gatekeeper's `system:auth-delegator`,
   `workbricks-c1-envoy-gateway`, the cell's OpenBao roles). Kept minimal by design. Pod specs are
@@ -226,3 +538,135 @@ cannot read the copy's metadata fails rather than overwrite a document it did no
   `workbricks-c1-operator` from git leaves the namespaces (prune disabled) and removing
   `envoy-gateway-crds-upstream` leaves the CRDs (`kustomize.toolkit.fluxcd.io/prune: disabled`). That unit
   runs as `envoy-gateway-crds-applier`, which may only write CustomResourceDefinitions.
+
+## ADR 0051: the signer's forge user (C6), an owner operation
+
+The image signer reads `cchifor/workbricks` (release runs, their logs, the merged PR and its reviews) as
+its own Gitea user, `workbricks-release-reader`: restricted, `read` on that one repository, a token with
+`read:repository` only, kept in OpenBao `af/workbricks/release/forge` field `token` (read only through C7).
+Gitea answers the branch-protection API to repository admins only, so this user cannot read the `main`
+rule; the signer checks what `GET /repos/cchifor/workbricks/branches/main` says of it instead. Steps, run once by
+the owner (steps 3 and 4 again to rotate):
+
+```bash
+K="kubectl --context admin@ai"; U=workbricks-release-reader
+GP=$($K -n gitea get pod -l app.kubernetes.io/name=gitea,app.kubernetes.io/instance=gitea \
+  --field-selector=status.phase=Running -o name | head -1); GP=${GP#pod/}
+# 1. The user. --random-password PRINTS the password: discard stdout, read only the exit status. The
+#    account never logs in by password. Check the flags against the running version first:
+$K -n gitea exec "$GP" -c gitea -- gitea admin user create --help | grep -E -- '--(restricted|random-password|must-change-password)'
+#    A failed create STOPS here: steps 2 and 3 run only after this one created the user (CREATED=1). An existing
+#    account of that name is never reused blindly: see "Reusing an existing reader account" below.
+CREATED=0
+if $K -n gitea exec "$GP" -c gitea -- gitea admin user create --username "$U" --email "$U@noreply.git.chifor.me" \
+  --random-password --must-change-password=false --restricted >/dev/null; then CREATED=1; echo created
+else echo "CREATE FAILED: stop; do not run steps 2 and 3"; fi
+# 2. Read on cchifor/workbricks, nothing else (dry run first, then --execute). Only after step 1 created the user.
+[ "$CREATED" = 1 ] && scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops
+[ "$CREATED" = 1 ] && scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops --execute
+# 3. Its token, straight into OpenBao (an admin `bao` login): never printed, never in a file, and checked
+#    BEFORE anything is written, so a failed generation leaves the stored token as it was. It needs CREATED=1:
+#    step 1 sets it on the first run; for a rotation, set it by hand only once check 1 of "Reusing an existing
+#    reader account" (below) holds for the account.
+W="put -cas=0"   # the first run: creates the document; OpenBao refuses it while any version of one exists
+# W=patch        # a document is there (a rotation, a reused or re-created account): replaces the token field only
+set +x
+#    What OpenBao holds now: new (the token last minted in this shell; H is its digest), other (another token, or none),
+#    unclear, or none minted. A write that failed may have been made all the same, or be made a little later, so only
+#    "other" lets step 4 revoke the new token, and only from SAFE_AT on, 120 s after step 3 gave up: OpenBao cancels a
+#    request after 90 s (default_max_request_duration, which our server does not change) and starts no commit for a
+#    cancelled one; 30 s are the margin.
+held() { local s; s=$(bao kv get -mount=af -field=token workbricks/release/forge 2>/dev/null)
+  if [ -z "$H" ]; then echo none minted
+  elif [[ $s =~ ^[0-9a-f]{40}$ ]]; then [ "$(printf %s "$s" | sha256sum)" = "$H" ] && echo new || echo other
+  elif bao kv get -mount=af workbricks/release/forge 2>&1 | grep -q '^No value found at '; then echo other
+  else echo unclear; fi; }
+#    Would OpenBao take the token? Asked BEFORE it is minted: refused afterwards, it stays live with nobody using it.
+#    A document whose current version is deleted or destroyed takes neither W. Deleted: bring that version back, which
+#    keeps the history (`bao kv undelete -mount=af -versions=<current_version> workbricks/release/forge`), then W=patch.
+#    Destroyed (undelete says Success and does nothing): remove the document whole, with every version it kept
+#    (`bao kv metadata delete -mount=af workbricks/release/forge`), then put -cas=0.
+D=$(bao kv metadata get -mount=af -format=json workbricks/release/forge 2>/dev/null | jq -r '.data
+  | .versions[.current_version | tostring] as $v | if .current_version == 0 then "none"
+    elif $v.deletion_time == "" and $v.destroyed == false then "live" elif $v.destroyed then "destroyed" else "deleted" end')
+[ -n "$D" ] || ! bao kv metadata get -mount=af workbricks/release/forge 2>&1 | grep -q '^No value found at ' || D=none
+if [[ ${N:-} == wbrr-* ]]; then echo "$N WAS MINTED AND NOT STORED, it may be live: run step 4 first"
+elif [ "$CREATED" != 1 ]; then echo "ACCOUNT NOT CONFIRMED (CREATED is not 1): stop"
+elif [[ "$W/$D" != "put -cas=0/none" && "$W/$D" != patch/live ]]; then
+  echo "NOTHING MINTED: W=$W does not fit the document (${D:-not readable})"
+elif ! R=$(openssl rand -hex 4); then echo "NOTHING MINTED: no random suffix for its name (openssl)"
+else
+  N="wbrr-$(date -u +%Y%m%d%H%M%S)-$R"   # step 4 revokes by this name, so two runs in one second must not share it
+  SAFE_AT=
+  T=$(set -o pipefail; $K -n gitea exec "$GP" -c gitea -- gitea admin user generate-access-token --username "$U" \
+    --token-name "$N" --scopes read:repository --raw 2>/dev/null | tr -d '\r\n'); rc=$?
+  H=$(printf %s "$T" | sha256sum); NEW8=${T: -8}
+  if [ "$rc" -ne 0 ] || ! printf %s "$T" | grep -Eqx '[0-9a-f]{40}'; then
+    echo "GENERATE FAILED (rc=$rc): OpenBao untouched; run step 4 in 2 minutes, it revokes $N if it was made"
+  elif printf %s "$T" | bao kv $W -mount=af workbricks/release/forge token=- >/dev/null || [ "$(held)" = new ]; then
+    N=; echo stored
+  elif [ "$(held)" = other ]; then
+    echo "STORE FAILED: OpenBao does not hold $N, which is live: run step 4 in 2 minutes, it looks again and revokes $N"
+  else echo "STORE UNCLEAR: the write failed and OpenBao does not say what it holds, so $N may be the stored token." \
+    "Revoke nothing by hand: see why (bao status, bao token lookup), then run step 4 in 2 minutes, which asks again"; fi
+  [ -z "$N" ] || SAFE_AT=$((SECONDS + 120))
+fi
+unset T
+bao kv get -mount=af -field=token workbricks/release/forge | grep -Eqx '[0-9a-f]{40}' && echo "a token is stored"
+# 4. A rotation only, once the new token passes the Check below: revoke every OTHER token of the user, so a
+#    rotated (perhaps leaked) token stops working. Run it 2 minutes after GENERATE FAILED, STORE FAILED or STORE
+#    UNCLEAR too: it asks OpenBao again, then revokes only $N, the token step 3 minted and did not store. Earlier, or
+#    without a clear answer, it revokes nothing. Gitea lists and deletes a user's tokens only under BASIC auth by that
+#    user or an admin, plus the X-Gitea-OTP header with 2FA (a code lasts about 30 s: run the block at once). Every
+#    credential goes to curl on stdin (-H @-), never in its argv.
+API=https://git.chifor.me/api/v1; read -rp 'admin login: ' AU; read -rsp 'admin password: ' AP; echo; read -rp 'OTP (empty without 2FA): ' OTP
+hdr() { printf 'Authorization: Basic %s\n' "$(printf '%s:%s' "$AU" "$AP" | base64 -w0)"; [ -z "$OTP" ] || printf 'X-Gitea-OTP: %s\n' "$OTP"; }
+#    list: the user's tokens where $1 ($n is $2), as jq's $3; prints nothing when the call fails. revoke: revokes those,
+#    then lists them again, since a failed call revokes nothing and says nothing; $3 is what the messages call them.
+list() { hdr | curl -sf -H @- "$API/users/$U/tokens" | jq -r --arg n "$2" "[.[] | select($1)] | $3"; }
+revoke() { list "$1" "$2" '.[].id' | while read -r id; do
+    hdr | curl -s -o /dev/null -w "revoke $id: %{http_code}\n" -X DELETE -H @- "$API/users/$U/tokens/$id"; done   # 204 each
+  case $(list "$1" "$2" length) in
+    0) echo "GONE: $3" ;;
+    "") echo "LIST FAILED (password? a fresh OTP?), so this may be live: $3. Run step 4 again"; return 1 ;;
+    *) echo "STILL LIVE: $3. Run step 4 again"; return 1 ;;
+  esac; }
+if [[ $N == wbrr-* && $SECONDS -lt ${SAFE_AT:=$((SECONDS + 120))} ]]; then S=early; else S=$(held); fi
+case "$S/$N" in
+  early/*) echo "NOTHING REVOKED: the write of $N may still be made. Run step 4 again in $((SAFE_AT - SECONDS)) s" ;;
+  new/) revoke '.token_last_eight != $n' "$NEW8" "every other token of $U"
+    echo "the stored token is listed: $(list '.token_last_eight == $n' "$NEW8" length)" ;;   # 1
+  new/*) echo "NOTHING REVOKED: $N IS STORED after all. Run the Check, then step 4 again"; N= ;;
+  other/wbrr-*) revoke '.name == $n' "$N" "$N" && N= ;;
+  other/ | none*) echo "NOTHING REVOKED: what OpenBao holds was not minted in this shell" ;;
+  *) echo "NOTHING REVOKED: OpenBao does not say what it holds${N:+, and $N may be live}: see why (bao status, bao token" \
+    "lookup), then run step 4 again" ;;
+esac
+unset AP OTP
+V=$(bao kv metadata get -mount=af -format=json workbricks/release/forge | jq .data.current_version)
+if [ "${V:-0}" -gt 1 ]; then   # at version 1, V - 1 is 0, which reads the LATEST token
+  bao kv get -mount=af -version=$((V - 1)) -field=token workbricks/release/forge | sed '1s/^/Authorization: token /' |
+    curl -s -o /dev/null -w 'previous token: %{http_code}\n' -H @- "$API/repos/cchifor/workbricks"   # 401
+else echo "NO PREVIOUS TOKEN CHECKED (current version: ${V:-not read}): right after a first run, wrong after a rotation"; fi
+```
+
+Check: `GET /api/v1/repos/cchifor/workbricks` with that token answers 200, `GET /api/v1/repos/cchifor/ailab`
+answers 404, and a `PATCH` of the repository answers 403. To retire it, and only once check 1 below holds for the
+account, delete the collaborator, the user (`gitea admin user delete --username workbricks-release-reader`) and the
+KV document (`bao kv metadata delete -mount=af workbricks/release/forge`; a plain `kv delete` keeps its versions).
+
+**Reusing an existing reader account** (step 1 said CREATE FAILED because the name exists). It may be somebody
+else's account. Until check 1 holds, change nothing on it: no grant, no token, no revoke, no delete.
+
+1. **Whose it is.** The owner confirms, from the instance's audit or their own record, that this operation created
+   it as its reader. If nobody can confirm that, or it is somebody else's, stop and leave it as it is: escalate the
+   name conflict to the owner, or pick another reader name in a reviewed change (`U` above and the preset name it).
+2. **Its state**, checked as an admin after check 1: it is restricted and not an admin (`gitea admin user list` and
+   the admin UI); its sign-in is not disabled (Gitea would refuse its token too); it has no repository access but
+   `read` on `cchifor/workbricks` and no team (`GET /users/{u}/repos`, the org's teams); and it holds no token the
+   owner can't account for (step 4's token list; revoke the rest).
+
+When both hold, set `CREATED=1` by hand in that shell and run steps 2 and 3. If check 1 holds but check 2 does not,
+the owner may delete the account, once they confirm that nothing else uses it, and start at step 1. Its tokens go with
+it, but the KV document stays. Either way, if a token is already stored, step 3 needs `W=patch`; with the wrong `W` it
+stops before it mints.

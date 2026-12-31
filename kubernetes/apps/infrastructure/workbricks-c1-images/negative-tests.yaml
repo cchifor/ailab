@@ -1,0 +1,321 @@
+# The negative admission tests of the cell's image policy (ADR 0051, "The gate before the cell unit is
+# unsuspended"): one Job per cell namespace, applied by Flux, each running admission_cases.py over
+# cases.json against its namespace AS THE RECONCILER (the identity that will deploy the cell). Every
+# request is a server-side dry run; nothing is stored.
+#
+# WHERE: the Jobs run in workbricks-release, never in a cell namespace (their own pods are not cell
+# images, and a test pod in the cell would be refused by the policy it tests). workbricks-release's
+# admission guards (infrastructure/workbricks-release/admission-guards.yaml) admit them unchanged: the
+# Jobs come from Flux (kustomize-controller) as the workbricks-release Kustomization, which lists this
+# directory and so labels them kustomize.toolkit.fluxcd.io/name: workbricks-release (the guards refuse
+# a Flux-written Job with any other unit's labels); their pods come from the job-controller, their API
+# token from the kubelet for the pod. No exception was added. The policies they test are the
+# workbricks-c1-images unit's (policy/), which workbricks-release depends on.
+#
+# WHO: ServiceAccount workbricks-c1-images-test holds one grant, impersonate
+# serviceaccounts/workbricks-c1-reconciler in flux-system (a Role there, by resourceNames). No users,
+# no groups, no other ServiceAccount, nothing cluster-wide, and no RoleBinding of its own in any cell
+# namespace: every case is decided by the reconciler's RBAC (reconciler-rbac.yaml) and admission.
+# That grant IS the reconciler's write power in the cell: whatever the reconciler may create, patch or
+# delete there, a pod running as this account may too, for real. Only admission_cases.py's dryRun=All
+# keeps the tests from storing anything; the API server does not enforce it for this identity. What
+# bounds the account is who can run as it: workbricks-release's guards admit a pod only from the
+# job-controller for a Job, a Job only from Flux (a reviewed manifest), and a token only from the
+# kubelet for such a pod. The kind run checks that a hand-made Pod, a hand-made Job and a
+# TokenRequest for this account are each refused there.
+# The reconciler holds no pod writes, so its Pod create and ephemeral-container cases expect an RBAC
+# refusal; its workload cases (Deployment, StatefulSet, DaemonSet, Job, CronJob) reach Kyverno.
+#
+# VERDICT (dev worker, read-only):
+#   platform kubectl -n workbricks-release get jobs -l app.kubernetes.io/name=workbricks-c1-images-test
+#   platform kubectl -n workbricks-release logs job/workbricks-c1-images-test-c1 | grep '^RESULT '
+# Complete = no case failed; Failed = a case was admitted that must be refused, refused for any reason
+# but its own (--check-reasons: the policy rule's exact message, or RBAC's exact text), or an answer was
+# inconclusive (backoffLimit 0: a verdict, never retried into a pass). A rule this registry cannot reach
+# (the case's reference is declared unserved, refused for the missing image) is `skip`, never `pass`. The cell unit is unsuspended
+# only after live_gate.py passes at the intended main revision (all three Complete, their RESULT
+# `inputs` equal to that revision's files) AND the kind run's artifacts show every case passing.
+#
+# TRIGGER: a change to cases.json, live-images.json, admission_cases.py or policy/image-policy.yaml (keys,
+# allowlist, rules) renames the generated ConfigMap, so the pod template changes and the force
+# annotation recreates the Jobs: a verdict never outlives the policy it tested. Bump
+# test/revision to re-run by hand. ttlSecondsAfterFinished: 7 days, then Flux re-applies and the
+# Jobs run again (a weekly re-check of the live policy).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: workbricks-c1-images-test
+  namespace: workbricks-release
+automountServiceAccountToken: false # only the test pods mount it, explicitly
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: workbricks-c1-images-test-impersonate
+  namespace: flux-system
+rules:
+  - apiGroups: [""]
+    resources: [serviceaccounts]
+    resourceNames: [workbricks-c1-reconciler]
+    verbs: [impersonate]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: workbricks-c1-images-test-impersonate
+  namespace: flux-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: workbricks-c1-images-test-impersonate
+subjects:
+  - kind: ServiceAccount
+    name: workbricks-c1-images-test
+    namespace: workbricks-release
+---
+# workbricks-release is default-deny both ways (network-policy.yaml there). The test pods need the
+# API server only (no DNS: the client uses KUBERNETES_SERVICE_HOST). Under Cilium only an entity rule
+# admits the API server (apps/ci-rerun-watchdog/api-egress-cilium.yaml).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: workbricks-c1-images-test-api-egress
+  namespace: workbricks-release
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: workbricks-c1-images-test
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+            - { port: "6443", protocol: TCP }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: workbricks-c1-images-test-c1
+  namespace: workbricks-release
+  annotations:
+    kustomize.toolkit.fluxcd.io/force: "enabled"
+  labels:
+    app.kubernetes.io/name: workbricks-c1-images-test
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 604800
+  template:
+    metadata:
+      annotations:
+        test/revision: "2026-12-25.1"
+      labels:
+        app.kubernetes.io/name: workbricks-c1-images-test
+    spec:
+      serviceAccountName: workbricks-c1-images-test
+      automountServiceAccountToken: true
+      restartPolicy: Never
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cases
+          # The s2s-phase4-probe image (infrastructure/s2s-phase4-probe/job.yaml): stock python,
+          # stdlib only, digest-pinned.
+          image: mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
+          imagePullPolicy: IfNotPresent
+          command:
+            - python3
+            - -u
+            - -B
+            - /cases/admission_cases.py
+            - --cases
+            - /cases/cases.json
+            - --images
+            - /cases/live-images.json
+            - --runner
+            - live
+            - --check-reasons
+            - --namespace
+            - workbricks-c1
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: cases
+              mountPath: /cases
+              readOnly: true
+      volumes:
+        - name: cases
+          configMap:
+            name: workbricks-c1-images-cases
+            defaultMode: 0444
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: workbricks-c1-images-test-data
+  namespace: workbricks-release
+  annotations:
+    kustomize.toolkit.fluxcd.io/force: "enabled"
+  labels:
+    app.kubernetes.io/name: workbricks-c1-images-test
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 604800
+  template:
+    metadata:
+      annotations:
+        test/revision: "2026-12-25.1"
+      labels:
+        app.kubernetes.io/name: workbricks-c1-images-test
+    spec:
+      serviceAccountName: workbricks-c1-images-test
+      automountServiceAccountToken: true
+      restartPolicy: Never
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cases
+          # The s2s-phase4-probe image (infrastructure/s2s-phase4-probe/job.yaml): stock python,
+          # stdlib only, digest-pinned.
+          image: mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
+          imagePullPolicy: IfNotPresent
+          command:
+            - python3
+            - -u
+            - -B
+            - /cases/admission_cases.py
+            - --cases
+            - /cases/cases.json
+            - --images
+            - /cases/live-images.json
+            - --runner
+            - live
+            - --check-reasons
+            - --namespace
+            - workbricks-c1-data
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: cases
+              mountPath: /cases
+              readOnly: true
+      volumes:
+        - name: cases
+          configMap:
+            name: workbricks-c1-images-cases
+            defaultMode: 0444
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: workbricks-c1-images-test-sandbox
+  namespace: workbricks-release
+  annotations:
+    kustomize.toolkit.fluxcd.io/force: "enabled"
+  labels:
+    app.kubernetes.io/name: workbricks-c1-images-test
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 604800
+  template:
+    metadata:
+      annotations:
+        test/revision: "2026-12-25.1"
+      labels:
+        app.kubernetes.io/name: workbricks-c1-images-test
+    spec:
+      serviceAccountName: workbricks-c1-images-test
+      automountServiceAccountToken: true
+      restartPolicy: Never
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cases
+          # The s2s-phase4-probe image (infrastructure/s2s-phase4-probe/job.yaml): stock python,
+          # stdlib only, digest-pinned.
+          image: mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
+          imagePullPolicy: IfNotPresent
+          command:
+            - python3
+            - -u
+            - -B
+            - /cases/admission_cases.py
+            - --cases
+            - /cases/cases.json
+            - --images
+            - /cases/live-images.json
+            - --runner
+            - live
+            - --check-reasons
+            - --namespace
+            - workbricks-c1-sandbox
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: cases
+              mountPath: /cases
+              readOnly: true
+      volumes:
+        - name: cases
+          configMap:
+            name: workbricks-c1-images-cases
+            defaultMode: 0444

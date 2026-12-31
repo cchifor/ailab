@@ -52,10 +52,11 @@ AUTHELIA = "authelia.auth.svc.cluster.local:9091"
 PROM_TEXT = "text/plain; version=0.0.4; charset=utf-8"  # Prometheus text exposition format
 
 TOP_KEYS = {"version", "zone", "zones", "direct_target", "edge_default", "force_tunnel", "vip", "tunnel_id",
-            "trusted_sources", "admin_sources", "cluster_sources", "tunnel_trusted_proxies", "hosts"}
+            "trusted_sources", "admin_sources", "cluster_sources", "agent_sources", "tunnel_trusted_proxies",
+            "hosts"}
 HOST_KEYS = {"exposure", "edge", "auth", "authelia_group", "access_gated", "lan_dns", "backend",
              "uri_guard", "routes", "routes_default", "restricted_paths", "smoke", "cluster_access",
-             "cluster_dns", "zone", "name", "publish", "unavailable_page"}
+             "cluster_dns", "agent_access", "zone", "name", "publish", "unavailable_page"}
 REQUIRED_HOST_KEYS = {"exposure", "auth", "access_gated", "lan_dns", "backend", "smoke"}
 BACKEND_KEYS = {"url", "respond", "tls_insecure_skip_verify", "tls_ca", "tls_server_name", "host_header",
                 "forwarded_port", "no_store", "strip_cookies"}
@@ -72,14 +73,22 @@ WILDCARD_NAME_RE = re.compile(r"^\*(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
 # The label that stands in for a wildcard's `*` wherever a client must send one concrete name: the LAN smoke and the
 # cert-probe (probe_name()). The backend behind a wildcard answers it as any other unknown label.
 PROBE_LABEL = "edge-smoke"
-# Domains where every host, at the domain or any name under it, strips cookies both ways (backend strip_cookies) and
-# stays private and unpublished: the Workbricks apps domain, where no cookie may reach a server (Workbricks decision
-# 0012; sandbox-router strips them too, the edge repeats the rule). Matched on the resolved name, not the zone, so a
-# zone nested deeper (c2.sandbox.chifor.me) cannot step around it. Never published, private only: these Apps share
+# Domains where every host, at the domain or any name under it, strips cookies both ways (backend strip_cookies: also
+# the upstream's Clear-Site-Data, which reaches past the App's own name) and stays private and unpublished: the
+# Workbricks apps domain, where no cookie may reach a server (Workbricks decision 0012; sandbox-router strips them too,
+# the edge repeats the rule). Matched on the resolved name, not the zone, so a zone nested deeper
+# (c2.sandbox.chifor.me) cannot step around it. Never published, private only: these Apps share
 # chifor.me's registrable domain with the admin services, where browser script on an App page could read and set
 # chifor.me cookies. The owner accepted that for the LAN only (Workbricks decision 0073, the standard's accepted
 # risks); this refusal is its guard until a dedicated registrable domain with its public-suffix entry exists.
 COOKIELESS_DOMAINS = {"sandbox.chifor.me"}
+# The policy of every answer on an App host (a host at or under COOKIELESS_DOMAINS, app_host()) that has none of its
+# own, the edge's own answers included. Workbricks rule 12: worker-src resolves to 'none' on every answer there, or App
+# script could register a root-scoped service worker from a policy-less document of its origin through a sibling frame.
+APP_POLICY = "default-src 'none'"
+# The second policy field of every answer there, whatever policy it has: a browser enforces every field, so this
+# holds worker-src at 'none' under an upstream policy that would allow workers, and never loosens one.
+WORKER_POLICY = "worker-src 'none'"
 # A smoke path: an origin-form target with no spaces or quotes.
 SMOKE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*$")
 # Names whose edge is the tunnel and nothing else (plans/2026-12-14-specpulse-hosted-signin.md, D7): their only
@@ -152,6 +161,12 @@ def load_yaml_text(text: str):
 
 # --------------------------------------------------------------------------------------------
 # validation
+
+
+# Networks that are never an admin source: no admin_sources.include or admin_sources.networks entry overlaps
+# one, and the rendered admin tier reaches none. Guests on the Lab VLAN are not admin sources (C1, 2026-12-29;
+# docs/network-plan.md, the Lab table).
+NEVER_ADMIN = {"192.168.3.0/24": "the Lab VLAN 3, the untrusted guests"}
 
 
 def _cidr(value, where, errors):
@@ -227,17 +242,47 @@ def validate(reg: dict) -> list[str]:
                                              if _ok_cidr(c)]):
         errors.append("vip: must not be an excluded source")
     adm = reg["admin_sources"] or {}
-    if set(adm) != {"exclude", "include"}:
-        errors.append("admin_sources: needs exactly exclude and include")
+    if set(adm) != {"exclude", "include", "networks"}:
+        errors.append("admin_sources: needs exactly exclude, include and networks")
     for c in (adm.get("exclude") or []) + (adm.get("include") or []):
         _cidr(c, "admin_sources", errors)
+    networks = adm.get("networks") or []
+    for c in networks:
+        if _cidr(c, "admin_sources.networks", errors) and c not in (ts.get("allow") or []):
+            errors.append(f"admin_sources.networks: {c} is not an entry of trusted_sources.allow")
+    if len(set(networks)) != len(networks):
+        errors.append("admin_sources.networks: a network is listed twice")
+    never = [(ipaddress.ip_network(c), why) for c, why in NEVER_ADMIN.items()]
+    for key in ("include", "networks"):
+        for c in adm.get(key) or []:
+            if _ok_cidr(c):
+                for n, why in never:
+                    if ipaddress.ip_network(c).overlaps(n):
+                        errors.append(f"admin_sources.{key}: {c} overlaps {n} ({why}), which is never an admin source")
     if not errors:
         lan, admin = source_tiers(reg)
         if not admin:
             errors.append("admin_sources: the admin tier is empty")
+        # The rendered admin tier reaches no NEVER_ADMIN network.
+        for n, why in never:
+            if reached := [str(a) for a in admin if a.overlaps(n)]:
+                errors.append(f"admin_sources: the admin tier reaches {n} ({why}): {', '.join(reached)}")
         for c in adm.get("include") or []:
             if not any(ipaddress.ip_network(c).subnet_of(n) for n in lan):
                 errors.append(f"admin_sources.include: {c} is not inside the LAN tier")
+        # A trusted_sources.allow entry that is not in admin_sources.networks is wholly out of the admin tier, an
+        # address named in admin_sources.include aside (C1, 2026-12-29).
+        before_include = _subtract(lan, [ipaddress.ip_network(c) for c in adm["exclude"]])
+        for c in ts["allow"]:
+            if c in networks:
+                continue
+            net = ipaddress.ip_network(c)
+            overlap = sorted(n if net.supernet_of(n) else net for n in before_include if n.overlaps(net))
+            if overlap:
+                errors.append(f"trusted_sources.allow: {c} reaches the admin tier ({', '.join(map(str, overlap))}): "
+                              "add it "
+                              "to admin_sources.exclude, or list it in admin_sources.networks if people's devices sit "
+                              "there")
     cs = reg["cluster_sources"]
     if not isinstance(cs, list) or not cs:
         errors.append("cluster_sources: a non-empty list of CIDRs")
@@ -253,6 +298,33 @@ def validate(reg: dict) -> list[str]:
         _cidr(c, "tunnel_trusted_proxies", errors)
     if not reg["tunnel_trusted_proxies"]:
         errors.append("tunnel_trusted_proxies: empty")
+    # The agent tier: the addresses Relay agent VMs arrive from, which are the SNAT addresses of the Proxmox hosts
+    # (relay VM provider plan A5, "Edge trust under SNAT"). Single IPv4 addresses, never networks. Each must be
+    # OUTSIDE the LAN tier, so listing one here without also excluding it from trusted_sources is refused: inside
+    # the LAN tier it would reach every tunnel-mode host, which is the thing this tier exists to prevent.
+    ag = reg["agent_sources"]
+    if not isinstance(ag, list):
+        errors.append("agent_sources: a list of /32 addresses (empty when no host has agent_access)")
+        ag = []
+    agent_nets = [n for n in (_cidr(c, "agent_sources", errors) for c in ag) if n]
+    for n in agent_nets:
+        if n.version != 4 or n.prefixlen != 32:
+            errors.append(f"agent_sources: {n} is not a single IPv4 address (/32): the tier lists SNAT addresses, "
+                          "never a network")
+    if len(set(agent_nets)) != len(agent_nets):
+        errors.append("agent_sources: an address is listed twice")
+    if not errors:
+        lan, _admin = source_tiers(reg)
+        for an in agent_nets:
+            if any(an.overlaps(n) for n in lan):
+                errors.append(f"agent_sources: {an} is inside the LAN tier; add it to trusted_sources.exclude (an "
+                              "agent source in the LAN tier reaches every tunnel-mode host)")
+            if any(an.overlaps(n) for n in cluster_nets):
+                errors.append(f"agent_sources: {an} overlaps cluster_sources (the tiers must be disjoint)")
+            if any(an.overlaps(ipaddress.ip_network(c)) for c in reg["tunnel_trusted_proxies"]):
+                errors.append(f"agent_sources: {an} overlaps tunnel_trusted_proxies")
+            if vip and vip in an:
+                errors.append(f"agent_sources: {an} is the vip")
 
     hosts = reg["hosts"]
     if not isinstance(hosts, dict) or not hosts:
@@ -306,6 +378,14 @@ def validate(reg: dict) -> list[str]:
                 if h["exposure"] != "private" or h.get("publish") is not False:
                     errors.append(f"{where}: {host_fqdn} is under {domain}, so it must be private with publish: false "
                                   "(the Apps share chifor.me's registrable domain until they have one of their own)")
+                # the edge's own answers on an App host follow from its site (APP_POLICY on the error route, for every
+                # status): a site of App hosts only, never the catch-all or another zone's
+                if not (host_zone == domain or host_zone.endswith("." + domain)):
+                    errors.append(f"{where}: {host_fqdn} is under {domain}, so its zone must be too (a site of App "
+                                  "hosts only, whose own answers carry APP_POLICY)")
+                if "unavailable_page" in h:
+                    errors.append(f"{where}: {host_fqdn} is under {domain}, so it has no unavailable_page (its site's "
+                                  "error route answers every status with APP_POLICY)")
             if wildcard:
                 wildcards[host_fqdn] = name
                 # A wildcard serves every label in its place, so only the narrowest shape is allowed: the admin tier
@@ -375,6 +455,27 @@ def validate(reg: dict) -> list[str]:
                 errors.append(f"{where}.cluster_dns: must be a bool")
             elif h["cluster_dns"] and h.get("cluster_access") is not True:
                 errors.append(f"{where}: cluster_dns needs cluster_access: true (pods pinned to the VIP would get 403)")
+        # agent_access admits the agent tier (agent_sources) besides the LAN, on the direct listener only. The same
+        # refusals as cluster_access, for the same reason (the host must authenticate every request itself), plus
+        # publish: false: a staged host is not ready for a caller that runs arbitrary code.
+        if "agent_access" in h:
+            if not isinstance(h["agent_access"], bool):
+                errors.append(f"{where}.agent_access: must be a bool")
+            elif h["agent_access"]:
+                if h["access_gated"]:
+                    errors.append(f"{where}: agent_access is refused on an access_gated host")
+                if h["exposure"] == "private" or h.get("restricted_paths"):
+                    errors.append(f"{where}: agent_access is refused on an admin-tier host "
+                                  "(private, or with restricted_paths)")
+                if h["auth"] != "native":
+                    errors.append(f"{where}: agent_access needs auth native (the host authenticates every request)")
+                if h.get("publish") is False:
+                    errors.append(f"{where}: agent_access is refused on a publish: false host")
+                if h["lan_dns"] is not True:
+                    errors.append(f"{where}: agent_access needs lan_dns: true (an agent VM resolves the name to the "
+                                  "vip through its VNet gateway, which asks the LAN resolver)")
+                if not agent_nets:
+                    errors.append(f"{where}: agent_access with an empty agent_sources")
         b = h["backend"]
         if not isinstance(b, dict):
             errors.append(f"{where}.backend: not a mapping")
@@ -548,6 +649,12 @@ def is_wildcard(reg: dict, name: str) -> bool:
     return fqdn(reg, name).startswith("*.")
 
 
+def app_host(reg: dict, name: str) -> bool:
+    """A Workbricks App host: its name is at or under the apps domain (COOKIELESS_DOMAINS), whatever its zone."""
+    host = fqdn(reg, name)
+    return any(host == d or host.endswith("." + d) for d in COOKIELESS_DOMAINS)
+
+
 def probe_name(reg: dict, name: str) -> str:
     """The one concrete name a client sends for the host: its name, or for a wildcard that name with PROBE_LABEL in
     place of the `*` (the smoke and the cert-probe cannot send a wildcard)."""
@@ -693,13 +800,38 @@ def cluster_tier(reg, profile=None):
     return sorted(ipaddress.collapse_addresses(ipaddress.ip_network(c) for c in src))
 
 
-def _peer_matchers(lan, admin, cluster=None):
+def agent_tier(reg, profile=None):
+    """The agent tier: the SNAT addresses of Relay agent VMs, admitted, with the LAN, to hosts with agent_access
+    (direct listener). Listed one by one, as the registry has them: a reviewer reads three addresses, not a /31.
+    Empty while the registry's is (the tier is closed), whatever addresses a fixture has for it."""
+    if not reg["agent_sources"]:
+        return []
+    src = profile["agent"] if profile and "agent" in profile else reg["agent_sources"]
+    return sorted({ipaddress.ip_network(c) for c in src})
+
+
+def tier_matcher(host: dict) -> str:
+    """The named matcher that refuses a source on a tunnel-mode host of the direct listener: @not_lan, widened by
+    each tier the host admits (@not_lan_or_cluster, @not_lan_or_agent, @not_lan_or_cluster_or_agent)."""
+    return ("@not_lan" + ("_or_cluster" if host.get("cluster_access") else "")
+            + ("_or_agent" if host.get("agent_access") else ""))
+
+
+# the agent tier's own refusal on a host that sets headers before it refuses anybody (_host_body)
+AGENT_REFUSAL = "\t\t\t\trespond @agent 403"
+
+
+def _peer_matchers(lan, admin, widened=(), agents=()):
+    """`widened`: (matcher, extra networks) for each tier combination a host of the site uses (tier_matcher).
+    `agents`: the agent tier, on a site where a host has AGENT_REFUSAL; none elsewhere, and none while it is closed."""
     lines = [
         "\t@not_lan not remote_ip " + " ".join(str(n) for n in lan),
         "\t@not_admin not remote_ip " + " ".join(str(n) for n in admin),
     ]
-    if cluster:
-        lines.append("\t@not_lan_or_cluster not remote_ip " + " ".join(str(n) for n in [*lan, *cluster]))
+    for matcher, extra in widened:
+        lines.append(f"\t{matcher} not remote_ip " + " ".join(str(n) for n in [*lan, *extra]))
+    if agents:
+        lines.append("\t@agent remote_ip " + " ".join(str(n) for n in agents))
     return lines
 
 
@@ -712,7 +844,8 @@ def _proxy(url, backend, profile, indent):
     lines = [f"{pad}reverse_proxy {target} {{", f"{pad}\timport edge_upstream"]
     if backend.get("strip_cookies"):
         # no cookie reaches the upstream, and none it sets reaches the browser (COOKIELESS_DOMAINS); the host's own
-        # `header -Set-Cookie` (_host_body) also covers a 101, which header_down does not
+        # `header -Set-Cookie` (_host_body) also covers a 101, which header_down does not, and its
+        # `header -Clear-Site-Data` is the only removal of that header
         lines.append(f"{pad}\theader_up -Cookie")
         lines.append(f"{pad}\theader_down -Set-Cookie")
     if backend.get("forwarded_port"):
@@ -811,11 +944,23 @@ def _availability(reg, names, listener, profile):
                         bypass = [*bypass, *cluster_tier(reg, profile)]
                     out.append("\t\tnot remote_ip " + " ".join(map(str, bypass)))
                 out.append("\t}")
-    # Caddy moves HTTP errors to debug once a server has error routes, even on fall-through.
-    # Preserve the original status in the filtered access log, without turning debug on.
-    out += ["\thandle_errors 502 503 504 {", "\t\troute {",
-            # Never log raw error text. It can contain a URL, query data or credentials.
-            "\t\t\tmap {err.message} {edge_failure} {",
+    out += ["\thandle_errors 502 503 504 {", "\t\troute {", *_error_log()]
+    for name in opted:
+        key = _ident(name)
+        out.append(f"\t\t\troute @h_{key} {{")
+        if reg["hosts"][name]["exposure"] == "public":
+            out += [f"\t\t\t\troute @marker_{key} {{", f"\t\t\t\t\timport planned_{key}", "\t\t\t\t}"]
+        out += [f"\t\t\t\timport outage_{key}", "\t\t\t}"]
+    out += ["\t\t}", "\t}"]
+    return out
+
+
+def _error_log():
+    """The first handlers of an error route (indent 3). Caddy moves HTTP errors to debug once a server has error
+    routes, even on fall-through: keep the original status, its cause and its target in the filtered access log,
+    without turning debug on."""
+    # Never log raw error text. It can contain a URL, query data or credentials.
+    return ["\t\t\tmap {err.message} {edge_failure} {",
             "\t\t\t\t~(?i)lookup|no.such.host|server.misbehaving dns",
             "\t\t\t\t~(?i)connection.refused refused",
             "\t\t\t\t~(?i)timeout|timed.out|deadline.exceeded timeout",
@@ -827,14 +972,22 @@ def _availability(reg, names, listener, profile):
             "\t\t\tlog_append upstream_error {err.status_code}",
             "\t\t\tlog_append upstream_cause {edge_failure}",
             "\t\t\tlog_append upstream_target {http.reverse_proxy.upstream.hostport}"]
-    for name in opted:
-        key = _ident(name)
-        out.append(f"\t\t\troute @h_{key} {{")
-        if reg["hosts"][name]["exposure"] == "public":
-            out += [f"\t\t\t\troute @marker_{key} {{", f"\t\t\t\t\timport planned_{key}", "\t\t\t\t}"]
-        out += [f"\t\t\t\timport outage_{key}", "\t\t\t}"]
-    out += ["\t\t}", "\t}"]
-    return out
+
+
+def _own_policies(indent, matcher=""):
+    """An answer the edge writes itself on an App host (rule 12): the default policy, set, and WORKER_POLICY added as a
+    second field. Immediate ops, in this order: the set would drop an earlier add."""
+    m = f"{matcher} " if matcher else ""
+    return [f'{indent}header {m}Content-Security-Policy "{APP_POLICY}"',
+            f'{indent}header {m}+Content-Security-Policy "{WORKER_POLICY}"']
+
+
+def _app_errors():
+    """The error route of a site of App hosts, for every status: a failed request (reverse_proxy's 502, 503 or 504)
+    leaves through here, past every header op of the host's route, so this sets both policy fields again (rule 12)
+    and drops Server, answering the error's own status with that status as the body."""
+    return ["\thandle_errors {", "\t\troute {", *_error_log(), "\t\t\theader -Server", *_own_policies("\t\t\t"),
+            '\t\t\trespond "{err.status_code}"', "\t\t}", "\t}"]
 
 
 def _answers(reg):
@@ -880,19 +1033,42 @@ def _host_body(reg, name, listener, profile):
     #    these hosts' static assets.
     if b.get("no_store"):
         add('\t\t\t\theader >Cache-Control "no-store"')
-    # 0b. strip_cookies: no Set-Cookie leaves for the client on any answer of the host. A deletion is deferred until the
-    #     response head is written, so it also covers a 101 Switching Protocols, which reverse_proxy hands to its upgrade
-    #     path before its own header_down runs (measured: scripts/tests/edge_runtime.py apps-upgrade)
+    # 0b. strip_cookies: no Set-Cookie leaves for the client on any answer of the host, and no Clear-Site-Data: its
+    #     "cookies" type clears the cookies of the answer's registrable domain, so an App would sign the browser out of
+    #     every service under chifor.me. A deletion is deferred until the response head is written, so it also covers a
+    #     101 Switching Protocols, which reverse_proxy hands to its upgrade path before its own header_down runs
+    #     (measured: scripts/tests/edge_runtime.py apps-upgrade), and every upstream the host's routes name
     if b.get("strip_cookies"):
         add("\t\t\t\theader -Set-Cookie")
+        add("\t\t\t\theader -Clear-Site-Data")
+    # 0c. an App host: every answer leaves with a policy and worker-src 'none' (rule 12). Both deferred, so they cover
+    #     the 403 below and the router's answers: `?` sets the default only on an answer that has none, so the
+    #     router's own policy is kept, and `+` adds WORKER_POLICY beside whichever it has. The add comes first: the
+    #     last deferred op wraps the answer innermost and runs first, so the `?` still sees an answer without a
+    #     policy; and in one block the `?` would make the add conditional too. A failed request skips both: the
+    #     site's error route (_app_errors) sets them there
+    if app_host(reg, name):
+        add("\t\t\t\theader {")
+        add(f'\t\t\t\t\t+Content-Security-Policy "{WORKER_POLICY}"')
+        add("\t\t\t\t\tdefer")
+        add("\t\t\t\t}")
+        add(f'\t\t\t\theader ?Content-Security-Policy "{APP_POLICY}"')
+    headers_first = len(out) > 1
     # 1. who may reach the host at all on this listener: admin surfaces (private hosts, Access-gated
     #    hosts still in the tunnel) the admin tier; other tunnel-mode hosts the LAN tier
+    refusal = None
     if listener == "direct" and (mode == "private" or (mode == "tunnel" and h["access_gated"])):
-        add("\t\t\t\trespond @not_admin 403")
-    elif listener == "direct" and mode == "tunnel" and h.get("cluster_access"):
-        add("\t\t\t\trespond @not_lan_or_cluster 403")
+        refusal = "@not_admin"
     elif listener == "direct" and mode == "tunnel":
-        add("\t\t\t\trespond @not_lan 403")
+        refusal = tier_matcher(h)  # the LAN, and each tier the host admits
+    if refusal:
+        add(f"\t\t\t\trespond {refusal} 403")
+    # 1b. the agent tier is refused by the same bare 403 on every host that does not admit it: where the host's own
+    #     header directives (0 to 0c) stand before the refusal, one more line stands before them, for that tier alone.
+    #     Everybody else's refusal keeps the host's headers. On an App host this is the one answer without a policy,
+    #     and it only goes to addresses that no App page is ever served to
+    if refusal and headers_first and not h.get("agent_access") and agent_tier(reg, profile):
+        out.insert(1, AGENT_REFUSAL)
     # 2. the raw-URI guard
     if h.get("uri_guard"):
         add("\t\t\t\trespond @uri_unsafe 404")
@@ -940,8 +1116,8 @@ def _ident(name):
     return name.replace("-", "_")
 
 
-def _site_matchers(reg, names, lan, admin, cluster=None):
-    lines = _peer_matchers(lan, admin, cluster)
+def _site_matchers(reg, names, lan, admin, widened=(), agents=()):
+    lines = _peer_matchers(lan, admin, widened, agents)
     lines.append(f"\t@uri_unsafe vars_regexp {{http.request.orig_uri}} `{URI_GUARD}`")
     for name in names:
         h = reg["hosts"][name]
@@ -963,18 +1139,32 @@ def _direct_site(reg, address, pair, names, lan, admin, profile):
     """One :8443 site block: its certificate pair (cert file, key file), the header policy and the handlers of
     `names`."""
     o = [f"{address} {{", f"\ttls {pair[0]} {pair[1]}", "\timport edge_log"]
-    cluster = cluster_tier(reg, profile) if any(reg["hosts"][n].get("cluster_access") for n in names) else None
-    o.extend(_site_matchers(reg, names, lan, admin, cluster))
+    apps = [n for n in names if app_host(reg, n)]
+    if apps and apps != names:  # validate() keeps App hosts in zones of their own
+        raise RegistryError(f"the site {address} mixes App hosts {apps} with others: its error route is the Apps'")
+    # one matcher per tier combination this site's hosts use, each written once; none when no host admits a tier
+    widened = []
+    for matcher in sorted({tier_matcher(reg["hosts"][n]) for n in names} - {"@not_lan"}):
+        extra = [*(cluster_tier(reg, profile) if "_or_cluster" in matcher else []),
+                 *(agent_tier(reg, profile) if "_or_agent" in matcher else [])]
+        widened.append((matcher, extra))
+    bodies = {n: _host_body(reg, n, "direct", profile) for n in names}
+    agents = agent_tier(reg, profile) if any(AGENT_REFUSAL in body for body in bodies.values()) else []
+    o.extend(_site_matchers(reg, names, lan, admin, widened, agents))
     o.extend(_availability(reg, names, "direct", profile))
+    if apps:
+        o.extend(_app_errors())
     o.append("\troute {")
     for hdr in STRIP_ALWAYS + STRIP_DIRECT:
         o.append(f"\t\trequest_header -{hdr}")
     o.append("\t\theader -Server")
     for name in names:
         o.append(f"\t\thandle @h_{_ident(name)} {{")
-        o.extend(_host_body(reg, name, "direct", profile))
+        o.extend(bodies[name])
         o.append("\t\t}")
-    o += ["\t\thandle {", "\t\t\trespond 404", "\t\t}", "\t}", "}", ""]
+    # a name the site does not serve: on the catch-all, also every App host's name until its zone's pair is active, and
+    # every other name at or under the apps domain
+    o += ["\t\thandle {", *_own_policies("\t\t\t"), "\t\t\trespond 404", "\t\t}", "\t}", "}", ""]
     return o
 
 
@@ -1024,6 +1214,10 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("\t\t\tread_header 10s")
     w("\t\t\tidle 5m")
     w("\t\t}")
+    # Known gap (Workbricks rule 12 and decision 0012): Go answers a head over this cap with its own 431, written before
+    # any handler, so an App host's 431 has no policy, and decision 0012 wants 1 MiB in front of the Apps. A server
+    # option, read before the Host: every :8443 site shares it, and Authelia's buffers are sized to it
+    # (test_authelia_server_buffers.py). Raising it is a follow-up.
     w("\t\tmax_header_size 64KB")
     w("\t}")
     w("\tservers :8080 {")
@@ -1142,7 +1336,12 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("\timport edge_log")
     o.extend(_peer_matchers(lan, admin))
     w("\t@unknown_host not host " + " ".join(fqdn(reg, n) for n in names))
+    # every name at or under the apps domain (app_host(): its base and any depth, as the :8443 fallbacks cover them;
+    # Caddy's host matcher takes one label per `*`), in any case, with or without the root's dot
+    domains = "|".join(re.escape(d) for d in sorted(COOKIELESS_DOMAINS))
+    w(f"\t@app_hosts vars_regexp {{http.request.host}} `(?i)^(.+\\.)?({domains})\\.?$`")
     w("\troute {")
+    o.extend(_own_policies("\t\t", "@app_hosts"))  # an App host's 404, 403 and 308 carry both too (rule 12)
     w("\t\trespond @unknown_host 404")
     w("\t\trespond @not_lan 403")
     w("\t\tredir https://{host}{uri} 308")

@@ -1,6 +1,7 @@
 """Push one minimal OCI image (an empty layer and a config) to a plain-HTTP test registry under every signed Relay
 repository name, given as arguments (test-relay-image-sign-e2e.sh reads them from the planner's SIGNED_REPOS_BY_LINE),
-and print its manifest digest. Used only by test-relay-image-sign-e2e.sh, inside the signer
+and print one `<repo> <manifest digest>` line each. relay/vm-guest is no image: it gets a manifest of the release
+artifact's shape (an artifactType, a config that is no image config, a second layer that is no tar). Used only by test-relay-image-sign-e2e.sh, inside the signer
 container on the test network, so the test needs no docker push and no image from outside the pinned set."""
 import hashlib
 import io
@@ -40,16 +41,20 @@ layer = buf.getvalue()
 config = json.dumps({"architecture": "amd64", "os": "linux",
                      "rootfs": {"type": "layers", "diff_ids": ["sha256:" + hashlib.sha256(layer).hexdigest()]}},
                     separators=(",", ":")).encode()
-digests = set()
+GUEST = "application/vnd.relay.vm-guest"
 for repo in repos:
     c = blob(repo, config)
     c["mediaType"] = "application/vnd.oci.image.config.v1+json"
     l = blob(repo, layer)
     l["mediaType"] = "application/vnd.oci.image.layer.v1.tar"
-    manifest = json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                           "config": c, "layers": [l]}, separators=(",", ":")).encode()
+    doc = {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json", "config": c, "layers": [l]}
+    if repo == "relay/vm-guest":
+        c = blob(repo, b'{"version":1,"component":"vm-guest-artifact"}')
+        c["mediaType"] = f"{GUEST}.manifest.v1+json"
+        program = blob(repo, b"print('fixture')\n")
+        program["mediaType"] = f"{GUEST}.unpack.v1+python"
+        doc.update(artifactType=f"{GUEST}.v1", config=c, layers=[l, program])
+    manifest = json.dumps(doc, separators=(",", ":")).encode()
     call("PUT", f"http://{registry}/v2/{repo}/manifests/t", manifest,
          {"Content-Type": "application/vnd.oci.image.manifest.v1+json"})
-    digests.add("sha256:" + hashlib.sha256(manifest).hexdigest())
-assert len(digests) == 1, digests
-print(digests.pop())
+    print(repo, "sha256:" + hashlib.sha256(manifest).hexdigest())

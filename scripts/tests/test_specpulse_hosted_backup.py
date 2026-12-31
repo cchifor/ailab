@@ -528,6 +528,18 @@ class LibTests(unittest.TestCase):
         self.assertEqual(lib.check_quiesced(good_snap(), BASE, None, REVS), [])
         self.assertEqual(lib.check_quiesced(with_copy_pod(good_snap()), BASE, RUN, REVS), [])
 
+    def test_every_layer_but_the_dump_s_the_registry_copy_s_and_the_data_server_s_must_be_at_the_stop_commit(self):
+        path = REPO / "kubernetes/apps/clusters/ai/specpulse-hosted.yaml"
+        layers = {d["metadata"]["name"] for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d}
+        beside = {"specpulse-hosted-identity-dump", "specpulse-hosted-registry-copy", "specpulse-hosted-data"}
+        self.assertEqual(layers - set(lib.FLUX_KUSTOMIZATIONS), beside)
+        self.assertEqual(set(lib.FLUX_KUSTOMIZATIONS) - layers, set())
+        snap = good_snap()
+        snap["flux"].update({name: "main@sha1:" + "f" * 40 for name in beside})  # stuck at another commit
+        self.assertEqual(lib.check_quiesced(snap, BASE, None, REVS), [])
+        snap["flux"]["specpulse-hosted-app"] = "main@sha1:" + "f" * 40
+        self.assertEqual(lib.check_quiesced(snap, BASE, None, REVS), ["revision-drift:specpulse-hosted-app"])
+
     def test_completed_installer_of_a_later_revision_is_allowed_only_by_name_and_uid(self):
         snap = good_snap()
         snap["pods"][2]["job"] = "install-r2"
@@ -536,6 +548,130 @@ class LibTests(unittest.TestCase):
         self.assertEqual(lib.check_quiesced(snap, dict(BASE, installer_job="install-r2"), None, REVS), [])
         snap["pods"][2]["uid"] = "u-impostor"  # same job name, a pod the baseline never saw
         self.assertIn("unexpected-pod", lib.check_quiesced(snap, dict(BASE, installer_job="install-r2"), None, REVS))
+
+    # The nightly dump's pods (specpulse-hosted/identity-dump/pg-dump-cronjob.yaml): which may stand beside a capture.
+    def with_dump_pod(self, owner, phase="Running", claims=("sp-identity-pg-dumps",)):
+        snap = good_snap()
+        snap["pods"].append({"uid": "u-dump", "name": "x", "phase": phase, "labels": {}, "job": None,
+                             "claims": list(claims), "owner_refs": [owner] if owner else []})
+        return lib.check_quiesced(snap, BASE, None, REVS)
+
+    HOLDER = ("ReplicaSet", "sp-identity-pg-dumps-holder-7c9f", "rs")
+    DUMPS = (("Job", "sp-identity-pg-dump-29420100", "j"), ("Job", "sp-identity-pg-dump-hand-20261225223000", "j"))
+
+    def test_the_holder_of_the_dumps_volume_is_allowed(self):
+        self.assertEqual(self.with_dump_pod(self.HOLDER), [])
+
+    def test_the_pod_of_an_ended_dump_job_is_allowed(self):
+        for owner in self.DUMPS:
+            for phase in ("Succeeded", "Failed"):
+                self.assertEqual(self.with_dump_pod(owner, phase), [], (owner, phase))
+
+    def test_the_pod_of_a_running_dump_job_is_refused(self):
+        for owner in self.DUMPS:
+            for phase in ("Pending", "Running", "Unknown"):
+                self.assertEqual(self.with_dump_pod(owner, phase), ["unexpected-pod"], (owner, phase))
+
+    def test_a_dump_pod_with_a_second_claim_is_refused(self):
+        for owner, phase in ((self.HOLDER, "Running"), (self.DUMPS[0], "Succeeded")):
+            self.assertEqual(self.with_dump_pod(owner, phase, ("sp-identity-pg-dumps", "other")),
+                             ["unexpected-pod"], owner)
+            self.assertEqual(self.with_dump_pod(owner, phase, ("sp-identity-pg-dumps", "control")),
+                             ["unexpected-pod", "writer-names-claim"], owner)
+
+    def test_a_pod_that_only_looks_like_the_dump_s_is_refused(self):
+        for owner in (None, ("ReplicaSet", "identity-7c9f", "rs"), ("Job", "other-1", "j"),
+                      ("Job", "sp-identity-pg-open-20261225223000", "j")):  # the drill opens dumps, and can write
+            self.assertEqual(self.with_dump_pod(owner, "Succeeded"), ["unexpected-pod"], owner)
+        self.assertEqual(self.with_dump_pod(self.HOLDER, claims=()), ["unexpected-pod"])
+
+    # The nightly copy of the registry (specpulse-hosted/registry-copy/cronjob.yaml): its pod names `control`, read-only.
+    def with_registry_pod(self, owner, phase="Running", claims=("control", "sp-registry-copies")):
+        snap = good_snap()
+        snap["pods"].append({"uid": "u-registry", "name": "x", "phase": phase, "labels": {}, "job": None,
+                             "claims": list(claims), "owner_refs": [owner] if owner else []})
+        return lib.check_quiesced(snap, BASE, None, REVS)
+
+    COPIES_HOLDER = ("ReplicaSet", "sp-registry-copies-holder-7c9f", "rs")
+    COPIES = (("Job", "sp-registry-copy-29420115", "j"), ("Job", "sp-registry-copy-hand-20261228231500", "j"))
+
+    def test_the_holder_of_the_registry_s_copies_and_an_ended_copy_are_allowed(self):
+        self.assertEqual(self.with_registry_pod(self.COPIES_HOLDER, claims=("sp-registry-copies",)), [])
+        for owner in self.COPIES:
+            for phase in ("Succeeded", "Failed"):
+                self.assertEqual(self.with_registry_pod(owner, phase), [], (owner, phase))
+                self.assertEqual(self.with_registry_pod(owner, phase, ("sp-registry-copies", "control")), [], owner)
+
+    def test_a_registry_copy_that_runs_or_waits_is_refused(self):
+        for owner in self.COPIES:
+            for phase in ("Pending", "Running", "Unknown"):  # it reads the registry, and holds `control` to its node
+                self.assertEqual(self.with_registry_pod(owner, phase), ["unexpected-pod", "writer-names-claim"],
+                                 (owner, phase))
+
+    def test_a_pod_that_only_looks_like_the_registry_copy_s_is_refused(self):
+        both = ["unexpected-pod", "writer-names-claim"]
+        for owner in (None, ("ReplicaSet", "sp-registry-copies-holder-7c9f", "rs"), ("Job", "other-1", "j"),
+                      ("Job", "sp-registry-copy", "j"), ("CronJob", "sp-registry-copy-29420115", "j"),
+                      ("Job", "sp-identity-pg-dump-29420100", "j")):
+            self.assertEqual(self.with_registry_pod(owner, "Succeeded"), both, owner)  # a holder never names `control`
+        ended = self.COPIES[0]
+        self.assertEqual(self.with_registry_pod(ended, "Succeeded", ("sp-registry-copies",)), ["unexpected-pod"])
+        self.assertEqual(self.with_registry_pod(ended, "Succeeded", ("control",)), both)
+        self.assertEqual(self.with_registry_pod(ended, "Succeeded", ("control", "customers", "sp-registry-copies")), both)
+        self.assertEqual(self.with_registry_pod(ended, "Succeeded", ("customers", "sp-registry-copies")), both)
+        self.assertEqual(self.with_registry_pod(self.COPIES_HOLDER, claims=("sp-registry-copies", "other")),
+                         ["unexpected-pod"])
+        # Not on the dumps' volumes, and the dumps' pods not on this one.
+        self.assertEqual(self.with_dump_pod(self.COPIES_HOLDER), ["unexpected-pod"])
+        self.assertEqual(self.with_registry_pod(self.HOLDER, claims=("sp-registry-copies",)), ["unexpected-pod"])
+
+    # The PostgreSQL server for the workspace's data (specpulse-hosted/data): nothing uses it, so it may stand beside.
+    def with_data_pod(self, owner, phase="Running", claims=("sp-data-pg-dumps",), name="x"):
+        snap = good_snap()
+        snap["pods"].append({"uid": "u-data", "name": name, "phase": phase, "labels": {}, "job": None,
+                             "claims": list(claims), "owner_refs": [owner]})
+        return lib.check_quiesced(snap, BASE, None, REVS)
+
+    def test_the_data_server_its_holder_and_its_ended_dumps_are_allowed(self):
+        self.assertEqual(self.with_data_pod(("Cluster", "sp-data-pg", "c"), claims=("sp-data-pg-1",),
+                                            name="sp-data-pg-1"), [])
+        self.assertEqual(self.with_data_pod(("ReplicaSet", "sp-data-pg-dumps-holder-7c9f", "rs")), [])
+        for job in ("sp-data-pg-dump-29420100", "sp-data-pg-dump-hand-20261225223000"):
+            for phase, codes in (("Succeeded", []), ("Failed", []), ("Pending", ["unexpected-pod"]),
+                                 ("Running", ["unexpected-pod"])):
+                self.assertEqual(self.with_data_pod(("Job", job, "j"), phase), codes, (job, phase))
+
+    def test_the_ended_pod_of_the_staged_restore_is_allowed_and_a_running_one_is_not(self):
+        """Its Job has no TTL: it stays until the pull request that ends the restore, so a set may be taken meanwhile."""
+        docs = yaml.safe_load_all((REPO / "kubernetes/apps/specpulse-hosted/data/pg-restore-job.yaml").read_text(encoding="utf-8"))
+        job = next(d for d in docs if d["kind"] == "Job")
+        claims = tuple(v["persistentVolumeClaim"]["claimName"] for v in job["spec"]["template"]["spec"]["volumes"])
+        for name in (job["metadata"]["name"], "sp-data-pg-restore-r12"):  # the one in Git, and a later restore's
+            for phase, codes in (("Succeeded", []), ("Failed", []), ("Pending", ["unexpected-pod"]),
+                                 ("Running", ["unexpected-pod"]), ("Unknown", ["unexpected-pod"])):
+                self.assertEqual(self.with_data_pod(("Job", name, "j"), phase, claims), codes, (name, phase))
+        for name in ("sp-data-pg-restore", "sp-data-pg-restore-r", "sp-data-pg-restore-1", "sp-data-pg-restore-r1-x",
+                     "x-sp-data-pg-restore-r1", "sp-identity-pg-restore-r1"):
+            self.assertEqual(self.with_data_pod(("Job", name, "j"), "Succeeded"), ["unexpected-pod"], name)
+        ended = ("Job", "sp-data-pg-restore-r1", "j")
+        self.assertEqual(self.with_data_pod(("CronJob", "sp-data-pg-restore-r1", "j"), "Succeeded"), ["unexpected-pod"])
+        self.assertEqual(self.with_data_pod(ended, "Succeeded", ("sp-data-pg-dumps", "other")), ["unexpected-pod"])
+        self.assertEqual(self.with_data_pod(ended, "Succeeded", ("sp-data-pg-1",)), ["unexpected-pod"])
+        self.assertEqual(self.with_data_pod(ended, "Succeeded", ("sp-data-pg-dumps", "customers")),
+                         ["unexpected-pod", "writer-names-claim"])
+        self.assertEqual(self.with_dump_pod(ended, "Succeeded"), ["unexpected-pod"])  # not on the identity dumps' volume
+
+    def test_a_pod_that_only_looks_like_the_data_server_s_is_refused(self):
+        server = {"claims": ("sp-data-pg-1",), "name": "sp-data-pg-1"}
+        for owner, change in ((("ReplicaSet", "sp-data-pg", "rs"), server), (("Cluster", "other", "c"), server),
+                              (("Cluster", "sp-data-pg", "c"), dict(server, name="x")),
+                              (("Cluster", "sp-data-pg", "c"), dict(server, claims=("sp-data-pg-1", "other"))),
+                              (("Cluster", "sp-data-pg", "c"), {}),
+                              (("ReplicaSet", "sp-data-pg-dumps-holder-7c9f", "rs"), {"claims": ("other",)}),
+                              (("Job", "sp-data-pg-other-1", "j"), {"phase": "Succeeded"})):
+            self.assertEqual(self.with_data_pod(owner, **change), ["unexpected-pod"], (owner, change))
+        self.assertEqual(self.with_data_pod(("Cluster", "sp-data-pg", "c"), claims=("customers",), name="sp-data-pg-1"),
+                         ["unexpected-pod", "writer-names-claim"])
 
     def test_each_precondition_fails_with_its_code(self):
         def mutate(fn, run=None, base=None):

@@ -1,0 +1,106 @@
+# DRAFT (relay VM-per-agent provider, relay issue 1051, host tier). This workflow has never run.
+#
+# Lint and offline tests for the host tier: the roles relay_agent_host_pull, relay_agent_sdn_guard and
+# relay_agent_vm_build_seed, the playbook a Proxmox host runs on itself (ansible/relay-agent-host.yml), and the
+# release manifest library. Lint only for the role relay_agent_vm_deadline_stop. The same Python tests also run in
+# script-tests.yaml on every PR; they are repeated here because this job is the host tier's own measure and needs git and
+# openssl, which it checks for.
+#
+# THIS WORKFLOW APPLIES NOTHING AND HOLDS NO CREDENTIAL. It names no secret. No Gitea Actions workflow applies
+# anything to a Proxmox host: each host pulls a signed release tag and converges itself
+# (docs/runbooks/relay-agent-host-pull.md). The syntax checks below use a made-up inventory of one name and
+# never connect to anything.
+#
+# FAIL CLOSED, following runner-scripts.yaml and relay-agent-vnet-dns.yaml: ONE job, no `needs:`, no matrix, no
+# aggregator, no step that may fail without failing the job, no `if:`, no error-swallowing shell, and a timeout. A tool that cannot be
+# installed fails the step; nothing is skipped. It needs PyPI.
+#
+# WHAT THE OPERATOR MUST CONFIRM BEFORE MERGING (docs/runbooks/relay-agent-host-pull.md, "CI"): the pins marked
+# PIN below are the ones relay-agent-vnet-dns.yaml uses, and ansible-lint did not run when the roles were
+# drafted.
+name: relay-agent-host-tier
+
+on:
+  pull_request:
+    paths:
+      - "ansible/relay-agent-host.yml"
+      - "ansible/relay-agent-vm-image-inputs.yml"
+      - "ansible/host_vars/ai-node*.yml"
+      - "ansible/roles/relay_agent_host_pull/**"
+      - "ansible/roles/relay_agent_sdn_guard/**"
+      - "ansible/roles/relay_agent_vm_build_seed/**"
+      - "ansible/roles/relay_agent_vm_deadline_stop/**"
+      - "scripts/relay_agent_host_release.py"
+      - "scripts/relay-agent-sdn-deadman.sh"
+      - "scripts/tests/test_relay_agent_host_pull.py"
+      - "scripts/tests/test_relay_agent_sdn_guard.py"
+      - "scripts/tests/test_relay_agent_vm_build_seed.py"
+      - ".gitea/workflows/relay-agent-host-tier.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "ansible/relay-agent-host.yml"
+      - "ansible/relay-agent-vm-image-inputs.yml"
+      - "ansible/host_vars/ai-node*.yml"
+      - "ansible/roles/relay_agent_host_pull/**"
+      - "ansible/roles/relay_agent_sdn_guard/**"
+      - "ansible/roles/relay_agent_vm_build_seed/**"
+      - "ansible/roles/relay_agent_vm_deadline_stop/**"
+      - "scripts/relay_agent_host_release.py"
+      - "scripts/relay-agent-sdn-deadman.sh"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-agent-host-tier-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  relay-agent-host-tier:
+    name: relay-agent-host-tier
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      # PIN: the same three versions as relay-agent-vnet-dns.yaml. The roles use ansible.builtin modules only,
+      # so no collection is installed. PyYAML and Jinja2 come with ansible-core.
+      - name: Role lint, syntax checks and offline tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'rm -rf .venv-relay-agent-host-tier' EXIT
+          python3 -m venv .venv-relay-agent-host-tier
+          .venv-relay-agent-host-tier/bin/pip install --quiet ansible-core==2.20.0 ansible-lint==26.9.0 yamllint==1.38.0
+          export PATH="$PWD/.venv-relay-agent-host-tier/bin:$PATH"
+          # The pull test builds a throwaway repository and a throwaway key: without these it would skip.
+          command -v git openssl bash
+          yamllint -d "{extends: default, rules: {line-length: disable, comments: {min-spaces-from-content: 1}, comments-indentation: disable, truthy: {check-keys: false}, braces: {max-spaces-inside: 1}}}" \
+            ansible/roles/relay_agent_host_pull ansible/roles/relay_agent_sdn_guard \
+            ansible/roles/relay_agent_vm_build_seed ansible/roles/relay_agent_vm_deadline_stop \
+            ansible/relay-agent-host.yml ansible/relay-agent-vm-image-inputs.yml
+          # Parsed, not compiled: no bytecode may appear beside a file a role copies to a host.
+          python3 -c 'import ast, sys; [ast.parse(open(p, encoding="utf-8").read(), p) for p in sys.argv[1:]]' \
+            scripts/relay_agent_host_release.py \
+            ansible/roles/relay_agent_host_pull/files/relay-agent-host-pull.py \
+            ansible/roles/relay_agent_sdn_guard/files/relay-agent-sdn-guard.py
+          python3 -m unittest -v scripts.tests.test_relay_agent_host_pull scripts.tests.test_relay_agent_sdn_guard \
+            scripts.tests.test_relay_agent_vm_build_seed 2>&1 | tee relay-agent-host-tier-tests.log
+          # A skipped class would be a pass that proves nothing. Not `! grep`: bash ends no step for a command behind `!`.
+          if grep -E "skipped|SKIP" relay-agent-host-tier-tests.log; then
+            echo "a test did not run, and that is no pass"
+            exit 1
+          fi
+          rm -f relay-agent-host-tier-tests.log
+          cd ansible
+          for role in relay_agent_host_pull relay_agent_sdn_guard relay_agent_vm_build_seed; do
+            ANSIBLE_ROLES_PATH="$PWD/roles" ansible-playbook -i relay-agent-host-tier-lint, \
+              "roles/$role/tests/lint-play.yml" --syntax-check
+          done
+          ANSIBLE_ROLES_PATH="$PWD/roles" ansible-playbook -i relay-agent-host-tier-lint, \
+            relay-agent-host.yml --syntax-check
+          # The four roles only. The playbook also imports relay_agent_vnet_dns and relay_agent_outer_filter, which have
+          # lint jobs of their own; it gets the syntax check above, and that covers relay_agent_vm_deadline_stop too.
+          ANSIBLE_ROLES_PATH="$PWD/roles" ansible-lint --offline roles/relay_agent_host_pull \
+            roles/relay_agent_sdn_guard roles/relay_agent_vm_build_seed roles/relay_agent_vm_deadline_stop

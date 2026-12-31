@@ -1,0 +1,176 @@
+# `promtool test rules` fixtures for relay-agent-host-pull-rules.yaml. Run by scripts/rules-lint.sh on every PR.
+# `rule_files` is the extracted spec name (rules-lint.sh hands promtool each PrometheusRule's `spec:` body under the
+# manifest's basename). The series are what relay-agent-host-pull writes, one sample for each run of its timer (5m). A result
+# that no case needs is left out. A timestamp of `0+300` is the time of the sample: the run has just ended.
+rule_files:
+  - relay-agent-host-pull-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # Silent: never installed. The same series of another job is not one of the three hosts.
+  - interval: 5m
+    name: no host has the program
+    input_series:
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.4:9100", nodename="ai-node3"}'
+        values: "1x400"
+      - series: 'relay_agent_host_pull_last_result{job="elsewhere", instance="192.168.0.9:9100", result="current"}'
+        values: "0x200 stale"
+      - series: 'relay_agent_host_pull_last_result{job="elsewhere", instance="192.168.0.9:9100", result="refused"}'
+        values: "1x200 stale"
+      - series: 'relay_agent_host_pull_last_run_timestamp_seconds{job="elsewhere", instance="192.168.0.9:9100"}'
+        values: "0x400"
+    alert_rule_test:
+      - { eval_time: 0m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+      - { eval_time: 20h, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+      - { eval_time: 32h, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+
+  # Silent: two hosts that are well. One takes a release after 5 hours. The other one was refused for 25 hours, then current again.
+  - interval: 5m
+    name: a release with its notice, and bad runs that end within the 26 hours
+    input_series:
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="current"}'
+        values: "1x59 0x4 1x335"
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="notice_sent"}'
+        values: "0x59 1 0x339"
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="waiting"}'
+        values: "0x60 1x1 0x337"
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="applied"}'
+        values: "0x62 1 0x336"
+      - series: 'relay_agent_host_pull_last_run_timestamp_seconds{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0+300x400"
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.2:9100", result="current"}'
+        values: "1x12 0x299 1x87"
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.2:9100", result="refused"}'
+        values: "0x12 1x299 0x87"
+      - series: 'relay_agent_host_pull_last_run_timestamp_seconds{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "0+300x400"
+    alert_rule_test:
+      - { eval_time: 6h, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+      - { eval_time: 26h, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+      - { eval_time: 27h30m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+      - { eval_time: 33h, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+
+  # Case 1. The last good run ends at 60m, so the alert is due at 27h. The host is away from 2h to 4h, just where the rule looks
+  # a day later whether it was there: the alert must not end for that. The other host is well all the time. The good run at 30h
+  # ends the alert.
+  - interval: 5m
+    name: every release is refused for more than a day
+    input_series:
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="current"}'
+        values: "1x12 0x11 stale _x22 0x311 1x40"
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="applied"}'
+        values: "0x24 stale _x22 0x352"
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="refused"}'
+        values: "0x12 1x11 stale _x22 1x311 0x40"
+      - series: 'relay_agent_host_pull_last_run_timestamp_seconds{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0+300x24 stale _x22 14400+300x352"
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.2:9100", result="current"}'
+        values: "1x400"
+      - series: 'relay_agent_host_pull_last_run_timestamp_seconds{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "0+300x400"
+    alert_rule_test:
+      - { eval_time: 4h10m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+      - { eval_time: 26h55m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+      - eval_time: 27h10m
+        alertname: RelayAgentHostPullNotCurrent
+        exp_alerts:
+          - &node3
+            exp_labels: { severity: warning, job: proxmox-node, instance: "192.168.0.4:9100" }
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.4:9100: its pull of signed releases has not ended well for a day, does not run, or says nothing any more"
+              description: "relay-agent-host-pull on 192.168.0.4:9100 had no run that ended `applied` or `current` for 26 hours, or has not run for 26 hours, or its result has been missing for 1h. The host keeps the release it has and takes no newer one. `relay_agent_host_pull_last_result` names the last result; the reason is on the host: `journalctl -u relay-agent-host-pull` and `systemctl status relay-agent-host-pull.timer`. `refused`: no newer release tag passed the checks, look at the tag and its signature. `refused_no_key`: the pinned key is missing or not as it has to be. `blocked`: the network step of that release failed, and a newer tag is needed. `failed` and `error`: the next run tries again, so the cause lasts. With no result at all, look first whether the host and its node_exporter answer. Runbook: docs/runbooks/relay-agent-host-pull.md \"Reading a host\"."
+      - { eval_time: 28h30m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [*node3] }
+      - { eval_time: 29h30m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [*node3] }
+      - { eval_time: 29h55m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [*node3] }
+      - { eval_time: 30h10m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+
+  # Case 1 on a new host: the program is there since 2h and no run was ever good. It gets its 26 hours too, until 28h.
+  - interval: 5m
+    name: a new host never gets current
+    input_series:
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="current"}'
+        values: "_x24 0x376"
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="refused_no_key"}'
+        values: "_x24 1x376"
+      - series: 'relay_agent_host_pull_last_run_timestamp_seconds{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "_x24 7200+300x376"
+    alert_rule_test:
+      - { eval_time: 4h, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+      - { eval_time: 27h55m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+      - { eval_time: 28h10m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [*node3] }
+
+  # Case 1: notice, waiting, failed, and again. No run is good after 60m.
+  - interval: 5m
+    name: a release is announced again and again and never applied
+    input_series:
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="current"}'
+        values: "1x12 0x388"
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="notice_sent"}'
+        values: "0x12 1x99 0x99 1x99 0x88"
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="waiting"}'
+        values: "0x112 1x99 0x99 1x88"
+      - series: 'relay_agent_host_pull_last_run_timestamp_seconds{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0+300x400"
+    alert_rule_test:
+      - { eval_time: 26h55m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+      - { eval_time: 27h10m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [*node3] }
+
+  # Case 1: `applied` alone is good as well. The host takes a release at 20h and is then blocked.
+  - interval: 5m
+    name: a run that applied a release counts as good
+    input_series:
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="current"}'
+        values: "0x600"
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="applied"}'
+        values: "0x239 1 0x359"
+      - series: 'relay_agent_host_pull_last_run_timestamp_seconds{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0+300x600"
+    alert_rule_test:
+      - { eval_time: 30h, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+      - { eval_time: 45h55m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+      - { eval_time: 46h10m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [*node3] }
+
+  # Case 2. The last run ends at 60m and was good. The file stays as it is, so the series says `current` for ever. A run at 30h ends it.
+  - interval: 5m
+    name: the timer is stopped, and the last result was good
+    input_series:
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="current"}'
+        values: "1x400"
+      - series: 'relay_agent_host_pull_last_run_timestamp_seconds{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0+300x12 3600x346 108000+300x40"
+    alert_rule_test:
+      - { eval_time: 26h55m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+      - { eval_time: 27h10m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [*node3] }
+      - { eval_time: 29h55m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [*node3] }
+      - { eval_time: 30h10m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+
+  # Case 3. The series end after 60m, the other host keeps its own. 25 hours after the last sample nothing says that it was there.
+  - interval: 5m
+    name: the result of one host is gone
+    input_series:
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="current"}'
+        values: "1x12 stale"
+      - series: 'relay_agent_host_pull_last_run_timestamp_seconds{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0+300x12 stale"
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.2:9100", result="current"}'
+        values: "1x400"
+      - series: 'relay_agent_host_pull_last_run_timestamp_seconds{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "0+300x400"
+    alert_rule_test:
+      - { eval_time: 2h, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+      - { eval_time: 2h10m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [*node3] }
+      - { eval_time: 25h55m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [*node3] }
+      - { eval_time: 26h10m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+
+  - interval: 5m
+    name: the host restarts, 40 minutes without a series
+    input_series:
+      - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="current"}'
+        values: "1x12 stale _x7 1x100"
+      - series: 'relay_agent_host_pull_last_run_timestamp_seconds{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0+300x12 stale _x7 6300+300x100"
+    alert_rule_test:
+      - { eval_time: 1h40m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+      - { eval_time: 2h10m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+      - { eval_time: 8h, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }

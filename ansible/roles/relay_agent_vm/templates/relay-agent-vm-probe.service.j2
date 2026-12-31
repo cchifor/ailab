@@ -1,0 +1,41 @@
+# Managed by ansible (role: relay_agent_vm). One request to run the release's parity probe, in three steps of
+# /usr/local/sbin/relay-agent-vm-probe-run (its head has the contract with the probe Job). Started by
+# relay-agent-vm-probe.path only; it has no install section and no socket.
+#
+# The two `+` steps run as root and do file work only, in the probe's own directories on /run: `take` checks
+# the request and both hashes and stages the probe where {{ relay_agent_vm_user }} can read and not write it,
+# `record` writes the verdict where only root (the guest agent) reads it. Both read text that others wrote, so
+# setpriv leaves them two of root's capabilities: CAP_CHOWN (the staged files' group) and CAP_DAC_OVERRIDE (the
+# agent user's `out` directory). It is a command prefix and not CapabilityBoundingSet=, because that setting
+# would also reach the probe: a program with a file capability outside the set (ping) then fails to start.
+#
+# The probe itself is the middle step and runs as {{ relay_agent_vm_user }}, with what the relay repository's
+# harness units have and nothing more or less (the user, its groups, UMask, NoNewPrivileges, the tool PATH of
+# the drop-in beside this file): a tighter sandbox here would measure another machine than the one an agent
+# works in. What bounds it is the VM, the time limit and the size limit on what it prints.
+#
+# `take` removes request.json before anything else, so the path unit does not start this again for the same
+# request. A probe that runs out of time is killed with everything it started, and `record` says so.
+[Unit]
+Description=Run the Relay parity probe, as asked, as {{ relay_agent_vm_user }}
+ConditionPathExists={{ relay_agent_vm_probe_dir }}/request/request.json
+After=systemd-tmpfiles-setup.service docker.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+User={{ relay_agent_vm_user }}
+Group={{ relay_agent_vm_group }}
+WorkingDirectory={{ relay_agent_vm_home }}
+ExecStartPre=+{{ relay_agent_vm_probe_root_prefix }} /usr/local/sbin/relay-agent-vm-probe-run take --dir {{ relay_agent_vm_probe_dir }} --group {{ relay_agent_vm_group }} --program {{ relay_agent_vm_probe_program }}
+ExecStart=/usr/local/sbin/relay-agent-vm-probe-run probe --dir {{ relay_agent_vm_probe_dir }} --node {{ relay_agent_vm_probe_node }}
+ExecStopPost=+{{ relay_agent_vm_probe_root_prefix }} /usr/local/sbin/relay-agent-vm-probe-run record --dir {{ relay_agent_vm_probe_dir }}
+TimeoutStartSec={{ relay_agent_vm_probe_timeout_s | int }}
+TimeoutStopSec=60
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+StandardInput=null
+StandardOutput=null
+StandardError=journal

@@ -1,0 +1,121 @@
+---
+# The exclusions of the guest contract (plan A4): "sshd, ttyd, Caddy, cloudflared, any user key, any
+# credential, and any OpenBao client or `cred` helper", and cloud-init dead. The role installs none of them,
+# but the Ubuntu cloud image ships an SSH server and cloud-init, and a package above could have pulled one in.
+# Packages are purged here, and what cloud-init made is removed; keys and credentials are never deleted by the
+# role: tasks/checks.yml FAILS the build on one, because a key in a build machine means the build was done wrong. The
+# same holds for an OpenBao client that is not a package (the `bao` binary, the `cred` helper): found, not removed.
+- name: Purge the packages an agent VM must not have
+  ansible.builtin.apt:
+    name: "{{ relay_agent_vm_excluded_packages }}"
+    state: absent
+    purge: true
+
+# The purge leaves /etc/ssh's host keys when they were generated at first boot rather than by the package.
+# Host keys are not a user's: every clone would share them, and nothing in the guest serves SSH.
+- name: Find SSH host keys left behind
+  ansible.builtin.find:
+    paths: /etc/ssh
+    patterns: "ssh_host_*"
+    file_type: file
+  register: relay_agent_vm_ssh_host_keys
+
+- name: Remove SSH host keys left behind
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ relay_agent_vm_ssh_host_keys.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+
+# ---- cloud-init is dead (plan A4, D13) ----
+# The package is purged above. Its purge leaves what cloud-init GENERATED: the build machine's network file, the
+# state directory with that machine's user data, a setting for the SSH server, and the sudo rule of its default user.
+# tasks/network.yml has already written the image's own network configuration.
+- name: Remove what cloud-init generated on the build machine
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ relay_agent_vm_cloud_init_leftovers }}"
+
+# At the first boot cloud-init also makes its default user, and an authorized_keys for that user and for root. It makes the
+# file when it has no key to write, too, and then the file is empty (cloudinit/config/cc_ssh.py, apply_credentials;
+# cloudinit/ssh_util.py, check_create_path). A file without a key goes. One with a key stays, as said at the top, and
+# so does the user when there is a key or anything of somebody's in the home: the image check then fails the build.
+# grep counts the lines that are neither blank nor a comment. It ends 0 when there is one, 1 when there is none, and 2
+# without such a file or when it cannot be read.
+- name: Look for a key in the authorized_keys that cloud-init makes
+  ansible.builtin.command:
+    argv: [grep, -c, -v, -E, '^[[:space:]]*(#|$)', "{{ item }}/.ssh/authorized_keys"]
+  loop: "{{ ['/root'] + (relay_agent_vm_excluded_users | map('regex_replace', '^', '/home/') | list) }}"
+  register: relay_agent_vm_authorized_keys
+  check_mode: false
+  changed_when: false
+  failed_when: relay_agent_vm_authorized_keys.rc not in [0, 1, 2]
+
+- name: Remove an authorized_keys that holds no key
+  ansible.builtin.file:
+    path: "{{ item.item }}/.ssh/authorized_keys"
+    state: absent
+  loop: "{{ relay_agent_vm_authorized_keys.results | selectattr('rc', 'eq', 1) | list }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+# After the removal above: an authorized_keys that is still there is somebody's.
+- name: Look for anything of somebody's in the home of cloud-init's default user
+  ansible.builtin.find:
+    paths: "/home/{{ item }}"
+    excludes: "{{ relay_agent_vm_untouched_home }}"
+    file_type: any
+    hidden: true
+    recurse: true
+  loop: "{{ relay_agent_vm_excluded_users }}"
+  register: relay_agent_vm_default_homes
+
+- name: Remove cloud-init's default user and its home
+  ansible.builtin.user:
+    name: "{{ item.item }}"
+    state: absent
+    remove: true
+  loop: "{{ relay_agent_vm_default_homes.results | selectattr('matched', 'eq', 0) | list }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+# Two settings for a cloud-init that comes back (as a dependency of a later package, say), so that it still
+# reads no SMBIOS serial: the marker file is cloud-init's own off switch, the same as `cloud-init=disabled` on
+# the kernel command line, and with `None` as the only datasource it looks at no other. The image check fails
+# on the package itself; these are the second line, and the plan's other option kept at no cost.
+# UNVERIFIED against a cloud-init release: nothing here has started a cloud-init with these two in place.
+- name: Ensure the cloud-init configuration directory
+  ansible.builtin.file:
+    path: /etc/cloud/cloud.cfg.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Keep cloud-init off if it is ever installed again (its marker file)
+  ansible.builtin.copy:
+    dest: /etc/cloud/cloud-init.disabled
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      Managed by ansible (role: relay_agent_vm). An agent VM runs no cloud-init (plan A4).
+
+- name: Give cloud-init no datasource if it is ever installed again
+  ansible.builtin.copy:
+    dest: /etc/cloud/cloud.cfg.d/99-relay-agent-vm.cfg
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by ansible (role: relay_agent_vm). An agent VM runs no cloud-init (plan A4): no datasource, so
+      # nothing reads the SMBIOS serial, and no login if it ran all the same.
+      datasource_list: [ None ]
+      users: []
+      disable_root: true
+      ssh_pwauth: false
+      ssh_deletekeys: true
+      ssh_genkeytypes: []
+      allow_public_ssh_keys: false

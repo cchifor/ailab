@@ -28,6 +28,11 @@
 #              C5/C6 credentials are read only through the reviewed store.
 #   no-sa-token-secrets  no legacy kubernetes.io/service-account-token Secret, which would mint a
 #              non-expiring token for any account here.
+#   configmaps ConfigMaps here only from Flux, and kube-root-ca.crt also from the controller-manager's
+#              root-ca-cert-publisher. The signer's code and its pinned keys are a ConfigMap
+#              (configMapGenerator workbricks-image-signer): whoever writes one chooses what runs with
+#              the signing token. Creates and updates only: a delete stops the next pod, it changes
+#              nothing that signs (Flux prunes old generations, the namespace controller deletes all).
 #
 # What this does not cover, by design (ADR 0051, R4, which names each one): cluster-admin can delete
 # these policies; the controllers named here are part of the control plane; and the kustomize-controller
@@ -184,6 +189,40 @@ metadata:
     workbricks/release: "true"
 spec:
   policyName: workbricks-release-no-sa-token-secrets
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workbricks-release-configmaps
+  labels:
+    workbricks/release: "true"
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: workbricks-release
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["configmaps"]
+  validations:
+    - expression: >-
+        request.userInfo.username == 'system:serviceaccount:flux-system:kustomize-controller' ||
+        (request.userInfo.username == 'system:serviceaccount:kube-system:root-ca-cert-publisher' &&
+         object.metadata.name == 'kube-root-ca.crt')
+      message: "ConfigMaps in workbricks-release come only from Flux (kube-root-ca.crt also from the root-ca-cert-publisher): they hold the signer's code."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workbricks-release-configmaps
+  labels:
+    workbricks/release: "true"
+spec:
+  policyName: workbricks-release-configmaps
   validationActions: ["Deny"]
 ---
 # ClusterSecretStores and ClusterGenerators are cluster-scoped: a namespaceSelector never skips them, so

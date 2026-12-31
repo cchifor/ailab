@@ -51,8 +51,11 @@ jobs:
     # `self-hosted-hv`, and nothing answers `ubuntu-latest` (a job asking for it queues forever
     # rather than failing). Fall back to the real pool label if RUNNER_LABEL is ever unset.
     runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
-    # Includes separate cold-image pulls and the containerized backup suite.
-    timeout-minutes: 25
+    # Includes separate cold-image pulls and the containerized backup suite. As in script-tests.yaml, a number to stay
+    # under and no guard: act_runner 0.6.1 ends a job only at its own runner.timeout. On 2026-12-26 ten green runs took
+    # 19 min 44 s to 26 min 35 s, four of them more than the 25 that stood here. A newer runner holds jobs to this number
+    # (release notes of 6.1.0) and would have ended those four red.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
 
@@ -61,6 +64,50 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/manifest-lint.sh
+
+      # Who is an administrator, who runs with an account that the admission guards trust, who reads every Secret: the lists
+      # that script-tests.yaml holds the files to, asked here of the objects that the step above has built. A patch changes an
+      # object after its file was read. Nothing is skipped: without the whole build this fails.
+      - name: the closed lists of rights, in what kustomize builds
+        shell: bash
+        env:
+          FLUX_PATHS_BUILT: out
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest -v scripts.tests.test_relay_agent_guards.BuiltElsewhere
+
+      # What kustomize writes into the release signer, the Jobs and the pairing of the agent VMs: a replacement that aims at
+      # another field builds as well, and only the built object shows it. script-tests has no kustomize and skips these tests.
+      # Here they get manifest-lint's pinned image, and nothing is skipped. test_relay_agent_ci_workflows.py holds the list.
+      - name: the agent VMs' trees build to what their tests read
+        shell: bash
+        run: |
+          set -euo pipefail
+          RELAY_AGENT_KUSTOMIZE=docker python3 -B -m unittest -v \
+            scripts.tests.test_relay_agent_jobs_manifests.Render \
+            scripts.tests.test_relay_agent_pairing.Check.test_with_the_real_kustomize_a_later_component_that_patches_the_file_is_seen \
+            scripts.tests.test_relay_agent_pairing.CollectorUnit.test_it_builds_and_the_namespace_reaches_the_pod \
+            scripts.tests.test_relay_agent_pairing.InTheHub.test_the_hub_with_it_builds \
+            scripts.tests.test_relay_agent_release_manifests.Render
+
+      # The in-cluster pull applier (ADR 0052). Its checks read the files, and Flux applies what kustomize builds from
+      # them: here the two are compared object by object, with manifest-lint's pinned image, and nothing is skipped. All
+      # other checks of scripts/tests/test_tofu_controller.py need no kustomize and are run by script-tests.yaml.
+      - name: tofu-controller units build to what their tests read
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd scripts/tests
+          TOFU_CONTROLLER_KUSTOMIZE=docker python3 -B -m unittest -v test_tofu_controller.Built
+
+      # Headlamp's ServiceAccount only reads, and reads no Secret (ADR 0015): computed from every unit as it is built,
+      # with manifest-lint's pinned image. The module's other tests need no kustomize and are run by script-tests.yaml.
+      - name: Headlamp's account only reads, in the built manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd scripts/tests
+          HEADLAMP_RIGHTS_KUSTOMIZE=docker python3 -B -m unittest -v test_headlamp_built_rights.Built
 
       - name: v0.6.0 activation requires reviewed nonsecret evidence
         run: python3 scripts/tests/test_relay_v060_activation_gate.py
@@ -235,6 +282,17 @@ jobs:
           python3 -m unittest scripts.tests.test_sp_identity_dump_key
           bash scripts/tests/test-sp-identity-dump-provision.sh
 
+      # The workstation's scoped UniFi key reader (docs/runbooks/openbao-estate-credentials.md, "The UniFi key from the
+      # workstation"): the policy, role, namespace and client checks, then the provision script under its Job image
+      # against a real `bao server -dev` (create, re-run, least privilege of the login's own token, a login through a
+      # stand-in TokenReview that only the right ServiceAccount, namespace and audience pass, drift cleared or refused).
+      - name: home-net UniFi key reader - OpenBao provision under its Job image
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest scripts.tests.test_openbao_home_net_unifi
+          bash scripts/tests/test-home-net-unifi-provision.sh
+
       # The Relay worker budget ledger's activation (docs/runbooks/relay-worker-budget-authority.md):
       # its OpenBao provision script under the Job's image against a real `bao server -dev` (two
       # policies + two k8s-auth roles, NO KV document, operator documents untouched, least privilege,
@@ -263,6 +321,15 @@ jobs:
           set -euo pipefail
           bash scripts/tests/test-relay-router-provision.sh
           bash scripts/tests/test-relay-router-connection-render.sh
+
+      # The Relay agent VM applier (docs/runbooks/relay-agent-applier.md): its OpenBao provision script under the Job's image
+      # against a real `bao server -dev-tls`, without a network (ADR 0052, condition 10). It generates the state passphrases,
+      # which nothing can replace: made once, never made anew; each login judged by the server; drift; the teardown.
+      - name: Relay agent applier OpenBao provision under its Job image
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/tests/test-openbao-relay-agent-iac-provision.sh
 
       # Relay release image signing (docs/runbooks/relay-image-signing.md): its OpenBao provision script
       # under the Job's image against a real `bao server -dev`: the transit-mount guard, an exportable

@@ -1,0 +1,29 @@
+# The commit the proof is planned and applied at. A source of its own, PINNED, instead of flux-system/flux-system:
+#   * approval is a commit to this same repository. The controller drops a pending plan when the source revision
+#     moves (upstream #1878, open), so with the moving branch the approval commit would undo what it approves;
+#   * the pending plan id is made of the branch and the first ten characters of this commit, so an approval names
+#     exactly one reviewed state of the module.
+# With both fields set, a commit that is not on `main` cannot be fetched: merged main only.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: noop-proof
+  namespace: tofu-controller-proof
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  interval: 1h
+  url: https://github.com/cchifor/ailab.git # the public mirror every unit here reads; no credential
+  ref:
+    branch: main
+    # The merge commit of #2693, which added the module: always a full commit of main that contains it (runbook,
+    # step 3). Forty zeros would be UNSET: no commit, so the source could not become Ready.
+    commit: "3ed833b6892a32b49d152af61242294ad670470f"
+  # The artifact is this one directory: the controller hands it to the runner in one gRPC message of at most 4 MiB.
+  ignore: |
+    /*
+    !/kubernetes
+    /kubernetes/*
+    !/kubernetes/infra
+    /kubernetes/infra/*
+    !/kubernetes/infra/tofu-controller-proof

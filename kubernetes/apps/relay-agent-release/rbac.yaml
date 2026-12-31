@@ -1,0 +1,113 @@
+# Who the pods of this namespace are. No Role here holds `create`, `list`, a Secret or a wildcard:
+#   relay-agent-host-signer   the CronJob. `get`, `update`, `patch` on the ONE ConfigMap it publishes, and `get` on the
+#                             ONE GitRepository that says which commit of main is verified (flux-system/
+#                             relay-agent-verified), nothing else of that namespace. Its token is also its OpenBao
+#                             login: k8s-auth role relay-agent-host-signer, bound to exactly this ServiceAccount in
+#                             this namespace (relay-agent-iac/openbao-provision-job.yaml);
+#   relay-agent-report        the server. No permission and no mounted token: it reads two mounted ConfigMaps;
+#   relay-agent-change-notice of namespace relay-agent-vm (relay-agent-jobs) may write the ONE ConfigMap that
+#                             holds the plans waiting for approval.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relay-agent-host-signer
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+automountServiceAccountToken: false # the pod asks for the token itself
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relay-agent-report
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-agent-host-signer
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-agent-host-signatures]
+    verbs: [get, update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-agent-host-signer
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-agent-host-signer
+subjects:
+  - kind: ServiceAccount
+    name: relay-agent-host-signer
+    namespace: relay-agent-release
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-agent-host-signer-source
+  namespace: flux-system
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+rules:
+  - apiGroups: [source.toolkit.fluxcd.io]
+    resources: [gitrepositories]
+    resourceNames: [relay-agent-verified]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-agent-host-signer-source
+  namespace: flux-system
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-agent-host-signer-source
+subjects:
+  - kind: ServiceAccount
+    name: relay-agent-host-signer
+    namespace: relay-agent-release
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-agent-approval-report
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-agent-approval-report]
+    verbs: [get, update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-agent-approval-report
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-agent-approval-report
+subjects:
+  - kind: ServiceAccount
+    name: relay-agent-change-notice
+    namespace: relay-agent-vm

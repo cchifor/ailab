@@ -1,0 +1,10 @@
+---
+# The container has neither its own kernel settings nor the host's AppArmor: the two profiles are parsed, not
+# loaded, neither they nor bubblewrap are exercised and the sysctl file is written, not applied. Everything else is the
+# role's defaults. The directory of the relay release is added by converge.sh (-e @/tmp/release.yml).
+# It also has the runner's kernel and no modules of its own, so the zram and virtio_balloon modules are not
+# looked for (tasks/memory.yml, the image check).
+relay_agent_vm_kernel_checks: false
+# What the site records (kubernetes/infra/relay-agent-identity/site.yaml, `hub.ca_file`); the playbook of the image reads
+# it there.
+relay_agent_vm_hub_ca_source: /repo/kubernetes/apps/relay-researcher/agent/hub-ca/mozilla-ca-bundle.crt

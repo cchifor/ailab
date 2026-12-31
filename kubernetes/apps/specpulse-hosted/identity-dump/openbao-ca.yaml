@@ -1,0 +1,20 @@
+# The CA that signs OpenBao's certificate (ailab-root-ca, public, valid until 2036), for the two CronJobs that call
+# OpenBao. A copy of ansible/roles/openbao_agent/files/ailab-root-ca.crt, and a test compares them. A ConfigMap, not a
+# cert-manager Certificate as elsewhere: a public certificate needs no Secret, and the dump one program less.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-ca
+  namespace: specpulse-hosted
+data:
+  ca.crt: |
+    -----BEGIN CERTIFICATE-----
+    MIIBdDCCARqgAwIBAgIUJQrYpVSKOXi3XStpfcHEXtpP9XYwCgYIKoZIzj0EAwIw
+    GDEWMBQGA1UEAxMNYWlsYWItcm9vdC1jYTAeFw0yNjA2MTgxNjAxMjZaFw0zNjA2
+    MTUxNjAxMjZaMBgxFjAUBgNVBAMTDWFpbGFiLXJvb3QtY2EwWTATBgcqhkjOPQIB
+    BggqhkjOPQMBBwNCAAQ5S+4Id3d76XxAMxGnNGAsx5wwTEBy7/bbDB5xNzmd1EB+
+    /3QtzTwE+UKKzwrd1tX0bt5zShY0ppiFKAIBAgqio0IwQDAOBgNVHQ8BAf8EBAMC
+    AqQwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUdQVfmgnDuh5At8rquET8Kvit
+    CiowCgYIKoZIzj0EAwIDSAAwRQIhANZLA7YR4GUeTHkk5CoMJ2plHbuZgKXb3mSe
+    f2OXnY3hAiA+pOE9+1E+RlQ/8nAhlqXXqOoNgo84sYR9LlGPtPvA1A==
+    -----END CERTIFICATE-----

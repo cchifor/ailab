@@ -1,0 +1,76 @@
+# Default deny for the namespace, then exactly what each pod opens.
+#   signer   egress: DNS, the public mirror by name (TCP 443), OpenBao, the Kubernetes API. No ingress.
+#   report   ingress: TCP 8443, from outside the cluster (the CI runners, through the NodePort). No egress.
+# Neither reaches Proxmox, the forge or a host.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: relay-agent-release-default-deny
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: relay-agent-host-signer
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: relay-agent-host-signer
+  egress:
+    # Under Cilium an ipBlock rule never matches the API server: it carries an identity of its own.
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+            - { port: "6443", protocol: TCP }
+    # DNS through the proxy, so that the toFQDNs rule below learns the mirror's addresses.
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - { port: "53", protocol: ANY }
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": openbao
+            app.kubernetes.io/name: openbao
+            component: server
+      toPorts:
+        - ports:
+            - { port: "8200", protocol: TCP }
+    # The host of the mirror (identity.yaml, host_pull.mirror_url). A test compares the two.
+    - toFQDNs:
+        - matchName: github.com
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: relay-agent-report
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: relay-agent-report
+  ingress:
+    # A NodePort connection arrives from the LAN (world), or, forwarded by the node it reached, from that node.
+    - fromEntities: [world, host, remote-node]
+      toPorts:
+        - ports:
+            - { port: "8443", protocol: TCP }

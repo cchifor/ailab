@@ -1,6 +1,6 @@
-# The OpenBao side of the encrypted nightly dumps of hosted SpecPulse's identity database (specpulse-hosted/identity/
-# pg-dump-cronjob.yaml and pg-open-cronjob.yaml). sops wraps each dump's data key with a transit key that never leaves
-# OpenBao, so nothing secret is made, stored or logged here:
+# The OpenBao side of the encrypted nightly dumps of hosted SpecPulse's identity database (specpulse-hosted/
+# identity-dump/pg-dump-cronjob.yaml and pg-open-cronjob.yaml). sops wraps each dump's data key with a transit key that
+# never leaves OpenBao, so nothing secret is made, stored or logged here:
 #   * transit key `sp-identity-dump`   aes256-gcm96, not exportable, no plaintext backup, deletion not allowed. Created
 #                                      if absent, then read back; never changed.
 #   * policy + Kubernetes auth role `sp-identity-dump-encrypt`   `update` on transit/encrypt/sp-identity-dump, for the

@@ -160,7 +160,8 @@ A short-lifetime template would be an admin change to production, so do not add 
 
 An environment keeps the release it was paired on (its frozen runtime). Relay v0.22 can migrate it to the
 hub's release file without re-pairing: an admin-approved definition revision, a "revise". The window's
-admin does it, never the owner's browser and never relay-operator (relay-operator must not approve anything).
+admin does it, never the owner's browser and never relay-operator (it approves nothing but the hosts that
+[relay.md](relay.md#operator-automation-identity-just-in-time-admin-2026-11-16) names).
 
 ```sh
 python scripts/relay-e2e-window.py open --expect-release relay-0.22.1 --cluster ailab-k8s-4 --no-agent

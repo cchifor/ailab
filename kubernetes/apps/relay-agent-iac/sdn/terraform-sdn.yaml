@@ -1,0 +1,139 @@
+# Workspace 1 of 3: the agent VNets (kubernetes/infra/relay-agent-sdn), with T-sdn, in namespace
+# relay-agent-sdn. The module is unchanged by this executor: plain OpenTofu, the same variables the
+# runbook's hand procedure used.
+#
+# HOW A PLAN BECOMES AN APPLY (every Terraform object here; runbook, "Approving a plan"):
+#   1. a reviewed commit moves the pin (`plan_commit` of ../site/site-values.yaml, generated; see ../source/source.yaml) or changes this
+#      object's spec; the controller plans in a runner pod and stores the plan (Secret
+#      tfplan-default-<name>, encrypted) and its readable form (ConfigMap of the same name);
+#   2. the plan's id is `plan-main-<first 10 hex of the pin>`: known from Git, and the same for every plan
+#      of one pin. The annotation relay-agent-iac/spec-sha256 (generated) tells the plans of one pin apart;
+#   3. the automation (.gitea/workflows/relay-agent-plan-review.yaml) opens a pull request that shows the
+#      plan's whole text and changes three lines, as `scripts/relay_agent_approval.py approve <name>` writes them:
+#      `approvePlan` and the annotation relay-agent-iac/approved-spec-sha256, the SHA-256 of the pin and of
+#      this object's rendered spec without `approvePlan`. That commit, merged, IS the approval (Gitea has no
+#      environment gate), and it changes nothing else: the planned revision does not move under it;
+#   4. the controller plans once more and applies only if the fresh plan still has the approved id;
+#   5. a FOLLOW-UP pull request, opened by the same automation, empties the approval (`... clear <name>`); it is
+#      merged BEFORE the next interval plan: the id stays
+#      valid for every later plan of the same pin, so an approval left in place would apply the next drift
+#      plan, or the next spec change, with nobody reading it. The test refuses a spec that changed under an
+#      approval (the annotation no longer matches), and the notice CronJob lists an approval that outlived
+#      its plan (ConfigMap relay-agent-change-notice, `approvals_to_clear`).
+#   `approvePlan: ""` in the draft: nothing is ever applied without step 3. Never "auto".
+#
+# THE FIELDS, AND WHY:
+#   sourceRef                 GitRepository relay-agent-iac OF THIS NAMESPACE (../source): the public mirror, no
+#                             credential, main at the pinned commit. The controller refuses a reference
+#                             that crosses a namespace (ADR 0052).
+#   upgradeOnInit: false      the controller's default is true: `tofu init -upgrade`, which ignores the
+#                             versions of the committed .terraform.lock.hcl and takes the newest provider the
+#                             constraint allows. With false the provider is the reviewed version, by its hashes.
+#   SSL_CERT_DIR              the CA of the hosts' API certificates (../pve-ca.yaml), beside the public CAs of the
+#                             runner image: Go reads its one bundle file AND every file of this directory. So
+#                             `pve_insecure` is false and the API's certificate is verified for its address.
+#                             The public CAs stay (no SSL_CERT_FILE, unlike tofu.sh of the firewall module): `init`
+#                             asks the registry, and the controller hands init, plan and apply one environment. The
+#                             API is one private address, `pve_api_cidr` of ../site; public CAs sign none of those.
+#   path                      the module. NEVER ./kubernetes/infra itself (the Talos control planes).
+#   backendConfig             the controller's Kubernetes Secret backend, written as backend_override.tf
+#                             over the module's `backend "local"`: the module stays executor-neutral.
+#   TF_ENCRYPTION             client-side encryption of state and plan, from the ESO Secret. optional:
+#                             false: without the Secret the pod does not start, so no plain state exists.
+#   varsFrom Secret           the token, as the module's variable `pve_api_token`. NOT an environment
+#                             variable TF_VAR_pve_api_token: the runner drives OpenTofu through
+#                             terraform-exec, which REFUSES a process environment that carries TF_VAR_*
+#                             (tfexec.ProhibitedEnv), so that form fails every run. The controller writes
+#                             spec.vars/varsFrom to generated.auto.tfvars.json in the working directory;
+#   TMPDIR + memory volume    which is why the working directory is moved onto a memory-backed volume:
+#                             the runner takes it from os.TempDir(), so the one file that holds the token
+#                             exists in the pod's RAM and never on a node's disk.
+#   vars                      INLINE, never a ConfigMap the controller reads: a changed value is then a
+#                             changed object, and the controller re-plans in the same reconcile. The
+#                             site values arrive by kustomize replacement from ../site; the
+#                             literal UNSET below is what an apply without kustomize would carry, and no
+#                             module accepts it.
+#   vars.apply_nodes          the module's second key: the plan fails unless this is exactly the set of
+#                             hosts with `apply: true` in vnets.yaml. GENERATED from those rows
+#                             (scripts/relay_agent_site.py), in the pull request that sets one.
+#   no writeOutputsToSecret   nothing reads one, and the runner may write its state, its plan and its lock and no
+#                             other object (controller-sdn.yaml, ADR 0052). The VM workspaces read vnets.yaml from
+#                             the commit they plan, and their unit waits for this one
+#                             (clusters/ai/relay-agent-iac-sdn.yaml).
+#   destroyResourcesOnDeletion: false   deleting this object never destroys a VNet. Destroy is the
+#                             teardown overlay (../teardown/sdn), with its own plan and approval.
+#   interval                  a drift plan every six hours; drift becomes a pending plan, never an apply,
+#                             PROVIDED the approval was cleared (step 5): six hours is the time that commit has.
+#
+# AN SDN APPLY RELOADS NETWORKING ON EVERY PROXMOX HOST. No plan of this workspace is offered for approval until
+# the change-notice CronJob has raised the 10-minute notice (alert HostNetworkChange), the ten minutes are over and every host's SDN guard
+# is ready (kubernetes/apps/relay-agent-jobs; docs/runbooks/relay-agent-sdn.md).
+apiVersion: infra.contrib.fluxcd.io/v1alpha2
+kind: Terraform
+metadata:
+  name: relay-agent-sdn
+  namespace: relay-agent-sdn
+  labels:
+    app.kubernetes.io/part-of: relay-agent-iac
+  annotations:
+    # A commit that drops this object does not remove it: the approval-serial below is nowhere else. Stage 4 of the teardown
+    # changes the word, together with that of the namespace (runbook, "Teardown").
+    kustomize.toolkit.fluxcd.io/prune: disabled
+    # SHA-256 of the pin and of this object's rendered spec without approvePlan; empty exactly while
+    # approvePlan is. Written and checked by scripts/relay_agent_approval.py, never by hand.
+    relay-agent-iac/approved-spec-sha256: ""
+    # Goes up by one with every approval and every clearing, so that an older commit brings none back. The same script.
+    relay-agent-iac/approval-serial: "4"
+    # The same number for the spec as committed; GENERATED (scripts/relay_agent_site.py), never by hand.
+    relay-agent-iac/spec-sha256: "9ce3b6df09376630de36b0264590846748744588bec95ebdd85309e04c395a2e"
+spec:
+  interval: 6h
+  retryInterval: 5m
+  approvePlan: ""
+  storeReadablePlan: human
+  destroyResourcesOnDeletion: false
+  upgradeOnInit: false
+  path: ./kubernetes/infra/relay-agent-sdn
+  sourceRef:
+    kind: GitRepository
+    name: relay-agent-iac
+  serviceAccountName: tf-runner
+  backendConfig:
+    secretSuffix: relay-agent-sdn
+    inClusterConfig: true
+  vars:
+    # Replaced from ../site/site-values.yaml by kustomization.yaml. UNSET never reaches a plan that works.
+    - { name: pve_endpoint, value: "UNSET" }
+    - { name: pve_insecure, value: "UNSET" }
+    # The module's second key; see above. A JSON list, so it is not a site value (those are strings).
+    - name: apply_nodes
+      value: [ai-node3]
+  varsFrom:
+    - kind: Secret
+      name: relay-agent-iac-pve-sdn
+      varsKeys: [pve_api_token]
+  runnerPodTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: relay-agent-iac
+    spec:
+      env:
+        - name: TF_ENCRYPTION
+          valueFrom:
+            secretKeyRef:
+              name: relay-agent-iac-state-encryption
+              key: TF_ENCRYPTION
+              optional: false
+        - { name: TMPDIR, value: /tfwork }
+        - { name: SSL_CERT_DIR, value: /etc/relay-agent-pve-ca }
+      volumes:
+        - name: tfwork
+          emptyDir: { medium: Memory, sizeLimit: 768Mi }
+        - name: pve-ca
+          configMap: { name: relay-agent-iac-pve-ca, optional: false }
+      volumeMounts:
+        - { name: tfwork, mountPath: /tfwork }
+        - { name: pve-ca, mountPath: /etc/relay-agent-pve-ca, readOnly: true }
+      resources:
+        requests: { cpu: 50m, memory: 256Mi }
+        limits: { memory: 1536Mi }

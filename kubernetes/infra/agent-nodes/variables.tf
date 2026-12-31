@@ -60,6 +60,33 @@ variable "talos_version" {
   type    = string
   default = "v1.14.2"
 }
+# The relay-worker pool's own Talos version (relay-workers.tf). It may run AHEAD of talos_version, which
+# stays what the CPs and agent-node-1..3 run. See docs/runbooks/talos-upgrade.md, "Tofu after an upgrade"
+# and "relay-worker-1: v1.14.2 to v1.15.0 (gVisor fix)".
+variable "relay_worker_talos_version" {
+  description = <<-EOT
+    The RUNNING Talos of the relay-worker pool only: it builds that pool's machine.install.image and its
+    staged image name. It may run ahead of talos_version. The gVisor fix for the escape chain Xint
+    published on 2026-12-08 ships only with Talos v1.15.0 (gVisor 20261207.1); no v1.14.x gvisor
+    extension carries it. So relay-worker-1 moved to v1.15.0 alone (scripts/talos-upgrade-node.sh,
+    v1.14.2 -> v1.14.9 -> v1.15.0), while the CPs and agent-node-1..3 stay on talos_version.
+    Set it to the target only after that node's upgrade has passed its gates, in the same PR that
+    records the upgrade. For the v1.15.0 move that is the lift PR (ailab#2700: after gates 1-6, before
+    gate 7), a bump in code only. relay-worker-1 ran v1.14.2, then v1.14.9 after hop 1; it runs
+    v1.15.0 since the 2026-12-26 hop 2. Staging the v1.15.0 image and the tofu apply follow later,
+    from a host with sound memory. Until the v1.15.0 image is staged and sha256-checked on ai-node3
+    and the agent-nodes apply has run: do not reset or reinstall relay-worker-1, do not re-create
+    vmid 4304, and do not add a relay worker. The reason: the applied machine config still names
+    the v1.14.x installer, whose gVisor is the pre-fix 20260831.0.
+    The two re-converge in the cluster-wide 1.15 move.
+  EOT
+  type        = string
+  default     = "v1.15.0"
+  validation {
+    condition     = can(regex("^v\\d+\\.\\d+\\.\\d+$", var.relay_worker_talos_version))
+    error_message = "relay_worker_talos_version must be a Talos release tag, vX.Y.Z (e.g. v1.14.2)."
+  }
+}
 variable "kubernetes_version" {
   type    = string
   default = "v1.35.9" # live since the 2026-10-09 hop (upgrade-k8s + per-node kubelet roll); bump right after every hop
@@ -86,7 +113,9 @@ variable "cluster_name" {
 variable "cluster_vip" {
   description = "Shared control-plane VIP (k8s API endpoint) the worker registers against."
   type        = string
-  default     = "192.168.0.40"
+  # The Infra VLAN's API VIP since C2 S5 (2026-12-30), as kubernetes/infra/variables.tf's cluster_vip. Change
+  # both together: talos.tf builds every worker's cluster endpoint from this one.
+  default     = "192.168.2.40"
 }
 
 # WS2 (Thunderbolt CSI, ADR 0011): the QNAP storage service IP on the TB/storage fabric. Each agent
@@ -136,10 +165,73 @@ variable "agent_nodes" {
     ip        = string
     host_ip   = string # the Proxmox host's vmbr0 IP — next-hop for the TB storage /32 route (WS2/ADR 0011)
     hostname  = string
+    # Optional VLAN placement (C1). All three null = today's untagged mgmt LAN, and the plan shows no
+    # change. vlan_id: the 802.1Q tag on the VM's NIC (main.tf network_device); bpg 0.127 defaults an
+    # unset vlan_id to 0 (= no tag) and reads an untagged NIC back as 0, which is what state holds.
+    # gateway / network_prefix: this node's override of var.gateway / var.network_prefix. UNLIKE the
+    # Ubuntu VM modules they are LIVE here: besides cloud-init (ignored after create) they render into
+    # the node's Talos machine config (talos.tf worker_patches), so a plan shows them and an apply
+    # pushes them to the running node, together with a changed ip. host_ip must stay on-link from the
+    # new subnet, or the storage /32 route breaks.
+    vlan_id        = optional(number)
+    gateway        = optional(string)
+    network_prefix = optional(number)
+    # C2 (docs/runbooks/infra-zone-move.md): edge_vip = the edge VIP this node's pods reach the cluster_access
+    # hosts at (extraHostEntries), else the one in kubernetes/edge/lan-hosts.json; net_zone = the node label
+    # ailab.io/net-zone, "home" (untagged 192.168.0.0/24) or "infra" (VLAN 2, 192.168.2.0/24). Both LIVE.
+    edge_vip = optional(string)
+    net_zone = optional(string, "home")
   }))
+  validation {
+    condition     = alltrue([for v in values(var.agent_nodes) : contains(["home", "infra"], v.net_zone)])
+    error_message = "agent_nodes[*].net_zone must be \"home\" or \"infra\"."
+  }
+  validation {
+    # Dotted quad, each octet 0-255 (the regex alone let 999.1.1.1 through; cidrhost refuses it).
+    condition = alltrue([for v in values(var.agent_nodes) : alltrue([
+      for a in compact([v.ip, v.host_ip, v.gateway, v.edge_vip]) :
+      can(regex("^([0-9]{1,3}[.]){3}[0-9]{1,3}$", a)) && can(cidrhost("${a}/32", 0))
+    ])])
+    error_message = "agent_nodes[*].ip, host_ip, gateway and edge_vip must be IPv4 addresses."
+  }
+  validation {
+    # The zone follows the placement: untagged = Home, VLAN 2 = Infra (docs/network-plan.md). A moved node
+    # cannot keep the Home label, and a Home node cannot carry the Infra one.
+    condition     = alltrue([for v in values(var.agent_nodes) : v.vlan_id == null ? v.net_zone == "home" : (v.vlan_id == 2 && v.net_zone == "infra")])
+    error_message = "agent_nodes[*]: untagged means net_zone \"home\"; vlan_id 2 (Infra) means net_zone \"infra\". No other vlan_id."
+  }
+  validation {
+    # A moved node names its own subnet's addresses: the Infra edge VIP (no rule lets Infra reach
+    # 192.168.0.51), and the gateway and the host's next-hop on-link. The checks run only where the address
+    # fields are valid (the rule above reports the rest).
+    condition = alltrue([for v in values(var.agent_nodes) : v.vlan_id == null || (
+      v.edge_vip != null && v.network_prefix != null && v.gateway != null &&
+      alltrue([for a in [v.host_ip, v.gateway, coalesce(v.edge_vip, v.ip)] :
+        try(cidrhost("${a}/${v.network_prefix}", 0) == cidrhost("${v.ip}/${v.network_prefix}", 0), false)
+      ])
+    )])
+    error_message = "agent_nodes[*] with a vlan_id must set edge_vip (the edge VIP of its subnet, 192.168.2.51 on Infra), and its host_ip, gateway and edge_vip must be inside its own subnet (ip/network_prefix)."
+  }
+  validation {
+    condition     = alltrue([for v in values(var.agent_nodes) : v.network_prefix == null || (coalesce(v.network_prefix, 24) >= 16 && coalesce(v.network_prefix, 24) <= 30)])
+    error_message = "agent_nodes[*].network_prefix must be 16-30."
+  }
+  validation {
+    # 0 would silently mean "untagged" to bpg: omit the field for that instead.
+    condition     = alltrue([for v in values(var.agent_nodes) : coalesce(v.vlan_id, 1) >= 1 && coalesce(v.vlan_id, 1) <= 4094])
+    error_message = "agent_nodes[*].vlan_id must be 1-4094, or omitted for the untagged mgmt LAN."
+  }
+  validation {
+    # A tagged node on the module-wide gateway / prefix is the Home addressing on another network, and here
+    # that is LIVE: talos.tf renders the effective gateway and prefix into the running node's machine config.
+    # Spell out both for a node with a tag (as cloudlab's ci-runners module does). The check only reads the
+    # fields and renders nothing: with no vlan_id (every node today) it passes and the machine config is unchanged.
+    condition     = alltrue([for v in values(var.agent_nodes) : v.vlan_id == null || (v.gateway != null && v.network_prefix != null)])
+    error_message = "agent_nodes[*] with a vlan_id must also set gateway and network_prefix (the module-wide values are the untagged mgmt LAN's)."
+  }
   default = {
-    "agent-node-1" = { node_name = "ai-node1", vm_id = 4301, ip = "192.168.0.47", host_ip = "192.168.0.2", hostname = "agent-node-1" }
-    "agent-node-2" = { node_name = "ai-node2", vm_id = 4302, ip = "192.168.0.48", host_ip = "192.168.0.3", hostname = "agent-node-2" }
-    "agent-node-3" = { node_name = "ai-node3", vm_id = 4303, ip = "192.168.0.49", host_ip = "192.168.0.4", hostname = "agent-node-3" }
+    "agent-node-1" = { node_name = "ai-node1", vm_id = 4301, ip = "192.168.2.47", host_ip = "192.168.2.2", hostname = "agent-node-1", vlan_id = 2, gateway = "192.168.2.1", network_prefix = 24, edge_vip = "192.168.2.51", net_zone = "infra" } # C2 S4
+    "agent-node-2" = { node_name = "ai-node2", vm_id = 4302, ip = "192.168.2.48", host_ip = "192.168.2.3", hostname = "agent-node-2", vlan_id = 2, gateway = "192.168.2.1", network_prefix = 24, edge_vip = "192.168.2.51", net_zone = "infra" } # C2 S2
+    "agent-node-3" = { node_name = "ai-node3", vm_id = 4303, ip = "192.168.2.49", host_ip = "192.168.2.4", hostname = "agent-node-3", vlan_id = 2, gateway = "192.168.2.1", network_prefix = 24, edge_vip = "192.168.2.51", net_zone = "infra" } # C2 S3
   }
 }

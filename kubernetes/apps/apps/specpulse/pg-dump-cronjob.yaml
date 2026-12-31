@@ -231,8 +231,16 @@ spec:
                   echo "    free after: $(free_mb) MiB"
                   echo "DUMP_OK ${FINAL}"
               env:
+                # The name that the site and the Jobs of the move use, and that the move's preflight has checked the
+                # server's certificate for.
                 - name: PGHOST
-                  value: specpulse-pg-rw.specpulse.svc.cluster.local
+                  value: specpulse-pg-rw.specpulse.svc
+                # This session sends the owner's password. libpq's own default would send it to a server that it has
+                # not checked, and without TLS if the server offers none.
+                - name: PGSSLMODE
+                  value: verify-full
+                - name: PGSSLROOTCERT
+                  value: /run/specpulse-db/ca/ca.crt
                 - name: PGDATABASE # pg_dumpall and the list of databases connect here
                   value: postgres
                 # A dump writes nothing: what this session sends cannot either.
@@ -253,7 +261,17 @@ spec:
               volumeMounts:
                 - name: dumps
                   mountPath: /dumps
+                - name: ca
+                  mountPath: /run/specpulse-db/ca
+                  readOnly: true
           volumes:
             - name: dumps
               persistentVolumeClaim:
                 claimName: specpulse-pg-dumps
+            # ONLY the certificate: this Secret also holds the private key of the CA.
+            - name: ca
+              secret:
+                secretName: specpulse-pg-ca
+                defaultMode: 288 # 0440: the pod's fsGroup reads it
+                items:
+                  - { key: ca.crt, path: ca.crt }

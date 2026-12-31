@@ -81,7 +81,7 @@ chmod 755 "$OUT_DIR"
 "$PY" scripts/alertmanager-config.py "$HELMRELEASE" "$OUT_DIR/alertmanager.yaml" "$LOG_DIR/receivers.actual"
 printf 'placeholder-not-a-credential\n' > "$OUT_DIR/password"
 
-# Cases: `<receiver> <label=value>...`, and `@receiver <name> <url> <username> <password_file>` (`-` for none);
+# Cases: `<receiver>[,<receiver>...] <label=value>...`, and `@receiver <name> <url> <username> <password_file>` (`-` for none);
 # comments (from a `#` at the start or after whitespace) and blank lines skipped. Each is checked for shape
 # here, so a typo is an error rather than a case amtool quietly reads some other way.
 : > "$OUT_DIR/cases"
@@ -99,7 +99,7 @@ while IFS= read -r raw || [ -n "$raw" ]; do
     printf '%s\n' "${line#@receiver }" >> "$LOG_DIR/receivers.expected"
     continue
   fi
-  if ! [[ "$line" =~ ^[A-Za-z0-9_-]+(\ [A-Za-z_][A-Za-z0-9_]*=[^\ =]+)+$ ]]; then
+  if ! [[ "$line" =~ ^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*(\ [A-Za-z_][A-Za-z0-9_]*=[^\ =]+)+$ ]]; then
     echo "malformed case in $CASES: '$raw'" >&2
     exit 1
   fi
@@ -139,7 +139,7 @@ if ! docker run --rm -v "$OUT_DIR:/am:ro" -v "$OUT_DIR/password:$PASSWORD_FILE:r
   amtool check-config /am/alertmanager.yaml || exit 1
   passed=0; failed=0
   while read -r expect labels; do
-    # Both must hold: amtool exits 0, and it printed exactly the expected receiver.
+    # Both must hold: amtool exits 0, and it printed exactly the expected receiver (or receivers, joined by commas).
     if got=$(amtool config routes test --config.file=/am/alertmanager.yaml $labels 2>&1) && [ "$got" = "$expect" ]; then
       passed=$((passed + 1)); echo "ok    $expect <- $labels"
     else

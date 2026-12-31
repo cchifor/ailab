@@ -8,7 +8,10 @@
   "prConcurrentLimit": 10,
   "labels": ["renovate"],
   "dependencyDashboardLabels": ["renovate"],
-  "ignorePaths": ["kubernetes/apps/clusters/**/flux-system/gotk-components.yaml"],
+  "ignorePaths": [
+    "kubernetes/apps/clusters/**/flux-system/gotk-components.yaml",
+    "ansible/roles/relay_agent_vm/files/npm/**"
+  ],
   "kubernetes": {
     "managerFilePatterns": ["/kubernetes/apps/.+\\.ya?ml$/"]
   },
@@ -169,10 +172,44 @@
       "enabled": false
     },
     {
+      "description": "Never update the image of the Job that makes the forge's merge key (kubernetes/apps/apps/gitea/merge-key/merge-key.yaml), neither tag nor digest. It is the forge's own image, and Renovate does not track the tag of the gitea HelmRelease, so its PR would move the Job alone: a new tag fails scripts/tests/test_gitea_merge_key.py, and a new digest under the same tag would pass and run another build than the forge. Move it by hand in the PR that upgrades Gitea (docs/runbooks/gitea-upgrade.md). Pinned by scripts/tests/test_gitea_merge_key.py.",
+      "matchFileNames": ["kubernetes/apps/apps/gitea/merge-key/merge-key.yaml"],
+      "matchPackageNames": ["docker.gitea.com/gitea"],
+      "enabled": false
+    },
+    {
       "description": "Never update the S2S Phase 4 probe Job's python image (kubernetes/apps/infrastructure/s2s-phase4-probe/job.yaml), neither its tag nor its digest. It is a qualification probe, digest-pinned so that its weekly TTL re-run keeps the interpreter it was validated under, and its comment says every re-pin is deliberate. Without this rule each routine python bump for the other workloads reached it: the 3.14-slim digest refresh #1176 (opened 2026-10-09, flagged by reviewer-claude, merged 2026-10-10), the 3.15 bump #1298 (2026-10-13, probe hunk reverted by hand before merge) and #1354 (2026-10-17, the probe alone: manifests CI red and both reviewers blocking). Scoped to this one file, so every other mirror.gcr.io/library/python reference keeps its normal updates. scripts/s2s/test_phase4_job.py pins this rule (test_renovate_never_repins_the_image) next to the 3.14-slim tag (test_job_shape). A re-pin is a hand edit that re-runs those tests under the new image in the same PR.",
       "matchFileNames": ["kubernetes/apps/infrastructure/s2s-phase4-probe/job.yaml"],
       "matchPackageNames": ["mirror.gcr.io/library/python"],
       "enabled": false
+    },
+    {
+      "description": "The Workbricks cell's negative admission test Jobs (kubernetes/apps/infrastructure/workbricks-c1-images/negative-tests.yaml) run the S2S Phase 4 probe's python image, and scripts/tests/test_workbricks_c1_images.py (test_job_shape) requires the two references to be equal. The probe's image is frozen by the rule above, so a Renovate bump of these three references alone can never pass CI: #2709 (2026-12-26, a 3.14-slim digest refresh of this file only) failed script-tests and was held by a reviewer. They move by hand with the probe, in the same change that re-pins it. Pinned by scripts/tests/test_renovate_config.py (test_negative_tests_follow_the_probe_freeze).",
+      "matchFileNames": ["kubernetes/apps/infrastructure/workbricks-c1-images/negative-tests.yaml"],
+      "matchPackageNames": ["mirror.gcr.io/library/python"],
+      "enabled": false
+    },
+    {
+      "description": "Never update anything in the vendored agent-sandbox tree (kubernetes/apps/infrastructure/agent-sandbox/). sandbox-v<version>.yaml is upstream's core release manifest byte for byte (sha256 pinned by scripts/tests/test_agent_sandbox.py), and the controller runs from the zot mirror at the digest in kustomization.yaml, so the image tag in the manifest is not what runs. ADR 0050 (Upgrades) moves a release only as one hand-made change: read the release notes, run Workbricks' upgrade test on it, then re-vendor the release's sandbox.yaml and update the sha256 and digest pins together. #2691 (2026-12-25, v1.0.7 -> v1.0.15 in the manifest's image line only) broke the byte-for-byte pin and would have changed nothing that runs. Pinned by scripts/tests/test_renovate_config.py (test_vendored_agent_sandbox_tree_is_never_edited).",
+      "matchFileNames": ["kubernetes/apps/infrastructure/agent-sandbox/**"],
+      "enabled": false
+    },
+    {
+      "description": "Keep OpenTofu in the relay-agent workflows in the 1.12 series. CI validates the modules and writes their lock files for the OpenTofu that the cluster runs, so it does not run ahead of that one; docs/runbooks/relay-agent-applier.md and the test named here say which version it is. #2987 proposed 1.13.14. Patches within 1.12 still flow. The package is the name Renovate's github-actions manager gives `tofu_version` of opentofu/setup-opentofu (read in 44.150.1, known-actions/github-releases.ts); its depName `opentofu` would match nothing here. extractVersion takes the `v` off the release tags before versions are compared, so a patch is written as the files have it, 1.12.16 and not v1.12.16. Lift this hold in the change that moves the cluster to a new series. Pinned by scripts/tests/test_renovate_config.py (test_opentofu_in_ci_stays_in_the_series_of_the_appliers_runner), which compares it with the version that the cluster's manifest names.",
+      "matchFileNames": [
+        ".gitea/workflows/relay-agent-offline-check.yaml",
+        ".gitea/workflows/relay-agent-sdn.yaml",
+        ".gitea/workflows/relay-agent-site-render.yaml"
+      ],
+      "matchPackageNames": ["opentofu/opentofu"],
+      "extractVersion": "^v(?<version>.+)$",
+      "allowedVersions": "/^1\\.12\\./"
+    },
+    {
+      "description": "Keep the Python of scripts/relay-agent-host-run/compose.yaml in the 3.13 series. scripts/relay_agent_host_run.py was tested with that series (its test runs in Debian 13, whose Python is 3.13). #3015 proposed 3.15. New digests of the 3.13 image still flow: allowedVersions filters newer versions only. Scoped to this one file, so other Python images keep their updates. Lift this hold in a change that runs the program's tests (scripts/tests/relay-agent-host-run/compose.yaml) with the new series. Pinned by scripts/tests/test_renovate_config.py (test_the_host_run_containers_python_stays_in_its_tested_series).",
+      "matchFileNames": ["scripts/relay-agent-host-run/compose.yaml"],
+      "matchPackageNames": ["docker.io/library/python"],
+      "allowedVersions": "/^3\\.13[.-]/"
     },
     {
       "description": "pi-web's live browser suite (scripts/browser/pi-web/): @playwright/test in package.json launches the browser builds of its own version, and the Dockerfile's mcr.microsoft.com/playwright image is what ships them, so the npm package and the image tag move in ONE PR. minimumGroupSize 2 keeps Renovate from opening that PR with only one of the two, since the npm release and the image can become visible in different runs. scripts/tests/test_pi_web_playwright_versions.py fails CI when the two differ, whoever made the change. Scoped to that directory, so other @playwright/test users keep their own updates. Must stay BEFORE the campaign freeze rule, which test_campaign_freeze_holds_relay_paths requires to be last.",
@@ -182,7 +219,7 @@
       "minimumGroupSize": 2
     },
     {
-      "description": "Move the bpg/proxmox OpenTofu provider in EVERY module at once, as one PR that a human merges: kubernetes/infra (Talos CPs), runners, dev-workers, agent-nodes, reviewers, registry-lxc and the root tofu/ module, with the committed lockfiles (agent-nodes, reviewers). The versions.tf comments require one shared pin. Ungrouped, Renovate split the 0.127 bump: the five lockfile-less modules merged on 2026-12-19 (75dc361d) and the two with lockfiles followed a day later as #2525, so for a day the modules disagreed, and the merged constraints ran ahead of the locks actually applied on the workstation. A provider bump is only complete once tofu has been applied by hand on every stack, so this PR never auto-merges: `automerge` false for Renovate, and the `no-automerge` label so the PR reviewers hold it for a human (they merge on clean verdicts otherwise). No allowedVersions cap on purpose: the grouped PR is where the upgrade is decided. Grouping only couples updates proposed in the same run: as the five lockfile-less modules already say ~> 0.127, the FIRST grouped PR carries only agent-nodes and reviewers (the content of #2525); from the next provider release on it moves all seven. Operator-directed 2026-12-20; pinned by scripts/tests/test_renovate_config.py (test_proxmox_provider_moves_as_one_reviewed_group).",
+      "description": "Move the bpg/proxmox OpenTofu provider in EVERY module at once, as one PR that a human merges: kubernetes/infra (Talos CPs), runners, dev-workers, agent-nodes, reviewers, registry-lxc and the root tofu/ module, with the committed lockfiles (agent-nodes, reviewers). The versions.tf comments require one shared pin. Ungrouped, Renovate split the 0.127 bump: the five lockfile-less modules merged on 2026-12-19 (75dc361d) and the two with lockfiles followed a day later as #2525, so for a day the modules disagreed, and the merged constraints ran ahead of the locks actually applied on the workstation. A provider bump is only complete once tofu has been applied by hand on every stack, so this PR never auto-merges: `automerge` false for Renovate, and the `no-automerge` label so the PR reviewers hold it for a human (they merge on clean verdicts otherwise). No allowedVersions cap on purpose: the grouped PR is where the upgrade is decided. Grouping only couples updates proposed in the same run: as the five lockfile-less modules already say ~> 0.127, the FIRST grouped PR carries only agent-nodes and reviewers (the content of #2525); from the next provider release on it moves all seven. The four Relay agent VM modules (kubernetes/infra/relay-agent-sdn, -template, -pool, -firewall; relay#1051) are in the group too; the in-cluster applier applies the first three, after the pull request that moves its pin and the approval of each plan, and nobody applies them by hand. Operator-directed 2026-12-20; pinned by scripts/tests/test_renovate_config.py (test_proxmox_provider_moves_as_one_reviewed_group).",
       "matchManagers": [
         "terraform"
       ],

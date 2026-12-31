@@ -1,0 +1,59 @@
+---
+# DRAFT (relay VM-per-agent provider, relay issue 1051, host tier). Nothing here has run on a host.
+#
+# The cloud-init user-data of the image BUILD VM, written as a snippet on the Proxmox host's image storage
+# (docs/runbooks/relay-agent-host-pull.md, "The build seed"). The OpenTofu template workspace creates the
+# build VM with `<storage>:snippets/<name>` as its user-data. The provider can upload a snippet only over SSH
+# to the host, which the design forbids; the host tier already holds a signature-verified checkout, so it
+# writes the file locally.
+#
+# The user-data holds NO SECRET: no key, no password, no token, no address. It installs git and ansible-core,
+# and starts the build wrapper (scripts/relay-agent-vm-build-guest.sh, embedded from this checkout) as a
+# detached transient systemd unit, so that the image role's purge of cloud-init cannot kill it. The wrapper
+# checks ailab out at the exact commit of the release this host verified, writes an inventory with this one
+# host in the group relay_agent_vm_image, and converges the VM with a local connection.
+#
+#   off      (default) the role does nothing at all.
+#   present  write the snippet. Refused while ansible/relay-agent-vm-image-inputs.yml holds a null.
+#   absent   remove the snippets of every release. The storage's content types are left as they are.
+relay_agent_vm_build_seed_state: "off"
+
+# The Proxmox storage id of the image storage on this host: a directory storage. NO DEFAULT: the id is a
+# decision recorded in kubernetes/infra/relay-agent-identity/identity.yaml, and ansible/relay-agent-host.yml
+# reads it there. Never repeated in host_vars. null refuses.
+relay_agent_vm_build_seed_storage: null
+
+# The storage must carry the content types `snippets` (this file) and `import` (the cloud image the template
+# workspace downloads). false = the role refuses a storage that lacks one. true = the role adds the missing
+# ones with `pvesm set`, keeping every type the storage already has. A reviewed decision, per host.
+relay_agent_vm_build_seed_manage_content: false
+
+# ONE FILE PER RELEASE, never overwritten by another one: `<prefix>-<release tag>.yaml`. The template workspace names the
+# file of the release the image is built from (scripts/relay_agent_site.py makes the same name from this prefix and
+# host-facts.yaml), and the build VM reads it when it starts, which can be hours after its plan: a later release that
+# converged in between must not give it another commit. The files of earlier releases stay; `absent` removes them all.
+relay_agent_vm_build_seed_snippet_prefix: relay-agent-vm-build-user-data
+# The tag of the verified release. The playbook sets it from relay_agent_host_release. Empty refuses `present`.
+relay_agent_vm_build_seed_release: ""
+
+# Where the build VM fetches ailab from. Empty = the mirror URL of /etc/relay-agent-host/source.json, the one
+# this host's own pull wrapper verified the release from.
+relay_agent_vm_build_seed_repo_url: ""
+
+# The commit the build VM checks out: the commit of the verified release. The playbook sets it from
+# relay_agent_host_release. Empty refuses.
+relay_agent_vm_build_seed_commit: ""
+
+# The build wrapper and the image inputs of this checkout.
+relay_agent_vm_build_seed_wrapper_source: "{{ playbook_dir }}/../scripts/relay-agent-vm-build-guest.sh"
+relay_agent_vm_build_seed_inputs_file: "{{ playbook_dir }}/relay-agent-vm-image-inputs.yml"
+# The same file as the build VM's checkout has it, relative to the repository root.
+relay_agent_vm_build_seed_inputs_path: ansible/relay-agent-vm-image-inputs.yml
+
+# What cloud-init installs before the wrapper starts. qemu-guest-agent is here, and not only in the image
+# role, so that the in-cluster build Job can read the result file even when the role fails early.
+relay_agent_vm_build_seed_packages:
+  - ca-certificates
+  - git
+  - ansible-core
+  - qemu-guest-agent

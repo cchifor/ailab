@@ -1,0 +1,118 @@
+---
+# The tool manifest is the dev_worker role's file (ailab #2660). It is read here by path, once, into a fact:
+# the dev_worker role's own manifest variables resolve only inside that role, and
+# scripts/tests/test_dev_worker_tool_manifest.py fails on a reader of them anywhere else.
+- name: Look for the tool manifest on the controller
+  ansible.builtin.stat:
+    path: "{{ relay_agent_vm_tool_manifest_path }}"
+  delegate_to: localhost
+  become: false
+  register: relay_agent_vm_manifest_stat
+
+- name: "Stop without the tool manifest (ailab #2660)"
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_manifest_stat.stat.exists
+    fail_msg: >-
+      {{ relay_agent_vm_tool_manifest_path }} is not there. The agent VM image is installed from the dev_worker
+      tool manifest, which ailab #2660 adds: merge it (or build from a tree that has it) first.
+    quiet: true
+
+- name: Read the tool manifest
+  ansible.builtin.set_fact:
+    relay_agent_vm_manifest: "{{ lookup('ansible.builtin.file', relay_agent_vm_tool_manifest_path) | from_json }}"
+
+- name: Check the manifest's schema
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_manifest.schema | default('') == relay_agent_vm_manifest_schema
+      - relay_agent_vm_manifest.tools is mapping
+      - relay_agent_vm_manifest.apt_repos is mapping
+    fail_msg: >-
+      {{ relay_agent_vm_tool_manifest_path }} has schema '{{ relay_agent_vm_manifest.schema | default('none') }}';
+      this role reads '{{ relay_agent_vm_manifest_schema }}'.
+    quiet: true
+
+- name: Record the manifest's tools
+  ansible.builtin.set_fact:
+    relay_agent_vm_tools: "{{ relay_agent_vm_manifest.tools }}"
+
+# Before anything is installed, and also what the image's own copy of the manifest says (tasks/checks.yml): tools-parity
+# then fails on every other version, a newer one too. The dev_worker role's file is not touched.
+- name: Take the harness versions the relay release names, exactly
+  ansible.builtin.set_fact:
+    relay_agent_vm_tools: >-
+      {{ relay_agent_vm_tools | combine({relay_agent_vm_harness_tools[item.key]: {'version': item.value, 'match': 'exact'}}, recursive=True) }}
+  loop: "{{ relay_agent_vm_release.release.harness | dict2items }}"
+  loop_control:
+    label: "{{ item.key }} {{ item.value }}"
+
+# Below a version npm would take the newest package of the build day. So each version has a lock file in this role, and a
+# release that names another one comes with it (scripts/relay_agent_guest_units.py refuses the pin without).
+- name: Look for the npm lock of each harness version on the controller
+  ansible.builtin.stat:
+    path: "{{ role_path }}/files/npm/{{ item }}/{{ relay_agent_vm_tools[item].version }}/package-lock.json"
+  loop: "{{ relay_agent_vm_harness_tools.values() | list }}"
+  delegate_to: localhost
+  become: false
+  register: relay_agent_vm_npm_locks
+
+- name: Stop when a harness version has no lock
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_npm_locks.results | rejectattr('stat.exists') | list | length == 0
+    fail_msg: >-
+      ansible/roles/relay_agent_vm/files/npm has no lock for the version this image takes of
+      {{ relay_agent_vm_npm_locks.results | rejectattr('stat.exists') | map(attribute='item') | join(' and ') }}.
+      scripts/relay-agent-vm-npm-lock.sh makes it.
+    quiet: true
+
+# The system Node too: every program of the release was tested on the major its list names. The dev-workers' may be another.
+- name: Take the Node major the relay release's programs are tested on
+  ansible.builtin.set_fact:
+    relay_agent_vm_tools: >-
+      {{ relay_agent_vm_tools | combine({'nodejs': {'version':
+         (relay_agent_vm_guest_programs | selectattr('package', 'eq', 'nodejs') | first).minimum}}, recursive=True) }}
+
+# The manifest names Rust `stable`: no version, and nothing an image could be checked for.
+- name: Take the Rust release whose files this role has the digests of
+  ansible.builtin.set_fact:
+    relay_agent_vm_tools: >-
+      {{ relay_agent_vm_tools | combine({'rust': {'version': relay_agent_vm_rust.toolchain, 'match': 'exact'}}, recursive=True) }}
+
+# The manifest has no sha256 for these, and none may go there: its own test asks the dev_worker role to read every one.
+- name: Stop when a download has no digest for the manifest's version
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_download_digests.get(item, {}).get(relay_agent_vm_tools[item].version, '') is match('^[0-9a-f]{64}$')
+    fail_msg: >-
+      ansible/roles/relay_agent_vm/files/download-digests.json has no sha256 for {{ item }} {{ relay_agent_vm_tools[item].version }},
+      the version of the tool manifest (docs/runbooks/relay-agent-vm-image.md, "What is fixed, and how it moves").
+    quiet: true
+  loop: >-
+    {{ relay_agent_vm_tools | dict2items | selectattr('key', 'in', relay_agent_vm_tool_names)
+       | selectattr('value.install', 'in', ['binary', 'tarball']) | map(attribute='key') | list }}
+
+# Both directions, so the image and the manifest cannot drift apart silently: a name this role installs must
+# exist, and a tool added to the manifest must be taken (vars/main.yml, relay_agent_vm_tool_groups) or refused
+# with a reason (relay_agent_vm_tools_excluded).
+- name: Check that every manifest tool is either installed or excluded here
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_tool_names | difference(relay_agent_vm_tools | list) | length == 0
+      - (relay_agent_vm_tools_excluded | list) | difference(relay_agent_vm_tools | list) | length == 0
+      - relay_agent_vm_tool_names | intersect(relay_agent_vm_tools_excluded | list) | length == 0
+      - >-
+        relay_agent_vm_tools | list
+        | difference(relay_agent_vm_tool_names + (relay_agent_vm_tools_excluded | list)) | length == 0
+      - relay_agent_vm_tool_names | length == relay_agent_vm_tool_names | unique | length
+    fail_msg: >-
+      The image's tool lists (vars/main.yml) and the manifest disagree.
+      Not in the manifest: {{ (relay_agent_vm_tool_names + (relay_agent_vm_tools_excluded | list))
+      | difference(relay_agent_vm_tools | list) | join(', ') | default('none', true) }}.
+      In the manifest but neither installed nor excluded: {{ relay_agent_vm_tools | list
+      | difference(relay_agent_vm_tool_names + (relay_agent_vm_tools_excluded | list)) | join(', ')
+      | default('none', true) }}.
+      Both installed and excluded: {{ relay_agent_vm_tool_names
+      | intersect(relay_agent_vm_tools_excluded | list) | join(', ') | default('none', true) }}.
+    quiet: true
