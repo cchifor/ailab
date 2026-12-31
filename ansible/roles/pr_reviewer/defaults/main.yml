@@ -623,6 +623,8 @@ pr_reviewer_owner_approval_paths_by_repo:
     - .gitea/workflows/relay-agent-vm-build-trial.yaml
     - .gitea/workflows/relay-agent-vm-image.yaml
     - .gitea/workflows/relay-agent-vnet-dns.yaml
+    - scripts/relay-admin-call.py
+    - scripts/relay-operator.py
     - scripts/relay-agent-host-run/
     - scripts/relay-agent-host-sign.py
     - scripts/relay-agent-host-tag-check.py

@@ -2968,12 +2968,11 @@ paths, so list any case variant that exists in the tree, or keep such a PR vetoe
 
 **A decided change of `policy.json`** goes in as one commit that the operator sends with
 `scripts/reviewer-policy-edit.py`. The policy is private, so this repository holds only the change, in the code of that
-tool. The present one (2026-12-31) adds one entry to the owner's paths of `cchifor/ailab`
-(`owner_approval_paths_by_repo`): `kubernetes/apps/infrastructure/monitoring/relay-agent-image-rules.yaml`, the alerts on
-the age of the agent VM image, as the role's `pr_reviewer_owner_approval_paths_by_repo` names it. It starts from
-`chifor/reviewer-coord` `main` `34102e33`. The one before it, which that commit holds, added `dev-worker-5-bot` and
-`dev-worker-6-bot` to the global `merge_authors`, as `dev-worker-1-bot` to `-4-bot` are. `epoch` and `v` stay: a reviewer
-that sees another epoch stops until it is restarted.
+tool. The present one adds two more paths to the owner's paths of `cchifor/ailab` (`owner_approval_paths_by_repo`):
+`scripts/relay-operator.py` and `scripts/relay-admin-call.py`, as the role's `pr_reviewer_owner_approval_paths_by_repo`
+names them. It starts from the commit of `chifor/reviewer-coord` `main` that the tool names (`BEFORE_COMMIT`). The one
+before it, which that commit holds, added `kubernetes/apps/infrastructure/monitoring/relay-agent-image-rules.yaml` to the
+same list. `epoch` and `v` stay: a reviewer that sees another epoch stops until it is restarted.
 
 The tool knows two files, the one before and the one after the change, and does nothing while another one is live. It
 finds both itself, through git in the forge's pod, so nobody copies the policy or builds a request. It starts a write only
@@ -2990,9 +2989,9 @@ Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes 
    python3 scripts/reviewer-policy-edit.py write
    ```
 
-   It prints exactly one line with `+` and none with `-`: `+ owner_approval_paths_by_repo > cchifor/ailab: "…"` with the
-   path above. If the list has the path already, or in another spelling (another letter case, a `/` in front), the tool
-   refuses and says which, and nothing is sent.
+   It prints exactly two lines with `+` and none with `-`: `+ owner_approval_paths_by_repo > cchifor/ailab: "…"`, one for
+   each path above. If the list has one of them already, or in another spelling (another letter case, a `/` in front), the
+   tool refuses and says which, and nothing is sent.
 3. The same with `--execute`. It ends with `LIVE`, the digest that both reviewers must report, and the ids of the new
    commit and file. After `NOT LIVE` its last lines say why, and what comes next: no write was sent, the forge refused it, or
    the answer was lost. After `NOT KNOWN` run `reviewer-policy-edit.py verify` first. The same command may always run again:
