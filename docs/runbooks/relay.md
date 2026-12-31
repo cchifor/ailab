@@ -1121,9 +1121,10 @@ look at its approver again.
 **Approving a host an owner decision names (2026-12-31).** This is Fleet's Approve of a waiting host
 (`POST /api/connectors/:id/authorize` with the request's `revision`, admin only, `decideHost` in Relay's
 `server/host-decisions.ts`). `KEY` is an `APPROVE_DECISIONS` entry in `relay-admin-call.py`, and it lists the exact
-names it covers. The one entry, `2026-12-31-dev-workers-5-6`, lists `dev-worker-5` and `dev-worker-6`. Any other name is
-refused before a request is sent, and so is every name while the entry's text begins with `PENDING`: the owner's
-words replace it by a commit.
+names it covers and the account their connectors run as. The one entry, `2026-12-31-dev-workers-5-6`, lists
+`dev-worker-5` and `dev-worker-6`. Any other name or account is refused before a request is sent, and so is every name
+while the entry's text begins with `PENDING`: the owner's words replace it by a commit. The entry is taken out of the
+file once both hosts are approved.
 
 ```bash
 # 1. On the machine: the connector's own line "Waiting for ... approval at ... (installation ID)" names the ID.
@@ -1135,21 +1136,39 @@ python scripts/relay-operator.py call approve-host <host-uuid> --expect-name dev
 ```
 
 - **Before.** It reads the hosts once and refuses, sending nothing, unless exactly one host has the ID and it carries
-  the exact name and revision, `access_state: pending`, `lifecycle_owner: external`, `owner_id: null`,
-  `connect_origin` `anonymous` (no connect code is bound to this request), and `metadata` with the exact account, scope
-  `account` and `sockets` `[""]` (the default socket). A missing field refuses, and so does a malformed row of any host.
-  A refusal prints what the hub showed. Any change of a request raises its revision, and the hub approves only the
-  revision that was sent.
+  the exact name and revision, `access_state: pending`, `revoked: true` (the hub stores every waiting host that way, and
+  the approval sets it to false), `lifecycle_owner: external`, `owner_id: null`, `connect_origin` `anonymous` (no
+  connect code is bound to this request), and `metadata` with the exact account, scope `account` and `sockets` `[""]`
+  (the default socket). A missing field refuses, and so does a malformed row of any host. A refusal prints what the hub
+  showed. Any change of a request raises its revision, and the hub approves only the revision that was sent.
+- **One host for each name.** It also refuses when another host with this name is approved already, and says its ID. The
+  others with the name, such as the old entry of a machine that was set up anew, are listed under `sameName` with their
+  state and refuse nothing.
 - **One approval, read back.** It sends one `POST` and never repeats it, also not without an answer. Then it lists the
   hosts again. Exit 0 only when the host reads `approved`, not revoked, at revision N+1, with everything else above as
   before, and every other host is still listed with its name, state, owner and (outside Relay environments) revision.
   The connector may connect within a second, so the host's `last_seen`, `online`, health and version are not judged; the
   report prints version and platform.
-- **Exit 6: it was sent, and that is not what is known afterwards.** The hub refused it (a 409: another revision, or no
-  longer a live request), the read-back shows something else, or the read-back failed. Do not send it again: read the
-  host with `list-hosts --match ID` first. When the host reads `approved` and only another host changed, look at that one
-  before the next approval.
-- **The way back** is Block on the host in Fleet. `delete-host` refuses every dev-worker name.
+- **Exit 6: it was sent, and that is not what is known afterwards.** The hub refused it (a 409: another revision, no
+  longer a live request, or a full host quota; the report prints the hub's own words), the read-back shows something
+  else, or the read-back failed. Do not send it again: read the host with `list-hosts --match ID` first. When the host
+  reads `approved` and only another host changed, look at that one before the next approval.
+- **Exit 1, 3 or 7 of `call`** can stand in the place of the 6 (it was cut off, the revoke was not confirmed, or the
+  Lease was not surely its own). Then `sent` in the report says whether the approval went out; without a report, read the
+  host with `list-hosts --match ID` before anything else.
+- **The way back, at once and without a browser:** stop and disable the connector's unit on the machine, in a login shell
+  of the account the connector runs as. It is a user unit named after the ID
+  (`ansible/roles/relay_connector/templates/connector.service.j2`; `relay-connector service install` writes the same):
+
+  ```bash
+  systemctl --user show relay-connector-<host-uuid>.service -p KillMode   # KillMode=mixed
+  systemctl --user disable --now relay-connector-<host-uuid>.service
+  ```
+
+  With `KillMode=mixed` (a connector from 0.31.3 on) the stop signals the connector alone: the tmux server and its
+  sessions go on. The host then reads offline in Fleet, and its approval stays until an administrator uses Block on it
+  there. A converge of `ansible/relay-connectors.yml` with `relay_connector_manage_service: true` starts the unit again.
+  `delete-host` refuses every dev-worker name.
 
 **Enrollment tokens.** The reissue route answers 200 (approve answers 201). The token is in the first
 response only. A replay of the same operationId returns the stored receipt with a null token, so the
