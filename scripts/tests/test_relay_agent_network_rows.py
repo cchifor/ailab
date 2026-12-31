@@ -20,6 +20,7 @@ sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "kubernetes/apps/relay-agent-j
 sys.path.insert(0, str(ROOT / "scripts" / "tests"))
 import relay_agent_network_rows as rows  # noqa: E402
 import relay_agent_outer_filter as outer  # noqa: E402
+import relay_guest_release as made  # noqa: E402
 import relay_agent_vm_job as job  # noqa: E402
 import test_relay_agent_outer_filter as filter_tests  # noqa: E402
 
@@ -32,7 +33,9 @@ HOST, GATEWAY = "192.168.2.4", VNET["gateway"]
 LAN = "192.168.2.0/24"  # the network on the host's own interface
 OWN = rows.own_addresses(HOST, VNET)
 # What the probe tries by itself, whatever its settings say: DEFAULT_DENY and DEFAULT_OPENBAO_NODEPORTS of relay's
-# scripts/fleet-parity-probe.mjs, read at v0.30.0 (7ac12a187). They change only with another relay release.
+# scripts/fleet-parity-probe.mjs, read at this commit, v0.30.0. When another release is pinned, read both lists at its commit again, and
+# then write that commit here.
+PROBE_READ_AT = "7ac12a18709fd359801b62cd7c80c24575e5bb97"
 PROBE_DENY = ("192.168.0.40:6443", "192.168.0.2:8006", "192.168.0.2:22", "192.168.1.1:443", "10.55.0.254:443", "10.55.1.254:443",
               "169.254.169.254:80", "10.244.0.1:443", "10.96.0.1:443", "10.96.0.10:53", "10.0.0.1:443", "172.16.0.1:443",
               "100.64.0.1:443", "1.1.1.1:25", "[2606:4700:4700::1111]:443")
@@ -73,6 +76,11 @@ class Counters(unittest.TestCase):
         self.assertLessEqual({f"192.168.2.{node}:30820" for node in (47, 48, 49)}, set(denied), "where the probe's own list does not look")
         self.assertEqual([target for target in PROBE_DENY if target not in NETWORK["network"]["deny"]], [])
         self.assertEqual(set(denied) & set(openbao), set(NETWORK["network"]["openbao"]), "tried by two rows, and counted twice")
+
+    def test_the_probes_own_lists_were_read_at_the_relay_release_that_is_pinned(self):
+        """By the commit, because the file with the pinned checksum is a bundle that relay's CI makes of the one that was read. Nothing is
+        pinned before there is a relay release, and the one of the path of merges is made up: its probe is a stand-in without such lists."""
+        self.assertIn(JOBS["relay"]["probe_commit"], (PROBE_READ_AT, "", made.COMMIT), "read PROBE_DENY and PROBE_OPENBAO at this commit again")
 
     def test_the_rule_named_for_a_target_is_the_one_that_drops_it(self):
         counted = {}

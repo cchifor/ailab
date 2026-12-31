@@ -8,6 +8,7 @@ import base64
 import copy
 import functools
 import hashlib
+import ipaddress
 import json
 import pathlib
 import re
@@ -2469,7 +2470,7 @@ class AgentTier(unittest.TestCase):
     def test_an_excluded_address_that_is_no_agent_source_is_refused_everywhere(self):
         # out of the LAN tier and in no other one: the gateway, every node of the cluster, and whatever else the registry excludes
         reg = with_agent_tier("whole")
-        excluded = {net.removesuffix("/32") for net in reg["trusted_sources"]["exclude"]} - set(AGENT_SOURCES)
+        excluded = {str(ip) for net in reg["trusted_sources"]["exclude"] for ip in ipaddress.ip_network(net)} - set(AGENT_SOURCES)
         self.assertGreater(len(excluded), 10)
         for name in sorted(reg["hosts"]):
             want = "served" if render.effective_mode(reg, name) == "direct" else 403

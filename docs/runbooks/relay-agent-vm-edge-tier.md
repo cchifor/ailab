@@ -142,7 +142,9 @@ sum by (request_remote_ip, request_host, status) (
     | request_remote_ip="192.168.2.2" or request_remote_ip="192.168.2.3" or request_remote_ip="192.168.2.4" [7d]))
 ```
 
-The hosts have had these addresses since C2 (2026-12-30): a query over a time before that needs `192.168.0.2`, `.3` and `.4` as well.
+**From 2027-01-08 on this is complete.** The hosts have had these addresses since C2 (2026-12-30), and what an agent VM sends goes out with
+them since the host release of #3012 (2026-12-31). A query over a time before 2027-01-01 needs the three from before as well: write
+`or request_remote_ip="192.168.0.2" or request_remote_ip="192.168.0.3" or request_remote_ip="192.168.0.4"` in front of `[7d]`.
 Compare for equality, as here, and not with a regular expression: one with alternatives matched parts of other addresses.
 
 Loki keeps seven days (`retention_period` in `kubernetes/apps/infrastructure/monitoring/loki.yaml`). A fetch that is made once a

@@ -384,6 +384,8 @@ The probe has them in two lists of its own (`DEFAULT_DENY` and `DEFAULT_OPENBAO_
 and tries them whatever the settings say. Such a row shows only that the host's table dropped the attempt, because the table has to
 have counted it. So `deny` keeps those of the first list, and `PROBE_NODEPORTS` in `scripts/relay_agent_network_rows.py` has the
 second: without them the table would count more than `counted` names. They change with the relay release whose probe has other lists.
+`test_relay_agent_network_rows.py` has both lists and the commit of relay at which they were read. It is red in a request that pins another
+relay release, until somebody has read them again at the commit of that one and has written it there.
 
 **Four files still name addresses that these machines had before**, and each of them changes in a change of its own:
 

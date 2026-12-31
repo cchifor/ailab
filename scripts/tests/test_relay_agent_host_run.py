@@ -1842,15 +1842,15 @@ class Container(unittest.TestCase):
 
     def test_every_page_names_this_way_and_no_other(self):
         """`--rm` is a word of the command and not of the file, so it is looked for where the command stands. So is `--no-deps`: with it no
-        container is there that gives a token, which is right for `teardown` and for nothing else. An address in an example is the one that
-        the inventory has for that host."""
+        container is there that gives a token, which is right for `teardown` and for nothing else. An address after `--host` is one that the
+        inventory has for a host. What else a page says about addresses is not looked at here."""
         nodes = yaml.safe_load((REPO / "inventory/hosts.yml").read_text(encoding="utf-8"))["all"]["children"]["pve_nodes"]["hosts"].values()
         found, teardown, typed = 0, [], set()
         for path in (*(REPO / "docs/runbooks").glob("relay-agent-*.md"), DIR / "compose.yaml", REPO / "scripts/relay_agent_host_run.py"):
             text = path.read_text(encoding="utf-8")
             self.assertNotRegex(text, r"python3? scripts/relay_agent_host_run\.py", path.name)
             self.assertNotRegex(text, r"through-ai-node1|MAKE_FORGE_TOKEN", path.name)
-            typed |= set(re.findall(r"--host ([0-9.]+)", text))
+            typed |= set(re.findall(r"--host ([0-9][0-9.]*[0-9])", text))  # without the full stop of a sentence that ends there
             for rest in text.split(self.RUN)[1:]:
                 found += 1
                 self.assertRegex(rest, r"\A --rm (look\b|forge-token sweep\n|archive --|dry-run --|run --host [^\n|`]* host\n|run-identity --host [^\n|`]* identity\n"
