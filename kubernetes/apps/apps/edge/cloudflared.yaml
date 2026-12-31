@@ -118,7 +118,9 @@ data:
       # originRequest.caPool + originServerName instead, ADR 0007 follow-up); Prometheus + Alertmanager
       # are in-cluster with NO native auth, so Access is the ONLY gate in front of them.
       - hostname: proxmox.chifor.me
-        service: https://192.168.0.2:8006
+        # ai-node2 on the Infra VLAN, as hostnames.yaml says: any cluster member serves the whole cluster's UI,
+        # and ai-node1's Home address went away when it moved (C2 S4).
+        service: https://192.168.2.3:8006
         originRequest: { noTLSVerify: true }
       - hostname: qnap.chifor.me
         service: https://192.168.1.225
@@ -221,7 +223,7 @@ spec:
         # routes until something restarts them. A new hostname then looks deployed but 404s at the
         # edge. Bump this whenever the ingress list changes -- it is the rollout trigger. (Same trap
         # cloud-power's kustomization documents for app code.)
-        chifor.me/config-revision: "2026-12-30-c1-dw4-lab"
+        chifor.me/config-revision: "2026-12-31-proxmox-infra"
       labels:
         app.kubernetes.io/name: cloudflared
     spec:
