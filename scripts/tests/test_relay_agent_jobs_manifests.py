@@ -562,11 +562,18 @@ class NetworkRows(unittest.TestCase):
         files = [path for top in ("inventory", "kubernetes", "ansible") for path in sorted((ROOT / top).rglob("*"))
                  if path.suffix in (".yml", ".yaml", ".json", ".tf", ".tftpl")
                  and not any(part[0] in "._" for part in path.relative_to(ROOT).parts)]
-        named = {address for path in files for address in
-                 re.findall(r"(?<![0-9.])192\.168\.2\.[0-9]+(?![0-9])", path.read_text(encoding="utf-8"))} - {str(self.INFRA[0])}
-        self.assertGreaterEqual(len(named), 13, "three hosts, the API, six nodes, the registry, the edge, the gateway")
+        files.remove(TREE / "probe-config.yaml")  # the list under test: it names what it tries, and would hide a folder that is not read
+        named = {}
+        for path in files:
+            named.setdefault(path.relative_to(ROOT).parts[0], set()).update(
+                set(re.findall(r"(?<![0-9.])192\.168\.2\.[0-9]+(?![0-9])", path.read_text(encoding="utf-8"))) - {str(self.INFRA[0])})
+        # Folder by folder: the cluster's files have every address that the inventory has, so one sum would not miss the inventory.
+        for top, least, whose in (("inventory", 4, "three hosts, the registry"),
+                                  ("kubernetes", 13, "three hosts, the API, six nodes, the registry, the edge, the gateway"),
+                                  ("ansible", 4, "the API, three nodes")):
+            self.assertGreaterEqual(len(named.get(top, ())), least, f"{top}: {whose}")
         tried = {self.split(t)[0] for t in self.deny if self.split(t)[1] == 443}
-        self.assertEqual(sorted(named - tried), [self.edge])
+        self.assertEqual(sorted(set().union(*named.values()) - tried), [self.edge])
 
     def test_the_list_leaves_room_for_a_machine_more_and_not_for_the_whole_network(self):
         """What the comment over the list says of its length."""

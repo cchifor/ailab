@@ -156,7 +156,8 @@ HTTP), whose redirect writes the same log and answers these addresses 403 after 
 `https://` first.
 
 **No row at all** means "none found" only when the query itself works: with the address of a CI runner,
-`request_remote_ip="192.168.0.14"`, and `[1d]`, it has to show `git.chifor.me`.
+`request_remote_ip="192.168.3.14"`, and `[1d]`, it has to show `git.chifor.me`. That runner had `192.168.0.14` until 2026-12-30: a query
+over a time before that day needs that one.
 
 **Result of 2026-12-26: no row** for `.2`, `.3` and `.4` in seven days (the oldest line of the log was of 2026-12-19T10:30Z). The query for
 `192.168.0.14` showed `git` and `router`, so the names of the labels are right, and the log has the address of the LAN client itself.
@@ -194,7 +195,7 @@ host (`AgentTier.test_the_registry_as_committed`, and `test_agent_pins` once the
 ## Step 3. The rollout (operator, after OA3)
 
 1. Announce it at least ten minutes ahead, to the dev-workers and wherever Relay windows are
-   announced: "the edge proxy rolls at HH:MM UTC; long calls through `192.168.0.51` may be cut once
+   announced: "the edge proxy rolls at HH:MM UTC; long calls through `192.168.2.51` may be cut once
    per proxy pod". A request in flight is given the proxy's 90 s grace period.
 2. Re-check preconditions 3 and 5 at HH:MM.
 3. On the pull request's head, from a clean checkout (the other commands pass on `main` too, so read the commit first):
@@ -334,7 +335,7 @@ request on port 80 has none, and the command prints `-`.
 | `edge-canary`, with a TLS version | 200 (a direct-mode host serves every source) |
 | Any other name, with a TLS version | 403. 404 only for a name that the edge does not have, or for the VIP by address |
 | Any name without a TLS version: port 80 | 403, for the three names too. 404 for a name that the edge does not have |
-| No row at all | No host asked the edge in that time. **Write that down; it is no failure,** as long as the same query with `192.168.0.14` has rows for `git` in the same window. Without those the log is missing, and "no row" says nothing |
+| No row at all | No host asked the edge in that time. **Write that down; it is no failure,** as long as the same query with `192.168.3.14` (`192.168.0.14` for a window before 2026-12-30, as in step 1) has rows for `git` in the same window. Without those the log is missing, and "no row" says nothing |
 
 **What a row can show:** a served row looks the same without the change, and so does `edge-canary`. Only a 403 for another name, or on
 port 80, shows the new tier at work. Without such a row the log contradicts nothing and confirms nothing, and "Live" is the proof.
