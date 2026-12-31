@@ -526,45 +526,40 @@ class Refusals(Tree):
                 site.values(self.root, FakeGit())
             (self.root / site.INVENTORY).write_bytes(before)
 
-    def test_a_host_that_has_moved_changes_no_value_before_the_key_does(self):
-        """The hosts get their new `ansible_host` one after the other. These files have what the hosts' packet table has, until the
-        release that brings another table changes the key."""
+    def test_a_host_has_one_address_and_everything_follows_it(self):
+        """The one at which it is reached (`ansible_host`) is the one that the hosts' packet table has for it (the key)."""
         self.decide()
-        rows = {f"ai-node{number}": {"ansible_host": f"192.168.0.{number + 1}", "relay_agent_lan_address": f"192.168.0.{number + 1}"}
-                for number in (1, 2, 3)}
+        site.render(self.root, FakeGit())
+        node = yaml.safe_load((self.root / site.IDENTITY).read_text(encoding="utf-8"))["node"]
+        committed = (self.root / site.INVENTORY).read_bytes()
 
-        def inventory(doc):
-            self.pve_hosts(doc).update(rows)
+        def says(**values):
+            (self.root / site.INVENTORY).write_bytes(committed)
+            self.edit(site.INVENTORY, lambda doc: self.pve_hosts(doc)[node].update(values))
 
         def counted():
             settings = json.loads(self.data(site.PROBE_CONFIG, "relay-agent-jobs-config")["jobs.json"])["outer"]["counted"]
             return {tuple(row["rules"]): row["packets"] for row in settings}
 
-        node = yaml.safe_load((self.root / site.IDENTITY).read_text(encoding="utf-8"))["node"]
-        self.edit(site.INVENTORY, inventory)
+        says(ansible_host="192.168.2.4", relay_agent_lan_address="192.168.2.4")
         site.render(self.root, FakeGit())
-        address = rows[node]["ansible_host"]
-        self.assertEqual(self.data(site.SITE_VALUES, "relay-agent-iac-site")["pve_api_cidr"], f"{address}/32")
-        for moved in ("ai-node2", "ai-node1", "ai-node3"):
-            rows[moved]["ansible_host"] = f"192.168.2.{rows[moved]['ansible_host'].rpartition('.')[2]}"
-            self.edit(site.INVENTORY, inventory)
-            self.assertEqual(site.stale(self.root, FakeGit()), ([], []), moved)
-        for third in ("192.168.1.4", "192.168.3.4", "192.168.2.5", "192.0.2.4"):
-            rows[node]["ansible_host"] = third
-            self.edit(site.INVENTORY, inventory)
-            with self.subTest(third), self.assertRaisesRegex(site.Problem, f"ansible_host of {node} is '{third}'"):
-                site.stale(self.root, FakeGit())
+        self.assertEqual(self.data(site.SITE_VALUES, "relay-agent-iac-site")["pve_api_cidr"], "192.168.2.4/32")
         before = counted()
-        rows[node].update(ansible_host="192.168.2.4", relay_agent_lan_address="192.168.2.4")
-        self.edit(site.INVENTORY, inventory)
-        self.assertNotEqual(site.stale(self.root, FakeGit())[0], [], "with the key everything that has the host's address is made anew")
+        for other in ("192.168.0.4", "192.168.2.5", "192.0.2.4"):  # the first has the same last number
+            for reached, key in ((other, "192.168.2.4"), ("192.168.2.4", other)):
+                says(ansible_host=reached, relay_agent_lan_address=key)
+                words = f"ansible_host of {node} is '{reached}', and its relay_agent_lan_address is {key}"
+                with self.subTest(words), self.assertRaisesRegex(site.Problem, words):
+                    site.stale(self.root, FakeGit())
+        says(ansible_host="192.0.2.4", relay_agent_lan_address="192.0.2.4")
+        self.assertNotEqual(site.stale(self.root, FakeGit())[0], [], "everything that has the host's address is made anew")
         site.render(self.root, FakeGit())
         self.assertEqual(site.stale(self.root, FakeGit()), ([], []))
-        self.assertEqual(self.data(site.SITE_VALUES, "relay-agent-iac-site")["pve_api_cidr"], "192.168.2.4/32")
+        self.assertEqual(self.data(site.SITE_VALUES, "relay-agent-iac-site")["pve_api_cidr"], "192.0.2.4/32")
         self.assertEqual({rules for rules in before if before[rules] != counted()[rules]},
                          {rules for rules in before if rules[0].startswith("input_from_agent") or any("@hard_deny" in rule for rule in rules)})
 
-    def test_the_registry_moves_as_the_hosts_do(self):
+    def test_the_registry_has_one_address_as_a_host_has(self):
         self.decide()
         site.render(self.root, FakeGit())
         committed = (self.root / site.INVENTORY).read_bytes()
@@ -577,18 +572,14 @@ class Refusals(Tree):
         def tried():
             return json.loads(self.data(site.PROBE_CONFIG, "relay-agent-jobs-config")["probe-network.json"])["network"]["denyLive"]
 
-        says(ansible_host="192.168.2.36")
-        self.assertEqual(site.stale(self.root, FakeGit()), ([], []), "it has moved, and the key has not")
-        for wrong in ({"ansible_host": "192.168.3.36"}, {"ansible_host": "192.168.2.37"}, {"relay_agent_lan_address": "192.168.0.37"},
+        says(ansible_host="192.168.2.36", relay_agent_lan_address="192.168.2.36")
+        self.assertEqual(site.stale(self.root, FakeGit()), ([], []))
+        self.assertIn("192.168.2.36:443", tried())
+        for wrong in ({"ansible_host": "192.168.0.36"}, {"ansible_host": "192.168.2.37"}, {"relay_agent_lan_address": "192.168.0.36"},
                       {"relay_agent_lan_address": "a-name"}, {"relay_agent_lan_address": None}):
             says(**wrong)
             with self.subTest(wrong), self.assertRaisesRegex(site.Problem, "(relay_agent_lan_address|ansible_host) of ai-registry is "):
                 site.stale(self.root, FakeGit())
-        before = tried()
-        self.assertLessEqual({"192.168.0.36:443", "192.168.2.36:443"}, set(before))
-        says(ansible_host="192.168.2.36", relay_agent_lan_address="192.168.2.36")
-        site.render(self.root, FakeGit())
-        self.assertEqual(tried(), before, "both are tried from the start")
 
     def test_missing_markers_are_refused(self):
         self.decide()

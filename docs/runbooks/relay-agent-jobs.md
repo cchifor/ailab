@@ -368,33 +368,26 @@ as failed:
 The names and the addresses of the last five rows are generated from the edge's files, the inventory and the cluster's
 (`scripts/relay_agent_network_rows.py`), so a new name at the edge is asked for without anybody's thinking of it.
 
-**A host, a node of the cluster and the registry stand in the list with two addresses while they move**, one after the other, from
-`192.168.0.0/24` to `192.168.2.0/24` with their last number (`places` in that module): the list is the same before and after each
-move. On the address where nobody lives, a row shows only that the host's table dropped the attempt, because the table has to
-have counted it. That something would have answered shows the other address. The registry's other address is there with the port on
-which it listens; all its ports are tried on the address that the packet table has, where they have a counter of their own.
-The neighbour cluster's server moves in the same way. Both its addresses are typed in `deny`, with the port on which it listens.
-`counted` stays too, but for the host of the agent VMs and for the registry: a packet to one of the host's own addresses is counted by
-the chain `input`, and one to its other address by `forward`; one to the registry by the rule that names it, and one to its other
-address by `@hard_deny`. These numbers follow the address that the packet table has for the machine (`relay_agent_lan_address` in
-`inventory/hosts.yml`), so they change with the host release that moves it there, and not with `ansible_host`.
-**Between the move of the agents' own host and that release the numbers of `input` do not fit**, because its kernel goes by the
-address that the host has. A `short` from that time is no fault of the table. The Jobs ask the Proxmox API at the address that the
-table has, so in that time none of them gets as far as a VM.
+**A machine that gets another address** changes the list in the pull request that changes its source. `denyLive`, `openbao` and `counted`
+are generated anew. The rows of `deny` are typed, and `test_relay_agent_jobs_manifests.py` is red until they have the new address
+of a host, the registry, the cluster or a VM that the test names. A Proxmox host and the registry have theirs in the packet table
+too, so that pull request goes with a host release. Both addresses of the neighbour cluster's server are in `deny` while it moves
+(`docs/network-plan.md`), with the port on which it listens.
 
-**Nothing takes the old addresses out by itself.** When the last one has moved, a pull request of its own does: from `deny` in
-`probe-config.yaml`; from `places` in `scripts/edge/agent_pins.py`, which `denyLive` and `openbao` are generated with; from the
-endpoints in `kubernetes/infra/relay-agent-firewall/variables.tf`; and from `scripts/relay_agent_host_run.known_hosts`. Without
-`places` the checks of `edge_vip` (`scripts/edge/agent_pins.py`) and of `ansible_host` (`scripts/relay_agent_site.py`) accept one
-address again. The tests with both networks typed change in the same pull request, all in `scripts/tests`: `test_agent_pins`,
-`test_edge_render`, and of `test_relay_agent_…` the modules `firewall`, `host_run`, `jobs_manifests`, `network_rows`, `outer_filter`
-and `site`. That pull request also corrects the comment on `snat` in `kubernetes/infra/relay-agent-sdn/main.tf`, which describes the
-state of before, and the hosts' former addresses in the commands to copy: in `docs/runbooks`, those of `relay-agent-bootstrap.md`,
-`relay-agent-automation.md`, `relay-agent-vm-firewall.md` and `relay-agent-vm-edge-tier.md`, and the heads of `scripts/relay_agent_host_run.py` and
-`scripts/relay-agent-host-run/compose.yaml`.
-The line with `talosctl` in `relay-agent-vm-firewall.md` and the one in `relay-agent-outer-filter.md` have the former address of a
-control plane, and change with them. At the edge the hosts' former addresses go out of `agent_sources` in
-`kubernetes/edge/hostnames.yaml`, and out of the sentence on it in `docs/standards/edge-ingress.md` (5.3, "Agent").
+**Some rows have an address that no machine has**: `192.168.0.2`, `192.168.0.40`, and six of the seven NodePorts in `192.168.0.0/24`.
+The probe has them in two lists of its own (`DEFAULT_DENY` and `DEFAULT_OPENBAO_NODEPORTS` in relay's `scripts/fleet-parity-probe.mjs`)
+and tries them whatever the settings say. Such a row shows only that the host's table dropped the attempt, because the table has to
+have counted it. So `deny` keeps those of the first list, and `PROBE_NODEPORTS` in `scripts/relay_agent_network_rows.py` has the
+second: without them the table would count more than `counted` names. They change with the relay release whose probe has other lists.
+
+**Four files still name addresses that these machines had before**, and each of them changes in a change of its own:
+
+| File | What it has | Changes with |
+| --- | --- | --- |
+| `scripts/relay_agent_firewall.py` | `KUBERNETES_NODES`: the cluster's nodes | a host release: the hosts have this file too |
+| `scripts/edge/agent_pins.py` | the same six rows in `DENIED_ADDRESSES`, beside those of today | the one above: a test holds the two together |
+| `scripts/relay_agent_host_run.known_hosts` | each host under both addresses, with the same key | the next change of that program |
+| `kubernetes/infra/relay-agent-sdn/main.tf` | the comment on `snat` | the next change of the network: a commit of this directory is a new plan |
 
 **A row alone proves nothing about the table.** So the Job reads the counters of the host's table through Prometheus
 before and after (`outer` in `jobs.json`; [the watch](relay-agent-outer-filter.md#the-watch)). `counted` names the rules
@@ -428,13 +421,12 @@ fails the run. The log names each row that did not pass (`probe_row_did_not_pass
 this driver with the list of that day, ran behind the committed table in network namespaces, and the table counted exactly the
 `counted` of that list in every round: with an empty neighbour table, with a filled one and with one that is full of failed entries,
 and with `bridge-nf-call-iptables` off and on. The numbers of today are reckoned from the same rules and were not measured there.
-They differ in the group of `@hard_deny`, which had 570 packets then and has 675 now:
+They differ in the group of `@hard_deny`, which had 570 packets then and has 644 now:
 
-- five targets in `192.168.3.0/24` came later, one attempt each;
-- so did the second address of each machine that moves, 35 targets with 38 attempts. For the agents' own host and for the registry the
-  one that counts here is the address of before;
-- so did the rest of the addresses up to `.62` in `192.168.2.0/24` on tcp 443, 55 targets, and its last one, `.254`;
-- so did the edge's five other ports on its new address, and tcp 443 on its address of before.
+- 99 attempts came later: five targets in `192.168.3.0/24`; in `192.168.2.0/24` tcp 443 on 59 addresses, and 29 targets on other ports with
+  32 attempts; and tcp 443 on the three addresses of `192.168.0.0/24` that the agents' own host, the registry and the edge had then, which
+  another rule counted or let through;
+- 25 are gone, all in `192.168.0.0/24`: the other ports of machines whose address is in one of the two other networks now.
 
 In two more things a host is different. When every row passed and `short` names something all the same, look at them first:
 
@@ -459,9 +451,10 @@ them out, without the two ends of each network and without `192.168.2.51`. The s
 driver takes no more than 800 targets (`MAX_TARGETS`): they are tried all at once, each with a socket of its own. The hosts' table drops
 it as a whole. Every machine of it has an address up to `.62`, and a test turns red for one that has not. No target is a broadcast
 address of the host's own network. One that is would be counted by `input_from_agent`, because the host takes that packet for its own
-(`own_addresses` in `scripts/relay_agent_network_rows.py`). Then the registry on 29 ports, the Proxmox hosts, the gateway, the cluster, the edge's other ports, one VM of each kind, the NAS and the consoles, the
-gateway of every VLAN, four VMs in `192.168.3.0/24`, and one address in every other private range. It is compared with the inventory, the
-edge's files and the host's own table by `scripts/tests/test_relay_agent_jobs_manifests.py`.
+(`own_addresses` in `scripts/relay_agent_network_rows.py`). Then the registry on 29 ports, the Proxmox hosts, the gateway, the
+cluster, the edge's other ports, a host and the server of the neighbour cluster, the NAS and the consoles, the gateway of every VLAN,
+four VMs in `192.168.3.0/24`, and one address in every other private range. It is compared with the inventory, the edge's files and
+the host's own table by `scripts/tests/test_relay_agent_jobs_manifests.py`.
 
 The build VM cannot run the probe: it is off as soon as it is built. Its network is the test VM's, the same VNet behind
 the same table of the host.

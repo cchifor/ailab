@@ -464,16 +464,12 @@ class LanAddress(unittest.TestCase):
                     self.assertEqual([f"hosts.{gone}: inventory/hosts.yml names no IPv4 address of this host for its agents to leave "
                                       "with (relay_agent_lan_address)"], caught.exception.errors)
 
-    def test_the_key_is_the_machines_address_or_its_counterpart_in_the_other_network(self):
-        """A host and the registry move from one of the two networks to the other and keep their last number. The key follows with the
-        host release. Which of the two it is, is not held here: a machine that has moved and waits for the release is no fault."""
+    def test_the_key_is_the_machines_address(self):
+        """The renderer does not compare the two (above). That they are one is what this and the site values' check hold."""
         machines = dict(self.rows(agent_pins.load_yaml(agent_pins.INVENTORY)))
         self.assertEqual([*self.HOSTS, self.REGISTRY], sorted(machines))
-        for name, row in machines.items():
-            with self.subTest(name):
-                network, _, number = row["ansible_host"].rpartition(".")
-                self.assertIn(network, ("192.168.0", "192.168.2"))
-                self.assertIn(row["relay_agent_lan_address"], (f"192.168.0.{number}", f"192.168.2.{number}"))
+        self.assertEqual({name: row["relay_agent_lan_address"] for name, row in machines.items()},
+                         {name: row["ansible_host"] for name, row in machines.items()})
 
 
 class Verify(unittest.TestCase):
