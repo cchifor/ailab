@@ -5,7 +5,8 @@ tmux connector identity and user service. It is opt-in and is not included by th
 worker/site playbooks or the daily fleet converge. It does not enroll a host,
 rewrite its identity/token/service settings, approve access, enable ACP launches
 or start an agent. Relay's R0 rollout remains incomplete until the actual worker
-inventory, logout/reboot and fresh hub heartbeat checks pass.
+inventory, logout/reboot and fresh hub heartbeat checks pass. For the operator VM it also makes
+the account that the connector runs in ([below](#the-operator-vm)).
 
 On a host the program is `/opt/relay/connector/<sha>/relay-connector`. `<sha>` is the whole SHA-256 of that file, all 64
 characters as `sha256sum` prints them, and the role names the directory in the same way. (The 16 characters in a state
@@ -494,6 +495,42 @@ execution user, stops and removes the unit and keeps the identity. After step 7,
 `ansible/host_vars/<host>.yml` and the row out of the table, in one request, and uninstall when it is merged; a converge
 would install the unit again. In Relay, "Block…" refuses a request that waits, and "Revoke…" cuts an approved host off;
 "Unblock host" there makes a new request of the same identity. A new identity starts with the state directory removed.
+
+### The operator VM
+
+The connector of `dev-operator` runs in a Linux account of its own, `relay-connector`, and shares the tmux sessions of the
+account on the configured sockets. The account has no tmux session, so Fleet shows the machine as connected and without
+sessions. `relay-connectors.yml` has a play for it that makes the account: no password, no login shell, no other group, a
+private home `/var/lib/relay-connector`, linger, and no entry to the interactive user's home, `/workspace` or tmux
+sockets. The play checks the last part as the account on every run.
+
+In this order: the request with the play and the approval's entry is merged, the play, the enrolment, `approve-host`, what
+the host says is read back, and then the request with the pin.
+
+1. **The account first.** Before the enrolment, from `ansible/`: `ansible-playbook relay-connectors.yml --limit
+   dev-operator --check --diff`, then without `--check`. Without a pin the play makes the account and nothing else, so it
+   needs no binary. The first run warns that Ansible made `.ansible/tmp` in the account's home; that is all right. A second
+   run reports `changed=0`.
+2. **Then steps 1 to 4 above**, with `relay-connector` as the execution user. It has no login. Open a shell for them, from
+   a directory that the account may enter, and leave it with `exit`:
+
+   ```sh
+   cd /
+   sudo -H -u relay-connector env XDG_RUNTIME_DIR=/run/user/$(id -u relay-connector) bash
+   ```
+
+   The account in Relay's request is `relay-connector`. The journal of the unit is read with
+   `sudo journalctl _SYSTEMD_USER_UNIT=relay-connector-<UUID>.service`, because the account is a system account.
+3. **Approve** it with `approve-host` instead of the browser ([relay.md](relay.md#operator-automation-identity-just-in-time-admin-2026-11-16),
+   "Approving a host an owner decision names"): name `dev-operator`, account `relay-connector`, decision
+   `2027-01-01-dev-operator`. First compare the installation id, the account and the sockets of the request with what
+   `service install` printed. The decision ends on 2027-01-06 at 00:00 UTC. Then step 6 above.
+4. **The pin** goes into `ansible/host_vars/dev-operator.yml` without `relay_connector_user`: the play names the account.
+   The same request takes the entry out of `APPROVE_DECISIONS` again.
+
+**Back out:** as above. To take the account away too, first take the play out of `relay-connectors.yml`, and then, as root:
+`setfacl -x u:relay-connector /home/c4 /workspace`, `loginctl disable-linger relay-connector`, `systemctl stop user@<uid of
+relay-connector>.service` and `userdel -r relay-connector`.
 
 ## Converge one worker
 

@@ -1115,7 +1115,7 @@ admin membership at every use of a worker grant, creation policy, management aut
 repository grant (`workers/grants/authority.ts`, `management/authority.ts`, `delegation/service.ts`, …).
 Approved by this identity, they would fail `approver_invalid` the moment its membership is removed.
 Installation approval (I3) stays a human admin's step too. The one approval the tool can make is
-`approve-host`, for a host that an owner decision names (below; none now): a host's approval is a state of the
+`approve-host`, for a host that an owner decision names (below; now `dev-operator`): a host's approval is a state of the
 host itself, and Relay does not look at its approver again.
 
 **Approving a host an owner decision names (2026-12-31).** It was done once. On 2026-12-31 the owner decided that this tool
@@ -1123,12 +1123,17 @@ may approve `dev-worker-5` and `dev-worker-6`, and it approved the two waiting r
 ended with 0, both hosts read `approved` at revision 2, and their connectors were connected. The decision,
 `2026-12-31-dev-workers-5-6`, was then taken out of `relay-admin-call.py`; its words are in the history of that file.
 
-**Now it approves no host.** `APPROVE_DECISIONS` in `relay-admin-call.py` is empty, and `approve-host` says so and refuses
-before it logs in at Relay. A host that asks for access is approved in Fleet by an administrator. Another use needs
-another decision of the owner and an entry for it, in a request of its own: `KEY`, the owner's words, the exact names, the
-account their connectors run as, `granted: True`, and a `notAfter` some days ahead. Any other name or account is refused
-before a request is sent. So is every name when `granted` is not `True`, from `notAfter` on, and when that time is missing
-or cannot be read. The entry is taken out once its hosts are approved.
+**Now it approves one host, `dev-operator`,** whose connector runs in the account `relay-connector`, until
+2027-01-06T00:00Z. `APPROVE_DECISIONS` in `relay-admin-call.py` has the one entry `2027-01-01-dev-operator`. The owner's
+approval of the request that brought it to main is the decision. The request that pins the host takes the entry out again
+([relay-connectors.md](relay-connectors.md#the-operator-vm)).
+
+**Any other host** that asks for access is approved in Fleet by an administrator. While there is no entry, `approve-host`
+says so and refuses before it logs in at Relay. Another use needs another decision of the owner and an entry for it, in a
+request that the owner approves: `KEY`, the owner's words or the act that it rests on, the exact names, the account their
+connectors run as, `granted: True`, and a `notAfter` some days ahead. Any other name or account is refused before a request
+is sent. So is every name when `granted` is not `True`, from `notAfter` on, and when that time is missing or cannot be read.
+The entry is taken out once its hosts are approved.
 
 What follows is how it works with an entry. It is Fleet's Approve of a waiting host (`POST /api/connectors/:id/authorize`
 with the request's `revision`, admin only, `decideHost` in Relay's `server/host-decisions.ts`).

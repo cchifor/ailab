@@ -3,7 +3,8 @@ in kubernetes/apps/infrastructure/security/openbao/devworker-provision-job.yaml 
 
 dev-operator gets the dev-worker tool set, the dev workers' tmux sessions (`main` and the `sessions` dashboard, owner
 2026-12-29), the operator tools and the admin set, and NONE of the fleet features (no shared web-terminal password, no
-public dwN tunnel, no Relay connector, no dev-worker OpenBao policy). These tests hold:
+public dwN tunnel, no dev-worker OpenBao policy). Its Relay connector runs in a Linux account of its own. These tests
+hold:
 
 - the operator tool manifest's shape, and talosctl to the running cluster's version;
 - which dev_worker task files the role imports, and that every dev_worker task file is classified (a new one fails
@@ -11,6 +12,9 @@ public dwN tunnel, no Relay connector, no dev-worker OpenBao policy). These test
   runtime alone, never the local-model agent;
 - the playbook targets only `operators`, applies neither dev_worker nor pr_reviewer, and reads only this host's AppRole
   pair from the SOPS file, never the whole file;
+- the one other play for this VM is relay-connectors.yml's: it makes the connector's account, with no other group, no
+  password and no login shell, checks as that account that it has no entry to c4's places, and runs the connector there
+  (scripts/tests/test_relay_connector_hosts.py holds the pin, as for every host);
 - dev-operator is in no dev-worker group, and group_vars/operators.yml switches the fleet features off and puts codex
   on the LLM router with the VM's own key, the file the bao agent renders (owner, 2026-12-29);
 - the dev-operator policy is exactly one read, on the operator's own document (nothing under af/estate/: a grant is
@@ -251,6 +255,8 @@ class Playbook(unittest.TestCase):
             if path != PLAYBOOK:
                 for p in yaml.safe_load(path.read_text(encoding="utf-8")) or []:
                     hosts = p.get("hosts", "") if isinstance(p, dict) else ""
+                    if path.name == "relay-connectors.yml" and hosts == "operators":
+                        continue  # the one other play for this VM: class RelayConnector
                     self.assertNotRegex(str(hosts), r"\b(operators|dev-operator)\b", f"{path.name} targets the operator VM")
 
     def test_reads_only_this_hosts_appRole_pair(self):
@@ -273,6 +279,48 @@ class Playbook(unittest.TestCase):
         self.assertIn("lookup('community.sops.sops', dev_operator_secrets_file)", expr)
         self.assertIn(".dev_worker_openbao_credentials | default({}))[inventory_hostname]", expr)
         self.assertEqual(DEFAULTS["dev_operator_secrets_file"], "{{ playbook_dir }}/secrets/dev-worker.sops.yaml")
+
+
+class RelayConnector(unittest.TestCase):
+    """relay-connectors.yml's play for this VM. The connector shares the tmux sessions of the account on the configured
+    sockets, and the account is one of its own."""
+    ACCOUNT = "relay-connector"
+    HOME = "/var/lib/relay-connector"
+
+    def setUp(self):
+        plays = [p for p in task_list(REPO / "ansible" / "relay-connectors.yml") if p["hosts"] == "operators"]
+        self.assertEqual(len(plays), 1)
+        self.play = plays[0]
+        self.tasks = self.play["pre_tasks"]
+
+    def test_the_play_runs_the_connector_role_in_that_account_and_nothing_else(self):
+        self.assertEqual({k: v for k, v in self.play.items() if k not in ("name", "pre_tasks")},
+                         {"hosts": "operators", "become": True, "gather_facts": False,
+                          "vars": {"relay_connector_user": self.ACCOUNT}, "roles": [{"role": "relay_connector"}]})
+        self.assertNotEqual(self.ACCOUNT, GROUP_VARS["dev_worker_admin_user"])
+        host_vars = yaml.safe_load((REPO / "ansible" / "host_vars" / f"{HOST}.yml").read_text(encoding="utf-8"))
+        for values in (host_vars, GROUP_VARS):
+            self.assertNotIn("relay_connector_user", values, "the play names the account")
+
+    def test_the_account_has_no_other_group_no_password_and_no_login_shell(self):
+        self.assertEqual([t["ansible.builtin.user"] for t in self.tasks if "ansible.builtin.user" in t],
+                         [{"name": self.ACCOUNT, "system": True, "home": self.HOME, "create_home": False,
+                           "shell": "/usr/sbin/nologin", "password_lock": True, "groups": []}])
+        self.assertEqual([t["ansible.builtin.file"] for t in self.tasks if "ansible.builtin.file" in t],
+                         [{"path": self.HOME, "state": "directory", "owner": self.ACCOUNT, "group": self.ACCOUNT, "mode": "0700"}])
+
+    def test_it_has_no_entry_to_the_interactive_users_places_and_the_play_checks_it_last(self):
+        acl = next(t for t in self.tasks if "ansible.posix.acl" in t)
+        self.assertEqual(acl["ansible.posix.acl"], {"path": "{{ item }}", "entity": self.ACCOUNT, "etype": "user",
+                                                    "permissions": "---", "state": "present"})
+        self.assertEqual(acl["loop"], ["/home/{{ dev_worker_admin_user }}", "/workspace"])
+        check = self.tasks[-1]
+        self.assertEqual((check["become_user"], check["when"]), (self.ACCOUNT, "not ansible_check_mode"))
+        for word in ("id -Gn", '"/home/$person"', "/workspace", '"/tmp/tmux-$(id -u "$person")"', '-r "$place"', '-w "$place"',
+                     '-x "$place"', 'exit "$bad"'):
+            self.assertIn(word, check["ansible.builtin.shell"])
+        self.assertNotIn("ignore_errors", check)
+        self.assertNotIn("failed_when", check)
 
 
 class Inventory(unittest.TestCase):

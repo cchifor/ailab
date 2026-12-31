@@ -6,3 +6,67 @@
   gather_facts: false
   roles:
     - role: relay_connector
+
+# The operator VM's connector runs in a Linux account of its own (docs/runbooks/relay-connectors.md, "The operator
+# VM"). The play makes the account, also before there is an identity to adopt: without a pin in host_vars the role does
+# nothing. The account's name is written out in every task: another name there would change that other account.
+- name: Reconcile the operator VM's Relay connector in its own account
+  hosts: operators
+  become: true
+  gather_facts: false
+  vars:
+    relay_connector_user: relay-connector
+  pre_tasks:
+    - name: Create the connector's account (no password, no login shell, no other group)
+      ansible.builtin.user:
+        name: relay-connector
+        system: true
+        home: /var/lib/relay-connector
+        create_home: false # /etc/skel is for people
+        shell: /usr/sbin/nologin
+        password_lock: true
+        groups: []
+
+    - name: Create the account's private home
+      ansible.builtin.file:
+        path: /var/lib/relay-connector
+        state: directory
+        owner: relay-connector
+        group: relay-connector
+        mode: "0700"
+
+    # Check mode has not made the account yet, and an ACL entry needs it.
+    - name: Give the account no entry to the interactive user's home and to /workspace
+      ansible.posix.acl:
+        path: "{{ item }}"
+        entity: relay-connector
+        etype: user
+        permissions: "---"
+        state: present
+      loop:
+        - "/home/{{ dev_worker_admin_user }}"
+        - /workspace
+      when: not ansible_check_mode
+
+    - name: Keep the account's user manager running without a login
+      ansible.builtin.command:
+        cmd: loginctl enable-linger relay-connector
+        creates: /var/lib/systemd/linger/relay-connector
+
+    - name: Check as the account that it is in its own group only and has no entry there or to the tmux sockets
+      ansible.builtin.shell: |
+        bad=0
+        [ "$(id -Gn)" = relay-connector ] || { echo "groups: $(id -Gn)"; bad=1; }
+        for place in "/home/$person" /workspace "/tmp/tmux-$(id -u "$person")"; do
+          if [ -r "$place" ] || [ -w "$place" ] || [ -x "$place" ]; then echo "has entry to $place"; bad=1; fi
+        done
+        exit "$bad"
+      args:
+        chdir: /
+      environment:
+        person: "{{ dev_worker_admin_user }}"
+      become_user: relay-connector
+      changed_when: false
+      when: not ansible_check_mode
+  roles:
+    - role: relay_connector

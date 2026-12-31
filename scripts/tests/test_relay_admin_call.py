@@ -1685,7 +1685,7 @@ AP_HOST = "5b5b5b5b-0000-4000-8000-000000000007"
 AP_ENV_HOST = "e4e4e4e4-0000-4000-8000-000000000008"
 AP_PERSON = "c0c0c0c0-0000-4000-8000-000000000009"
 AP_NAME, AP_ACCOUNT, AP_DECISION = "dev-worker-5", "c4", "a-decision-of-these-tests"
-# Made up here, and only here: the program has no entry (ApproveDecisions).
+# Made up here, and only here: the program's own entry is another one (ApproveDecisions).
 AP_ENTRY = {"text": "made up", "granted": True, "notAfter": "2999-01-01T00:00:00Z",
             "hosts": ("dev-worker-5", "dev-worker-6"), "account": AP_ACCOUNT}
 AP_PATH = f"/api/connectors/{AP_HOST}/authorize"
@@ -1768,11 +1768,44 @@ class FakeApprovals:
 class ApproveDecisions(unittest.TestCase):
     """The list as it is committed, without a patch: a change of what may be approved is a change of these tests."""
 
-    def test_no_decision_is_committed(self):
-        self.assertEqual(rac.APPROVE_DECISIONS, {})
-        # And for the next one: delete-host and batch-delete-hosts accept every key of the other two lists.
+    KEY, END = "2027-01-01-dev-operator", datetime(2027, 1, 6, tzinfo=timezone.utc).timestamp()
+
+    def test_the_one_entry(self):
+        entries = {key: {**entry, "text": None} for key, entry in rac.APPROVE_DECISIONS.items()}
+        self.assertEqual(entries, {self.KEY: {
+            "text": None, "granted": True, "notAfter": "2027-01-06T00:00:00Z",
+            "hosts": ("dev-operator",), "account": "relay-connector"}})
+        # delete-host and batch-delete-hosts accept every key of the other two lists.
         self.assertFalse(set(rac.APPROVE_DECISIONS) & {*rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS})
 
+    def ask(self, name="dev-operator", account="relay-connector", now=END - 1):
+        """approve-host for a host that waits as it should, with this name and account: exit code, calls, what it said."""
+        argv = ["approve-host", AP_HOST, "--expect-name", name, "--expect-revision", "1", "--expect-account", account,
+                "--expect-sockets", "default", "--owner-decision", self.KEY]
+        with mock.patch.object(rac.time, "time", return_value=now):
+            f = FakeApprovals(hosts=[waiting({"account": account}, name=name)])
+            try:
+                rc, _, err = run_main(argv, f)
+            except SystemExit as e:  # refused with the arguments, before the login
+                rc, err = e.code, ""
+            why = rac.approval_decision_refusal(self.KEY, name, account, now)
+        return rc, f.posts(), len(f.calls), why or err
+
+    def test_it_approves_this_host_in_its_account_until_the_end(self):
+        rc, posts, _, _ = self.ask()
+        self.assertEqual((rc, posts), (0, [(AP_PATH, {"revision": 1})]))
+        for why, over in (("names dev-operator, not", {"name": "dev-worker-5"}), ("names dev-operator, not", {"name": "dev"}),
+                          ("names dev-operator, not", {"name": "operator"}), ("names dev-operator, not", {"name": ""}),
+                          ("names dev-operator, not", {"name": "dev-operator-2"}),
+                          ("account of these hosts is 'relay-connector', not", {"account": "c4"}),
+                          ("account of these hosts is 'relay-connector', not", {"account": "root"}),
+                          ("ended at 2027-01-06T00:00:00Z", {"now": self.END})):
+            with self.subTest(**over):
+                rc, posts, calls, said = self.ask(**over)
+                self.assertEqual((rc, posts, calls), (2, [], 0))
+                self.assertIn(why, said)
+
+    @mock.patch.dict(rac.APPROVE_DECISIONS, clear=True)
     def test_without_a_decision_nothing_is_sent_for_any_host(self):
         """Every way in: the entry that was there last, with its two hosts, the one of these tests, a decision for another
         operation, and none. The host waits as it should, so that the decision alone is what is missing."""
