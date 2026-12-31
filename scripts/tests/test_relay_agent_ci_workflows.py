@@ -581,16 +581,16 @@ class ShortWay(unittest.TestCase):
                          (True, f"only inventory/hosts.yml changed, {self.UNNAMED}"))
         self.assertEqual(self.way({"docs/another.md": "2\n"}), (False, "no changed file is one that starts this check"))
 
-    def test_a_file_in_a_folder_that_only_fnmatch_finds_is_read_line_by_line_too(self):
-        """The forge's `*` ends at a `/`, so such a file does not start the check. Beside a shared one that does, it is not passed over."""
+    def test_a_file_in_a_folder_below_the_shared_ones_is_tested_whole(self):
+        """The forge's `*` ends at a `/`, so such a file does not start the check. Beside a shared one that does, it is not passed over,
+        whether it has a line with the name or not."""
         inventory = self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2")
         for rel in ("ansible/host_vars/ai-node3/a.yml", "ansible/host_vars/ai-node/b/c.yml"):
             with self.subTest(rel):
-                self.on_main({rel: "swap: 1\nrelay_agent_a: 1\n"})
-                self.assertNamed({rel: "swap: 1\nrelay_agent_a: 2\n", **inventory}, rel, "-relay_agent_a: 1")
-                self.assertNamed({rel: None, **inventory}, rel, "-relay_agent_a: 1")
-                self.assertEqual(self.way({rel: "swap: 2\nrelay_agent_a: 1\n", **inventory}),
-                                 (True, f"only {rel}, inventory/hosts.yml changed, {self.UNNAMED}"))
+                self.on_main({rel: "swap: 1\n"})
+                for files in ({rel: "swap: 2\n"}, {rel: "swap: 2\n", **inventory}, {rel: None, **inventory}):
+                    self.assertEqual(self.way(files), (False, f"{rel} is in a folder below the shared files, and the forge's filter does "
+                                                              "not find it"))
 
     def test_a_line_with_the_name_in_a_common_file_is_tested_whole(self):
         reviewers = "ansible/roles/pr_reviewer/defaults/main.yml"

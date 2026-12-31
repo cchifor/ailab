@@ -704,11 +704,14 @@ def short_way(root):
         own = [rel for rel in changed if any(fnmatch.fnmatchcase(rel, path) for path in filters if path not in COMMON)]
         if own:
             return False, f"{own[0]} is a file of this work" + (f", and {len(own) - 1} more are" if own[1:] else "")
-        # Here a `*` that matches a `/` makes the answer stricter: ansible/host_vars/ai-node3/a.yml does not start this check for the forge,
-        # and its lines are read below all the same. With the forge's reading it would be one of the files that nobody looks at here.
         common = [rel for rel in changed if any(fnmatch.fnmatchcase(rel, path) for path in COMMON)]
         if not common:
             return False, "no changed file is one that starts this check"
+        # For the forge a `*` ends at a `/`. So ansible/host_vars/ai-node3/a.yml is none of the shared files, and yet it is for a host that
+        # has one. There is no such file today, and what it would be is not decided here.
+        nested = [rel for rel in common if not any(fnmatch.fnmatchcase(rel, path) and rel.count("/") == path.count("/") for path in COMMON)]
+        if nested:
+            return False, f"{nested[0]} is in a folder below the shared files, and the forge's filter does not find it"
         attributes = [rel for rel in changed if rel.split("/")[-1] == ".gitattributes"]
         if attributes:
             return False, f"{attributes[0]} says how git shows a file and checks it out"
