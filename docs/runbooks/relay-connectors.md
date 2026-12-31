@@ -466,8 +466,9 @@ pinned release in the forge. A connected host shares the tmux sessions of the ac
 6. **Check:** `relay-connector --state <state file> status --json` says `"state": "fresh"` and `"connected": true`, and
    `jq -c '{id, phase, service}' <state file>` says `approved` with the name, the sockets and the account.
 7. **Pin:** the UUID goes into `ansible/host_vars/<host>.yml` and the table above. Once that is merged, converge as below.
-   The first converge changes the unit (the role writes the paths without quotes), perhaps the mode of its directory, and
-   restarts the connector once. The state file stays as it is, and a second converge reports `changed=0`.
+   The first converge finds the unit as the role writes it, and changes at most its mode or its directory's. It restarts
+   the connector once all the same, because the role has no receipt of this host yet. The state file stays as it is, and
+   a second converge reports `changed=0`.
 
 **Back out** at any step: `relay-connector --state <state file> service uninstall` stops and removes the unit and keeps
 the identity. In Relay, "Block…" refuses a request that waits, and "Revoke…" cuts an approved host off; "Unblock host"
