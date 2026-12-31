@@ -95,6 +95,7 @@ client or `cred` helper. It also says cloud-init is dead in the image.
   file's content.
 - The check also fails on a Docker daemon with a TCP listener, a build guard left behind, and any part of
   [the image contract](#the-image-contract) that is missing.
+- And on every package that is on hold, by its name, whether the role or the base image holds it: an upgrade would pass over it.
 
 Run it again on a mounted image with `--root <mount point>`.
 
@@ -218,6 +219,8 @@ is built, and the template is replaced.**
   because the build seed belongs to a host release and the time has to move without one. The seed reads it before cloud-init installs the
   first package and makes it a setting of apt. The disk goes before the VM becomes the template; the role removes the setting at its end,
   and the image check fails on an image that still has it. So who installs a package in an agent VM gets it as Ubuntu has it on that day.
+  Without a time there is no such setting: the seed takes away what an earlier boot of the build VM has set, and the role stops when apt
+  goes by a time all the same.
 - **There is no way around it.** When the archive does not answer, or refuses the time, the build ends red and takes nothing from the
   archives of the day instead; the Job names it (`apt_snapshot_failed`, or `no_guest_agent` when not even the guest agent could be
   installed). The build says which state it used, and the Job makes no template of another one (`apt_snapshot_differs`):
@@ -278,9 +281,9 @@ same request, and the plans are offered, approved and cleared like every other o
    `enabled: false` under `test_vm` when the test VM is there (act 39). Both plans are applied and cleared before step 2: a plan that
    replaces a protected VM fails. From then on the automation offers `relay-agent/template-protection`, which puts the protection back.
    **Leave that request alone until step 3.** While a plan of the template waits or is approved, it closes the request by itself, and it
-   offers it again afterwards; after the plan of step 2 not before a run has written the days of the new image, if the report has any at
-   all. Until step 3 the template is without its protection. So the plan of step 2 is approved, or step 2 is taken back, and neither is
-   left for later.
+   offers it again afterwards; after the plan of step 2 not before a run has written both days of the new image. It does not offer it
+   either while the report lacks one of the two days, and when that lasts, `RelayAgentVmImageAgeUnknown` comes. Until step 3 the template
+   is without its protection. So the plan of step 2 is approved, or step 2 is taken back, and neither is left for later.
 2. **The new image is asked for.** For newer packages, in the same file, the one line `apt_snapshot` under `image`. For a newer Ubuntu
    image, under `image`, the three lines `url`, `sha256` and `file_name` name the newest dated release of Ubuntu's cloud image; the comment
    above them says where the hash comes from and how it is checked. Before the merge run

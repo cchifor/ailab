@@ -1,7 +1,8 @@
 ---
 # The packages of Ubuntu's image are brought to ONE STATE OF UBUNTU'S ARCHIVES, the one that relay_agent_vm_apt_snapshot names, and every
-# install after this file takes its packages from the same state. While it is `none` nothing here runs: the image then has the packages of
-# Ubuntu's image as they are, and what the role installs is of the day of the build.
+# install after this file takes its packages from the same state. While it is `none` nothing is upgraded: the image then has the packages of
+# Ubuntu's image as they are, and what the role installs is of the day of the build. For that apt must go by no state, and the role stops
+# when it does: the packages would be of a state that the build does not name.
 #
 # WHO TELLS APT. Not this role: a setting of apt that the build's seed writes before the first package is installed
 # (roles/relay_agent_vm_build_seed, `bootcmd`). So no step of the role names a state or a source of its own for Ubuntu's archives.
@@ -17,6 +18,32 @@
       relay_agent_vm_apt_snapshot must be `none` or a UTC time in the form 20261224T000000Z: `image.apt_snapshot` of
       kubernetes/infra/relay-agent-identity/site.yaml.
     quiet: true
+
+- name: See to it that without a state apt goes by none
+  when: relay_agent_vm_apt_snapshot == 'none'
+  block:
+    # Of all its files together, whichever one sets it. Nothing on stdout: no state.
+    - name: Ask apt which state it goes by
+      ansible.builtin.command:
+        argv: [apt-config, dump, --format, "%v", APT::Snapshot]
+      register: relay_agent_vm_apt_state
+      changed_when: false
+      check_mode: false
+
+    - name: Look for the build's setting of apt
+      ansible.builtin.stat:
+        path: "{{ relay_agent_vm_apt_setting }}"
+      register: relay_agent_vm_apt_setting_file
+
+    - name: Stop when apt goes by a state that nobody asked for
+      ansible.builtin.assert:
+        that:
+          - relay_agent_vm_apt_state.stdout == ''
+          - not relay_agent_vm_apt_setting_file.stat.exists
+        fail_msg: >-
+          apt is set to the state '{{ relay_agent_vm_apt_state.stdout }}' of the archives, or {{ relay_agent_vm_apt_setting }} is there,
+          although relay_agent_vm_apt_snapshot is none. The boot command of the build VM takes that file away.
+        quiet: true
 
 - name: Bring the packages of Ubuntu's image to that state
   when: relay_agent_vm_apt_snapshot != 'none'

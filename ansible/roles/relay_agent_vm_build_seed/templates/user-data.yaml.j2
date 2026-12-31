@@ -13,11 +13,13 @@ disable_root: true
 # It writes down what the disk says and judges nothing: the build program does that first of all, and stops at anything but the exact form.
 # Only a time in that form becomes a setting of apt. Three lines of it: the state itself; no update that Ubuntu is still handing out in
 # phases, because which machines get one of those hangs on their machine id; and an error for every list that cannot be fetched.
+# It runs at every boot, and first takes away what an earlier one has set: without a time in that form apt goes by no state.
 bootcmd:
   - - sh
     - -c
     - |
       root="${RELAY_AGENT_BUILD_ROOT:-}"
+      rm -f "$root{{ relay_agent_vm_build_seed_apt_setting }}"
       waited=0
       until ls -d "$root"/sys/class/scsi_disk/*:0:0:3 > /dev/null 2>&1 || [ "$waited" -ge 30 ]; do
         sleep 1

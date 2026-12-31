@@ -379,10 +379,15 @@ def image_wanted(root, report, releases):
         if planned:  # the plan that takes it off, or one that replaces the template: the protection would change what is approved
             return {}, ["image: the template's protection comes back when no plan of it waits and no approval stands"]
         # The report says what the last run of the CronJob found. Right after the plan for another image that is still the template that is
-        # gone, and its two days tell the two apart. While a day is not reported it is not asked.
+        # gone, and its two days tell the two apart. So both have to be there, and to be those of the image that main asks for; `none` is an
+        # answer like a date. One that is not there is waited for: every run that finds the template main asks for writes both. When none
+        # does, the alert RelayAgentVmImageAgeUnknown comes.
         days = site.job.image_days({"image_url": inputs["image"]["url"], "apt_snapshot": inputs["image"]["apt_snapshot"]})
         for key, label, what in (("ubuntu", site.job.IMAGE_UBUNTU, "the Ubuntu image"), ("packages", site.job.IMAGE_PACKAGES, "the packages")):
-            if image.get(key) not in (None, days[label]):
+            if not image.get(key):
+                return {}, [f"image: the last report does not say the day of {what} in the template: its protection waits until a run that "
+                            "finds the template has written it"]
+            if image[key] != days[label]:
                 return {}, [f"image: main names {what} of {days[label]}, the last report is of a template with others, and the new one is "
                             "awaited"]
         return {"protection": True}, []

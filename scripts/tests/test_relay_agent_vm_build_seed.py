@@ -20,6 +20,7 @@ Offline: no host, no Proxmox, no Ansible. Pinned here:
 import base64
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -154,37 +155,45 @@ class Template(unittest.TestCase):
         self.assertEqual((shell, option), ("sh", "-c"))
         self.assertLess(self.text.index("\nbootcmd:"), self.text.index("\npackages:"))  # cloud-init's own order, and the reader's
 
-        def boot(serial, disk="2:0:0:3"):
-            """-> what is written down, the setting of apt or None, how many seconds it waited for the disk."""
+        def boot(*serials, disk="2:0:0:3"):
+            """The boots of one machine, one after the other, each with that serial; DISK is where the disk is at the last one. -> of the
+            last one: what is written down, the setting of apt or None, how many seconds it waited for the disk."""
             with tempfile.TemporaryDirectory() as scratch:
                 root = Path(scratch)
                 setting = root / defaults()["relay_agent_vm_build_seed_apt_setting"].lstrip("/")
                 setting.parent.mkdir(parents=True)
-                # Another disk with a serial of the same form: it is not the one that is asked.
-                for address, text in (("0:0:0:0", "20200101T000000Z"), (disk, serial)):
-                    device = root / f"sys/class/scsi_disk/{address}/device"
-                    device.mkdir(parents=True)
-                    if text is not None:
-                        (device / "vpd_pg80").write_bytes(b"\0\x80\0" + bytes([len(text)]) + text.encode())
                 (root / "bin").mkdir()
                 (root / "bin/sleep").write_text(f'#!/bin/sh\necho "$1" >> "{root}/slept"\n', encoding="utf-8")
                 (root / "bin/sleep").chmod(0o755)
-                ran = subprocess.run([shell, option, script], capture_output=True, text=True, timeout=60, env={
-                    "PATH": f"{root}/bin:{os.environ['PATH']}", "RELAY_AGENT_BUILD_ROOT": str(root)})
-                self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (0, "", ""))
+                for left, serial in zip(range(len(serials) - 1, -1, -1), serials):
+                    shutil.rmtree(root / "sys", ignore_errors=True)
+                    # Another disk with a serial of the same form: it is not the one that is asked.
+                    for address, text in (("0:0:0:0", "20200101T000000Z"), ("2:0:0:3" if left else disk, serial)):
+                        device = root / f"sys/class/scsi_disk/{address}/device"
+                        device.mkdir(parents=True)
+                        if text is not None:
+                            (device / "vpd_pg80").write_bytes(b"\0\x80\0" + bytes([len(text)]) + text.encode())
+                    ran = subprocess.run([shell, option, script], capture_output=True, text=True, timeout=60, env={
+                        "PATH": f"{root}/bin:{os.environ['PATH']}", "RELAY_AGENT_BUILD_ROOT": str(root)})
+                    self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (0, "", ""))
                 slept = (root / "slept").read_text(encoding="utf-8").split() if (root / "slept").exists() else []
                 return ((root / "run/relay-agent-vm-build/apt-snapshot").read_text(encoding="utf-8"),
                         setting.read_text(encoding="utf-8") if setting.exists() else None, sum(map(int, slept)))
 
-        self.assertEqual(boot("20261224T000000Z"), (
+        state, earlier = "20261224T000000Z", "20261130T000000Z"
+        self.assertEqual(boot(state), (
             "20261224T000000Z\n", 'APT::Snapshot "20261224T000000Z";\nAPT::Get::Never-Include-Phased-Updates "true";\n'
             'APT::Update::Error-Mode "any";\n', 0))
-        self.assertEqual(boot("  20261224T000000Z  ")[1], boot("20261224T000000Z")[1], "a serial may be padded")
-        self.assertEqual(boot(None), ("none\n", None, 0), "a disk without a serial has no page 0x80")
-        for other in ("drive-scsi3", "20261224", "20261224T000000", "20261224T000000ZZ", "x20261224T000000Z", "2026-12-24", '1";x "', "../../x"):
-            with self.subTest(serial=other):
-                self.assertEqual(boot(other), (re.sub("[^A-Za-z0-9._-]", "", other) + "\n", None, 0))
-        self.assertEqual(boot("20261224T000000Z", disk="2:0:0:2"), ("none\n", None, 30), "scsi3 is not there")
+        self.assertEqual(boot("  20261224T000000Z  ")[1], boot(state)[1], "a serial may be padded")
+        # What a boot before this one told apt is gone in every case: with a time there is another one, and without a time none.
+        self.assertEqual(boot(earlier, state), boot(state))
+        self.assertIn(earlier, boot(state, earlier)[1])
+        for before in ((), (earlier,)):
+            self.assertEqual(boot(*before, None), ("none\n", None, 0), "a disk without a serial has no page 0x80")
+            for other in ("drive-scsi3", "20261224", "20261224T000000", "20261224T000000ZZ", "x20261224T000000Z", "2026-12-24", '1";x "', "../../x"):
+                with self.subTest(serial=other, before=before):
+                    self.assertEqual(boot(*before, other), (re.sub("[^A-Za-z0-9._-]", "", other) + "\n", None, 0))
+            self.assertEqual(boot(*before, state, disk="2:0:0:2"), ("none\n", None, 30), "scsi3 is not there")
 
     def test_the_state_of_the_archives_goes_where_the_wrapper_and_the_image_role_look_for_it(self):
         script = self.document["bootcmd"][0][2]

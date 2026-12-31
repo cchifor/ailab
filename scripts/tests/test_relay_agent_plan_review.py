@@ -1119,7 +1119,7 @@ class Image(Case):
         # 4. nothing while the new VM is awaited and built; then the protection comes back
         self.assertEqual(self.run_with(*failed, 2)[0], [], "that is still said of the old VM")
         self.assertEqual(self.run_with("building", "relay-agent-host-2", 2)[0], [])
-        self.assertEqual(self.run_with("template", "relay-agent-host-2", 2)[0], [review.PROTECTION_BRANCH])
+        self.assertEqual(self.run_with("template", "relay-agent-host-2", 2, days=self.days())[0], [review.PROTECTION_BRANCH])
         self.merge(review.PROTECTION_BRANCH)
         self.assertEqual(self.recorded(), ("relay-agent-host-2", True))
         self.assertEqual(self.run_with("template", "relay-agent-host-2", 2)[0], [])
@@ -1175,7 +1175,7 @@ class Image(Case):
         self.pull("a person takes the protection off")
         self.assertEqual({key for key, value in rendered().items() if value != before[key]}, {"protection"})
         planned()
-        self.assertEqual(self.run_with(*there, 1)[0], [review.PROTECTION_BRANCH], "a report that says no day yet")
+        self.assertEqual(self.run_with(*there, 1)[0], [], "a report that says no day yet")
         self.assertEqual(self.run_with(*there, 1, days=built)[0], [review.PROTECTION_BRANCH])
         # 2. the three lines of the Ubuntu image: an input of the build VM changes, and its release does not
         before = rendered()
@@ -1215,8 +1215,30 @@ class Image(Case):
         self.assertEqual(branches, [])
         self.assertIn("image: main names the packages of 2026-12-24, the last report is of a template with others", out)
         self.assertEqual(self.days(), (built[0], "2026-12-24"))
-        self.assertEqual(self.run_with(*there, 1, days=(built[0], None))[0], [review.PROTECTION_BRANCH], "a report that says no such day yet")
+        self.assertEqual(self.run_with(*there, 1, days=(built[0], None))[0], [], "a report that says no such day yet")
         self.assertEqual(self.run_with(*there, 1, days=self.days())[0], [review.PROTECTION_BRANCH])
+
+    def test_a_day_that_the_report_does_not_say_is_waited_for(self):
+        """The record of a template from before there were such days says none, or only the one. The next run that finds the template writes
+        what is missing. Until then nothing says that the template is the one that main asks for: nothing is offered, and nothing is red."""
+        self.built_from(1)
+        there, path = ("template", "relay-agent-host-1"), self.root / site.INPUTS
+        text, count = re.subn(r"(?m)^(  apt_snapshot: ).*$", r"\g<1>none", review.PROTECTION.sub(r"\1false", path.read_text(encoding="utf-8")))
+        self.assertEqual(count, 1)
+        path.write_bytes(text.encode())
+        self.pull("a person takes the protection off, and main asks for no state")
+        ubuntu, packages = self.days()
+        self.assertEqual(packages, site.job.NO_SNAPSHOT, "an answer too, which the record has to give")
+        self.assertEqual(self.run_with(*there, 1, days=(ubuntu, packages))[0], [review.PROTECTION_BRANCH])
+        for missing, days in (("the packages", (ubuntu, None)), ("the packages", (ubuntu, "")), ("the Ubuntu image", (None, packages)),
+                              ("the Ubuntu image", (None, None))):
+            with self.subTest(days=days):
+                branches, out = self.run_with(*there, 1, days=days)  # it asserts the exit status 0
+                self.assertEqual(branches, [], "and a request from before closes")
+                self.assertIn(f"image: the last report does not say the day of {missing} in the template: its protection waits", out)
+        # A word that is no day is not that of the template either. The next run writes the day in its place.
+        self.assertEqual(self.run_with(*there, 1, days=(ubuntu, "unknown"))[0], [])
+        self.assertEqual(self.run_with(*there, 1, days=(ubuntu, packages))[0], [review.PROTECTION_BRANCH])
 
     def test_a_request_for_a_newer_cloud_image_that_is_taken_back_brings_the_protection_back(self):
         """Its plan waits, nobody approves it, and its merge is reverted: the request for the approval closes by itself, and the protection

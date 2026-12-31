@@ -6,9 +6,9 @@
 # NEEDS THE NETWORK: Ubuntu's archive, snapshot.ubuntu.com, github.com release downloads. No credential.
 #
 # What it shows: when the snapshot archive cannot be reached the role stops, and it takes nothing from the archives of the day although
-# their lists are there; it stops too when apt was not told of the state, or of another one; with the state it upgrades what is behind it,
-# installs from it and leaves the kernel as it is; a second run changes nothing; neither the setting nor a hold is left; and a phased
-# version above a security update leaves no package behind.
+# their lists are there; it stops too when apt was not told of the state, or of another one, or of one while the site asks for none; with
+# the state it upgrades what is behind it, installs from it and leaves the kernel as it is; a second run changes nothing; neither the
+# setting nor a hold is left; and a phased version above a security update leaves no package behind.
 # What it cannot show: the serial of the disk and cloud-init's `bootcmd`, which bring the state into the build VM. That is the build in a
 # virtual machine (../build-vm).
 set -u
@@ -81,6 +81,11 @@ tell_apt "$STATE"
 stops another "apt has lists that are not of the state $OTHER" -e "relay_agent_vm_apt_snapshot=$OTHER"
 tell_apt "$STATE"
 stops form "relay_agent_vm_apt_snapshot must be" -e "relay_agent_vm_apt_snapshot=2026-12-24"
+# An earlier boot of the machine had a state and this one has none: with what that boot left, and with the same words in another file.
+stops leftover "although relay_agent_vm_apt_snapshot is none" -e relay_agent_vm_apt_snapshot=none
+mv "$SETTING" /etc/apt/apt.conf.d/99other
+stops elsewhere "apt is set to the state" -e relay_agent_vm_apt_snapshot=none
+rm -f /etc/apt/apt.conf.d/99other
 
 # ---- the state ----
 tell_apt "$STATE"

@@ -1175,19 +1175,37 @@ class AptSnapshot(unittest.TestCase):
 
     def test_the_form_is_the_sites_and_none_changes_nothing(self):
         self.assertEqual(DEFAULTS["relay_agent_vm_apt_snapshot"], job.NO_SNAPSHOT)
-        (check_form, block) = yaml.safe_load((ROLE / "tasks/apt_snapshot.yml").read_text(encoding="utf-8"))
+        (check_form, without, block) = yaml.safe_load((ROLE / "tasks/apt_snapshot.yml").read_text(encoding="utf-8"))
         e = env()
         e.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
         that = check_form["ansible.builtin.assert"]["that"]
         for given in ("none", STATE, "", "None", "20261224", STATE[:-1], STATE + "Z", " " + STATE, "20261224T00:00:00Z", None, 20261224, "latest"):
             fine = isinstance(given, str) and job.APT_SNAPSHOT.fullmatch(given) is not None
             self.assertEqual(all(e.compile_expression(c)(relay_agent_vm_apt_snapshot=given) for c in that), fine, given)
-        # Every other step of the file is in one block, and that one is for a state alone.
-        when = e.compile_expression(block["when"])
-        self.assertEqual([when(relay_agent_vm_apt_snapshot=given) for given in ("none", STATE)], [False, True])
+        # Every other step of the file is in one of two blocks, the one for `none` alone and the other for a state alone.
+        for one, runs in ((without, [True, False]), (block, [False, True])):
+            when = e.compile_expression(one["when"])
+            self.assertEqual([when(relay_agent_vm_apt_snapshot=given) for given in ("none", STATE)], runs)
+        self.assertEqual([module_of(task)[0].rpartition(".")[2] for task in without["block"]], ["command", "stat", "assert"], "they only read")
+
+    def test_without_a_state_apt_has_to_go_by_none(self):
+        """An earlier boot of the build machine had a time and this one has none: what that boot told apt is of no use to this build, which
+        says `none`. The boot command takes the file away (test_relay_agent_vm_build_seed.py), and the role stops when a state is set."""
+        ask, look, stop = yaml.safe_load((ROLE / "tasks/apt_snapshot.yml").read_text(encoding="utf-8"))[1]["block"]
+        # As the build program asks it, of all the files that set something: the state, or nothing.
+        self.assertEqual(ask["ansible.builtin.command"]["argv"], ["apt-config", "dump", "--format", "%v", "APT::Snapshot"])
+        self.assertEqual(look["ansible.builtin.stat"]["path"], "{{ relay_agent_vm_apt_setting }}")
+        self.assertFalse([task["name"] for task in (ask, look, stop) if "failed_when" in task])
+        for state, there, fine in (("", False, True), (STATE, True, False), (STATE, False, False), ("", True, False)):
+            with self.subTest(state=state, there=there):
+                said = {ask["register"]: {"stdout": state}, look["register"]: {"stat": {"exists": there}}}
+                self.assertEqual(all(env().compile_expression(c)(**said) for c in stop["ansible.builtin.assert"]["that"]), fine)
+        said = env().from_string(stop["ansible.builtin.assert"]["fail_msg"]).render(
+            relay_agent_vm_apt_setting=VARS["relay_agent_vm_apt_setting"], **{ask["register"]: {"stdout": STATE}})
+        self.assertIn(f"apt is set to the state '{STATE}' of the archives, or {VARS['relay_agent_vm_apt_setting']} is there", said)
 
     def test_the_kernel_is_held_for_the_upgrade_and_not_after_it(self):
-        block = yaml.safe_load((ROLE / "tasks/apt_snapshot.yml").read_text(encoding="utf-8"))[1]["block"]
+        block = yaml.safe_load((ROLE / "tasks/apt_snapshot.yml").read_text(encoding="utf-8"))[2]["block"]
         read, before, hold, apt, after, unhold = block
         self.assertEqual(read["ansible.builtin.apt"], {"update_cache": True})  # no `cache_valid_time`: the lists may be of another state
         # `apt-get upgrade --with-new-pkgs` in ansible's module: it takes no package away, and it may install one that a newer one needs.
@@ -1230,8 +1248,9 @@ class AptSnapshot(unittest.TestCase):
                 self.assertNotIn("ubuntu.com", MANIFEST["apt_repos"][repo]["uri"])
         with self.subTest(what="files"):
             files = [p for p in role_files(".yml", ".j2", ".py", ".sh") if "tests" not in p.parts] + [ROOT / "ansible/relay-agent-vm-image.yml"]
-            text = "\n".join(line for p in files for line in code_lines(p))
-            self.assertNotRegex(text, r"--snapshot|APT::|archive\.ubuntu\.com|security\.ubuntu\.com|sources\.list|APT_CONFIG")
+            named = [line.strip() for p in files for line in code_lines(p)
+                     if re.search(r"--snapshot|APT::|archive\.ubuntu\.com|security\.ubuntu\.com|sources\.list|APT_CONFIG", line)]
+            self.assertEqual(named, ['argv: [apt-config, dump, --format, "%v", APT::Snapshot]'], "the question, and nothing that sets it")
             # The build program asks for the lists and for what apt is set to. The seed is the one place that sets it.
             wrapper = "\n".join(code_lines(ROOT / "scripts/relay-agent-vm-build-guest.sh"))
             self.assertEqual(re.findall(r"(?:apt-get|apt-config|apt|aptitude) [^;)]+", wrapper), [
@@ -1243,7 +1262,7 @@ class AptSnapshot(unittest.TestCase):
                 if module in ("ansible.builtin.command", "ansible.builtin.shell", "ansible.builtin.raw"):
                     text = json.dumps(args)
                     asked += [task["name"]] if re.search(r"\b(apt|apt-get|apt-mark|aptitude|dpkg|snap)\b", text) else []
-            self.assertEqual(asked, ["Hold the kernel", "Hold the kernel no longer"])
+            self.assertEqual(asked, ["Ask apt which state it goes by", "Hold the kernel", "Hold the kernel no longer"])
 
     def test_nothing_restarts_the_units_of_the_build(self):
         play, = yaml.safe_load(PLAYBOOK.read_text(encoding="utf-8"))
@@ -1589,6 +1608,31 @@ class ImageCheck(unittest.TestCase):
     def test_no_dpkg_status_is_a_failure_not_a_pass(self):
         self.image.remove("var/lib/dpkg/status")
         self.fails("packages")
+
+    def test_no_package_is_on_hold(self):
+        """The role holds the kernel's metapackages for its upgrade. One that it did not release would stay behind at every later upgrade in
+        an agent VM, and so would any other that the base image holds. The last word of dpkg's status says nothing of it."""
+        def also(*rows):
+            self.image.write("var/lib/dpkg/status", DPKG_OK + "".join("\nPackage: %s\nStatus: %s\nVersion: 1\n" % row for row in rows))
+        self.assertIn("ok    no package on hold", self.image.run()[2])
+        also(("linux-image-virtual", "hold ok installed"))
+        self.assertIn("every upgrade passes over it", self.fails("package linux-image-virtual not on hold"))
+        also(("bash", "hold ok installed"), ("linux-image-virtual", "install ok installed"))
+        self.fails("package bash not on hold")
+        also(("curl", "hold ok not-installed"))
+        self.fails("package curl not on hold")
+        # One that has to be there, and is: it is on hold all the same.
+        self.image.write("var/lib/dpkg/status", DPKG_OK.replace("Package: docker-ce\nStatus: install", "Package: docker-ce\nStatus: hold"))
+        self.fails("package docker-ce not on hold")
+        # Each by its name, which is all that the build program hands on. One that is installed for two architectures is one.
+        also(*[(name, "hold ok installed") for name in ("libc6", "bash", "libc6")])
+        out = io.StringIO()
+        config = check.load_config(str(self.image.root / "config.json"))
+        config["release"] = check.load_release(str(self.image.root), config)
+        self.assertEqual(check.run(str(self.image.root), config, out=out, names=True), 1)
+        self.assertEqual(out.getvalue(), "package bash not on hold\npackage libc6 not on hold\n")
+        also(("bash", "install ok installed"), ("curl", "deinstall ok config-files"))
+        self.assertEqual(self.image.run()[0], 0)
 
     def test_an_excluded_unit_fails_wherever_it_is(self):
         for where in check.UNIT_DIRS:
