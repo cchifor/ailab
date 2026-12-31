@@ -3,7 +3,10 @@ row in docs/runbooks/relay-connectors.md say the same, and nothing in them is st
 
 The role adopts an identity that a person has already enrolled and approved, so the installation id is known only after
 the enrolment. A block or a row that is prepared before it carries GAP in its place. The role refuses such a block, and
-these tests are red until the id is filled in. Stdlib + PyYAML, like the rest.
+these tests are red until the id is filled in.
+
+The values that make a host one of the play (PINS) stand in ansible/host_vars/<host>.yml and nowhere else, and only there
+are they read; test_the_pins_stand_in_host_vars_only holds that. Stdlib + PyYAML, like the rest.
 """
 import hashlib
 import re
@@ -13,28 +16,53 @@ from pathlib import Path
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
-ORIGIN = yaml.safe_load((REPO / "ansible/roles/relay_connector/defaults/main.yml").read_text(encoding="utf-8"))["relay_connector_origin"]
+ROLE = REPO / "ansible/roles/relay_connector"
+DEFAULTS = yaml.safe_load((ROLE / "defaults/main.yml").read_text(encoding="utf-8"))
+ORIGIN = DEFAULTS["relay_connector_origin"]
 PLAYS = yaml.safe_load((REPO / "ansible/relay-connectors.yml").read_text(encoding="utf-8"))
+INVENTORY = yaml.safe_load((REPO / "inventory/hosts.yml").read_text(encoding="utf-8"))
 RUNBOOK = (REPO / "docs/runbooks/relay-connectors.md").read_text(encoding="utf-8")
 UUID = r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}"
+PINS = [f"relay_connector_{name}" for name in ("enabled", "host_id", "state_file", "name", "sockets")]
 
 
-def group_hosts(name, node=None):
-    """The hosts directly in one inventory group."""
-    if node is None:
-        node = yaml.safe_load((REPO / "inventory/hosts.yml").read_text(encoding="utf-8"))["all"]
-    for child, sub in (node.get("children") or {}).items():
-        found = set((sub or {}).get("hosts") or {}) if child == name else group_hosts(name, sub or {})
-        if found:
-            return found
-    return set()
+def groups(inventory):
+    """{group: its hosts, with those of the groups below it}. A group may stand in several places of the inventory; what
+    each of them says of it counts."""
+    hosts, below = {}, {}
+
+    def read(name, node):
+        node = node or {}
+        hosts.setdefault(name, set()).update(node.get("hosts") or {})
+        below.setdefault(name, set()).update(node.get("children") or {})
+        for child, sub in (node.get("children") or {}).items():
+            read(child, sub)
+
+    def whole(name, above=()):
+        return hosts[name].union(*(whole(child, (*above, name)) for child in below[name] if child not in above))
+
+    for name, node in inventory.items():
+        read(name, node)
+    return {name: whole(name) for name in hosts}
+
+
+def play_hosts(play, inventory):
+    """The hosts of a play. `hosts` must be the name of one group that has hosts. Every other form (a pattern, a list, a
+    single host) and a group without hosts fail here, so that no host leaves these tests without a word."""
+    name, known = play.get("hosts"), groups(inventory)
+    if not isinstance(name, str) or name not in known:
+        raise AssertionError(f"play {play.get('name')!r}: hosts: {name!r} is not the name of a group in the inventory, "
+                             "and these tests read no other form")
+    if not known[name]:
+        raise AssertionError(f"play {play.get('name')!r}: the group {name!r} has no hosts")
+    return known[name]
 
 
 def blocks():
     """{host: its relay_connector_* values, the play's own included} for every host the play manages."""
     out = {}
     for play in PLAYS:
-        for host in group_hosts(play["hosts"]):
+        for host in play_hosts(play, INVENTORY):
             values = yaml.safe_load((REPO / f"ansible/host_vars/{host}.yml").read_text(encoding="utf-8")) or {}
             values = {**values, **(play.get("vars") or {})}
             if values.get("relay_connector_enabled"):
@@ -72,7 +100,8 @@ class Hosts(unittest.TestCase):
             path = re.fullmatch(r".*/\.local/state/relay/([0-9a-f]{16})/connector\.json", values["relay_connector_state_file"])
             if path:
                 found += 1
-                self.assertEqual(path.group(1), want, host)
+                with self.subTest(host=host):
+                    self.assertEqual(path.group(1), want)
         self.assertGreater(found, 0)
 
     def test_the_runbook_has_one_true_row_for_each(self):
@@ -86,6 +115,38 @@ class Hosts(unittest.TestCase):
                 self.assertTrue(values["relay_connector_state_file"].endswith(state.strip("`").removeprefix("~")))
                 self.assertIn("`" + str(values["relay_connector_sockets"]) + "`", sockets)
                 self.assertNotIn("GAP", origin)
+
+
+class WhereTheHostsComeFrom(unittest.TestCase):
+    def test_the_pins_stand_in_host_vars_only(self):
+        """Ansible would take them from a group, from the inventory or from the role as well, and blocks() would not see that
+        host. The role's defaults have each of them empty, and `enabled` false."""
+        for pin in PINS:
+            with self.subTest(pin=pin):
+                self.assertIn(DEFAULTS[pin], (False, "", []))
+        for place in ("ansible/group_vars", "inventory", "ansible/roles/relay_connector/vars"):
+            for path in sorted((REPO / place).rglob("*")):
+                if path.is_file():
+                    with self.subTest(file=path.relative_to(REPO).as_posix()):
+                        text = path.read_text(encoding="utf-8", errors="replace")
+                        self.assertEqual(re.findall(rf"\b(?:{'|'.join(PINS)})\b", text), [])
+
+    def test_the_hosts_of_a_play_are_a_whole_group_or_an_error(self):
+        inventory = {"all": {"children": {
+            "one": {"hosts": {"a": None, "b": None}, "children": {"two": None}},
+            "two": {"hosts": {"c": None}},
+            "only_children": {"children": {"one": {}}},
+            "empty": {"hosts": {}},
+            "none_below": {"children": {"empty": None}}}}}
+        for name, hosts in (("one", "abc"), ("two", "c"), ("only_children", "abc"), ("all", "abc")):
+            with self.subTest(name):
+                self.assertEqual(play_hosts({"hosts": name}, inventory), set(hosts))
+        for name, why in (("one:two", "is not the name of a group"), ("one:!two", "is not the name of a group"),
+                          ("on*", "is not the name of a group"), ("{{ group }}", "is not the name of a group"),
+                          (["one", "two"], "is not the name of a group"), ("a", "is not the name of a group"),
+                          (None, "is not the name of a group"), ("empty", "has no hosts"), ("none_below", "has no hosts")):
+            with self.subTest(name), self.assertRaisesRegex(AssertionError, f"play 'the play': .*{why}"):
+                play_hosts({"name": "the play", "hosts": name}, inventory)
 
 
 if __name__ == "__main__":
