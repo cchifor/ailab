@@ -82,35 +82,10 @@ tests:
         alertname: FluxUnitNotReady
         exp_alerts: []
 
-  # A backup of 150 minutes, and the unit that waits for it. The gate has a longer name and is none of the two: it counts. So does
-  # an object with one of the two names that is of another kind or in another namespace.
-  - name: the two units of the hosted move are silent, and nothing else that has their name or begins like it
-    interval: 1m
-    input_series:
-      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="specpulse-hosted-move-copy",namespace="monitoring",ready="Unknown"}
-        values: 1x150
-      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="specpulse-hosted-move",namespace="monitoring",ready="False"}
-        values: 1x150
-      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="specpulse-hosted-move-gate",namespace="monitoring",ready="False"}
-        values: 1x150
-      - series: gotk_resource_info{customresource_kind="HelmRelease",exported_namespace="flux-system",name="specpulse-hosted-move",namespace="monitoring",ready="False"}
-        values: 1x150
-      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="specpulse",name="specpulse-hosted-move-copy",namespace="monitoring",ready="False"}
-        values: 1x150
-    promql_expr_test:
-      - expr: ALERTS{alertname="FluxUnitNotReady"}
-        eval_time: 150m
-        exp_samples:
-          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="specpulse-hosted-move-gate"}
-            value: 1
-          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="HelmRelease",exported_namespace="flux-system",name="specpulse-hosted-move"}
-            value: 1
-          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="specpulse",name="specpulse-hosted-move-copy"}
-            value: 1
-
   # A plan of the network that waits for its approval for ten hours, and the unit that waits for it. The unit that both wait for has a
-  # shorter name and is none of the two: it counts.
-  - name: the two units of the Relay agent workspaces are silent while a plan waits, and the one that they wait for is not
+  # shorter name and is none of the two: it counts. So does a longer name, and an object with one of the two names that is of another
+  # kind or in another namespace. `specpulse-hosted-move` was left out during its move, which ended on 2026-12-28: it counts.
+  - name: the two units of the Relay agent workspaces are silent while a plan waits, and nothing else that has their name or begins like it
     interval: 1m
     input_series:
       - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="relay-agent-iac-sdn",namespace="monitoring",ready="False",suspended="false"}
@@ -119,11 +94,27 @@ tests:
         values: 1x600
       - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="relay-agent-iac",namespace="monitoring",ready="False",suspended="false"}
         values: 1x600
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="relay-agent-iac-vm-next",namespace="monitoring",ready="False",suspended="false"}
+        values: 1x600
+      - series: gotk_resource_info{customresource_kind="HelmRelease",exported_namespace="flux-system",name="relay-agent-iac-vm",namespace="monitoring",ready="False",suspended="false"}
+        values: 1x600
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="relay-agent-sdn",name="relay-agent-iac-sdn",namespace="monitoring",ready="False",suspended="false"}
+        values: 1x600
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="specpulse-hosted-move",namespace="monitoring",ready="False"}
+        values: 1x600
     promql_expr_test:
       - expr: ALERTS{alertname="FluxUnitNotReady"}
         eval_time: 600m
         exp_samples:
           - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="relay-agent-iac"}
+            value: 1
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="relay-agent-iac-vm-next"}
+            value: 1
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="HelmRelease",exported_namespace="flux-system",name="relay-agent-iac-vm"}
+            value: 1
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="relay-agent-sdn",name="relay-agent-iac-sdn"}
+            value: 1
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="specpulse-hosted-move"}
             value: 1
 
   # The evening of 2026-12-23. `apps` came back after 27 minutes. Three of the four that hung on it stand for them here, each
@@ -235,7 +226,7 @@ tests:
     input_series:
       - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",ready="False"}
         values: 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale
-      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="specpulse-hosted-move",namespace="monitoring",ready="False"}
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="relay-agent-iac-sdn",namespace="monitoring",ready="False"}
         values: 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale
     promql_expr_test:
       - expr: ALERTS{alertname="FluxUnitNotReady"}
@@ -248,7 +239,7 @@ tests:
         exp_samples:
           - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="pending",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="databases"}
             value: 1
-          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="pending",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="specpulse-hosted-move"}
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="pending",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="relay-agent-iac-sdn"}
             value: 1
       - expr: ALERTS{alertname="FluxUnitNotReady"}
         eval_time: 30m

@@ -1,8 +1,8 @@
 # A Flux unit (a Kustomization or a HelmRelease) that is not Ready, and that state itself missing.
 # docs/runbooks/flux-units.md says what to look at first.
 #
-# While a unit is not Ready, what was merged for it may not be in the cluster, and the units that depend on it wait. Until
-# 2026-12-27 only the dashboard "Kubernetes - Releases & Workloads" showed that.
+# While a unit is not Ready, what was merged for it may not be in the cluster, and the units that depend on it wait. The dashboard
+# "Kubernetes - Releases & Workloads" shows the same state.
 #
 # Source: gotk_resource_info, one series for each object, from kube-state-metrics (customResourceState in
 # kube-prometheus-stack.yaml). `ready` is the status of the object's condition Ready: "True", "False", "Unknown" while Flux works
@@ -33,20 +33,11 @@
 #
 # NOT COUNTED, BY NAME (the last lines of the `unless` below): a Kustomization in flux-system that is not Ready for longer than
 # 30 minutes by design. Nothing of another kind or in another namespace is left out for its name.
-#   - specpulse-hosted-move-copy, Ready only when its Velero backup is Completed, which can take 150 minutes, and
-#     specpulse-hosted-move, which waits for it: from COPY OFF until RESUME or a way back, and during a repeated trial of the copy
-#     (`-trial2`) until TRIAL AWAY (docs/runbooks/specpulse-hosted-postgresql-cutover.md). At any other time the first is not in
-#     Git, and nothing of that length keeps the second from Ready. This alert is silent about it then too: the gate line of that
-#     runbook, read before each merge of the window, shows its state. Both names stay until the move is tidied up, so that no pull
-#     request of the window has to change this file.
 #   - relay-agent-iac-sdn, Ready only when its Terraform object is (its `healthChecks`), and a plan that waits for its approval is
-#     not: that can take hours. relay-agent-iac-vm waits for it. A plan that failed is the same state here, so this alert is silent
-#     about it too, and no other alert tells of it: who waits for a plan that does not come reads these two units. The two names do no
-#     harm while the units are suspended, so the pull request that starts them does not have to change this file. `relay-agent-iac`,
-#     which the two wait for, counts.
+#     not: that can take hours. relay-agent-iac-vm waits for it. Who waits for a plan reads these two units, whatever their state
+#     is. `relay-agent-iac`, which the two wait for, counts.
 # Whoever brings in another such unit, or lifts its suspend, does this in the same pull request: the name into the expression,
-# the reason here, a case in the fixtures. Whoever takes the unit away takes the name out. Known to come:
-#   - specpulse-hosted-move-gate, only if its Job may take longer than 30 minutes: a gate that refuses should be seen.
+# the reason here, a case in the fixtures. Whoever takes the unit away, or ends the reason, takes the name out.
 #
 # Fixtures: flux-unit-rules.test.yaml.
 apiVersion: monitoring.coreos.com/v1
@@ -69,7 +60,7 @@ spec:
               gotk_resource_info{ready="True"}
               or gotk_resource_info{suspended="true"}
               or gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system",
-                name=~"specpulse-hosted-move|specpulse-hosted-move-copy|relay-agent-iac-sdn|relay-agent-iac-vm"}
+                name=~"relay-agent-iac-sdn|relay-agent-iac-vm"}
             )
           for: 30m
           labels:

@@ -40,18 +40,18 @@ Changes go through the repository. The unit takes the corrected commit by itself
 ## What does not count
 
 - **A suspended unit** (`spec.suspend: true`), whatever its last state was.
-- **A unit excluded by name,** because it can be not Ready for longer than 30 minutes by design. The alert is silent about it at any
-  time, whatever the cause. The rule's first lines list each one with its reason, and say what to do in the same pull request that brings
-  such a unit in, starts it or takes it away.
-- **A source** (GitRepository, HelmRepository, OCIRepository). When one cannot be read, its units stay Ready at the old revision.
-  Only the verified source of the Relay agent units has an alert for that, `RelayAgentSourceNotReady`. After an hour it fires for the
-  units `relay-agent-source` and `relay-agent-guards` too: together with this alert that is one cause, not two.
+- **A unit excluded by name,** because it can be not Ready for longer than 30 minutes by design. It is left out at any time, whatever
+  its state is. The rule's first lines list each one with its reason, and say what to do in the same pull request that brings such a
+  unit in, starts it or takes it away.
+- **A source** (GitRepository, HelmRepository, OCIRepository). When one cannot be read, its units stay Ready at the old revision:
+  `flux --context admin@ai get sources all -A` shows the sources. The verified source of the Relay agent units has an alert of its
+  own, `RelayAgentSourceNotReady`. After an hour it fires for the units `relay-agent-source` and `relay-agent-guards` too: together
+  with this alert that is one cause, not two.
 
 **The annotation `kustomize.toolkit.fluxcd.io/reconcile: disabled` is no exclusion.** It only keeps kustomize-controller from changing
 that one object, and the metric does not have it. A HelmRelease that carries it and is not Ready counts like every other one. The
-emergency stop of the Relay agent applier sets it (`docs/runbooks/relay-agent-applier.md`, "The emergency stop"; that page comes with
-the applier). The release stays Ready during that stop, so this alert is silent, and `RelayAgentControllerStopped` is the one that
-reminds of it.
+emergency stop of the Relay agent applier sets it (`docs/runbooks/relay-agent-applier.md`, "The emergency stop"). The release stays
+Ready during that stop, and `RelayAgentControllerStopped` is the alert that reminds of it.
 
 ## FluxUnitStateMissing
 
