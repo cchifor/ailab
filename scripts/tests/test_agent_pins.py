@@ -180,7 +180,11 @@ class DeniedAddresses(unittest.TestCase):
         there = {host["ansible_host"] for group in ("pve_nodes", "registry") for host in children[group]["hosts"].values()}
         there |= {addr for addr in estate_addresses() if addr.startswith("192.168.2.")}
         self.assertGreaterEqual(len(there), 10, "three hosts, six nodes, the registry")
+        # The cloudlab hosts are in no inventory of this repository.
+        there |= {"192.168.2.20", "192.168.2.21", "192.168.2.22"}
         self.assertEqual(there - set(agent_pins.DENIED_ADDRESSES), set())
+        for former in ("192.168.0.20", "192.168.0.21", "192.168.0.22"):
+            self.assertIn("inside 192.168.0.0/23", agent_pins.denied_reason(ipaddress.ip_address(former)), former)
 
     def test_a_denied_address_is_refused_in_every_row(self):
         for addr in sorted(set(self.S25A) | set(estate_addresses())):
