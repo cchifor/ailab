@@ -113,25 +113,45 @@ release without a migration does not wait for a dump.
 The merge restarts the site (Recreate): it answers 503 until the new pod is Ready. It is not merged while an analysis
 is running.
 
-**After the merge**, all three commands read only:
+**Before the merge**, signed in, a person notes how long the dashboard, **Iterations** and one feature set take to
+open (the browser's network panel gives the time of the document), and how long the last run took (**Runs**). Step
+4 compares with these.
+
+**After the merge**, every command reads only:
 
 ```sh
+kubectl --context admin@ai -n specpulse wait --for=condition=Ready pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse --timeout=180s
 kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}'
-kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{.items[*].status.containerStatuses[?(@.name=="specpulse")].restartCount}{"\n"}'
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].status.initContainerStatuses[*]}{.name} {.restartCount}{"\n"}{end}{range .items[*].status.containerStatuses[*]}{.name} {.restartCount}{"\n"}{end}'
 logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /NotAvailable/ {n++} /" 500 / {f++} END {print "UnsupportedSQL", u+0, "NotAvailable", n+0, "status 500", f+0}'
 ```
 
-1. The first prints four lines, `prepare`, `migrate`, `github-token` and `specpulse` (the three init containers,
+1. The first ends with `condition met`: the pod is Ready, which is the answer of `/healthz`. When it ends with a
+   timeout instead, the pod did not come up, and nothing below is a result. Read why, then go back (below):
+
+   ```sh
+   kubectl --context admin@ai -n specpulse describe pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse
+   kubectl --context admin@ai -n specpulse logs deploy/specpulse -c migrate
+   kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse
+   kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse --previous
+   ```
+
+   The last of them prints the start that failed, once the container has restarted; a refusal of the library's
+   release is a message there (or in `migrate`'s log) that names both numbers.
+2. The second prints four lines, `prepare`, `migrate`, `github-token` and `specpulse` (the three init containers,
    then the site's own), each with
    `registry.chifor.me/specpulse/specpulse@sha256:679ecf765c9cbd48750177225745f4009a23ea8ceda19a432e102c5a904530c7`.
-   The second prints `0`: the container has not restarted, so the log is whole since the start. Above `0`, the log
-   of the start that failed is read with `--previous` on the third command's `kubectl logs`, before anything else.
-   The pod is Ready, which is the answer of `/healthz`.
-2. Signed in, a person opens the dashboard, **Iterations**, one feature set with its **History** and **Code** tabs,
-   **Runs** and **Settings**, so that the log holds requests of this start. The sign-in itself writes a session.
-3. Only then the third command: it prints `UnsupportedSQL 0 NotAvailable 0 status 500 0`. When the log cannot be
-   read it prints kubectl's error and no counts: that is no result, so ask again.
-4. The next run of the site ends as the runs before it did, and takes about as long.
+   The third prints the same four names, each with `0`: nothing has restarted, so the log is whole since the start.
+   Above `0` for `specpulse`, the start that failed is read first, as it is, with
+   `kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse --previous`.
+3. Signed in, a person opens the dashboard, **Iterations**, one feature set with its **History** and **Code** tabs,
+   **Runs** and **Settings**, so that the log holds requests of this start, and notes the three times of "Before the
+   merge" again. The sign-in itself writes a session.
+4. Only then the fourth command: it prints `UnsupportedSQL 0 NotAvailable 0 status 500 0`. When the log cannot be
+   read it prints kubectl's error and no counts: that is no result. Asked once more, an error that stays means the
+   pod is read as in step 1, not asked again.
+5. The three pages open about as fast as before the merge, and the next run of the site ends as the runs before it
+   did and takes about as long.
 
 **Going back is a re-pin**: put
 `sha256:c44c86b95d16cc17c2dd23ab745b6052567c08503845d077982539df20faa310` back in
