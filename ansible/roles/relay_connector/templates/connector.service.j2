@@ -3,8 +3,8 @@
    connector rollback, never does and keeps the Type=simple unit it was qualified with. The
    network-online ordering matches service.rs; a user manager has no such target, so it orders nothing,
    and the connector's own reconnect backoff with Restart=always covers a network that is not up yet.
-   0.31.3 and later end their tmux clients themselves, in turn, when they stop: `mixed` sends the stop
-   signal to the connector only and leaves it the time (Relay #1109). An older pin keeps its own unit.
+   0.31.3 and later end their tmux clients themselves when they stop, all together and within about 7 s:
+   `mixed` signals the connector only and leaves it that time (Relay #1109). An older pin keeps its own unit.
    Every release puts both paths in quotes; what it would escape in them, validate.yml refuses. #}
 {% set relay_connector_notify = relay_connector_release.version is version('0.9.0', '>=') %}
 {% set relay_connector_ends_clients = relay_connector_release.version is version('0.31.3', '>=') %}

@@ -26,9 +26,14 @@ fetched for a worker must have the pinned hash ([below](#converge-one-worker)). 
 
 - **Leaving a watched pane no longer ends the worker's tmux server** (Relay #1109). The connector ended its own tmux
   client at once, whatever tmux was doing, and at some moments that ended the tmux server with every session on it.
-  Now it waits for tmux's answer, for at most 2 seconds, and the clients of one tmux server take turns.
-- **The unit says `KillMode=mixed`.** A stop signals the connector alone, which ends its tmux clients itself, and
-  systemd ends what is left of them. The template follows the pin, so an older pin keeps `control-group`.
+  Now it first waits for tmux's answer, and for another client that is just attaching, each for at most 2 seconds.
+- **The unit says `KillMode=mixed`.** A stop signals the connector alone. It ends its tmux clients itself, all together
+  and within about 7 seconds (`TimeoutStopSec` is 15), and systemd kills what is left of them. The template follows the
+  pin, so an older pin keeps `control-group`.
+- **Not covered: a connector that crashes or is killed** (by the watchdog or `MemoryMax`, for example). It cannot end
+  its tmux clients in an orderly way, so that moment carries the old risk for the tmux server. systemd kills those
+  clients as soon as the connector is gone (checked with systemd 257), at the latest after `TimeoutStopSec`, and starts
+  the connector again 10 seconds later.
 - **The log often says what tmux said** when a watched pane or a Full tmux view ends because a tmux command failed. Some
   failures still come without it: an input, a paste, a resize or a capture of the screen that tmux refused, and some
   steps of a Full tmux view. At every start the log also names a unit that still has `KillMode=control-group`; the role
@@ -51,12 +56,14 @@ tmux clients in the old way, also when the role restarts it, so nobody may watch
    user:
 
    ```sh
-   tmux display-message -p '#{pid} #{start_time}'
+   tmux list-sessions -F '#{pid} #{start_time}'
    tmux list-clients -F '#{client_control_mode} #{session_name}'
    ```
 
-   The first line is the tmux server. Note it: it has to be the same one until the end. After it, Relay's client for a
-   watched pane is a line that begins with `1`; a Full tmux view is a line with a `relay-view-` session.
+   The first command prints the tmux server, the same line once for each session. Note that line: it has to be the same
+   one until the end. If the lines differ, stop. In what the second command prints, Relay's client for a watched pane is
+   a line that begins with `1`; a Full tmux view is a line with a `relay-view-` session. Each worker has one tmux
+   server, on the default socket; on a host with more sockets, ask each one with `tmux -S <socket>`.
 
    - **Best is a moment without such a line.** Then nothing has to be left, and leaving carries no risk.
    - **If there is one,** close the Full tmux views in the browser. Leave the panes in Relay one at a time, for a page
@@ -64,15 +71,16 @@ tmux clients in the old way, also when the role restarts it, so nobody may watch
      prints in **any** window of its tmux session: output in any window of the session counts, not only in the pane
      itself. Every login on a worker joins the one session `main`, so that session is often busy. Then this one leave
      carries the old connector's risk, as every leave did until now.
-   - **After leaving,** `tmux display-message` must print the same as before. If it does not, stop, and look at the
-     agents on this worker before going on: their tmux server ended. A new one can have the old names and screens,
-     because tmux-continuum restores them.
+   - **After leaving,** `tmux list-sessions` as above must print the line you noted, and no other one. If it does not,
+     stop, and look at the agents on this worker before going on: their tmux server ended. A new one can have the old
+     names and screens, because tmux-continuum restores them.
 2. **Converge this worker** as in [Converge one worker](#converge-one-worker), with
    `~/.ailab-converge/artifacts/relay-connector/v0.31.3/relay-connector-linux-amd64` as `relay_connector_source`. After
    the `--check` run and right before the real one, ask as in step 1 once more: somebody may have opened a pane. The
    role loads the new unit and then restarts the connector once: a short gap in the console. systemd already stops the
    old connector by the new unit's `KillMode` (checked with systemd 252), but that connector ends its tmux clients
-   itself then, in the old way.
+   itself then, in the old way. A host that `service install` set up restarts once too, although its `--check` run says
+   that nothing changes.
 3. **Look at it.** `relay-connector --state <state file> status --json` says `"state": "fresh"`, `"connected": true` and
    version 0.31.3, `systemctl --user show relay-connector-<UUID>.service -p KillMode` says `KillMode=mixed`, its log has
    no line about `KillMode=control-group`, and the tmux server is the one noted. Open a pane in Relay and leave it: it

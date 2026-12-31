@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import platform
 import pwd
+import shutil
 import struct
 import subprocess
 import sys
@@ -271,6 +272,18 @@ if failures.get('lock-claude-dir', 0) > 0:  # The hook write that follows this c
         groups = json.loads(self.settings.read_text()).get('hooks', {}).get('UserPromptSubmit', [])
         return [entry for group in groups for entry in group['hooks'] if hook.is_relay_inbox_hint(entry)]
 
+    def verify_unit(self):
+        """systemd's own reading of the unit: it is valid, and no message names it. A message about another unit or about
+        this machine is not the unit's fault. The workflow needs the program and fails without it, so this never skips there."""
+        if shutil.which('systemd-analyze') is None:
+            self.skipTest('no systemd-analyze here: systemd did not read the unit')
+        runtime = self.root/'systemd-runtime'
+        runtime.mkdir(mode=0o700, exist_ok=True)
+        result = subprocess.run(['systemd-analyze', '--user', 'verify', str(self.unit_path)], text=True,
+            capture_output=True, timeout=15, env={**os.environ, 'XDG_RUNTIME_DIR': str(runtime)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([line for line in result.stderr.splitlines() if self.unit in line], [])
+
     def test_01_disabled_does_nothing(self):
         out = self.role(dict(relay_connector_enabled=False, relay_connector_source='missing'))
         self.assertRegex(out, r'changed=0\s')
@@ -295,12 +308,7 @@ if failures.get('lock-claude-dir', 0) > 0:  # The hook write that follows this c
         self.assertIn(' --state "'+str(self.identity)+'" serve', unit)
         self.assertIn('KillMode=control-group', unit)
         self.assertNotIn('control-plane', unit)
-        runtime = self.root/'systemd-runtime'
-        runtime.mkdir(mode=0o700)
-        result = subprocess.run(['systemd-analyze','--user','verify',str(self.unit_path)],
-            text=True, capture_output=True, timeout=15,
-            env={**os.environ,'XDG_RUNTIME_DIR':str(runtime)})
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.verify_unit()
 
     def test_04_identity_and_service_inputs_are_not_repaired_silently(self):
         original = json.loads(self.original_identity)
@@ -873,8 +881,6 @@ if failures.get('lock-claude-dir', 0) > 0:  # The hook write that follows this c
         # the unit of its own release, a rollback pin too, and the rest of the unit is the same.
         self.seed_claude()
         self.state_update(active='active', enabled=True)  # A worker's connector is running.
-        runtime = self.root/'systemd-runtime-24'
-        runtime.mkdir(mode=0o700)
         for version, own in [('0.10.11', '0.10.11'), ('0.31.2', '0.10.11'), ('0.31.3', '0.31.3'),
                              ('0.100.0', '0.31.3'), ('0.10.11', '0.10.11')]:
             with self.subTest(version=version):
@@ -889,10 +895,8 @@ if failures.get('lock-claude-dir', 0) > 0:  # The hook write that follows this c
                                  [['daemon-reload'], ['restart', self.unit]])
                 self.assertEqual(json.loads(self.receipt.read_text())['version'], version)
                 self.assertRegex(self.role(managed), r'changed=0\s')
-                verified = subprocess.run(['systemd-analyze', '--user', 'verify', str(self.unit_path)], text=True,
-                    capture_output=True, timeout=15, env={**os.environ, 'XDG_RUNTIME_DIR': str(runtime)})
-                self.assertEqual((verified.returncode, verified.stderr), (0, ''))
                 self.assertEqual(self.identity.read_bytes(), self.original_identity)
+                self.verify_unit()  # The last step: without systemd-analyze it skips.
 
     def test_25_a_host_that_service_install_set_up_keeps_its_unit_and_restarts_once(self):
         # A new host asks for access with `service install`, and its pin comes later. The role then finds the binary and
