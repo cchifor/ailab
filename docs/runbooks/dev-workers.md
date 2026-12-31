@@ -305,10 +305,6 @@ below).
   `kubernetes/apps/infrastructure/monitoring/*-node.yaml`; silence the guest's TargetDown during its move), Gatus,
   the `dw1`–`dw4` edge backends and cloudflared rules, `scripts/check-ci-runners.py`, and `edge_lan_resolver_server`
   (`192.168.0.1`; `192.168.3.1` for the moved groups).
-- **An owner decision, not in these commits: the tailnet route.** `kubernetes/apps/edge-connector/connector.yaml`
-  advertises only `192.168.0.0/24` (and `10.55.0.0/24`) to the tailnet, so tailnet access to a guest ends when it
-  moves. Adding `192.168.3.0/24` changes a live file and needs a route approval outside the repo (the Tailscale admin
-  console, or an autoApprovers rule): the owner decides, and `connector.yaml` stays as it is for C1 until then.
 
 ### Per guest
 
@@ -4468,7 +4464,7 @@ networks are drawn from the pool.
 - docker: `docker run --rm hello-world`
 - tmux: `tmux ls` shows `main`; the dashboard is the `sessions` session (`claude-dashboard`)
 - ttyd: `https://dwN.chifor.me` (CF Access login) from anywhere, or `https://192.168.0.N/` on
-  LAN/Tailscale (trust the Caddy local-CA cert, then the `c4` web login) — see § "Remote access"
+  the LAN (trust the Caddy local-CA cert, then the `c4` web login) — see § "Remote access"
 - metrics: `curl -s localhost:9100/metrics | head`
 - agents (both `c4` + `claude-agent`): `which claude codex` resolve under `~/.npm-global/bin`;
   `claude --version`, `codex --version`; `getfacl ~/.claude ~/.codex` shows c4 `rx`
@@ -4492,7 +4488,7 @@ checked the WebSocket's Origin (plans/2026-09-28-dw-web-terminal-auth-and-file-p
 | Path | URL | Authentication |
 |---|---|---|
 | Public (anywhere) | `https://dwN.chifor.me` (Homepage **Dev Workers** tile) | Cloudflare Access login; the worker then validates Access's JWT itself |
-| LAN / Tailscale | `https://192.168.0.N/` (`https://dev-worker-N/`) | web login `c4` + the fleet LAN password, once per browser session |
+| LAN | `https://192.168.0.N/` (`https://dev-worker-N/`) | web login `c4` + the fleet LAN password, once per browser session |
 | SSH | `ssh c4@192.168.0.N` | unchanged (keys) |
 
 **How the gate works** (`ansible/roles/dev_worker/tasks/web_gate.yml`, `templates/Caddyfile.j2`).
