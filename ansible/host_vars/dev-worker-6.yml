@@ -20,9 +20,17 @@ dev_worker_github_token_from_openbao: true
 # need the gate to accept a slot without an Access app, a role change of its own.
 dev_worker_enable_ttyd: false
 
-# No Relay connector yet: relay_connector_* adopts an identity that is already enrolled and approved, and never
-# enrolls one (docs/runbooks/relay-connectors.md). Add the block, as on dev-worker-1..4, once dev-worker-6's
-# identity exists, with its host_id and state file.
+# Relay connector (ansible/relay-connectors.yml; docs/runbooks/relay-connectors.md, "Enrol a new host"). Adopts this
+# slot's enrolled and approved account-scope identity; never enrolls. The values below are the identity's nonsecret
+# settings and must match it exactly. The state is at the connector's default path.
+relay_connector_enabled: true
+relay_connector_manage_service: true
+relay_connector_user: c4
+relay_connector_arch: amd64
+relay_connector_host_id: "" # GAP: the installation id, as `service install` prints it
+relay_connector_state_file: /home/c4/.local/state/relay/f765a05a957da5b4/connector.json
+relay_connector_name: dev-worker-6
+relay_connector_sockets: ['']
 
 # The relay-bus skill for this slot's agents (ansible/relay-agent-skill.yml, `just relay-agent-skill`;
 # docs/runbooks/relay-connectors.md, "The relay-bus skill"). Agents ask for their own keys, which a person

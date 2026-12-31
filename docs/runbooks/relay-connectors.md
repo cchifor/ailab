@@ -384,10 +384,12 @@ into Ansible variables, logs or operator handoff files.
 ## Current inventory (2026-10-14)
 
 Each dev-worker has its pin in `ansible/host_vars/dev-worker-N.yml`. The pins record each
-identity's `service` block as read back on the host. The owner approved all four account-scope
-identities in Relay on 2026-10-14 at 13:33 UTC, before the pins merged. Each identity's local
-`phase` was `approved` when the pin was written, so the role's phase check passes. The installed
+identity's `service` block as read back on the host. The owner approved the account-scope
+identities of dev-worker-1 to -4 in Relay on 2026-10-14 at 13:33 UTC, before the pins merged. Each identity's
+local `phase` was `approved` when the pin was written, so the role's phase check passes. The installed
 version is whatever the role last applied (`/opt/relay/connector/applied-<UUID>.json`), not this table.
+`scripts/tests/test_relay_connector_hosts.py` holds the pins and this table together. `GAP` stands for what only
+the enrolment gives ([Enrol a new host](#enrol-a-new-host)); the test is red while one is left.
 
 | Worker | Installation UUID | State file | Sockets | Origin of the installation |
 |---|---|---|---|---|
@@ -395,6 +397,8 @@ version is whatever the role last applied (`/opt/relay/connector/applied-<UUID>.
 | dev-worker-2 | `14123362-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['']` (default) | new 2026-10-14 |
 | dev-worker-3 | `47405392-…` | `~/.local/state/relay/relay.chifor.me/connector.json` | `['']` (default) | migrated from the v0.2.2 `join` runner in tmux session `relay-chifor` (removed) |
 | dev-worker-4 | `a7366b7a-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['/tmp/tmux-1000/default']` | service mode since 2026-10-04. Its install recorded the default socket's explicit path |
+| dev-worker-5 | GAP | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['']` (default) | new GAP |
+| dev-worker-6 | GAP | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['']` (default) | new GAP |
 
 dev-worker-1 and dev-worker-3 kept their original state paths: `service install --state` on the
 existing identity keeps the UUID and credential, and only the scope change needed a fresh approval.
@@ -418,6 +422,51 @@ The controller binary lives in the WSL converge clone's sibling directory,
 `~/.ailab-converge/artifacts/relay-connector/v<version>/relay-connector-linux-amd64`, fetched on
 Windows (WSL has no internet) and checked against the pinned SHA-256. Pass it with
 `-e relay_connector_source=…`; it is not committed.
+
+## Enrol a new host
+
+The role adopts an identity and never makes one. A new host gets its identity once, with the pinned connector's own
+`service install`, and a Relay administrator approves it. Do one host at a time, and use the pinned binary from the
+start: the hub's `/downloads/connector/` holds only the connector of the hub's own release, so the file comes from the
+pinned release in the forge. A connected host shares the tmux sessions of the account on the configured sockets.
+
+1. **The binary.** On the controller, `sha256sum` of the file named above must print the pinned amd64 hash (`<sha>`
+   below). Put it where the role puts it, from `ansible/`:
+
+   ```sh
+   ansible <host> -b -m ansible.builtin.file -a "path=/opt/relay/connector/<sha> state=directory owner=root group=root mode=0755"
+   ansible <host> -b -m ansible.builtin.copy -a "src=<file> dest=/opt/relay/connector/<sha>/relay-connector owner=root group=root mode=0755"
+   ```
+
+   On the host, `sha256sum /opt/relay/connector/<sha>/relay-connector` prints `<sha>` again. Do not start it otherwise.
+2. **What the host needs**, read as the execution user: `tmux -V` says 3.2 or later, `loginctl show-user "$USER"
+   --property=Linger --value` says `yes`, `systemctl --user is-system-running` answers `running` or `degraded`,
+   `curl -sS https://relay.chifor.me/health` answers `{"status":"ok"}` and not the edge's 403 page, and
+   `ls ~/.local/state/relay ~/.config/relay-connector` finds neither directory (an identity that is there is adopted,
+   not replaced).
+3. **What Relay needs:** Settings > Connect > "Anonymous host requests" is "Allow". With "Require a connect code" this
+   connector cannot ask: `service install` still ends well, and its journal says only "Access check unavailable".
+4. **Ask**, as the execution user:
+
+   ```sh
+   /opt/relay/connector/<sha>/relay-connector service install --url https://relay.chifor.me --name <host>
+   ```
+
+   It prints the unit `relay-connector-<UUID>.service`, the state file and "Boot persistence verified". The UUID is the
+   installation id. The credential stays in the state file (0600) and is never printed.
+5. **Approve** within 24 hours, as a Relay administrator, at `https://relay.chifor.me/#/fleet?selected=host:<UUID>` (the
+   `#/agents` address that the connector prints is an older one). Compare the installation id, the account and the
+   sockets with step 4, then "Approve host…" and "Approve host". After 24 hours the request has expired; a restart of
+   the unit (`systemctl --user restart relay-connector-<UUID>.service`) asks again.
+6. **Check:** `relay-connector --state <state file> status --json` says `"state": "fresh"` and `"connected": true`, and
+   `jq -c '{id, phase, service}' <state file>` says `approved` with the name, the sockets and the account.
+7. **Pin:** the UUID goes into `ansible/host_vars/<host>.yml` and the table above. Once that is merged, converge as below.
+   The first converge changes the unit (the role writes the paths without quotes), perhaps the mode of its directory, and
+   restarts the connector once. The state file stays as it is, and a second converge reports `changed=0`.
+
+**Back out** at any step: `relay-connector --state <state file> service uninstall` stops and removes the unit and keeps
+the identity. In Relay, "Block…" refuses a request that waits, and "Revoke…" cuts an approved host off; "Unblock host"
+there makes a new request of the same identity. A new identity starts with the state directory removed.
 
 ## Converge one worker
 
