@@ -21,7 +21,8 @@
 #   5. --check changes nothing;
 #   6. a file that is not a JSON object (not JSON, a list, `providers` not an object) is left as it is, the other
 #      user's files still converge, the later task still runs, and the run fails at its end naming the file, without
-#      its content in the output; with pi off, such a file is no failure;
+#      its content in the output; with pi off, such a file is no failure; the same for a models.json or a ~/.pi that
+#      is a link (neither it nor what it points to is touched);
 #   7. a default model Pi would not list is refused;
 #   8. off (pi off, or the router off): the command, the provider and the two defaults naming it go; the user's own
 #      provider and settings stay; the next run reports changed=0;
@@ -286,6 +287,32 @@ for broken in '{"theme": "'"$SECRET"'", broken' '["'"$SECRET"'"]' '{"providers":
 	cp "$T/broken.orig" "$f"
 	out="$(run)"
 done
+# A link among the Pi paths is named and left as it is, wherever it points (here: a place the user may write).
+printf '%s\n' '{"elsewhere": true}' >"$T/elsewhere.json"
+cp "$T/elsewhere.json" "$T/elsewhere.orig"
+mv "$H2/.pi/agent/models.json" "$T/models2.orig"
+ln -s "$T/elsewhere.json" "$H2/.pi/agent/models.json"
+rm -f "$T/later-ran"
+out="$(run)"
+if [ "$(failed "$out")" = 1 ] && grep -qF "$H2/.pi/agent/models.json: a link" <<<"$out" && [ -L "$H2/.pi/agent/models.json" ] \
+	&& cmp -s "$T/elsewhere.json" "$T/elsewhere.orig" && [ -e "$T/later-ran" ]; then
+	ok "a models.json that is a link: left as it is (its target too), the later task ran, the run failed at its end naming it"
+else bad "a linked models.json" "failed=$(failed "$out") $(grep -E 'Pi files left' <<<"$out" | head -2)"; fi
+rm "$H2/.pi/agent/models.json"
+mv "$T/models2.orig" "$H2/.pi/agent/models.json"
+mv "$H2/.pi" "$T/pi2.real"
+ln -s "$T/pi2.real" "$H2/.pi"
+before="$(cd "$T/pi2.real" && find . -exec stat -c '%n %a' {} + | sort | md5sum) $(cat "$T/pi2.real/agent/"*.json | md5sum)"
+out="$(run)"
+after="$(cd "$T/pi2.real" && find . -exec stat -c '%n %a' {} + | sort | md5sum) $(cat "$T/pi2.real/agent/"*.json | md5sum)"
+if [ "$(failed "$out")" = 1 ] && grep -qF "$H2/.pi: a link" <<<"$out" && [ -L "$H2/.pi" ] && [ "$before" = "$after" ]; then
+	ok "a ~/.pi that is a link: left as it is (nothing under its target touched), the run failed at its end naming it"
+else bad "a linked ~/.pi" "failed=$(failed "$out") same=$([ "$before" = "$after" ] && echo yes || echo no)"; fi
+out="$(run -e dev_worker_pi_enabled=false)"
+[ "$(failed "$out")" = 0 ] && [ -L "$H2/.pi" ] && ok "  ...and with pi off it is no failure, and left as it is" || bad "pi off with a linked ~/.pi"
+rm "$H2/.pi"
+mv "$T/pi2.real" "$H2/.pi"
+out="$(run)"
 
 # ---- 7. a default model Pi would not list ----------------------------------------------------------------------------
 out="$(run -e dev_worker_pi_default_model=not-listed)"

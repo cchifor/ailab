@@ -16,9 +16,9 @@
 #
 # The two files are the user's as well (Pi and the user write them): they are changed by key and written only when a
 # value differs, never templated whole. Everything under a home runs AS THAT USER (become_user), in one step per user,
-# so the kernel decides what it may touch: root follows nothing a user controls (a link to a root-owned file, or a
-# directory, fails as the user would). That step prints names only, never content: a provider of the user's own may
-# hold a literal key. A file it cannot use (not a JSON object, unreadable, unwritable) is left as it is and recorded;
+# so the kernel decides what it may touch and root follows nothing a user controls; a link among the Pi paths is not
+# followed at all, only named. That step prints names only, never content: a provider of the user's own may
+# hold a literal key. A file it cannot use (a link, not a JSON object, unreadable, unwritable) is left as it is and recorded;
 # the rest of the converge goes on, and the run fails at its end, naming the files (tasks/main.yml's last task, and
 # dev_operator's). Off ignores such a file: there is nothing of the role's to remove from it.
 - name: Whether the pi command is wanted (router provider on and pi on)
@@ -60,8 +60,9 @@
 # One step per user, as the user. Arguments: on|off, apply|check (--check reads and reports, writes nothing), the agent
 # directory, the provider id, the provider (JSON), the settings pins (JSON); none of them secret. On: ~/.pi and
 # ~/.pi/agent 0700, the provider in models.json, the pins in settings.json. Off: the provider and the defaults that name
-# it go. A file is replaced atomically (a temporary file in its directory, then rename; through a link, at the link's
-# target, as the user), mode 0600, key order kept. Output: {"changed": [paths], "bad": ["path: reason"]}.
+# it go. A file is replaced atomically (a temporary file in its directory, then rename), mode 0600, key order kept. A
+# link (~/.pi, ~/.pi/agent or either file) is left as it is and named: the role writes these paths, never wherever a
+# link points. Output: {"changed": [paths], "bad": ["path: reason"]}.
 - name: Each user's Pi models.json and settings.json, as the user (names only in the output, never content)
   ansible.builtin.command:
     argv:
@@ -94,15 +95,14 @@
             return doc, None
 
         def save(path, doc):
-            target = os.path.realpath(path)
-            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix="." + os.path.basename(target) + ".")
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix="." + os.path.basename(path) + ".")
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     json.dump(doc, f, indent=2, ensure_ascii=False)
                     f.write("\n")
                     f.flush()
                     os.fsync(f.fileno())
-                os.replace(tmp, target)
+                os.replace(tmp, path)
             except BaseException:
                 try:
                     os.unlink(tmp)
@@ -136,6 +136,14 @@
                 return False
             return True
 
+        # A link (directory or file) is left as it is and named: the role writes these paths themselves, never
+        # wherever a link points.
+        links = [p for p in (os.path.dirname(agent), agent) if os.path.islink(p)]
+        if links:
+            if on:
+                out["bad"] += ["%s: a link, left as it is" % p for p in links]
+            print(json.dumps(out))
+            sys.exit(0)
         if on:
             for d in (os.path.dirname(agent), agent):
                 if not os.path.isdir(d):
@@ -146,6 +154,10 @@
                         break
         for name, want in (("models.json", models_want), ("settings.json", settings_want)):
             path = os.path.join(agent, name)
+            if os.path.islink(path):
+                if on:
+                    out["bad"].append("%s: a link, left as it is" % path)
+                continue
             have, err = load(path, name == "models.json")
             if err:
                 if on:

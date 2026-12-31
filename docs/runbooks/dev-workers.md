@@ -1214,10 +1214,10 @@ operator VM, `pi` runs the Pi coding agent (`@earendil-works/pi-coding-agent`, t
   `defaultThinkingLevel: <codex's effort>` (`xhigh`). A level Pi does not know (`ultra`) is left unset.
 - Everything else in both files is the user's own and stays: other providers, other settings. The role rewrites a
   file only when its own part differs, so Pi's own rewrites cause no churn. The files are 0600, `~/.pi` and
-  `~/.pi/agent` are 0700. All of this runs as the user (`become_user`), so root never writes through a link the user
-  made. Its output names files only, never their content.
-- A file the role cannot use (not a JSON object, or the user may not read or write it) is left as it is. The rest of
-  the converge goes on, and the run fails at its end, naming the file (the last task of the role).
+  `~/.pi/agent` are 0700. All of this runs as the user (`become_user`), and a link among these paths is never
+  followed. Its output names files only, never their content.
+- A path the role cannot use (a link, not a JSON object, or the user may not read or write it) is left as it is. The
+  rest of the converge goes on, and the run fails at its end, naming it (the last task of the role).
 - On the operator VM: the Pi runtime and these files only (`roles/dev_operator` imports `pi_runtime.yml` and `pi.yml`).
   It gets no `local-agent`, no recipe and no Qwen model, following its no local-model agents decision.
 
@@ -1236,7 +1236,7 @@ it in `group_vars/operators.yml`). The router-key helper's two tasks in `tasks/c
 |---|---|
 | `pi: command not found` | the host has not converged since 2026-12-31: `-t pi` as above |
 | a missing-key error or `401` from `llm-router` | `/usr/local/bin/codex-router-key` fails: run it as the user (it prints the key, so pipe it to `wc -c`); see "Codex through the router" |
-| the converge fails at its end, `Pi files left as they were: <path>: <reason>` | that file is not a JSON object, or the user may not read or write it (a link elsewhere): fix or remove it as the user, then `-t pi` again |
+| the converge fails at its end, `Pi files left as they were: <path>: <reason>` | that path is a link, is not a JSON object, or the user may not read or write it: replace the link with a real file or directory, or fix or remove the file, as the user; then `-t pi` again |
 | `pi` runs an older version | the runtime follows the manifest's pin; `-t pi` installs the new release and switches `current` |
 
 ### Optional: sandboxed separate agent account
