@@ -298,9 +298,13 @@ below).
   for it (a `started = false` quarantine, a memory or disk change) carries none. One that does means the tree lists
   it: do not apply; find out why first.
 - **Where tofu runs.** The runners' and dev-workers' state (and cloudlab's `ci-runners` state) is on `dev-worker-4`
-  ("Which copy counts", above), and `dev-worker-4` moves. Once it is on `Lab`, its tofu needs `192.168.3.11` →
-  `192.168.0.2`–`.4` (and cloudlab's `.20`–`.22`) tcp/8006 and tcp/22, which the C1 flow list does not grant (its rule
-  7 is for `.13` only). Its own move also stops it in the middle of its own apply: "dev-worker-4, last", below.
+  ("Which copy counts", above), and `dev-worker-4` moves. It is on `Lab` (`192.168.3.11`) since 2026-12-30, so its
+  tofu needs tcp/8006 and tcp/22 to the Proxmox hosts' Infra addresses: ai-node1–3 at `192.168.2.2`–`.4` (since C2,
+  2026-12-30; `192.168.0.2`–`.4` before) and cloudlab's cloud1–3 at `192.168.2.20`–`.22` (since C3, 2026-12-31;
+  `192.168.0.20`–`.22` before). The C1 flow list does not grant that (its rule 7 is for `.13` only), and today
+  tofu from `dev-worker-4` is blocked: on 2026-12-31 at 13:45Z, with all three cloud hosts up, it could open none of
+  `192.168.2.2`, `.20`, `.21` or `.22` on tcp/8006 or tcp/22. Its own move also stops it in the middle of its own
+  apply: "dev-worker-4, last", below.
 - **Address-bound config that follows a guest** is not in the C1 commits, so give each its own change before or with
   that guest's move: `inventory/hosts.yml` `ansible_host` (until then a converge needs `-e ansible_host=192.168.3.N`),
   the monitoring Endpoints (`ci-runner-node`, `dev-worker-node`, `reviewer-node` in

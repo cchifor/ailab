@@ -68,7 +68,7 @@ x-safe: &safe
 
 x-base: &base
   <<: *safe
-  image: docker.io/library/python:3.13-bookworm@sha256:073ffebb96ae4d0ed73ccad59f08c47bd84af8a79f5258130f8458ac50ad9ff4
+  image: docker.io/library/python:3.13-bookworm@sha256:13fd93ea124518ab0c504b2eabd13e11d22706a958c82c0091b0399f22c2f82f
   tmpfs: ["/home/hostrun:mode=0700,uid=1000,gid=1000,size=512m,noexec,nosuid,nodev"]
   environment: { HOME: /home/hostrun, PYTHONDONTWRITEBYTECODE: "1" }
   cpus: 2
