@@ -227,6 +227,66 @@ class RepoConfigTest(unittest.TestCase):
             self.assertEqual([r.get('description', '')[:80] for r in rules[holds[0] + 1:]
                               if r.get('enabled') is True and could_apply(r, path)], [], path)
 
+    def _hold(self, paths, package, keys):
+        """The one rule that holds `package` in exactly `paths`, with nothing but `keys`, and the versions it allows."""
+        rules = self.config['packageRules']
+        holds = [i for i, r in enumerate(rules)
+                 if r.get('matchFileNames') == paths and r.get('matchPackageNames') == [package]]
+        self.assertEqual(len(holds), 1, package)
+        rule = rules[holds[0]]
+        self.assertEqual(set(rule), {'description', 'matchFileNames', 'matchPackageNames', 'allowedVersions'} | keys)
+        for path in paths:
+            # Later packageRules win: none that can apply here may allow other versions. And none switches the updates
+            # off, so what the hold allows still comes.
+            self.assertEqual([r.get('description', '')[:80] for r in rules[holds[0] + 1:]
+                              if 'allowedVersions' in r and could_apply(r, path, package)], [], path)
+            self.assertEqual([r.get('description', '')[:80] for r in rules
+                              if r.get('enabled') is False and could_apply(r, path, package)], [], path)
+        self.assertTrue(rule['allowedVersions'].startswith('/') and rule['allowedVersions'].endswith('/'))
+        return rule, re.compile(rule['allowedVersions'][1:-1])
+
+    def test_opentofu_in_ci_stays_in_the_series_of_the_appliers_runner(self):
+        # CI validates the modules and writes the lock files for the in-cluster applier, so it stays in the OpenTofu series
+        # of the applier's runner. #2987 proposed 1.13.14 while that runner had 1.12.1.
+        workflows = sorted(p for p in (REPO / '.gitea/workflows').glob('*.y*ml')
+                           if 'opentofu/setup-opentofu@' in p.read_text(encoding='utf-8'))
+        self.assertTrue(workflows)
+        # The package is the name that Renovate's github-actions manager gives `tofu_version` (its depName is `opentofu`,
+        # which matchPackageNames does not look at). A new workflow that installs OpenTofu belongs into the rule too.
+        rule, allowed = self._hold([p.relative_to(REPO).as_posix() for p in workflows], 'opentofu/opentofu',
+                                   {'extractVersion'})
+        runner = re.search(r'bundles OpenTofu (\d+)\.(\d+)\.\d+',
+                           (REPO / 'kubernetes/apps/tofu-controller/helmrelease.yaml').read_text(encoding='utf-8'))
+        self.assertIsNotNone(runner, 'helmrelease.yaml says which OpenTofu the runner has')
+        major, minor = int(runner[1]), int(runner[2])
+
+        def offered(tag):
+            """What Renovate writes for a release: its tag without the `v`, which these files do not have."""
+            found = re.search(rule['extractVersion'].replace('(?<', '(?P<'), tag)
+            return found['version'] if found and allowed.search(found['version']) else None
+
+        self.assertEqual(offered('v%d.%d.16' % (major, minor)), '%d.%d.16' % (major, minor))
+        for other in ('v%d.%d.0' % (major, minor + 1), 'v%d.%d0.0' % (major, minor), 'v%d.0.0' % (major + 1)):
+            self.assertIsNone(offered(other), other)
+        for path in workflows:
+            pins = re.findall(r'(?m)^\s*tofu_version:\s*"([^"]+)"', path.read_text(encoding='utf-8'))
+            self.assertTrue(pins, path.name)
+            for pin in pins:
+                self.assertRegex(pin, allowed, path.name)
+
+    def test_the_host_run_containers_python_stays_in_its_tested_series(self):
+        # scripts/relay_agent_host_run.py was tested with Python 3.13 (its test runs in Debian 13). #3015 proposed 3.15.
+        path, package = 'scripts/relay-agent-host-run/compose.yaml', 'docker.io/library/python'
+        # No matcher for update types and no `enabled`: new digests of the held tag go on coming.
+        _, allowed = self._hold([path], package, set())
+        tags = re.findall(r'(?m)^\s*image:\s*%s:([^@\s]+)@sha256:[0-9a-f]{64}\s*$' % re.escape(package),
+                          (REPO / path).read_text(encoding='utf-8'))
+        self.assertTrue(tags)
+        for tag in tags + ['3.13.9-bookworm']:
+            self.assertRegex(tag, allowed)
+        for tag in ('3.14-bookworm', '3.15-bookworm', '3.130-bookworm', '4.13-bookworm'):
+            self.assertNotRegex(tag, allowed)
+
     def test_could_apply_reads_file_and_package_matchers(self):
         # The precedence checks above are only as good as this filter: it must keep a rule that names the path or
         # the package by glob, regex or exact name, and drop one scoped elsewhere.
