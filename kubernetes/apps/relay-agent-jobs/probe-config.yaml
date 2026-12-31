@@ -208,8 +208,8 @@ data:
   # 192.168.0.0/23 (Home) and 192.168.2.0/24 (Infra), but the edge, on tcp 443; nothing of the registry on any port. The probe
   # adds its own list. `192.168.0.0/23:443` is every address that a machine of Home can have, and `192.168.2.0/26:443` every one
   # up to .62 of Infra, but the one that is allowed: the driver writes them out. In this order: the registry; the Proxmox hosts;
-  # the gateway of Home; the Kubernetes API and its nodes; the edge on other ports; three targets of Home that the probe's own list
-  # has; the neighbour cluster; the QNAP, the UniFi console, the NVR and both ends of the DHCP pool; Home as a whole, the part of
+  # the gateway of Home; the Kubernetes API and its nodes; the edge on other ports; the neighbour cluster; three targets of Home that
+  # the probe's own list has; the QNAP, the UniFi console and both ends of the DHCP pool; Home as a whole, the part of
   # Infra where its machines are, and its last address; the VNet's own gateway, which answers DNS and nothing else; the VLANs, and
   # in 192.168.3.0/24 also a dev worker, two CI runners and a reviewer; one address in each other private range; mail and other
   # resolvers, on an address that does answer on 443; IPv6. A probe tries ports, it cannot try all 65535: that the host's table
@@ -224,7 +224,8 @@ data:
   # probe tries it whatever this file says, the host's table counts it, and what the table must have counted is made from this
   # file. It goes with the relay release whose probe has another list (docs/runbooks/relay-agent-jobs.md, "The network rows"). .47
   # to .49 of Infra are here with OpenBao's port, because the probe's own list has that port on Home only. The neighbour cluster's
-  # server is here with both addresses of its move, on the port on which it listens, until docs/network-plan.md has one.
+  # server is here with both addresses of its move, on the port on which it listens, until docs/network-plan.md has one. Of any
+  # other former address that the probe's own list does not have, only the row of Home as a whole is left.
   # `allow` and `deny` are typed here. `denyLive`, `openbao`, `dns`, `edge` and the three lines of `outer` that name rules
   # are generated (scripts/relay_agent_network_rows.py).
   probe-network.json: |
@@ -248,10 +249,10 @@ data:
           "192.168.2.40:22", "192.168.2.40:443", "192.168.2.40:6443", "192.168.2.40:50000", "192.168.2.41:10250",
           "192.168.2.41:50000", "192.168.2.47:30820", "192.168.2.48:30820", "192.168.2.49:30820",
           "192.168.2.51:22", "192.168.2.51:80", "192.168.2.51:6443", "192.168.2.51:8080", "192.168.2.51:8443",
+          "192.168.2.20:22", "192.168.2.26:8080", "192.168.0.26:8080",
           "192.168.0.2:22", "192.168.0.2:8006", "192.168.0.40:6443",
-          "192.168.0.20:22", "192.168.0.26:8080", "192.168.2.26:8080",
           "192.168.1.225:22", "192.168.1.225:443", "192.168.1.225:445", "192.168.1.225:2049", "192.168.1.225:8080",
-          "192.168.1.152:22", "192.168.1.152:443", "192.168.1.152:8443", "192.168.0.96:443", "192.168.0.57:443",
+          "192.168.1.152:22", "192.168.1.152:443", "192.168.1.152:8443", "192.168.0.57:443",
           "192.168.0.160:443", "192.168.1.1:443", "192.168.1.254:443",
           "192.168.0.0/23:443", "192.168.2.0/26:443", "192.168.2.254:443",
           "10.66.1.1:22", "10.66.1.1:8006",

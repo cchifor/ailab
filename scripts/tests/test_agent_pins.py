@@ -145,6 +145,10 @@ class CommittedTable(unittest.TestCase):
 class DeniedAddresses(unittest.TestCase):
     """S20a: no row is a control-plane, node, NAS or hypervisor address, or on the S25a negative list."""
 
+    # The cloudlab hosts are in no inventory of this repository. They were on Home until 2026-12-31.
+    CLOUDLAB = ("192.168.2.20", "192.168.2.21", "192.168.2.22")
+    CLOUDLAB_FORMER = ("192.168.0.20", "192.168.0.21", "192.168.0.22")
+
     # Plan S25a "Negative", the entries that are addresses (ports and names are covered by the closed schema).
     S25A = [
         "192.168.2.40", "192.168.2.41", "192.168.2.42", "192.168.2.43",  # API VIP and control planes
@@ -152,8 +156,9 @@ class DeniedAddresses(unittest.TestCase):
         "192.168.1.225", "192.168.1.152", "10.55.0.254", "10.55.1.254",  # NAS, Cloud Key, NAS links
         "10.96.0.1", "10.96.0.10", "10.244.0.5",  # API service, cluster DNS, a pod
         "192.168.2.47", "192.168.2.48", "192.168.2.49", "192.168.0.52",  # Kubernetes nodes
-        "192.168.2.36", "192.168.0.20", "192.168.0.21", "192.168.0.22",  # registry LXC, cloudlab hosts
+        "192.168.2.36", *CLOUDLAB,  # registry LXC, cloudlab hosts
         "192.168.0.2", "192.168.0.36", "192.168.0.40", "192.168.0.41", "192.168.0.51",  # Home, where some of them were
+        *CLOUDLAB_FORMER,
         "192.168.2.10", "192.168.3.10", "192.168.50.10", "192.168.99.10",  # Infra, Lab, Trusted, Mgmt
         "192.168.20.10", "192.168.25.10", "192.168.30.10", "192.168.40.10", "192.168.60.10",  # the other VLANs
         "192.168.0.1", "100.64.0.1", "169.254.169.254",
@@ -179,7 +184,14 @@ class DeniedAddresses(unittest.TestCase):
         there = {host["ansible_host"] for group in ("pve_nodes", "registry") for host in children[group]["hosts"].values()}
         there |= {addr for addr in estate_addresses() if addr.startswith("192.168.2.")}
         self.assertGreaterEqual(len(there), 10, "three hosts, six nodes, the registry")
+        there |= set(self.CLOUDLAB)
         self.assertEqual(there - set(agent_pins.DENIED_ADDRESSES), set())
+        for addr in sorted(there):
+            self.assertEqual(agent_pins.denied_reason(ipaddress.ip_address(addr)), agent_pins.DENIED_ADDRESSES[addr], addr)
+        for addr in self.CLOUDLAB:
+            self.assertIn("cloudlab host", agent_pins.denied_reason(ipaddress.ip_address(addr)), addr)
+        for addr in self.CLOUDLAB_FORMER:
+            self.assertIn("inside 192.168.0.0/23", agent_pins.denied_reason(ipaddress.ip_address(addr)), addr)
 
     def test_a_denied_address_is_refused_in_every_row(self):
         for addr in sorted(set(self.S25A) | set(estate_addresses())):
