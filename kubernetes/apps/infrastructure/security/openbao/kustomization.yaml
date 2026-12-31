@@ -75,9 +75,6 @@ resources:
   # Own only the af-app-router-sessions policy and Kubernetes auth role. The operator
   # creates and escrows af/llm-router/claude-sessions separately (llm-router decision 0008).
   - router-sessions-provision-job.yaml
-  # The router-sessions shape for the nibe heat-pump app: owns only policy + k8s-auth role af-app-nibe (`read` on
-  # af/data/nibe/heat-pump, bound to nibe/nibe-eso). The operator creates and escrows af/nibe/heat-pump.
-  - nibe-provision-job.yaml
   # The transit shape again: owns the non-exportable key sp-identity-dump, which wraps the keys of hosted SpecPulse's
   # identity dumps, and one encrypt-only and one decrypt-only policy + role. No KV document. A wipe REPLACES the key:
   # openbao-recovery.md, the TRANSIT rows.

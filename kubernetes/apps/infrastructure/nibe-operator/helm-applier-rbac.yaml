@@ -30,11 +30,13 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, watch]
-  # secrets: Helm's release storage, and the chart's optional credentials Secret (unused on ailab: the credential comes
-  # from OpenBao, ../nibe-operator/credentials).
+  # secrets: Helm's release storage, and the chart's optional credentials Secret (unused on ailab: the owner enters
+  # the credential in the app's own settings).
   - apiGroups: [""]
     resources: [services, serviceaccounts, configmaps, secrets, persistentvolumeclaims]
     verbs: [get, list, watch, create, update, patch, delete]
+  # The chart's own NetworkPolicy. It can only add allows: it cannot widen who reaches the pods, because
+  # ingress-edge-proxy-only.yaml's ingressDeny wins over every allow, and nothing here may write Cilium policies.
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
     verbs: [get, list, watch, create, update, patch, delete]

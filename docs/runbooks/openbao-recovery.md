@@ -158,9 +158,6 @@ naming this one. Two readers with one name need an entry each, as
 - **`openbao-relay-image-signing-provision`** (same directory, `relay-image-signing-provision-job.yaml`) — owns the two
   transit keys `relay-image-signing` and `relay-image-signing-standby`, and policy and token role `relay-image-signer`.
   It needs the `transit/` mount, which the Workbricks Job makes.
-- **`openbao-nibe-provision`** (same directory, `nibe-provision-job.yaml`) — owns policy and k8s-auth role
-  `af-app-nibe`, the reader of `af/nibe/heat-pump` (the nibe app's heat-pump API credential). No KV document: the
-  operator writes and escrows it, and a wipe loses it until it is written again.
 - **`openbao-relay-router-provision`** (same directory, `relay-router-provision-job.yaml`) — owns three policies, two
   k8s-auth roles and token role `relay-router-escrow` for the Relay Router connection. No KV document, no token.
 - **`openbao-router-sessions-provision`** (same directory, `router-sessions-provision-job.yaml`) — owns policy and

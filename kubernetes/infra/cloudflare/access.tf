@@ -155,6 +155,20 @@ resource "cloudflare_zero_trust_access_application" "pi" {
   same_site_cookie_attribute = "lax"
 }
 
+# nibe -- the NIBE S1155 heat-pump app (cchifor/nibe; owner decision 2026-12-31: public behind Cloudflare). It has no
+# login of its own and it writes to the heat pump, so Access is the first gate and Authelia (admins, at the edge proxy,
+# whose tunnel listener cloudflared sends it to) the second. 8h and lax, as for pi. Created before its record: dns.tf
+# depends_on.
+resource "cloudflare_zero_trust_access_application" "nibe" {
+  account_id                 = var.cloudflare_account_id
+  name                       = "nibe (NIBE heat-pump UI)"
+  type                       = "self_hosted"
+  domain                     = "nibe.chifor.me"
+  session_duration           = "8h"
+  policies                   = [{ id = cloudflare_zero_trust_access_policy.allow_me.id, precedence = 1 }]
+  same_site_cookie_attribute = "lax"
+}
+
 # Cloudflare Access for the admin UIs now published to the WAN (PR #24; ratified in ADR 0007).
 # Proxmox + QNAP have their OWN logins, so Access is defense-in-depth in front of a hypervisor / NAS.
 # Prometheus + Alertmanager have NO native auth, so Access is the ONLY thing between the internet and

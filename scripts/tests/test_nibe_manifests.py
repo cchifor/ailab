@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""The ailab side of the NIBE heat-pump app (clusters/ai/nibe*.yaml, infrastructure/nibe-operator): who may reach its
+pods (the edge proxy only, so nobody else can hand it Authelia's headers), who may reach the heat pump (nibe only), how
+the edge publishes it (Access, then the proxy's tunnel listener and Authelia), and what its Flux unit may do.
+
+    python3 -m unittest scripts.tests.test_nibe_manifests
+
+The live proof of the ingress limit is scripts/edge/nibe-ingress-check.sh, after deploy.
+"""
+import json
+import re
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+OPS = ROOT / "kubernetes/apps/infrastructure/nibe-operator"
+CLUSTER = ROOT / "kubernetes/apps/clusters/ai"
+EDGE = ROOT / "kubernetes/apps/apps/edge"
+TUNNEL_LISTENER = "http://edge-proxy-tunnel.edge.svc.cluster.local:8080"
+NS_KEY = "io.kubernetes.pod.namespace"
+PORT = 8000  # the chart's container port (cchifor/nibe deploy/helm/nibe values.yaml service.targetPort)
+
+
+def docs(path):
+    with open(path, encoding="utf-8") as f:
+        return [d for d in yaml.safe_load_all(f) if d]
+
+
+def one(path, kind, name=None):
+    (d,) = [d for d in docs(path) if d["kind"] == kind and (name is None or d["metadata"]["name"] == name)]
+    return d
+
+
+def _key(k):
+    # A Cilium selector key may carry a label source (k8s:, any:); pod labels are k8s-sourced.
+    for prefix in ("k8s:", "any:"):
+        if k.startswith(prefix):
+            return k[len(prefix):]
+    return k
+
+
+def matches(sel, labels):
+    """Kubernetes label-selector semantics, as Cilium applies them to an identity's labels."""
+    for k, v in (sel.get("matchLabels") or {}).items():
+        if labels.get(_key(k)) != v:
+            return False
+    for e in sel.get("matchExpressions") or []:
+        val, op = labels.get(_key(e["key"])), e["operator"]
+        if op == "In" and val not in e["values"]:
+            return False
+        if op == "NotIn" and val in e["values"]:  # an absent key matches NotIn
+            return False
+        if op == "Exists" and val is None:
+            return False
+        if op == "DoesNotExist" and val is not None:
+            return False
+    return True
+
+
+def pod(ns, name=None):
+    """A pod in namespace ns, labelled app.kubernetes.io/name=name (none when name is None)."""
+    labels = {NS_KEY: ns}
+    if name is not None:
+        labels["app.kubernetes.io/name"] = name
+    return {"kind": "pod", "labels": labels}
+
+
+def entity(name):
+    # A reserved identity: no namespace label, so a selector requiring one never matches it.
+    return {"kind": "entity", "name": name, "labels": {"reserved:" + name: ""}}
+
+
+def _hits(rule, peer, port):
+    ports = [int(p["port"]) for tp in rule.get("toPorts") or [] for p in tp["ports"]]
+    if ports and port not in ports:
+        return False
+    if any(matches(s, peer["labels"]) for s in rule.get("fromEndpoints") or []):
+        return True
+    ents = rule.get("fromEntities") or []
+    if "all" in ents:
+        return True
+    if peer["kind"] == "entity":
+        return peer["name"] in ents or ("cluster" in ents and peer["name"] != "world")
+    return "cluster" in ents
+
+
+def verdict(policy, peer, port=PORT):
+    """denied (an ingressDeny rule, which no other policy can override) | allowed | default-deny."""
+    spec = policy["spec"]
+    if any(_hits(r, peer, port) for r in spec.get("ingressDeny") or []):
+        return "denied"
+    if any(_hits(r, peer, port) for r in spec.get("ingress") or []):
+        return "allowed"
+    return "default-deny"
+
+
+class IngressLimit(unittest.TestCase):
+    def setUp(self):
+        self.p = one(OPS / "ingress-edge-proxy-only.yaml", "CiliumNetworkPolicy")
+
+    def test_selects_every_pod_in_nibe(self):
+        self.assertEqual(self.p["metadata"]["namespace"], "nibe")
+        spec = self.p["spec"]
+        self.assertEqual(spec["endpointSelector"], {})  # whatever labels the chart gives its pods
+        self.assertEqual(spec["enableDefaultDeny"], {"ingress": True, "egress": False})
+        self.assertFalse({"egress", "egressDeny"} & set(spec), "egress is the chart's and heat-pump-egress.yaml's")
+
+    def test_only_the_edge_proxy_and_the_kubelet_get_in(self):
+        allowed = {
+            "edge/edge-proxy": pod("edge", "edge-proxy"),
+            "host (the kubelet's probes)": entity("host"),
+        }
+        for what, peer in allowed.items():
+            self.assertEqual(verdict(self.p, peer), "allowed", what)
+            self.assertEqual(verdict(self.p, peer, 9000), "default-deny", f"{what}: another port")
+        # Every other peer is refused by a DENY, not just by default-deny: the chart's own NetworkPolicy, which admits
+        # edge/cloudflared by default (admitCloudflared), is an allow that a deny overrides and default-deny does not.
+        refused = {
+            "edge/cloudflared": pod("edge", "cloudflared"),
+            "edge/cloudflared-strive": pod("edge", "cloudflared-strive"),
+            "edge, unlabelled": pod("edge"),
+            "default, unlabelled": pod("default"),
+            "default, labelled edge-proxy (namespace AND label)": pod("default", "edge-proxy"),
+            "nibe itself": pod("nibe", "nibe"),
+            "monitoring/prometheus": pod("monitoring", "prometheus"),
+            "auth/authelia": pod("auth", "authelia"),
+            "world": entity("world"),
+            "remote-node": entity("remote-node"),
+        }
+        for what, peer in refused.items():
+            self.assertEqual(verdict(self.p, peer), "denied", what)
+
+    def test_no_deny_reaches_the_proxy_or_the_host(self):
+        for peer in (pod("edge", "edge-proxy"), entity("host"), entity("kube-apiserver")):
+            for port in (PORT, 9000):
+                self.assertNotEqual(verdict(self.p, peer, port), "denied", peer)
+
+    def test_every_selector_names_its_namespace(self):
+        # Cilium scopes a namespaced policy's selector that names no namespace to the policy's own: a deny meant
+        # for every other namespace would then cover nibe alone.
+        rules = self.p["spec"]["ingress"] + self.p["spec"]["ingressDeny"]
+        for sel in [s for r in rules for s in r.get("fromEndpoints") or []]:
+            keys = list(sel.get("matchLabels") or {}) + [e["key"] for e in sel.get("matchExpressions") or []]
+            self.assertIn(NS_KEY, [_key(k) for k in keys], sel)
+
+    def test_the_proxy_is_what_the_policy_names(self):
+        ds = one(EDGE / "proxy/daemonset.yaml", "DaemonSet", "edge-proxy")
+        self.assertEqual(ds["metadata"]["namespace"], "edge")
+        tpl = ds["spec"]["template"]
+        self.assertEqual(tpl["metadata"]["labels"]["app.kubernetes.io/name"], "edge-proxy")
+        self.assertFalse(tpl["spec"].get("hostNetwork"), "a host-network proxy would arrive as the host identity")
+
+
+class HeatPumpEgress(unittest.TestCase):
+    def test_every_namespace_but_nibe_is_denied_the_heat_pump(self):
+        p = one(OPS / "heat-pump-egress.yaml", "CiliumClusterwideNetworkPolicy")
+        spec = p["spec"]
+        self.assertEqual(spec["endpointSelector"], {"matchExpressions": [
+            {"key": "k8s:" + NS_KEY, "operator": "NotIn", "values": ["nibe"]}]})
+        self.assertEqual(spec["enableDefaultDeny"], {"egress": False, "ingress": False})  # subtracts only
+        self.assertEqual(spec["egressDeny"], [{"toCIDR": ["192.168.30.250/32"]}])
+        self.assertFalse({"egress", "ingress", "ingressDeny"} & set(spec))
+
+
+class Edge(unittest.TestCase):
+    def test_registry_host(self):
+        reg = yaml.safe_load((ROOT / "kubernetes/edge/hostnames.yaml").read_text(encoding="utf-8"))
+        h = reg["hosts"]["nibe"]
+        self.assertEqual({k: h[k] for k in ("exposure", "edge", "auth", "authelia_group", "access_gated", "lan_dns")},
+                         {"exposure": "public", "edge": "tunnel", "auth": "authelia", "authelia_group": "admins",
+                          "access_gated": True, "lan_dns": False})
+        self.assertEqual(h["backend"], {"url": "http://nibe.nibe.svc.cluster.local:80"})
+        self.assertTrue(h.get("publish", True))
+
+    def test_tunnel_route_is_the_proxy(self):
+        cm = one(EDGE / "cloudflared.yaml", "ConfigMap", "cloudflared-config")
+        rules = yaml.safe_load(cm["data"]["config.yaml"])["ingress"]
+        mine = [r for r in rules if "nibe" in str(r.get("hostname", ""))]
+        self.assertEqual(mine, [{"hostname": "nibe.chifor.me", "service": TUNNEL_LISTENER}])
+        self.assertLess(rules.index(mine[0]), len(rules) - 1)
+        self.assertEqual(rules[-1], {"service": "http_status:404"})
+
+    def test_tunnel_listener_strips_remote_headers_and_asks_authelia(self):
+        text = (EDGE / "proxy/Caddyfile").read_text(encoding="utf-8")
+        start = text.index("http://:8080 {")
+        tunnel = text[start:text.index("\n}\n", start)]
+        first_handle = tunnel.index("\t\thandle @h_")
+        self.assertIn("request_header -Remote-*", tunnel[:first_handle])
+        block = tunnel[tunnel.index("\t\thandle @h_nibe {"):]
+        block = block[:block.index("\n\t\t}\n")]
+        self.assertLess(block.index("import edge_authelia"), block.index("reverse_proxy http://nibe.nibe.svc.cluster.local:80"))
+
+    def test_access_app_before_the_record(self):
+        tf = (ROOT / "kubernetes/infra/cloudflare/access.tf").read_text(encoding="utf-8")
+        m = re.search(r'resource "cloudflare_zero_trust_access_application" "nibe" \{(.*?)\n\}', tf, re.S)
+        self.assertTrue(m, "no Access application `nibe`")
+        body = m.group(1)
+        self.assertRegex(body, r'\n\s*domain\s*=\s*"nibe\.chifor\.me"\n')
+        self.assertRegex(body, r'\n\s*type\s*=\s*"self_hosted"\n')
+        self.assertRegex(body, r'policies\s*=\s*\[\{ id = cloudflare_zero_trust_access_policy\.allow_me\.id, precedence = 1 \}\]')
+        self.assertNotIn("bypass", body)
+        dns = (ROOT / "kubernetes/infra/cloudflare/dns.tf").read_text(encoding="utf-8")
+        self.assertIn("cloudflare_zero_trust_access_application.nibe,", dns)
+        rec = json.loads((ROOT / "kubernetes/edge/dns-records.json").read_text(encoding="utf-8"))
+        self.assertEqual({k: rec["records"]["nibe"][k] for k in ("type", "proxied")}, {"type": "CNAME", "proxied": True})
+
+
+class FluxUnit(unittest.TestCase):
+    def test_suspended_and_confined(self):
+        ks = one(CLUSTER / "nibe.yaml", "Kustomization")["spec"]
+        self.assertIs(ks["suspend"], True)
+        self.assertEqual(ks["serviceAccountName"], "nibe-reconciler")
+        self.assertNotIn("decryption", ks)
+        self.assertEqual(ks["dependsOn"], [{"name": "nibe-operator"}])
+        auth = one(CLUSTER / "nibe-git-auth.yaml", "Kustomization")["spec"]
+        self.assertIs(auth["suspend"], True)
+        self.assertEqual(auth["decryption"], {"provider": "sops", "secretRef": {"name": "sops-age"}})
+
+    def test_operator_unit_is_live_and_holds_the_limits(self):
+        # Not suspended: the egress deny must be live before the firewall opens, the ingress limit before a pod exists.
+        self.assertNotIn("suspend", one(CLUSTER / "nibe-operator.yaml", "Kustomization")["spec"])
+        res = yaml.safe_load((OPS / "kustomization.yaml").read_text(encoding="utf-8"))["resources"]
+        for f in ("namespace.yaml", "admission-guards.yaml", "ingress-edge-proxy-only.yaml", "heat-pump-egress.yaml"):
+            self.assertIn(f, res)
+        ns = one(OPS / "namespace.yaml", "Namespace")["metadata"]["labels"]
+        self.assertEqual(ns["pod-security.kubernetes.io/enforce"], "restricted")
+
+    def test_no_credential_plumbing(self):
+        # The owner enters the heat pump's credential in the app's own settings: no OpenBao role, store or secret here.
+        self.assertFalse((CLUSTER / "nibe-credentials.yaml").exists())
+        self.assertFalse((OPS / "credentials").exists())
+        self.assertFalse((ROOT / "kubernetes/apps/infrastructure/security/openbao/nibe-provision-job.yaml").exists())
+        for f in sorted(OPS.glob("*.yaml")):
+            for d in docs(f):
+                self.assertNotIn(d["kind"], ("ExternalSecret", "SecretStore", "Secret"), f.name)
+
+
+if __name__ == "__main__":
+    unittest.main()

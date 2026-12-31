@@ -181,10 +181,9 @@ EXPECTED_LOCAL_PATHS = frozenset(
         "./kubernetes/apps/specpulse-move",
         "./kubernetes/apps/specpulse-move/recovery",
         # 2026-12-31 - the NIBE heat-pump app (clusters/ai/nibe*.yaml): its operator-owned prerequisites (namespace,
-        # quota, the reconciler's and applier's RBAC, admission guards, the cluster-wide heat-pump egress deny), its
-        # OpenBao credential delivery (wait: false) and the read-only deploy key for its own Flux unit. Added deliberately.
+        # quota, the reconciler's and applier's RBAC, admission guards, the ingress limit to the edge proxy, the
+        # cluster-wide heat-pump egress deny) and the read-only deploy key for its own Flux unit. Added deliberately.
         "./kubernetes/apps/infrastructure/nibe-operator",
-        "./kubernetes/apps/infrastructure/nibe-operator/credentials",
         "./kubernetes/apps/nibe-bootstrap",
     }
 )

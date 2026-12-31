@@ -48,8 +48,8 @@ INTENDED = {
     "sandbox-c1-apps": "new",
     # new (2026-12-30): Tracerig's demo console, private LAN admin tier behind Authelia; never in the tunnel.
     "tracerig": "new",
-    # new (2026-12-31): the NIBE heat-pump app, private LAN admin tier behind Authelia until the owner decides its
-    # exposure; not in the tunnel.
+    # new (2026-12-31, owner decision): the NIBE heat-pump app, Access-gated in the tunnel like pi, but cloudflared
+    # routes it to the proxy's tunnel listener (Authelia's headers are its authorization), not in the October fixture.
     "nibe": "new",
 }
 # Backends renumbered after the frozen routing: C1 (2026-12-30) moves dev-worker-1..4 to the Lab VLAN 3 at the same
@@ -1760,7 +1760,7 @@ class Parity(unittest.TestCase):
 
     def test_access_gated_set(self):
         """The hosts Cloudflare Access gates today (access.tf) are exactly the access_gated ones."""
-        gated = {"dw1", "dw2", "dw3", "dw4", "k8s", "hubble", "dsh", "pi", "proxmox", "qnap", "prometheus",
+        gated = {"dw1", "dw2", "dw3", "dw4", "k8s", "hubble", "dsh", "pi", "nibe", "proxmox", "qnap", "prometheus",
                  "alertmanager", "openbao"}
         ours = {n for n, h in self.reg["hosts"].items() if h["access_gated"]}
         self.assertEqual(ours, gated)

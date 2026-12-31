@@ -1,19 +1,22 @@
-# The NIBE S1155 heat-pump web app (cchifor/nibe, private), served at nibe.chifor.me (kubernetes/edge/hostnames.yaml,
-# Authelia admins). Its own Flux unit, in the shape of workbricks-c1.yaml: the app repo's deploy tree, reconciled by an
-# impersonated identity confined to the `nibe` namespace.
+# The NIBE S1155 heat-pump web app (cchifor/nibe, private), served at nibe.chifor.me (kubernetes/edge/hostnames.yaml:
+# public through the tunnel, Cloudflare Access, then Authelia admins at the edge proxy). Its own Flux unit, in the shape
+# of workbricks-c1.yaml: the app repo's deploy tree, reconciled by an impersonated identity confined to the `nibe`
+# namespace.
 #
 # SUSPENDED until (1) nibe-git-auth has applied the deploy key, (2) cchifor/nibe's deploy/gitops/flux/clusters/ailab
 # renders ONLY the HelmRelease (namespace nibe; no Namespace, quota, RBAC, Flux Kustomization or SOPS Secret: those are
-# operator-owned here), and (3) the heat pump's credential is in OpenBao (nibe-credentials.yaml). Resuming = drop
-# `suspend: true` here, in a reviewed PR, after checking that the path builds.
+# operator-owned here), and (3) the app's blocking changes from its review are merged there (the app authorizes writes
+# by the edge's Remote-Groups header; GET /api/settings returns no password). Resuming = drop `suspend: true` here, in
+# a reviewed PR, after checking that the path builds.
 #
 # THE BOUNDARY IS RBAC. The unit impersonates flux-system/nibe-reconciler (infrastructure/nibe-operator/
 # reconciler-rbac.yaml), which may write only HelmReleases, only in `nibe`. Admission (admission-guards.yaml) pins every
 # HelmRelease there to the namespaced applier nibe/nibe-helm and to this GitRepository's chart, so a commit to
 # cchifor/nibe can never make helm-controller install as itself (cluster-admin). Everything cluster-scoped or
-# security-relevant (the Namespace with Pod Security `restricted`, quotas, the applier's Role, the heat-pump egress
-# deny for every other namespace, the OpenBao delivery of the credential) is in THIS repo.
-# No SOPS decryption: the app's credential comes from OpenBao through External Secrets, not from the app repo.
+# security-relevant (the Namespace with Pod Security `restricted`, quotas, the applier's Role, the ingress limit to the
+# edge proxy, the heat-pump egress deny for every other namespace) is in THIS repo.
+# No SOPS decryption and no credential here: the owner enters the heat pump's credential in the app's own settings,
+# which it keeps on its volume.
 apiVersion: source.toolkit.fluxcd.io/v1
 kind: GitRepository
 metadata:
@@ -56,7 +59,7 @@ spec:
   retryInterval: 1m
   timeout: 10m
   dependsOn:
-    - name: nibe-operator # the namespace, the reconciler's and the applier's RBAC, the admission guards
+    - name: nibe-operator # the namespace, the RBAC, the admission guards, the ingress limit before any pod exists
   sourceRef:
     kind: GitRepository
     name: nibe

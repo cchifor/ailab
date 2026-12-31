@@ -342,6 +342,20 @@ hosts:
     # No Host override: pi-web refuses API requests whose Host is not in PI_WEB_ALLOWED_HOSTS (pi.chifor.me).
     backend: { url: "http://pi-web.pi-web.svc.cluster.local:80" }
     smoke: { status: 302, location_contains: "sso.chifor.me" }
+  # The NIBE S1155 heat-pump web app (cchifor/nibe; clusters/ai/nibe.yaml; owner decision 2026-12-31: public behind
+  # Cloudflare). It has no login of its own: it authorizes from Authelia's Remote-Groups header, and only admins may
+  # write to the heat pump. So, unlike dsh and pi, cloudflared sends it to this proxy's TUNNEL listener, never to the
+  # Service: the proxy strips client-sent Remote-* and asks Authelia on both listeners, and the nibe pods admit the
+  # proxy alone (infrastructure/nibe-operator/ingress-edge-proxy-only.yaml). Access (access.tf `nibe`) gates it first.
+  nibe:
+    exposure: public
+    edge: tunnel
+    auth: authelia
+    authelia_group: admins
+    access_gated: true
+    lan_dns: false
+    backend: { url: "http://nibe.nibe.svc.cluster.local:80" }
+    smoke: { status: 302, location_contains: "sso.chifor.me" }
   k8s:
     exposure: public
     edge: tunnel
@@ -535,18 +549,6 @@ hosts:
     access_gated: false
     lan_dns: false
     backend: { url: "http://tracerig.tracerig.svc.cluster.local:80" }
-    smoke: { status: 302, location_contains: "sso.chifor.me" }
-  # The NIBE S1155 heat-pump web app (cchifor/nibe; clusters/ai/nibe.yaml). It has no login of its own and it can
-  # write to the heat pump, so Authelia (admins) is its only gate. Private until the owner decides its exposure;
-  # going public = edge: tunnel + access_gated: true + an Access application (kubernetes/infra/cloudflare/access.tf)
-  # + a cloudflared route, as for pi and dsh. lan_dns stays false until the LAN smoke has passed.
-  nibe:
-    exposure: private
-    auth: authelia
-    authelia_group: admins
-    access_gated: false
-    lan_dns: false
-    backend: { url: "http://nibe.nibe.svc.cluster.local:80" }
     smoke: { status: 302, location_contains: "sso.chifor.me" }
 
   # ---- private, zone sandbox.chifor.me: the Workbricks cell c1's Apps (the router decides what it serves) --------

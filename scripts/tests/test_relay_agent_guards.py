@@ -620,7 +620,7 @@ ROOTS = {("GitRepository", "flux-system"): CLUSTER + "flux-system/gotk-sync.yaml
 BREAKGLASS = (
     *("kubernetes/apps/infrastructure/security/openbao/" + name for name in (
         "backup-exclusion.yaml", "chatgpt-provision-job.yaml", "devworker-provision-job.yaml", "dsh-provision-job.yaml",
-        "estate-provision-job.yaml", "home-net-unifi-provision-job.yaml", "nibe-provision-job.yaml", "raft-snapshot-provision-job.yaml", "raft-snapshot.yaml",
+        "estate-provision-job.yaml", "home-net-unifi-provision-job.yaml", "raft-snapshot-provision-job.yaml", "raft-snapshot.yaml",
         "relay-budget-provision-job.yaml", "relay-image-signing-provision-job.yaml", "relay-router-provision-job.yaml", "router-sessions-provision-job.yaml",
         "sp-identity-dump-provision-job.yaml", "strive-pg-harness-provision-job.yaml", "workbricks-c1-provision-job.yaml")),
     "kubernetes/apps/tofu-controller-proof/openbao-provision-job.yaml")

@@ -1,0 +1,64 @@
+# Who may connect to the nibe pods: the edge proxy, and the kubelet's probes. Nothing else in the cluster.
+#
+# WHY. The nibe app has no login of its own: it authorizes from Authelia's headers (Remote-Groups contains `admins`
+# means admin, and only an admin may write to the heat pump). Only the edge proxy may set those headers: both of its
+# listeners strip every client-sent Remote-* and then copy Authelia's (kubernetes/apps/apps/edge/proxy/Caddyfile,
+# `request_header -Remote-*`, `import edge_authelia`), and cloudflared sends nibe.chifor.me to the proxy's tunnel
+# listener, never to the Service (cloudflared.yaml). Any other caller that reached the pod could forge them.
+#
+# HOW. A CiliumNetworkPolicy, so that Cilium enforces it and Hubble shows every refusal (verdict DROPPED, "Policy denied
+# by denylist"). It selects every pod in the namespace, whatever labels the chart gives it.
+#   ingress      the allow-list: edge/edge-proxy, and the host for the kubelet's HTTP probes (/api/health), both on the
+#                container port 8000 only. Selecting the pods puts their ingress in default-deny.
+#   ingressDeny  what the allow-list already refuses, again as a deny, because a deny wins over EVERY allow, and the
+#                chart may write NetworkPolicies (helm-applier-rbac.yaml): its own policy admits edge/cloudflared by
+#                default (`admitCloudflared: true`), which a plain allow-list here would union with. The denies cover
+#                every pod outside `edge`, every pod in `edge` but the proxy (cloudflared and cloudflared-strive too),
+#                the outside world and the other nodes. `Exists` keeps reserved identities (the host) out of the first
+#                selector. The kubelet's host is not denied: on this cluster it also carries the kube-apiserver
+#                identity on the control-plane nodes, where the app may run. Egress is untouched (enableDefaultDeny).
+#
+# RESIDUAL (as heat-pump-egress.yaml's): the host entity is the node itself, so a process or host-network pod on the nibe
+# pod's own node (kube-system, monitoring, trident, metallb, cloud-power) can still reach port 8000. Cilium admits the
+# host to local pods anyway (allow-localhost, the default). Every other node is denied.
+#
+# CHECK after the app is deployed: `bash scripts/edge/nibe-ingress-check.sh` (forged Remote-* headers from other
+# namespaces must time out, the edge proxy's own request must answer, and Hubble must show the drops).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: nibe-ingress-edge-proxy-only
+  namespace: nibe
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  endpointSelector: {}
+  enableDefaultDeny:
+    ingress: true
+    egress: false
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: edge
+            app.kubernetes.io/name: edge-proxy
+      toPorts:
+        - ports:
+            - { port: "8000", protocol: TCP }
+    - fromEntities:
+        - host
+      toPorts:
+        - ports:
+            - { port: "8000", protocol: TCP }
+  ingressDeny:
+    - fromEntities:
+        - world
+        - remote-node
+    - fromEndpoints:
+        - matchExpressions:
+            - { key: k8s:io.kubernetes.pod.namespace, operator: Exists }
+            - { key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [edge] }
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: edge
+          matchExpressions:
+            - { key: app.kubernetes.io/name, operator: NotIn, values: [edge-proxy] }
