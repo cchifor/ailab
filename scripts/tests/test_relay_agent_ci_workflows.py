@@ -135,6 +135,15 @@ class Workflows(unittest.TestCase):
         for name in path_of_merges.NEIGHBOURS:
             self.assertIn(f"scripts/tests/{name}.py", paths)
 
+    def test_every_part_of_the_path_can_read_what_changed(self):
+        """`short_way` asks git for the merge base with main and for a tree without a change. Where a checkout does not have main, or a
+        step before leaves a file, every pull request is tested whole. That is safe, and nobody would notice it."""
+        for name, job in self.doc[PATH_OF_MERGES]["jobs"].items():
+            with self.subTest(name):
+                self.assertEqual([set(step) for step in job["steps"]], [{"uses", "with"}, {"name", "shell", "run"}])
+                self.assertEqual(job["steps"][0]["uses"].split("@")[0], "actions/checkout")
+                self.assertEqual(job["steps"][0]["with"], {"fetch-depth": 0}, "all of the history, with every branch")
+
     def test_no_job_that_a_pull_request_can_start_may_write(self):
         """Its label, its branch and its head can change while the job runs, so it changes nothing. Every workflow of this work. What holds
         a job to that is the right: the forge gives its token what `permissions` names and nothing else, and the runner hands every step
@@ -497,10 +506,10 @@ esac
 @unittest.skipUnless(shutil.which("git"), "git")
 class ShortWay(unittest.TestCase):
     """Which change is tested after the last merge of the path alone (`short_way`): one that touches no line with the name of this
-    work in it or in what it stands under. A repository made here, with the real filter of the workflow."""
+    work in it, in what it stands under or in what stands under it. A repository made here, with the real filter of the workflow."""
     HOST = "ansible/host_vars/ai-node3.yml"
     WORKFLOW = path_of_merges.WORKFLOW
-    UNNAMED = "at no line with relay_agent in it or above it"
+    UNNAMED = "at no line with relay_agent in it, above it or under it"
     BEFORE = {
         "inventory/hosts.yml": "all:\n  a-runner: 192.0.2.1\n", "ansible/site.yml": "- hosts: all\n",
         "ansible/roles/pr_reviewer/defaults/main.yml": "paths:\n  - scripts/relay_agent_site.py\n  - scripts/another.py\n",
@@ -552,7 +561,7 @@ class ShortWay(unittest.TestCase):
 
     def assertNamed(self, files, rel, line):
         """The change is tested whole, for LINE of REL."""
-        self.assertEqual(self.way(files), (False, f"{rel} is changed at a line with relay_agent in it or above it: {line}"))
+        self.assertEqual(self.way(files), (False, f"{rel} is changed at a line with relay_agent in it, above it or under it: {line}"))
 
     def test_a_common_file_alone_is_short_and_the_log_names_it(self):
         inventory = self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2")
@@ -624,8 +633,40 @@ class ShortWay(unittest.TestCase):
                 self.assertEqual(ours.count(old), 1)
                 self.assertEqual(self.way({rel: ours.replace(old, new)}), (True, f"only {rel} changed, {self.UNNAMED}"))
 
+    def test_a_line_that_a_line_with_the_name_stands_under_is_tested_whole(self):
+        """In the old file or in the new one. A line beside one with the name is one of others: that is meant (`named_line`)."""
+        rel = "ansible/site.yml"
+        ours = ("- hosts: all\n  tags: a\n  vars:\n    b: 1\n  roles:\n    - role: another\n      tags: c\n    - role: more\n      vars:\n"
+                "        relay_agent_a: 1\n  tasks:\n    # relay_agent_vnet_dns is not here\n    - ping: d\n"
+                "- hosts: some\n  tags: e\n\n  # relay-agent: nothing here\n")
+        self.on_main({rel: ours})
+        for name, old, new, line in (
+                ("the entry of a list that all of it is", "- hosts: all\n", "- hosts: few\n", "-- hosts: all"),
+                ("a key", "  roles:\n", "  pre_roles:\n", "-  roles:"),
+                ("the entry right above", "    - role: more\n", "    - role: less\n", "-    - role: more"),
+                ("a key that comes between", "      vars:\n", "      vars:\n       with:\n", "+       with:"),
+                ("a key that goes away", "    - role: more\n      vars:\n", "    - role: more\n", "-      vars:"),
+                ("a key over a comment with the name", "  tasks:\n", "  post_tasks:\n", "-  tasks:"),
+                ("the entry over a comment at its end", "- hosts: some\n", "- hosts: none\n", "-- hosts: some")):
+            with self.subTest(name):
+                self.assertEqual(ours.count(old), 1)
+                self.assertNamed({rel: ours.replace(old, new)}, rel, line)
+        for name, old, new in (("beside the key that has it", "tags: a", "tags: f"), ("a key beside it, with what is under it",
+                               "  vars:\n    b: 1\n", ""), ("the entry before", "- role: another", "- role: others"),
+                               ("in the entry before", "tags: c", "tags: f"), ("the entry after a comment", "- ping: d", "- ping: f"),
+                               ("a comment stands under what is less far in, and not under what is before it", "tags: e", "tags: f")):
+            with self.subTest(name):
+                self.assertEqual(ours.count(old), 1)
+                self.assertEqual(self.way({rel: ours.replace(old, new)}), (True, f"only {rel} changed, {self.UNNAMED}"))
+        recipes = "another *args:\n    true\n    bash scripts/relay-agent-store.sh\n\n# relay-agent-check: not that one\nmore:\n    true\n"
+        self.on_main({"justfile": recipes})
+        self.assertNamed({"justfile": recipes.replace("another *args", "another")}, "justfile", "-another *args:")
+        self.assertEqual(self.way({"justfile": recipes.replace("    true\n    bash", "    false\n    bash")})[0], True)
+        self.assertEqual(self.way({"justfile": recipes.replace("more:", "less:")})[0], True)
+
     def test_what_goes_on_in_the_next_lines_wherever_they_stand_is_tested_whole(self):
-        """YAML does not look at how far in a line stands inside of a bracket or a quote. No file has this below the name today."""
+        """YAML does not look at how far in a line stands inside of a bracket or a quote, and just does not inside of a bracket, a string of
+        three quotes or a command, or after a backslash. No file has this below the name today."""
         rel, said = self.HOST, "what changed cannot be read: ValueError: a line with relay_agent in it or above it goes on in the next one"
         for name, ours, old, new in (
                 ("a list", "relay_agent_a: [\n/mnt/a,\n/mnt/b\n]\n", "/mnt/b", "/mnt/c"),
@@ -647,8 +688,29 @@ class ShortWay(unittest.TestCase):
                 self.assertNotEqual(yaml.safe_load(before)["relay_agent_a"], yaml.safe_load(after)["relay_agent_a"])
                 self.on_main({rel: before})
                 self.assertEqual(self.way({rel: after}), (False, said))
-        self.on_main({"justfile": "relay-agent-args := (\n'a' +\n'b'\n)\n"})
-        self.assertEqual(self.way({"justfile": "relay-agent-args := (\n'a' +\n'c'\n)\n"}), (False, said))
+        for name, value in (  # in the justfile, each with a line that is no more than "b"
+                ("a bracket", "(\n'a' + '''\nb\n''')"), ("a backslash", "'a' + \\\nb\n"), ("a backslash and a comment", "a + \\ # c\nb\n"),
+                ("a command", "`echo a\nb\n`"), ("a command in three backticks", "```\necho a\nb\n```"),
+                ("with a command of one backtick in it", "```echo `date`\nb\n```"),
+                ("a string in three quotes", "'''it's\nb\n'''"), ("the same with a letter before it", "x'''\nb\n'''"),
+                ("a string in three double quotes", "\"\"\"say \"a\nb\n\"\"\"")):
+            with self.subTest(name):
+                before = f"relay-agent-args := {value}\n"
+                self.assertEqual(before.count("\nb\n"), 1)
+                self.on_main({"justfile": before})
+                self.assertEqual(self.way({"justfile": before.replace("\nb\n", "\nc\n")}), (False, said))
+        # Not open, and yet it counts as open: the program does not say of these what they are.
+        for name, ours in (("an apostrophe in a word", "relay_agent_a: it's\n"), ("a # in a string", "relay_agent_a: \"disk # 2\"\n")):
+            with self.subTest(name):
+                self.on_main({rel: "swap: 1\n" + ours})
+                self.assertEqual(self.way({rel: "swap: 2\n" + ours}), (False, said))
+        # A line of a recipe that ends in a backslash: the next one is a line of the recipe too, so it stands under the name.
+        before = ("a := 'a' + \\\n'b'\nrelay-agent-a := '''it's''' + `echo \"a` + ```echo `date` | wc``` # it is not \\\n"
+                  "relay-agent-b := \"\"\"it is \"a\" now\"\"\"\n"
+                  "relay-agent-look:\n    bash look.sh \\\n      --all\n\nanother:\n    true\n")
+        self.on_main({"justfile": before})
+        self.assertEqual(self.way({"justfile": before.replace("true", "false")}), (True, f"only justfile changed, {self.UNNAMED}"))
+        self.assertNamed({"justfile": before.replace("--all", "--one")}, "justfile", "-      --all")
         # What ends on its own line, and what others have over several.
         before = ("swap: 1\npaths: [\n/mnt/c\n]\n"
                   "relay_agent_a: \"{{ relay_agent_b == 'present' }}\"\nrelay_agent_b: \"present\" # the host's (one\n"
@@ -695,6 +757,19 @@ class ShortWay(unittest.TestCase):
             self.assertEqual(text.count(line), 2)
             text = text.replace(line, "")
         self.assertEqual(self.way({self.WORKFLOW: text, "scripts/relay_agent_site.py": "2\n", **inventory})[0], False)
+
+    def test_an_entry_of_the_filter_that_the_forge_may_read_in_another_way_is_tested_whole(self):
+        """Why: for the forge `**/` can be no directory too, so docs/another.md belongs to the first one, and fnmatch does not find it."""
+        files = {**self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2"), "docs/another.md": "2\n"}
+        text, last = (ROOT / self.WORKFLOW).read_text(encoding="utf-8"), '      - "justfile"\n'
+        for entry in ("docs/**/another.md", "**/another.md", "!docs/another.md", "docs/anotherx?.md", "docs/an+other.md", "docs/[a-z]*.md",
+                      "docs/another\\\\.md"):
+            with self.subTest(entry):
+                self.on_main({self.WORKFLOW: text.replace(last, f'{last}      - "{entry}"\n', 1)})
+                self.assertEqual(self.way(files), (False, "what changed cannot be read: ValueError: the filter has " + entry.replace(
+                    "\\\\", "\\") + ", which the forge may read in another way"))
+        self.on_main({self.WORKFLOW: text.replace(last, f'{last}      - "docs/*/**"\n', 1)})
+        self.assertEqual(self.way(files), (True, f"only inventory/hosts.yml changed, {self.UNNAMED}"))
 
     def test_a_commit_of_main_is_tested_whole(self):
         inventory = self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2")

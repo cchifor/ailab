@@ -634,45 +634,56 @@ WORKFLOW = ".gitea/workflows/relay-agent-path-of-merges.yaml"
 COMMON = ("ansible/host_vars/ai-node*.yml", "ansible/roles/pr_reviewer/defaults/main.yml", "ansible/site.yml", "inventory/hosts.yml",
           "justfile")
 OURS = re.compile(r"relay[-_]agent", re.IGNORECASE)
-# A string that ends on its line. An apostrophe in a word does not begin one.
-STRING = re.compile(r"""(?<!\w)(?:"(?:\\.|[^"\\])*"|'[^']*')""")
+# A string or a command that ends on its line. An apostrophe in a word does not begin one. Three quotes or backticks in a row, as the
+# justfile has them, end only at three more.
+CLOSED = re.compile(r"""("{3}|'{3}|`{3}).*?\1|(?<!\w)(?!"{3}|'{3})(?:"(?:\\.|[^"\\])*"|'[^']*')|`[^`]+`""")
 
 
-def goes_on(text):
-    """Whether TEXT, a line, leaves a bracket or a quote open, or begins a block string (| or >). In doubt it does."""
-    text = STRING.sub("", re.split(r"\s#", text)[0])
-    return bool(re.search(r"""["']|[|>][-+\d]*\s*$""", text)) or sum(map(text.count, "[{(")) != sum(map(text.count, "]})"))
+def goes_on(line):
+    """Whether LINE leaves a bracket, a quote or a backtick open, begins a block string (| or >), or ends in a backslash. The backslash
+    counts only where the line is not indented: an indented one is a line of a recipe, and so is the next one then. In doubt the
+    line goes on: an apostrophe in a word counts as an open quote, and so does a string with a " #" in it."""
+    text = CLOSED.sub("", re.split(r"\s#", line)[0]).rstrip()
+    if text.endswith("\\") and not line[:1].isspace():
+        return True
+    return bool(re.search(r"""["'`]|[|>][-+\d]*$""", text)) or sum(map(text.count, "[{(")) != sum(map(text.count, "]})"))
 
 
 def named_line(diff):
-    """The first line in DIFF, which holds one whole file, that changed and has our name in it or in a line that it stands under: a
-    key, an entry of a list, a recipe. Or that did not change, and by the change of another one came under the name or out of it; a
-    comment and an empty line do not count there. None when there is none.
+    """The first line in DIFF, which holds one whole file, that counts. None when there is none. Three kinds count:
+      - one that changed and has our name in it or in a line that it stands under: a key, an entry of a list, a recipe;
+      - one that changed and has a line with our name under it, in the old file or in the new one;
+      - one that did not change, and by the change of another one came under the name or out of it, unless it is a comment or empty.
+    A changed line BESIDE one with the name does not count, and that is meant: the `tags` of a play whose `roles` name one of ours. The
+    path changes only the lines of this work, so that change is the same after every merge, and the tests after the last one judge it.
     What a line stands under is told by how far in it stands. In a value that goes on over several lines that need not be so: with
     such a one under our name the file counts as one that cannot be read."""
     _, shown, lines = diff.partition("\n@@")
     if not shown:
         raise ValueError("git shows no changed line of a changed file")
-    # In the old file and in the new one, what the next line can stand under: (how far in, whether the name is in it or above it).
+    lines, found = lines.split("\n")[1:], []
+    # In the old file and in the new one, what the next line can stand under: (how far in, whether the name is in it or above it, where).
     above = {"-": [], "+": []}
-    for line in lines.split("\n")[1:]:
+    for number, line in enumerate(lines):
         sign, text = line[:1], line[1:].strip()
         if sign not in ("=", "-", "+", "\\"):
             raise ValueError("git shows a line without a sign")
         key = text and not text.startswith("#")  # a comment and an empty line belong to what stands before them
+        depth = 2 * (len(line) - len(line[1:].lstrip())) + text.startswith("-")  # a list may stand as far in as its key
         named = []
         for keys in (above[side] for side in "-+" if sign in ("=", side)):
             if key:
-                depth = 2 * (len(line) - len(line[1:].lstrip())) + text.startswith("-")  # a list may stand as far in as its key
                 while keys and keys[-1][0] >= depth:
                     keys.pop()
-                keys.append((depth, bool(OURS.search(text) or keys and keys[-1][1])))
+                keys.append((depth, bool(OURS.search(text) or keys and keys[-1][1]), number))
             named.append(bool(OURS.search(text) or keys and keys[-1][1]))
+            if OURS.search(text):  # a comment with the name too, but only under what stands less far in: it often opens the next part
+                found += [at for far, _, at in keys if far < depth and lines[at][0] != "="]
         if any(named) and (sign != "=" or key and not all(named)):
-            return line
-        if key and any(named) and goes_on(text):
+            found.append(number)
+        if key and any(named) and goes_on(line[1:]):
             raise ValueError("a line with relay_agent in it or above it goes on in the next one")
-    return None
+    return lines[min(found)] if found else None
 
 
 def short_way(root):
@@ -684,8 +695,12 @@ def short_way(root):
         changed = [rel for rel in command(root, "git", "diff", "--name-only", "--no-renames", "-z", base, "HEAD").split("\0") if rel]
         if not changed:
             return False, "nothing is changed against main: this is a commit of main"
-        # The filter of main, not that of the change. `*` matches a `/` here, so it finds more than the forge does, never less.
+        # The filter of main, not that of the change. `*` matches a `/` here, so it finds more than the forge does, never less. That
+        # does not hold for an entry with one of the forge's other signs: `**/` is no directory there too, and `!` takes files out.
         filters = yaml.safe_load(command(root, "git", "show", f"{base}:{WORKFLOW}"))[True]["pull_request"]["paths"]
+        others = [path for path in filters if re.search(r"^!|\*\*/|[?+\[\]\\]", path)]
+        if others:
+            raise ValueError(f"the filter has {others[0]}, which the forge may read in another way")
         own = [rel for rel in changed if any(fnmatch.fnmatchcase(rel, path) for path in filters if path not in COMMON)]
         if own:
             return False, f"{own[0]} is a file of this work" + (f", and {len(own) - 1} more are" if own[1:] else "")
@@ -699,8 +714,8 @@ def short_way(root):
             line = named_line(command(root, "git", "diff", "--text", "--unified=1000000", "--output-indicator-context==", "--no-renames",
                                       "--no-color", "--no-ext-diff", "--no-textconv", base, "HEAD", "--", rel))
             if line:
-                return False, f"{rel} is changed at a line with relay_agent in it or above it: {line[:120]}"
-        return True, f"only {', '.join(common)} changed, at no line with relay_agent in it or above it"
+                return False, f"{rel} is changed at a line with relay_agent in it, above it or under it: {line[:120]}"
+        return True, f"only {', '.join(common)} changed, at no line with relay_agent in it, above it or under it"
     except Exception as error:  # noqa: BLE001 - whatever it was, nobody knows what changed
         return False, f"what changed cannot be read: {type(error).__name__}: {' '.join(str(error).split())[:300]}"
 

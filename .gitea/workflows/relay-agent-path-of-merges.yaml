@@ -12,11 +12,12 @@
 # scripts/gitea-owner-merge.sh waits by itself, 120 polls of 30 seconds: a merge of this work takes OWNER_MERGE_MAX_POLLS=200.
 #
 # A PULL REQUEST OF OTHERS IS SHORT. Five entries of the filter below are files that this work shares with the rest of the
-# repository (`COMMON` in the program). When only those changed, and no line was touched that has relay_agent or relay-agent in it
-# or in a key, a list entry or a recipe above it, each job makes every merge and runs its tests after the last one alone, and its
-# log says what it left out. A line for this work that does not have the name counts as one of others. The program decides that
-# itself, by git, so the jobs are the same five every time. Whatever it cannot read is tested whole. MAIN ALWAYS IS: a push ends
-# the run of the push before it (`concurrency`), so its run speaks for both.
+# repository (`COMMON` in the program). When only those changed, and no line was touched that has relay_agent or relay-agent in it,
+# in a key, a list entry or a recipe above it or in a line under it, each job makes every merge and runs its tests after the last
+# one alone, and its log says what it left out. A line for this work that does not have the name counts as one of others, and so
+# does one beside a line with the name. The program decides that itself, by git, so the jobs are the same five every time: it needs
+# all of the history (fetch-depth: 0). Whatever it cannot read is tested whole. MAIN ALWAYS IS: a push ends the run of the push
+# before it (`concurrency`), so its run speaks for both.
 #
 # NO SECRET IS READ and nothing is reached: no `secrets` context below. The tests run without a proxy that answers.
 name: relay-agent-path-of-merges
