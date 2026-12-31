@@ -1142,8 +1142,9 @@ python scripts/relay-operator.py call approve-host <host-uuid> --expect-name dev
   (the default socket). A missing field refuses, and so does a malformed row of any host. A refusal prints what the hub
   showed. Any change of a request raises its revision, and the hub approves only the revision that was sent.
 - **One host for each name.** It also refuses when another host with this name is approved already, and says its ID. The
-  others with the name, such as the old entry of a machine that was set up anew, are listed under `sameName` with their
-  state and refuse nothing.
+  old entry of a machine that was set up anew still reads `approved`, also offline, until an administrator uses Block on
+  it in Fleet; then run the call again. Waiting, expired and blocked hosts with the name are listed under `sameName`
+  with their state and refuse nothing.
 - **One approval, read back.** It sends one `POST` and never repeats it, also not without an answer. Then it lists the
   hosts again. Exit 0 only when the host reads `approved`, not revoked, at revision N+1, with everything else above as
   before, and every other host is still listed with its name, state, owner and (outside Relay environments) revision.

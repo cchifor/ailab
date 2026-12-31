@@ -1149,8 +1149,8 @@ def approve_host(c: Client, hid: str, name: str, revision: int, account: str, so
     same = {"name": name, "lifecycle_owner": "external", "owner_id": None, "connect_origin": {"kind": "anonymous"},
             "metadata.account": account, "metadata.scope": "account", "metadata.sockets": sockets}
     hosts = {h["id"]: h for h in list_hosts_raw(c)}
-    # The old entry of a machine that was set up anew may stand beside it, but not an approved one: the decision covers
-    # one host for each name, so its key ends with that host's approval.
+    # The decision covers one host for each name, so an approved one refuses, also offline: the old entry of a machine
+    # that was set up anew reads approved until an administrator blocks it. Waiting, expired and blocked ones do not.
     twins = [h for h in hosts.values() if h["name"] == name and h["id"] != hid]
     report: dict = {"op": "approve-host", "ownerDecision": decision, "sent": False,
                     "before": approval_view(hosts.get(hid)),
