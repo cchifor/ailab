@@ -433,7 +433,8 @@ They differ in the group of `@hard_deny`, which had 570 packets then and has 644
 - 100 attempts came later: five targets in `192.168.3.0/24`; in `192.168.2.0/24` tcp 443 on 59 addresses, and 30 targets on other ports with
   33 attempts; and tcp 443 on the three addresses of `192.168.0.0/24` that the agents' own host, the registry and the edge had then, which
   another rule counted or let through;
-- 26 are gone, all in `192.168.0.0/24`: the other ports of machines whose address is in one of the two other networks now.
+- 26 are gone, all in `192.168.0.0/24`: the other ports of machines whose address is in one of the two other networks now. The neighbour
+  cluster's first host is one of them: `192.168.0.20:22` went, and `192.168.2.20:22` is one of the 30 targets above.
 
 In two more things a host is different. When every row passed and `short` names something all the same, look at them first:
 
