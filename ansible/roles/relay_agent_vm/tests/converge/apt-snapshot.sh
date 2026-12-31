@@ -81,11 +81,15 @@ tell_apt "$STATE"
 stops another "apt has lists that are not of the state $OTHER" -e "relay_agent_vm_apt_snapshot=$OTHER"
 tell_apt "$STATE"
 stops form "relay_agent_vm_apt_snapshot must be" -e "relay_agent_vm_apt_snapshot=2026-12-24"
-# An earlier boot of the machine had a state and this one has none: with what that boot left, and with the same words in another file.
-stops leftover "although relay_agent_vm_apt_snapshot is none" -e relay_agent_vm_apt_snapshot=none
+# An earlier boot of the machine had a state and this one has none: with what that boot left, with the same words in another file, and with
+# a source that names the state itself.
+stops leftover "but apt goes by a state of the archives" -e relay_agent_vm_apt_snapshot=none
 mv "$SETTING" /etc/apt/apt.conf.d/99other
-stops elsewhere "apt is set to the state" -e relay_agent_vm_apt_snapshot=none
+stops elsewhere "$SETTING is not there" -e relay_agent_vm_apt_snapshot=none
 rm -f /etc/apt/apt.conf.d/99other
+printf 'Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble\nComponents: main\nSnapshot: %s\n' "$STATE" > /etc/apt/sources.list.d/other.sources
+stops source "/etc/apt/sources.list.d/other.sources" -e relay_agent_vm_apt_snapshot=none
+rm -f /etc/apt/sources.list.d/other.sources
 
 # ---- the state ----
 tell_apt "$STATE"

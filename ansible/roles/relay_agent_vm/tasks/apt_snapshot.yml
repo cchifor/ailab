@@ -22,13 +22,22 @@
 - name: See to it that without a state apt goes by none
   when: relay_agent_vm_apt_snapshot == 'none'
   block:
-    # Of all its files together, whichever one sets it. Nothing on stdout: no state.
+    # Its configuration, whichever file sets it. Nothing on stdout: no state.
     - name: Ask apt which state it goes by
       ansible.builtin.command:
         argv: [apt-config, dump, --format, "%v", APT::Snapshot]
       register: relay_agent_vm_apt_state
       changed_when: false
       check_mode: false
+
+    # A source may name one too, as an option of its own or in its address, and apt-config does not say that. Exit status 1: none does.
+    - name: Look for a state in apt's sources
+      ansible.builtin.command:
+        argv: [grep, -rliE, '^[^#]*snapshot(:[[:space:]]*|=|\.ubuntu\.com/ubuntu/)[0-9]{8}T[0-9]{6}Z', /etc/apt]
+      register: relay_agent_vm_apt_sources
+      changed_when: false
+      check_mode: false
+      failed_when: relay_agent_vm_apt_sources.rc not in [0, 1]
 
     - name: Look for the build's setting of apt
       ansible.builtin.stat:
@@ -39,10 +48,13 @@
       ansible.builtin.assert:
         that:
           - relay_agent_vm_apt_state.stdout == ''
+          - relay_agent_vm_apt_sources.rc == 1
           - not relay_agent_vm_apt_setting_file.stat.exists
         fail_msg: >-
-          apt is set to the state '{{ relay_agent_vm_apt_state.stdout }}' of the archives, or {{ relay_agent_vm_apt_setting }} is there,
-          although relay_agent_vm_apt_snapshot is none. The boot command of the build VM takes that file away.
+          relay_agent_vm_apt_snapshot is none, but apt goes by a state of the archives. Its configuration says
+          '{{ relay_agent_vm_apt_state.stdout }}'; sources that name one: '{{ relay_agent_vm_apt_sources.stdout_lines | join(' ') }}';
+          {{ relay_agent_vm_apt_setting }} is {{ 'there' if relay_agent_vm_apt_setting_file.stat.exists else 'not there' }}, and the boot
+          command of the build VM should have taken it away.
         quiet: true
 
 - name: Bring the packages of Ubuntu's image to that state

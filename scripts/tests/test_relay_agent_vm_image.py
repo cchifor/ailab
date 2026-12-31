@@ -1186,23 +1186,50 @@ class AptSnapshot(unittest.TestCase):
         for one, runs in ((without, [True, False]), (block, [False, True])):
             when = e.compile_expression(one["when"])
             self.assertEqual([when(relay_agent_vm_apt_snapshot=given) for given in ("none", STATE)], runs)
-        self.assertEqual([module_of(task)[0].rpartition(".")[2] for task in without["block"]], ["command", "stat", "assert"], "they only read")
+        modules = [module_of(task)[0].rpartition(".")[2] for task in without["block"]]
+        self.assertEqual(modules, ["command", "command", "stat", "assert"], "they only read")
 
     def test_without_a_state_apt_has_to_go_by_none(self):
         """An earlier boot of the build machine had a time and this one has none: what that boot told apt is of no use to this build, which
         says `none`. The boot command takes the file away (test_relay_agent_vm_build_seed.py), and the role stops when a state is set."""
-        ask, look, stop = yaml.safe_load((ROLE / "tasks/apt_snapshot.yml").read_text(encoding="utf-8"))[1]["block"]
-        # As the build program asks it, of all the files that set something: the state, or nothing.
+        ask, search, look, stop = yaml.safe_load((ROLE / "tasks/apt_snapshot.yml").read_text(encoding="utf-8"))[1]["block"]
+        # As the build program asks it, of apt's whole configuration: the state, or nothing.
         self.assertEqual(ask["ansible.builtin.command"]["argv"], ["apt-config", "dump", "--format", "%v", "APT::Snapshot"])
         self.assertEqual(look["ansible.builtin.stat"]["path"], "{{ relay_agent_vm_apt_setting }}")
         self.assertFalse([task["name"] for task in (ask, look, stop) if "failed_when" in task])
-        for state, there, fine in (("", False, True), (STATE, True, False), (STATE, False, False), ("", True, False)):
-            with self.subTest(state=state, there=there):
-                said = {ask["register"]: {"stdout": state}, look["register"]: {"stat": {"exists": there}}}
-                self.assertEqual(all(env().compile_expression(c)(**said) for c in stop["ansible.builtin.assert"]["that"]), fine)
-        said = env().from_string(stop["ansible.builtin.assert"]["fail_msg"]).render(
-            relay_agent_vm_apt_setting=VARS["relay_agent_vm_apt_setting"], **{ask["register"]: {"stdout": STATE}})
-        self.assertIn(f"apt is set to the state '{STATE}' of the archives, or {VARS['relay_agent_vm_apt_setting']} is there", said)
+        # grep's own exit status: 0 it found one, 1 it found none, 2 it could not look.
+        failed = env().compile_expression(search["failed_when"])
+        self.assertEqual([failed(**{search["register"]: {"rc": rc}}) for rc in (0, 1, 2)], [False, False, True])
+        for state, rc, there in ((state, rc, there) for state in ("", STATE) for rc in (0, 1) for there in (False, True)):
+            with self.subTest(state=state, rc=rc, there=there):
+                said = {ask["register"]: {"stdout": state}, search["register"]: {"rc": rc}, look["register"]: {"stat": {"exists": there}}}
+                self.assertEqual(all(env().compile_expression(c)(**said) for c in stop["ansible.builtin.assert"]["that"]),
+                                 state == "" and rc == 1 and not there)
+        setting = VARS["relay_agent_vm_apt_setting"]
+        said = env().from_string(stop["ansible.builtin.assert"]["fail_msg"]).render(relay_agent_vm_apt_setting=setting, **{
+            ask["register"]: {"stdout": STATE}, search["register"]: {"stdout_lines": ["/etc/apt/a", "/etc/apt/b"]},
+            look["register"]: {"stat": {"exists": False}}})
+        self.assertIn(f"Its configuration says '{STATE}'; sources that name one: '/etc/apt/a /etc/apt/b'; {setting} is not there", said)
+
+    @unittest.skipUnless(POSIX and shutil.which("grep"), "needs grep")
+    def test_a_state_that_a_source_names_is_found(self):
+        search = yaml.safe_load((ROLE / "tasks/apt_snapshot.yml").read_text(encoding="utf-8"))[1]["block"][1]
+        *command, where = search["ansible.builtin.command"]["argv"]
+        self.assertEqual(where, "/etc/apt")
+        ubuntu = "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble noble-updates\nComponents: main universe\n"
+        for file, text, found in (
+                ("sources.list.d/ubuntu.sources", ubuntu, False), ("sources.list.d/ubuntu.sources", ubuntu + f"Snapshot: {STATE}\n", True),
+                ("sources.list.d/ubuntu.sources", ubuntu + "Snapshot: enable\n", False),  # goes by apt's configuration, which is asked
+                ("sources.list.d/ubuntu.sources", ubuntu + f"# Snapshot: {STATE}\n", False),
+                ("sources.list", "deb http://archive.ubuntu.com/ubuntu noble main\n", False),
+                ("sources.list", f"deb [arch=amd64 snapshot={STATE}] http://archive.ubuntu.com/ubuntu noble main\n", True),
+                ("sources.list", f"deb https://snapshot.ubuntu.com/ubuntu/{STATE} noble main\n", True),
+                ("sources.list", f"# deb https://snapshot.ubuntu.com/ubuntu/{STATE} noble main\n", False)):
+            with self.subTest(file=file, text=text), tempfile.TemporaryDirectory() as scratch:
+                (Path(scratch) / "sources.list.d").mkdir()
+                (Path(scratch) / file).write_text(text, encoding="utf-8")
+                done = subprocess.run([*command, scratch], capture_output=True, text=True, timeout=60)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, f"{scratch}/{file}\n", "") if found else (1, "", ""))
 
     def test_the_kernel_is_held_for_the_upgrade_and_not_after_it(self):
         block = yaml.safe_load((ROLE / "tasks/apt_snapshot.yml").read_text(encoding="utf-8"))[2]["block"]
@@ -1262,7 +1289,8 @@ class AptSnapshot(unittest.TestCase):
                 if module in ("ansible.builtin.command", "ansible.builtin.shell", "ansible.builtin.raw"):
                     text = json.dumps(args)
                     asked += [task["name"]] if re.search(r"\b(apt|apt-get|apt-mark|aptitude|dpkg|snap)\b", text) else []
-            self.assertEqual(asked, ["Ask apt which state it goes by", "Hold the kernel", "Hold the kernel no longer"])
+            self.assertEqual(asked, ["Ask apt which state it goes by", "Look for a state in apt's sources",
+                                     "Hold the kernel", "Hold the kernel no longer"])
 
     def test_nothing_restarts_the_units_of_the_build(self):
         play, = yaml.safe_load(PLAYBOOK.read_text(encoding="utf-8"))

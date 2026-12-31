@@ -1032,8 +1032,11 @@ class Image(Case):
         self.signed[tag] = review.release.encode_signature_message(document, "vault:v1:" + base64.b64encode(b"0" * 9).decode())
         return tag
 
-    def run_with(self, state=None, about=None, applied=None, *rows, days=(None, None), **over):
-        """DAYS: that of the Ubuntu image in the template and that of its packages, as the report says them."""
+    def run_with(self, state=None, about=None, applied=None, *rows, days=None, **over):
+        """DAYS: that of the Ubuntu image in the template and that of its packages, as the report says them. A template that is reported
+        without DAYS has those that main asks for, as a run writes them: a missing day alone offers nothing, so where nothing is offered
+        it would hide what the test is about."""
+        days = days or (self.days() if state == "template" else (None, None))
         image = {"state": state, "release": about, "ubuntu": days[0], "packages": days[1], "applied_sequence": applied}
         code, out = self.run_main(self.report(*rows, image=image, **over), facts=FACTS, signatures=self.signed)
         self.assertEqual(code, 0, out)
@@ -1175,7 +1178,7 @@ class Image(Case):
         self.pull("a person takes the protection off")
         self.assertEqual({key for key, value in rendered().items() if value != before[key]}, {"protection"})
         planned()
-        self.assertEqual(self.run_with(*there, 1)[0], [], "a report that says no day yet")
+        self.assertEqual(self.run_with(*there, 1, days=(None, None))[0], [], "a report that says no day yet")
         self.assertEqual(self.run_with(*there, 1, days=built)[0], [review.PROTECTION_BRANCH])
         # 2. the three lines of the Ubuntu image: an input of the build VM changes, and its release does not
         before = rendered()
@@ -1299,8 +1302,8 @@ class Image(Case):
         text = (self.root / site.INPUTS).read_text(encoding="utf-8")
         (self.root / site.INPUTS).write_bytes(review.PROTECTION.sub(r"\1false", text).encode())
         self.pull("teardown")
-        for state in ("template", "failed"):
-            self.assertEqual(self.run_with(state, "relay-agent-host-1", 1)[0], [], state)
+        for state in ("template", "failed"):  # the first one with both days that main asks for: nothing but the teardown is in the way
+            self.assertEqual(self.run_with(state, "relay-agent-host-1", 1, days=self.days())[0], [], state)
 
 
 class Parser(unittest.TestCase):

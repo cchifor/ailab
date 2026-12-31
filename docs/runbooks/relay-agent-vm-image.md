@@ -219,8 +219,8 @@ is built, and the template is replaced.**
   because the build seed belongs to a host release and the time has to move without one. The seed reads it before cloud-init installs the
   first package and makes it a setting of apt. The disk goes before the VM becomes the template; the role removes the setting at its end,
   and the image check fails on an image that still has it. So who installs a package in an agent VM gets it as Ubuntu has it on that day.
-  Without a time there is no such setting: the seed takes away what an earlier boot of the build VM has set, and the role stops when apt
-  goes by a time all the same.
+  Without a time there is no such setting: the seed takes away what an earlier boot of the build VM has set. Then the role asks for apt's
+  configuration (`apt-config`) and looks through the sources in `/etc/apt`, and stops when one of the two names a time.
 - **There is no way around it.** When the archive does not answer, or refuses the time, the build ends red and takes nothing from the
   archives of the day instead; the Job names it (`apt_snapshot_failed`, or `no_guest_agent` when not even the guest agent could be
   installed). The build says which state it used, and the Job makes no template of another one (`apt_snapshot_differs`):
