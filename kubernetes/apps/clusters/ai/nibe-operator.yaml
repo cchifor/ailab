@@ -1,0 +1,24 @@
+# Operator-owned prerequisites of the NIBE heat-pump app (nibe.yaml): its Namespace (Pod Security restricted), quota,
+# the identity the app's Flux unit impersonates, the namespaced Helm applier, the admission guards on what that unit
+# may write, and the cluster-wide deny that keeps every OTHER namespace away from the heat pump. Nothing here needs a
+# CRD that is not already installed (Cilium's, Kubernetes' own), and nothing is SOPS-encrypted.
+#
+# NOT SUSPENDED: the egress deny (heat-pump-egress.yaml) must be live BEFORE the firewall opens Infra -> IoT for the
+# heat pump, and the rest is inert until the app's own unit is resumed.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: nibe-operator
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 1m
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/infrastructure/nibe-operator
+  # prune:true for the quota, RBAC, guards and the egress deny; the Namespace opts out
+  # (kustomize.toolkit.fluxcd.io/prune: disabled), see namespace.yaml.
+  prune: true
+  wait: true

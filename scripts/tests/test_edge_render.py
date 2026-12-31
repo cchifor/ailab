@@ -48,6 +48,9 @@ INTENDED = {
     "sandbox-c1-apps": "new",
     # new (2026-12-30): Tracerig's demo console, private LAN admin tier behind Authelia; never in the tunnel.
     "tracerig": "new",
+    # new (2026-12-31): the NIBE heat-pump app, private LAN admin tier behind Authelia until the owner decides its
+    # exposure; not in the tunnel.
+    "nibe": "new",
 }
 # Backends renumbered after the frozen routing: C1 (2026-12-30) moves dev-worker-1..4 to the Lab VLAN 3 at the same
 # host number, one batch at a time, so each dw terminal's backend is its frozen Home address until its worker moves,

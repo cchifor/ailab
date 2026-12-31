@@ -1,0 +1,66 @@
+# The NIBE S1155 heat-pump web app (cchifor/nibe, private), served at nibe.chifor.me (kubernetes/edge/hostnames.yaml,
+# Authelia admins). Its own Flux unit, in the shape of workbricks-c1.yaml: the app repo's deploy tree, reconciled by an
+# impersonated identity confined to the `nibe` namespace.
+#
+# SUSPENDED until (1) nibe-git-auth has applied the deploy key, (2) cchifor/nibe's deploy/gitops/flux/clusters/ailab
+# renders ONLY the HelmRelease (namespace nibe; no Namespace, quota, RBAC, Flux Kustomization or SOPS Secret: those are
+# operator-owned here), and (3) the heat pump's credential is in OpenBao (nibe-credentials.yaml). Resuming = drop
+# `suspend: true` here, in a reviewed PR, after checking that the path builds.
+#
+# THE BOUNDARY IS RBAC. The unit impersonates flux-system/nibe-reconciler (infrastructure/nibe-operator/
+# reconciler-rbac.yaml), which may write only HelmReleases, only in `nibe`. Admission (admission-guards.yaml) pins every
+# HelmRelease there to the namespaced applier nibe/nibe-helm and to this GitRepository's chart, so a commit to
+# cchifor/nibe can never make helm-controller install as itself (cluster-admin). Everything cluster-scoped or
+# security-relevant (the Namespace with Pod Security `restricted`, quotas, the applier's Role, the heat-pump egress
+# deny for every other namespace, the OpenBao delivery of the credential) is in THIS repo.
+# No SOPS decryption: the app's credential comes from OpenBao through External Secrets, not from the app repo.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: nibe
+  namespace: flux-system
+spec:
+  interval: 5m
+  url: ssh://git@gitea-ssh.gitea.svc.cluster.local:2222/cchifor/nibe.git
+  ref:
+    branch: main
+  secretRef:
+    name: nibe-deploy-key
+  # Ship only what the cluster consumes: deploy/ holds the Flux path and the chart (as platform-source.yaml does).
+  # spec.ignore REPLACES source-controller's default exclusions, so the non-VCS defaults are restated last.
+  ignore: |
+    /*
+    !/deploy/
+    /deploy/tofu/
+    /deploy/secrets/
+    *.jpg
+    *.jpeg
+    *.gif
+    *.png
+    *.wmv
+    *.flv
+    *.tar.gz
+    *.zip
+    **/.goreleaser.yml
+    **/.sops.yaml
+    **/.flux.yaml
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: nibe
+  namespace: flux-system
+spec:
+  suspend: true # resume when the three conditions in the header hold
+  interval: 10m
+  retryInterval: 1m
+  timeout: 10m
+  dependsOn:
+    - name: nibe-operator # the namespace, the reconciler's and the applier's RBAC, the admission guards
+  sourceRef:
+    kind: GitRepository
+    name: nibe
+  path: ./deploy/gitops/flux/clusters/ailab
+  prune: true
+  wait: true
+  serviceAccountName: nibe-reconciler

@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The read-only SSH deploy key the `nibe` GitRepository (clusters/ai/nibe.yaml) clones cchifor/nibe with, applied by
+# the decrypting nibe-git-auth Kustomization (clusters/ai/nibe-git-auth.yaml). Same shape as muse-stream-bootstrap and
+# cloudlab-bootstrap.
+#
+# PLACEHOLDER: no key exists yet, so nothing is listed. The operator adds, in one change:
+#   nibe-deploy-key.sops.yaml   Secret flux-system/nibe-deploy-key, stringData identity / identity.pub / known_hosts,
+#                               encrypted with this repo's .sops.yaml (the generic *.sops.yaml rule: data|stringData,
+#                               recipient age1g0exjq..., the key Flux's sops-age Secret holds); `git diff` must show
+#                               only ENC[...] leaves.
+# and lists it under `resources`. The public half is registered on cchifor/nibe as a READ-ONLY deploy key.
+resources: []

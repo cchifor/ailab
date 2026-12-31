@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Operator-owned prerequisites of the NIBE heat-pump app (clusters/ai/nibe-operator.yaml). The app's credential is a
+# unit of its own (./credentials, clusters/ai/nibe-credentials.yaml), wait:false.
+resources:
+  - namespace.yaml # nibe, Pod Security restricted, prune disabled (the history volume lives here)
+  - quota.yaml # LimitRange + ResourceQuota, no LoadBalancer/NodePort Services
+  - reconciler-rbac.yaml # the identity the app's Flux unit impersonates: HelmReleases in nibe only
+  - helm-applier-rbac.yaml # nibe/nibe-helm, the identity helm-controller installs the chart as
+  - admission-guards.yaml # HelmReleases pinned to nibe-helm and the nibe chart; ClusterIP Services only
+  - heat-pump-egress.yaml # cluster-wide: no namespace but nibe may send to the heat pump

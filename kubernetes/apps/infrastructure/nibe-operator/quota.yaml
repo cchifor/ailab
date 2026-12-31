@@ -1,0 +1,38 @@
+# Compute and storage bounds for the nibe namespace (the numbers cchifor/nibe PR #2 proposed in its namespace.yaml,
+# moved here because the app's unit may not write quotas). Single replica, one RWO qnap-iscsi volume.
+# services.loadbalancers / services.nodeports = 0: the app has no login of its own, so nothing in this namespace may be
+# exposed past the edge proxy's Authelia gate (admission-guards.yaml also refuses externalIPs).
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: nibe-limits
+  namespace: nibe
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: 500m
+        memory: 512Mi
+      defaultRequest:
+        cpu: 50m
+        memory: 128Mi
+      max:
+        cpu: "2"
+        memory: 2Gi
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: nibe-quota
+  namespace: nibe
+spec:
+  hard:
+    requests.cpu: "1"
+    requests.memory: 1Gi
+    limits.cpu: "2"
+    limits.memory: 2Gi
+    persistentvolumeclaims: "2"
+    requests.storage: 10Gi
+    pods: "6"
+    services.loadbalancers: "0"
+    services.nodeports: "0"

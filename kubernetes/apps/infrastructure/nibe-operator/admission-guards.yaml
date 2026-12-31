@@ -1,0 +1,85 @@
+# Admission guards for what the nibe app's Flux unit (impersonating flux-system/nibe-reconciler) may write. RBAC lets it
+# write HelmReleases in nibe; these decide WHICH HelmReleases, because helm-controller acts on them with its own
+# cluster-admin identity unless spec.serviceAccountName names another (this cluster's helm-controller runs without
+# --default-service-account). Same shape as workbricks-c1-operator/cell-admission-guards.yaml.
+#
+# nibe-helmrelease-scope: every HelmRelease in nibe installs as nibe/nibe-helm, on this cluster, into nibe, from the
+#   chart of GitRepository flux-system/nibe (clusters/ai/nibe.yaml) and from nothing else.
+# nibe-service-exposure: ClusterIP Services only, no externalIPs. The app has no login of its own; Authelia at the edge
+#   proxy is its only gate (kubernetes/edge/hostnames.yaml `nibe`). quota.yaml also counts LoadBalancers/NodePorts at 0.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: nibe-helmrelease-scope
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: nibe
+    resourceRules:
+      - apiGroups: ["helm.toolkit.fluxcd.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["helmreleases"]
+  validations:
+    - expression: "has(object.spec.serviceAccountName) && object.spec.serviceAccountName == 'nibe-helm'"
+      message: "HelmReleases in nibe must set spec.serviceAccountName: nibe-helm."
+    - expression: "!has(object.spec.kubeConfig)"
+      message: "HelmReleases in nibe may not target another cluster (spec.kubeConfig)."
+    - expression: >-
+        (!has(object.spec.targetNamespace) || object.spec.targetNamespace == 'nibe') &&
+        (!has(object.spec.storageNamespace) || object.spec.storageNamespace == 'nibe')
+      message: "HelmReleases in nibe install into and store their release in nibe only."
+    - expression: >-
+        !has(object.spec.chartRef) && has(object.spec.chart) &&
+        object.spec.chart.spec.sourceRef.kind == 'GitRepository' &&
+        object.spec.chart.spec.sourceRef.name == 'nibe' &&
+        has(object.spec.chart.spec.sourceRef.namespace) &&
+        object.spec.chart.spec.sourceRef.namespace == 'flux-system'
+      message: "HelmReleases in nibe render only the chart of GitRepository flux-system/nibe."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: nibe-helmrelease-scope
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  policyName: nibe-helmrelease-scope
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: nibe-service-exposure
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: nibe
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["services"]
+  validations:
+    - expression: "!has(object.spec.type) || object.spec.type == 'ClusterIP'"
+      message: "Services in nibe must be type ClusterIP (traffic arrives through the edge proxy)."
+    - expression: "!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0"
+      message: "Services in nibe may not set spec.externalIPs."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: nibe-service-exposure
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  policyName: nibe-service-exposure
+  validationActions: ["Deny"]

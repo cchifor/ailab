@@ -1,0 +1,29 @@
+# Decrypts + applies the read-only SSH deploy key Secret (nibe-deploy-key in flux-system) that the `nibe`
+# GitRepository (nibe.yaml) clones the PRIVATE cchifor/nibe repo with, over in-cluster Gitea SSH. The root
+# clusters/ai reconciliation has no SOPS decryption, so the key lives in its own decrypting Kustomization, as
+# muse-stream-git-auth.yaml and cloudlab-git-auth.yaml do.
+# The key will be a Gitea DEPLOY key on cchifor/nibe, read-only; rotating it = a new deploy key there + re-encrypt the
+# Secret here + delete the old key there. A deploy key belongs to ONE repository: recreating the repository drops it.
+#
+# SUSPENDED until kubernetes/apps/nibe-bootstrap lists the encrypted key (its kustomization.yaml says how). Resuming =
+# drop `suspend: true` in the change that adds the key.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: nibe-git-auth
+  namespace: flux-system
+spec:
+  suspend: true # resume with the encrypted deploy key (see the header)
+  interval: 10m
+  retryInterval: 1m
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/nibe-bootstrap
+  prune: true
+  wait: true
+  decryption:
+    provider: sops
+    secretRef:
+      name: sops-age

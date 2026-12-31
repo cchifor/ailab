@@ -1,0 +1,43 @@
+# The identity the nibe app's own Flux unit (clusters/ai/nibe.yaml) impersonates. It is that unit's whole write
+# boundary on this cluster: HelmReleases, in the nibe namespace, and nothing else. A Role (not a ClusterRole), so it
+# grants nothing outside `nibe` and nothing cluster-scoped. No `escalate`, `bind` or `impersonate`.
+#
+# What a HelmRelease may then do is bounded twice more: admission (admission-guards.yaml) requires every HelmRelease in
+# nibe to name serviceAccountName nibe-helm and the nibe chart, so helm-controller impersonates nibe/nibe-helm
+# (helm-applier-rbac.yaml), a namespaced Role; and Pod Security `restricted` bounds the pods it renders.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: nibe-reconciler
+  namespace: flux-system
+  labels:
+    app.kubernetes.io/part-of: nibe
+automountServiceAccountToken: false # only kustomize-controller impersonates it
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: nibe-reconciler
+  namespace: nibe
+  labels:
+    app.kubernetes.io/part-of: nibe
+rules:
+  - apiGroups: [helm.toolkit.fluxcd.io]
+    resources: [helmreleases]
+    verbs: [get, list, watch, create, update, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: nibe-reconciler
+  namespace: nibe
+  labels:
+    app.kubernetes.io/part-of: nibe
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: nibe-reconciler
+subjects:
+  - kind: ServiceAccount
+    name: nibe-reconciler
+    namespace: flux-system

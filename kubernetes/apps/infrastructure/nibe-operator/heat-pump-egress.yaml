@@ -1,0 +1,38 @@
+# THE HEAT PUMP IS REACHABLE FROM THE nibe NAMESPACE ONLY. The heat pump's local API (192.168.30.250:8443, a Wi-Fi
+# client in the UniFi IoT zone, VLAN 30) can change how the heating runs, and read-only cannot be enforced at L4.
+# Pod egress leaves a node SNATed to the NODE's address, so the firewall rule networking plans (Infra -> IoT, sources
+# the six Talos nodes 192.168.2.41-.43 and .47-.49 only, never relay-worker-1 .52; dst 192.168.30.250/32 tcp 8443;
+# replies by Return; with the owner's own yes) would on its own mean "every pod on those nodes can reach the heating".
+# This policy is the in-cluster half: every Cilium endpoint OUTSIDE the nibe namespace is denied ANY traffic to the
+# heat pump's address, whatever other policy allows (Cilium evaluates egressDeny before every allow). Inside nibe, the
+# chart's own NetworkPolicy admits only the app's pods, to port 8443 only.
+#
+# enableDefaultDeny false, both directions: this policy only subtracts. Without it, selecting every endpoint with an
+# egress-side rule would put every pod of the cluster into egress default-deny (Cilium's default for a policy with
+# rules in a direction), i.e. a cluster-wide egress outage. With it, an endpoint keeps exactly the allows it had.
+#
+# NOT covered, and why the firewall's source list matters too: host-network pods (kube-system, metallb-system,
+# monitoring, trident, cloud-power run some; they are the host endpoint, which only a nodeSelector policy with the
+# host firewall would select, and the host firewall is not enabled) and the nodes' own processes. Both leave with the
+# node's address, which the firewall admits.
+#
+# Must be live BEFORE the firewall opens (nibe-operator is not suspended for that reason). Remove it only together
+# with that firewall rule. A change here is a cluster-wide policy change: tell the operator before it merges, and
+# right after it applies, check with Hubble that ordinary egress of a few namespaces is unchanged
+# (`hubble observe --verdict DROPPED --since 5m`); rollback = revert this file.
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: nibe-heat-pump-only-from-nibe
+spec:
+  endpointSelector:
+    matchExpressions:
+      - key: k8s:io.kubernetes.pod.namespace
+        operator: NotIn
+        values: [nibe]
+  enableDefaultDeny:
+    egress: false
+    ingress: false
+  egressDeny:
+    - toCIDR:
+        - 192.168.30.250/32
