@@ -30,10 +30,18 @@ def kernel_packages(packages):
     return sorted(one.name for one in packages if one.installed is not None and one.installed.source_name.startswith("linux-meta"))
 
 
-def left_behind(packages, held):
-    """What could still be upgraded, without the kernel and without what Ubuntu is still handing out in phases."""
-    return sorted(one.name for one in packages if one.is_upgradable and one.name not in held
-                  and int(one.candidate.record.get("Phased-Update-Percentage", "100")) >= 100)
+def for_everyone(version):
+    """Ubuntu hands a phased update out to a share of the machines first, and the record of that version says to how many percent."""
+    return int(version.record.get("Phased-Update-Percentage", "100")) >= 100
+
+
+def left_behind(packages, held, compare):
+    """What could still be upgraded, without the kernel and without what Ubuntu is still handing out in phases. A phased version can lie
+    above a security update, so each newer version is looked at and not only the newest: all that apt gives the same priority, which leaves
+    noble-backports out."""
+    return sorted(one.name for one in packages if one.is_upgradable and one.name not in held and any(
+        for_everyone(version) and version.policy_priority >= one.candidate.policy_priority
+        and compare(version.version, one.installed.version) > 0 for version in one.versions))
 
 
 def newer(packages, compare):
@@ -68,7 +76,7 @@ def before(cache, package_files, state, kernel):
 def after(cache, package_files, state, compare):
     if wrong := of_another_state(package_files, state):
         return f"apt has lists that are not of the state {state} but from {some(wrong)}"
-    if names := left_behind(cache, kernel_packages(cache)):
+    if names := left_behind(cache, kernel_packages(cache), compare):
         return f"the upgrade left packages behind that are not the kernel's: {some(names)}"
     if names := newer(cache, compare):
         return f"these packages are newer than the state {state}, so they are from somewhere else: {some(names)}"

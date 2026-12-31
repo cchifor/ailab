@@ -224,9 +224,15 @@ is built, and the template is replaced.**
   `docs/runbooks/relay-agent-jobs.md`, "The image build".
 - **Which times are taken.** One that is over and later than the day of the Ubuntu image. The archive itself takes a time that is still to
   come for the newest state, so `scripts/relay_agent_site.py check` and the build refuse one.
-- **No phased update.** Ubuntu hands some updates out to a part of the machines first, by their machine id. The build takes none of those
-  for an upgrade, so its result does not hang on the id of the build VM. Such an update comes with a later time. Security updates are never
-  phased (<https://ubuntu.com/server/docs/explanation/software/about-apt-upgrade-and-phased-updates/>).
+- **Phased updates.** Ubuntu hands some updates out to a part of the machines first, by their machine id. What the build gets never hangs on
+  that id, because its seed sets apt to leave them out: such an update comes with a later time. **With one exception, which is apt's own.**
+  A security update is itself never phased
+  (<https://ubuntu.com/server/docs/explanation/software/about-apt-upgrade-and-phased-updates/>), but a phased version of the same package
+  can lie above it. While the image has neither of the two, apt takes the phased one, on every machine, and the package does not stay
+  behind the security update. That is not rare: at three of seven states from September to December 2026 one package of Ubuntu's image lay
+  so, counted from the versions of the first day of 24.04. And a package that the build installs anew comes in the newest version of the
+  state, phased or not. After the upgrade the build looks again. When a package was left without a version that is there for every machine,
+  the build ends red, and another time is the way on.
 - **The kernel stays the one of the Ubuntu image.** The build VM runs it, and the image gets the modules of the kernel that runs; a second
   one beside it would be the one that a clone starts. So a security update of the kernel comes with a newer Ubuntu image only. This limit is
   acceptable because the kernel of an agent VM separates nobody from anybody: the guest's code is root in it already
@@ -239,7 +245,9 @@ is built, and the template is replaced.**
 **First look what is old, and whether there is something newer.**
 
 - **The packages** (`RelayAgentVmImagePackagesOld`): there is always something newer. The new time is one that is over, for example the end
-  of yesterday, `<yesterday>T235959Z`. Nothing else has to be looked up.
+  of yesterday, `<yesterday>T235959Z`. Nothing else has to be looked up. A time should be some hours old, because nothing here has shown how
+  soon the archive holds a moment completely. And the next time takes another day than the one before: the labels of the image carry days,
+  so the automation cannot tell two times of one day apart.
 - **The Ubuntu image** (`RelayAgentVmImageOld`): a directory `release-<day>` in <https://cloud-images.ubuntu.com/releases/noble/> with a
   later day than the alert names. While there is none, there is nothing to ask for: another build of the same Ubuntu image makes its kernel
   no younger, and the alert goes on until Ubuntu publishes and the new one is built. A new Ubuntu image also needs a new time, a later one

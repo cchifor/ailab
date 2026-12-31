@@ -7,7 +7,8 @@
 #
 # What it shows: when the snapshot archive cannot be reached the role stops, and it takes nothing from the archives of the day although
 # their lists are there; it stops too when apt was not told of the state, or of another one; with the state it upgrades what is behind it,
-# installs from it and leaves the kernel as it is; a second run changes nothing; and neither the setting nor a hold is left.
+# installs from it and leaves the kernel as it is; a second run changes nothing; neither the setting nor a hold is left; and a phased
+# version above a security update leaves no package behind.
 # What it cannot show: the serial of the disk and cloud-init's `bootcmd`, which bring the state into the build VM. That is the build in a
 # virtual machine (../build-vm).
 set -u
@@ -97,6 +98,22 @@ again=$(packages)
 run second -e "relay_agent_vm_apt_snapshot=$STATE" || { bad "the second run stopped"; tail -40 /tmp/run-second.log; }
 eq "a second run changes no package" "$again" "$(packages)"
 eq "and nothing else but the setting that was put back for it" 0 "$(sed -nE 's/.*changed=([0-9]+).*/\1/p' <<< "$RECAP")"
+
+# ---- a phased version above a security update ----
+# On this day sqlite had one: 2.11 in noble-updates for 10 percent of the machines, and 2.8 in noble-security. Ubuntu keeps a state for two
+# years at least. The other packages here are of a later day, so the program finds something in any case: what it finds first is what counts.
+HIDDEN=20261125T000000Z SQLITE=3.45.1-1ubuntu2
+after() { python3 /repo/ansible/roles/relay_agent_vm/files/relay-agent-vm-apt-snapshot.py after "$HIDDEN" 2>&1; }
+tell_apt "$HIDDEN"
+apt-mark hold linux-image-virtual > /dev/null
+apt-get update -q > /tmp/hidden.log 2>&1 && apt-get install -y -q --allow-downgrades "libsqlite3-0=$SQLITE" >> /tmp/hidden.log 2>&1 \
+  || { bad "sqlite of the first day does not install"; tail -20 /tmp/hidden.log; }
+said=$(after)
+if [[ "$said" == *"left packages behind"*libsqlite3-0* ]]; then ok "a package under a phased version is behind"; else bad "passed over: $said"; fi
+apt-get upgrade -y -q --with-new-pkgs >> /tmp/hidden.log 2>&1 || { bad "the upgrade failed"; tail -20 /tmp/hidden.log; }
+eq "apt's upgrade takes the phased version then" "$SQLITE.11" "$(version libsqlite3-0)"
+said=$(after)
+if [[ "$said" == *"left packages behind"* ]]; then bad "still behind: $said"; else ok "and the package is behind no longer"; fi
 
 [ "$fail" -eq 0 ] && echo "ALL PASSED" || echo "FAILED"
 exit "$fail"

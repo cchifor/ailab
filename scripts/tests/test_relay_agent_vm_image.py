@@ -1137,13 +1137,16 @@ STATE = "20261224T000000Z"
 
 
 def package(name, installed, *listed, source=None, phased=None, upgradable=None):
-    """A package as python-apt shows it: the version that is installed or None, and the ones that the lists have, the newest first."""
+    """A package as python-apt shows it: the version that is installed or None, and the ones that the lists have, the newest first. One of
+    them is of noble-updates, and `phased` is its share, or it says its archive itself."""
     def version(number, archive):
         return types.SimpleNamespace(version=number, source_name=source or name, origins=[types.SimpleNamespace(archive=archive)],
-                                     record={} if phased is None else {"Phased-Update-Percentage": str(phased)})
+                                     policy_priority=100 if archive in ("now", "noble-backports") else 500,
+                                     record={} if phased is None or archive != "noble-updates" else {"Phased-Update-Percentage": str(phased)})
     now = installed and version(installed, "now")
-    versions = [version(number, "noble-updates") for number in listed] + ([now] if now else [])
-    newest = versions[0] if versions else None
+    versions = [version(*((one, "noble-updates") if isinstance(one, str) else one)) for one in listed] + ([now] if now else [])
+    # apt's choice: the highest priority, and of those the newest.
+    newest = max(versions, key=lambda one: one.policy_priority) if versions else None
     can = bool(now and newest.version != installed) if upgradable is None else upgradable
     return types.SimpleNamespace(name=name, installed=now, versions=versions, candidate=newest, is_upgradable=can)
 
@@ -1298,6 +1301,15 @@ class AptSnapshot(unittest.TestCase):
         self.assertIsNone(said(*fine, package("apport", "2.28-1", "2.28-2", phased=30)), "Ubuntu is still handing it out")
         self.assertIn("left packages behind that are not the kernel's: apport", said(*fine, package("apport", "2.28-1", "2.28-2", phased=100)))
         self.assertIn("left packages behind that are not the kernel's: openssl", said(*fine, package("openssl", "3.0-1", "3.0-2")))
+        # A phased version may lie above a security update. The package is behind while it has neither, and not once it has one of them.
+        both = ("3.45-2.3", ("3.45-2.2", "noble-security"))
+        self.assertIn("left packages behind that are not the kernel's: libsqlite3-0",
+                      said(*fine, package("libsqlite3-0", "3.45-2", *both, phased=10)))
+        for has in ("3.45-2.2", "3.45-2.3"):
+            self.assertIsNone(said(*fine, package("libsqlite3-0", has, *both, phased=10)), has)
+        # What only noble-backports has is for whoever asks for it by name.
+        self.assertIsNone(said(*fine, package("curl", "8.5-1", ("8.9-1", "noble-backports"), "8.5-1")))
+        self.assertIsNone(said(*fine, package("curl", "8.5-1", ("8.9-1", "noble-backports"), "8.5-2", phased=30)))
         self.assertIn("these packages are newer than the state 20261224T000000Z, so they are from somewhere else: openssl",
                       said(*fine, package("openssl", "3.0-3", "3.0-2", "3.0-1", upgradable=False)))
         many = [package(f"p{n}", "1", "2") for n in range(10)]
