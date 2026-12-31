@@ -18,9 +18,9 @@ inventory, logout/reboot and fresh hub heartbeat checks pass.
 | Linux amd64 SHA-256 | `GAP` |
 | Linux arm64 SHA-256 | `GAP` |
 
-The pins were checked on GAP against the release's `manifest.json`, `SHA256SUMS` and the downloaded
-binaries; the amd64 binary reports `relay-connector 0.31.3`, the arm64 one was checked by hash only (no worker runs
-arm64).
+The hashes are the `connectorHashes` of the release run's receipt, `deployment-images-GAP.json`: the run writes them
+after it has downloaded the published files and compared them with the release's `manifest.json`. The file that is
+fetched for a worker must have the pinned hash ([below](#converge-one-worker)). No worker runs arm64.
 
 **What changes on a worker since v0.10.11:**
 
