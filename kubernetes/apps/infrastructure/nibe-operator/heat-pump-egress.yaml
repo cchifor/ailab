@@ -24,7 +24,12 @@
 # host firewall is not enabled. On the agent nodes (read 2026-12-31) it is:
 #   - the host-network pods of five DaemonSets: kube-system/cilium, kube-system/cilium-envoy, kube-system/csi-nfs-node,
 #     monitoring/kube-prometheus-stack-prometheus-node-exporter, trident/trident-node-linux;
-#   - the nodes' own processes (kubelet, containerd and its image pulls, Talos).
+#   - the nodes' own processes (kubelet, containerd and its image pulls, Talos);
+#   - THE KUBELET'S PROBES AND LIFECYCLE HOOKS, STEERED BY ANY POD: a pod in any namespace that tolerates
+#     dedicated=agent can land on an agent node and point an httpGet or tcpSocket probe, or an httpGet lifecycle hook,
+#     at host 192.168.30.250 port 8443. The kubelet makes that connection as the node. It is GET only, and blind apart
+#     from pass or fail; the heat pump still needs its credential; and Pod Security does not restrict tolerations. An
+#     admission guard on the probes' and hooks' `host` fields is a follow-up, not part of this change.
 # cloud-power-wol CANNOT land on an agent node: it has no tolerations (apps/cloud-power/deployment.yaml), and the
 # agent nodes are tainted dedicated=agent:NoSchedule. It runs on a control plane, which the firewall never admits.
 # The same holds for the other host-network workloads (cilium-operator, csi-nfs-controller, metallb-speaker). A new

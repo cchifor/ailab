@@ -8,6 +8,21 @@
 # nibe-service-exposure: ClusterIP Services only, no externalIPs. The way in is the edge proxy, behind Cloudflare Access
 #   (kubernetes/edge/hostnames.yaml `nibe`), and the pods admit the proxy alone (ingress-edge-proxy-only.yaml); a
 #   LoadBalancer or an external IP would go around both. quota.yaml also counts LoadBalancers/NodePorts at 0.
+#
+# NO WORKLOAD IN nibe HOLDS AN API TOKEN, least of all the applier's. nibe-helm can write Deployments, Secrets, the
+# PVC and the namespace's Services (helm-applier-rbac.yaml); its `automountServiceAccountToken: false` is only that
+# ServiceAccount's default, which a pod overrides. A chart that ran a pod as nibe-helm with a token would hand that pod
+# the applier's rights: read or change nibe-auth, mount the app's volume in new workloads, rewrite the namespace.
+# nibe-workload-identity: every Pod, and every pod template of a workload kind, (1) runs as any account but nibe-helm
+#   (serviceAccountName and the deprecated serviceAccount), (2) sets automountServiceAccountToken: false itself, and
+#   (3) has no projected serviceAccountToken volume, the other way to mount a token. The Pod rule holds whoever
+#   creates the Pod, the workload controllers included; the template rules refuse a bad workload at once, not only
+#   its pods. The chart renders one Deployment, as its own ServiceAccount `nibe` with automount off: admitted.
+# nibe-no-token-secrets: no Secret of type kubernetes.io/service-account-token. The token controller fills one in for
+#   the account it names, so a chart that could write Secrets could otherwise mint nibe-helm a long-lived token and
+#   mount it as an ordinary Secret volume. Helm's release storage (helm.sh/release.v1) and the SOPS Secrets are other
+#   types.
+# The Role itself cannot change nibe-helm either: its ServiceAccount writes are limited to the chart's `nibe`.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -83,4 +98,88 @@ metadata:
     app.kubernetes.io/part-of: nibe
 spec:
   policyName: nibe-service-exposure
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: nibe-workload-identity
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: nibe
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "replicationcontrollers"]
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs", "cronjobs"]
+  variables:
+    - name: pod # the pod spec, wherever the kind keeps it
+      expression: >-
+        object.kind == 'Pod' ? object.spec :
+        (object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec : object.spec.template.spec)
+  validations:
+    - expression: >-
+        (!has(variables.pod.serviceAccountName) || variables.pod.serviceAccountName != 'nibe-helm') &&
+        (!has(variables.pod.serviceAccount) || variables.pod.serviceAccount != 'nibe-helm')
+      message: "Pods in nibe may not run as nibe-helm, the Helm applier's account."
+    - expression: "has(variables.pod.automountServiceAccountToken) && variables.pod.automountServiceAccountToken == false"
+      message: "Pods in nibe must set automountServiceAccountToken: false in the pod spec."
+    - expression: >-
+        !has(variables.pod.volumes) ||
+        variables.pod.volumes.all(v, !has(v.projected) || !has(v.projected.sources) ||
+        v.projected.sources.all(s, !has(s.serviceAccountToken)))
+      message: "Pods in nibe may not mount a projected serviceAccountToken."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: nibe-workload-identity
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  policyName: nibe-workload-identity
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: nibe-no-token-secrets
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: nibe
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["secrets"]
+  validations:
+    - expression: "!has(object.type) || object.type != 'kubernetes.io/service-account-token'"
+      message: "Secrets in nibe may not be of type kubernetes.io/service-account-token."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: nibe-no-token-secrets
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  policyName: nibe-no-token-secrets
   validationActions: ["Deny"]
