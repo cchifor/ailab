@@ -32,8 +32,9 @@ API and the guest agent, never through SSH and never through a host. Rules it ke
 Exit status: 0 done; 1 the substrate, the guest or a check failed; 2 refused before any request (usage,
 configuration, token source, a VMID outside the set).
 
-Nothing here has run against a real Proxmox VE. What is marked "(verify)" below is read from the public 9.2
-schema or from the relay provider's README and must be proved by the first live run.
+The build, R0 and the gate R1 have run with it on the estate: the first template on 29 December 2026, R1 passed on the 30th.
+What is marked "(verify)" below was read from the public 9.2 schema or from the relay provider's README; nobody has gone
+through these marks with the records of those runs yet.
 """
 from __future__ import annotations
 
@@ -99,12 +100,14 @@ ONE_PACKET_MS = 500
 # How often the network rows are asked for again (Outer.rounds), and the probe's exit code for "no row failed, one did not run".
 ASK_AGAIN, ROW_NOT_RUN = 2, 2
 BUILD_STATE_LINE = "relay-build-state="
-# A VM that the applier has not made yet, or not of these inputs yet.
-NOT_THERE_YET = ("vm_not_there", "vm_not_in_pool", "marker_missing")
+# The host has not applied the release that names this run of the probe yet (Outer.release).
+EARLIER_RELEASE = "host_release_not_applied"
+# A VM that the applier has not made yet, or not of these inputs yet, and that release.
+NOT_THERE_YET = ("vm_not_there", "vm_not_in_pool", "marker_missing", EARLIER_RELEASE)
 BUILD_RESULT_KEYS = {
     "version", "state", "step", "source_commit", "relay_commit", "inputs_sha256", "manifest_sha256", "role_rc",
     "image_check_rc", "image_check_summary", "tools_parity_rc", "tools_parity_summary", "cache_disk",
-    "started_at", "finished_at",
+    "started_at", "finished_at", "failed_task", "failed_checks",
 }
 
 
@@ -215,6 +218,7 @@ SITE_VARS = {
     "node": ("template", "node_name"),
     "pool": ("template", "build_pool_id"),
     "build_vmid": ("template", "template_vmid"),
+    "image_url": ("template", "image_url"),
     "image_sha256": ("template", "image_sha256"),
     "source_commit": ("template", "source_commit"),
     "seed_version": ("template", "seed_version"),
@@ -542,7 +546,115 @@ def write_guest(pve, vmid, path, payload):
                 {"file": path, "content": base64.b64encode(payload).decode("ascii"), "encode": 0})
 
 
-# --- kubectl -------------------------------------------------------------------------------------------------
+# --- commands, and the end of the pod ------------------------------------------------------------------------
+
+
+def end_of_pod():
+    """Raises it, but not where it is handled already: what ends the VM and gives the lease back is at work there, and is not disturbed."""
+    handled = sys.exc_info()[1]
+    while handled is not None:
+        if isinstance(handled, Terminated):
+            return
+        handled = handled.__context__
+    raise Terminated
+
+
+class Undisturbed:
+    """A block in which the end of the pod is only noted; it is raised behind the block. Python's own code for commands cannot be left at
+    every place: right after it has taken its lock for a command, nobody would give that lock back, and the next wait for the command
+    would have no end. And a command that is left while it is being made goes on, and nobody knows it."""
+
+    def __init__(self):
+        self.depth, self.due = 0, False
+
+    def __enter__(self):
+        self.depth += 1
+
+    def __exit__(self, *_):
+        self.depth -= 1
+        if self.due and not self.depth:
+            end_of_pod()
+
+    def pause(self, act):
+        """A place inside the block at which the end of the pod is raised, also while `act` runs."""
+        depth = self.depth
+        try:
+            try:
+                self.depth = 0
+                if self.due:
+                    end_of_pod()
+                act()
+            finally:
+                self.depth = depth
+        finally:
+            # Again, because the end may be raised right before the line above. Here it is handled already and not raised once more.
+            self.depth = depth
+
+
+UNDISTURBED = Undisturbed()
+CUT_SECONDS = 5  # how long a command that was killed is waited for
+
+
+class NotDone(Exception):
+    """A command could not be started, or took too long."""
+
+
+class Command:
+    """What runs a command, one at a time. No command outlives the call that made it."""
+
+    def __init__(self):
+        self.child, self.cut_at = None, None  # the command that runs, and when one was last cut short
+
+    def cut(self):
+        """Ends the command that runs, so that it asks for nothing more. What it asked for already goes on."""
+        with UNDISTURBED:
+            if self.child is not None and self.child.poll() is None:
+                self.child.kill()
+                self.cut_at = time.monotonic()
+
+    def finish(self, argv, seconds, look=None, poll=1.0, stdin=subprocess.DEVNULL, env=None):
+        """(exit code, output) of a command that may take so long, else NotDone. Every `poll` seconds `look` is asked, whose errors come
+        out as they are, and the end of the pod is raised. `stdin` is a file and no pipe: in Python 3.11 a wait that is begun again does
+        not go on with what it had to write."""
+        end = time.monotonic() + seconds
+        with UNDISTURBED:
+            try:
+                self.child = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+            except OSError:
+                raise NotDone from None
+            try:
+                while True:
+                    try:
+                        # With no time left it is asked once more all the same: it may have ended while `look` was at work.
+                        stdout, _ = self.child.communicate(timeout=min(poll, max(0.1, end - time.monotonic())))
+                        return self.child.returncode, stdout
+                    except subprocess.TimeoutExpired:
+                        if time.monotonic() >= end:
+                            raise NotDone from None
+                    except OSError:
+                        raise NotDone from None
+                    UNDISTURBED.pause(look or (lambda: None))
+            except BaseException:
+                self.cut()
+                try:
+                    self.child.wait(CUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    pass  # it is killed, and the kernel still holds it: the VMs do not wait for that
+                raise
+            finally:
+                self.child.stdout.close()
+
+
+def memory_file(content):
+    """A file in memory that holds it, for a command to read: most of the Jobs can write no file. When the system refuses one, that is no
+    fault of the command, and has a code of its own."""
+    try:
+        handle = open(os.memfd_create("stdin"), "w+b")
+        handle.write(content)
+        handle.seek(0)
+    except (AttributeError, OSError):  # the first: a system without this call
+        raise Failure("memory_file_refused") from None
+    return handle
 
 
 def kubectl(args, stdin=None, timeout=120):
@@ -550,10 +662,12 @@ def kubectl(args, stdin=None, timeout=120):
     if binary is None:
         raise Refusal("kubectl_missing")
     try:
-        done = subprocess.run([binary, *args], input=stdin, capture_output=True, timeout=timeout, check=False)
-    except (OSError, subprocess.SubprocessError):
+        if stdin is None:
+            return Command().finish([binary, *args], timeout)
+        with memory_file(stdin) as given:
+            return Command().finish([binary, *args], timeout, stdin=given)
+    except NotDone:
         raise Failure("kubectl_failed", verb=args[0] if args else "") from None
-    return done.returncode, done.stdout
 
 
 # A Proxmox API token wherever it appears in a text: `user@realm!id=<secret>`, with or without the
@@ -661,6 +775,12 @@ def read_configmap(config, name, namespace=None):
 # release of the hosts has to be proposed, and whether the template's protection stands in the way.
 IMAGE_STATE = "relay-agent-jobs/image-state"  # building | failed | template; without it no build was started
 IMAGE_RELEASE = "relay-agent-jobs/image-release"  # the host release (seed_version) that is said of
+# How old it is, as two more, for the alerts (relay-agent-image-rules.yaml). Its age is that of the Ubuntu image in it: the packages of
+# that image are of its day, whenever the build was. The day is written once for each template; every run that ends well compares it
+# with `build.max_age_days` and says the word. While another build is awaited, runs or has failed, both stay those of the last image.
+IMAGE_UBUNTU = "relay-agent-jobs/image-ubuntu"  # the day of the Ubuntu image in the template, 2026-12-13, or `unknown`
+IMAGE_AGE = "relay-agent-jobs/image-age"  # fresh | old | unknown
+UBUNTU_IMAGE = re.compile(r"https://cloud-images\.ubuntu\.com/releases/[a-z]+/release-([0-9]{8})(?:\.[0-9]+)?/[A-Za-z0-9._-]+\.img")
 
 
 # That R0 passed, and with what, as a label of its record. R1's gate may not read that record; it reads the label from
@@ -678,13 +798,49 @@ def exported(label):
     return "label_" + re.sub(r"[^a-zA-Z0-9_]", "_", label)
 
 
-def image_labels(state, release):
-    return {IMAGE_STATE: state, IMAGE_RELEASE: release}
+def image_labels(state, release, ubuntu=None):
+    return {IMAGE_STATE: state, IMAGE_RELEASE: release, **({IMAGE_UBUNTU: ubuntu} if ubuntu else {})}
 
 
-def say_image(config, name, state, release):
+def image_day(site):
+    """WHICH DAY COUNTS: the one from which the age of an image is counted that was built from these values. It is the day of its Ubuntu
+    image, by the name of the dated directory; `unknown` when that is no date."""
+    found = UBUNTU_IMAGE.fullmatch(site["image_url"])
+    try:
+        return time.strftime("%Y-%m-%d", time.strptime(found[1], "%Y%m%d"))
+    except (TypeError, ValueError):
+        return "unknown"
+
+
+def image_age(day, max_age_days):
+    """The word on an image whose Ubuntu image is of that DAY. One that is no day or is still to come is `unknown`, never `fresh`."""
+    try:
+        since = time.time() - calendar.timegm(time.strptime(day, "%Y-%m-%d"))
+    except (TypeError, ValueError):
+        return "unknown"
+    return "unknown" if since < 0 else "old" if since > max_age_days * 86400 else "fresh"
+
+
+def say_age(config, name, max_age_days):
+    """Writes that word when it changes. Every run that ends well does it, also one that only waits: a new Ubuntu image that main
+    names and nobody has built yet makes the image that is there no younger. While no run has said the day there is no word either, and
+    the run ends well: the alert goes by the state then. A run that has the day and cannot say the word ends red, because the alert
+    counts the runs that ended well."""
+    try:
+        labels = read_object(config, name)["metadata"].get("labels") or {}
+        if IMAGE_UBUNTU not in labels:
+            return  # no image yet, or one of which no run has said the day; only the second one is `template`, and the alert comes
+        word = image_age(labels[IMAGE_UBUNTU], max_age_days)
+        done = labels.get(IMAGE_AGE) == word or patch_configmap(config, name, {"metadata": {"labels": {IMAGE_AGE: word}}})
+    except Failure:
+        done = False
+    if not done:
+        raise Failure("image_age_not_written", name=name)
+
+
+def say_image(config, name, state, release, ubuntu=None):
     """Written when it is news. It is said about a build and never ends one: the next scheduled run says it again."""
-    wanted = image_labels(state, release)
+    wanted = image_labels(state, release, ubuntu)
     try:
         have = read_object(config, name)["metadata"].get("labels") or {}
         done = (all(have.get(key) == value for key, value in wanted.items())
@@ -923,7 +1079,8 @@ class HeatWatch:
         """Returns when the VM may start now. `wait`: a host that is only hot is asked again, for `wait_start_seconds`."""
         self.refuse_open_stop()
         self.unguarded_since = None
-        # No VM whose stop could not be recorded.
+        # No VM whose verdict could not be recorded (it is given to kubectl in memory), and none whose stop could not.
+        memory_file(b"").close()
         if not patch_configmap(self.config, self.configmap, {"data": {"heat-test": "never stored"}}, dry_run=True):
             raise Failure("heat_record_not_writable", name=self.configmap)
         clock, said = Clock(self.wait_start, self.poll), None
@@ -1025,9 +1182,22 @@ FIREWALL_RULE = {"type": "group", "action": "relay-agent-egress", "enable": 1}
 RULE_NOISE = ("pos", "digest", "ipversion", "comment", "log")
 STARTED_FORMAT = "%Y%m%dT%H%M%SZ"
 START_SECONDS = 120  # longer than Proxmox lets the task of a start be at work: the VM's lock, the cloud-init drive, QEMU (verify)
+NAMED_CHECKS = 9  # of the failed checks of a build: eight names and "and N more" (scripts/relay-agent-vm-build-guest.sh)
 # How a build ends for good. The VM is powered off and says `failed`; new image inputs make another one.
 BUILD_ENDS = frozenset(("result_invalid", "build_failed", "source_commit_mismatch", "check_failed", "seal_failed",
                         "digest_mismatch", "vm_powered_off", "timeout"))
+
+
+def where_it_failed(result):
+    """What a failed build says of itself, for the log and the record: the step, the role's task, and the checks that failed. NAMES
+    only. The build takes them from the files of its commit; here each has to have the shape of one, or it is left out."""
+    def name(value):
+        return value if isinstance(value, str) and SUMMARY.match(value) and not CREDENTIAL_SHAPED.search(value) else None
+
+    checks = result.get("failed_checks")
+    said = {"step": name(result.get("step")), "task": name(result.get("failed_task")),
+            "checks": [one for one in map(name, checks[:NAMED_CHECKS]) if one] if isinstance(checks, list) else None}
+    return {key: value for key, value in said.items() if value or key == "step"}
 
 
 def check_build_result(result, expected_commit):
@@ -1035,7 +1205,10 @@ def check_build_result(result, expected_commit):
     if set(result) - BUILD_RESULT_KEYS or result.get("version") != 1:
         raise Failure("result_invalid")
     if result.get("state") != "done":
-        raise Failure("build_failed", step=result.get("step") if SUMMARY.match(str(result.get("step"))) else None)
+        raise Failure("build_failed", **where_it_failed(result))
+    for key in ("failed_task", "failed_checks"):  # of a build that did not fail
+        if key in result:
+            raise Failure("result_invalid", field=key)
     if result.get("source_commit") != expected_commit:
         raise Failure("source_commit_mismatch")
     for key in ("role_rc", "image_check_rc", "tools_parity_rc"):
@@ -1179,6 +1352,14 @@ def wait_for_vm(pve, pool, vmid, marker, emit_as, seconds, poll):
 
 
 def build(config):
+    """One run: the build as far as it is, and then how old the image is that is there."""
+    (max_age,) = numbers(config["build"], "build", "max_age_days")
+    code = build_or_wait(config)
+    say_age(config, config["build"]["configmap"], max_age)
+    return code
+
+
+def build_or_wait(config):
     section = config["build"]
     for key in ("result_file", "ack_file"):
         _need(section, key, str, "build", GUEST_PATH)
@@ -1189,7 +1370,7 @@ def build(config):
     assert_memory_backed(token_file)
     scheduled = section.get("scheduled") is True
     try:
-        site = site_values(config, "origin", "node", "pool", "build_vmid", "image_sha256", "source_commit",
+        site = site_values(config, "origin", "node", "pool", "build_vmid", "image_url", "image_sha256", "source_commit",
                            "seed_version", "protection")
     except Failure as failure:
         if scheduled and failure.code == NO_OBJECT:
@@ -1222,11 +1403,17 @@ def build(config):
         refuse_other_settings(pve, vmid, vm_config)
         wanted = {"template_vmid": str(vmid), "template_name": template_name, "image_digest": digest,
                   "source_commit": commit, "relay_commit": relay_commit}
-        stored = read_configmap(config, configmap)
-        if any(stored.get(key) != value for key, value in wanted.items()):
+        stored = read_object(config, configmap)
+        known = all(stored["data"].get(key) == value for key, value in wanted.items())
+        # The day of this template's Ubuntu image, once it is written, stays. Where it is missing it follows from the address that the
+        # applier applies: this template was built from that very image, because its marker has the hash (`marker` above).
+        ubuntu = (stored["metadata"].get("labels") or {}).get(IMAGE_UBUNTU, "unknown") if known else "unknown"
+        if ubuntu == "unknown":
+            ubuntu = image_day(site)
+        if not known:
             store_configmap(config, configmap, {**wanted, "build_result": json.dumps({"recovered": True})},
-                            labels=image_labels("template", site["seed_version"]))
-        say_image(config, configmap, "template", site["seed_version"])
+                            labels=image_labels("template", site["seed_version"], ubuntu))
+        say_image(config, configmap, "template", site["seed_version"], ubuntu)
         emit("build_done", already_template=True, image_digest=digest)
         return 0
 
@@ -1281,6 +1468,7 @@ def build_under_lease(config, section, site, pve, marker, template_name, lease):
         except Failure as failure:
             if failure.code in BUILD_ENDS:
                 close_build(pve, vmid, vm_config, failure, stop)
+                keep_failure(config, section["configmap"], site["seed_version"], failure)
             raise
     word, rest = build_state(vm_config)
     if word != SEALED:
@@ -1291,7 +1479,7 @@ def build_under_lease(config, section, site, pve, marker, template_name, lease):
         "template_vmid": vmid, "template_name": template_name, "image_digest": digest, "source_commit": commit,
         "relay_commit": relay_commit,
         "build_result": json.dumps(result if result is not None else {"recovered": True}, sort_keys=True),
-    }, labels=image_labels("template", site["seed_version"]))
+    }, labels=image_labels("template", site["seed_version"], image_day(site)))
     emit("build_done", image_digest=digest, api_calls=pve.calls)
     return 0
 
@@ -1308,6 +1496,19 @@ def close_build(pve, vmid, vm_config, failure, stop):
         except Failure as problem:
             # The next scheduled run finds it off after a start, or running and watches it: neither is an image.
             emit("build_vm_not_closed", code=problem.code)
+
+
+def keep_failure(config, name, release, failure):
+    """Why there is no image, in the image's own record: the log goes with its pod, and the VM with its replacement. The next image
+    writes the record whole, without this. It is said about a build and never ends one."""
+    said = {"build_failure": json.dumps({"release": release, "code": failure.code, **failure.detail}, sort_keys=True)}
+    try:
+        refuse_secrets(config, name, said)
+        kept = patch_configmap(config, name, {"data": said})
+    except (Failure, Refusal):
+        kept = False
+    if not kept:
+        emit("build_failure_not_kept")
 
 
 def start_taken_back(pve, vmid, vm_config, heat, step, failure):
@@ -1400,7 +1601,7 @@ def attend_build(config, section, pve, vmid, vm_config, heat, commit, word, rest
 
     def sealed(seen):
         if seen.get("state") == "failed":
-            raise Failure("seal_failed", step=seen.get("step") if SUMMARY.match(str(seen.get("step"))) else None)
+            raise Failure("seal_failed", **where_it_failed(seen))
         return seen.get("state") == "done" and seen.get("step") == SEALED
 
     result = check_build_result(verdict(lambda seen: seen.get("state") in ("done", "failed"), "build_result"), commit)
@@ -1531,10 +1732,11 @@ def finish_build(pve, vmid, template_name, digest, commit, relay_commit, protect
 
 def whole_networks(network):
     """The network rows' settings with every `<network>:<port>` of the deny list as one target for each address that a machine
-    can have there, without what the allow list names. The broadcast address of its LAN is none: the host takes a packet to it
-    for its own, and another rule counts that than the one that drops the LAN. The probe knows single targets only, and it
-    tries them all at once: MAX_TARGETS is well below the 1024 files a program may have open, since a target without a socket
-    would count as one that is refused."""
+    can have there, without what the allow list names. Only the two ends of the network itself are left out. A host whose own
+    interface has a smaller network takes a packet to the end of that one for its own, and another rule counts it than the one
+    that drops the LAN: scripts/relay_agent_network_rows.py expects it there (`own_addresses`). The probe knows single targets
+    only, and it tries them all at once: MAX_TARGETS is well below the 1024 files a program may have open, since a target
+    without a socket would count as one that is refused."""
     deny = []
     for target in network["deny"]:
         net, _, port = target.rpartition(":")
@@ -1793,6 +1995,15 @@ class Outer:
         except (KeyError, TypeError, ValueError, IndexError, OverflowError):
             return None
 
+    def release(self):
+        """The number of the last host release that this host has applied, as its pull says it, or 0 when it does not say it. The
+        pull writes the number when the converge and the health check are through, and it takes no release with a lower one."""
+        rows = self.of_this_host(self.PULL, "applied_sequence")
+        try:
+            return int(float(rows[0]["value"][1])) if len(rows or []) == 1 else 0
+        except (KeyError, TypeError, ValueError, IndexError, OverflowError):
+            return 0
+
     def unguarded(self):
         """THE HOST'S GUARDS HOLD, or why they do not. Asked before any VM starts, whichever Job starts it: the committed table
         is loaded and will be after a reboot, and the timer that stops a VM when nobody watches it any more has run, worked,
@@ -2003,6 +2214,7 @@ def probe(config):
     run = run_id(config)
     configmap = _need(section, "configmap", str, "probe", NAME)
     limit = _need(section, "max_attempts", int, "probe")
+    named_in = _need(section, "host_release", int, "probe")  # the first host release whose commit names this run
     tools_seconds, poll = numbers(section, "probe", "tools_seconds", "poll_seconds")
     try:
         release, pin = probe_pin(config)
@@ -2033,6 +2245,8 @@ def probe(config):
         return int(used) if re.fullmatch(r"[0-9]{1,4}", used or "") else limit
 
     def count():
+        if outer.release() < named_in:  # asked below too, but not when Prometheus did not answer then
+            raise Failure(EARLIER_RELEASE)
         if not patch_configmap(config, configmap, {"data": {"attempts_of": run, "attempts": str(attempts() + 1)}}):
             raise Failure("configmap_write_failed", name=configmap)
 
@@ -2111,6 +2325,10 @@ def probe(config):
             return 0
         reading = outer.reading()
         not_ready = None if not outer.reachable else outer.fault(reading) or outer.estate_fault()
+        if not_ready is None and outer.reachable and outer.release() < named_in:
+            # The host's watch answers a drill only under the name of the run that its last release has, and it reports the VM
+            # and not the name. Before that release this run would wait for a drill that does not come.
+            not_ready = EARLIER_RELEASE
         if not_ready is None and reading is not None and outer.drilled(run, reading) is None and reading.get("drill_vmid") != float(vmid):
             not_ready = "drill_not_armed"
         if not_ready:
@@ -2159,26 +2377,22 @@ GATE_CLAUSES = {
 REBOOT_WATCH_SECONDS = 180  # how long the VM that rebooted itself must stay stopped
 SHORT_WATCH_SECONDS = 20  # how much of it the CLI watches itself; the driver watches from then on, beside the disk step
 OUT_OF_TIME, CAME_BACK = "out_of_time", "vm_came_back"
+TEMPLATE_RIGHTS = ("VM.Audit", "VM.Clone")  # what identity.yaml gives the token on the template; a test holds the two together
+R0_NOT_PASSED, TEMPLATE_NOT_GRANTED, OTHER_VM_SEEN = "r0_not_passed", "template_not_granted", "other_vm_seen"
 PROOF_SECONDS = 300  # some forty requests, one after the other
 PROBE_EXITS = (0, 1, 2, 3, "failed")  # the probe's own exit codes, and the guest's word when it did not run it
 
 
-class Cli:
+class Cli(Command):
     """The relay operator CLI (scripts/vm-provider-cli.ts), run as a child. Its token is a file path."""
 
     def __init__(self, argv, config_file, token_file):
+        super().__init__()
         if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
             raise Refusal("config_invalid", path="gate.cli_argv")
         assert_memory_backed(token_file)
         self.argv, self.config_file, self.token_file = argv, config_file, token_file
         self.look, self.poll = None, 1.0  # HeatWatch.look while a VM of the CLI may run
-        self.child, self.cut_at = None, None  # the command that runs, and when one was last cut short
-
-    def cut(self):
-        """Ends the command that runs, so that it asks for nothing more. What it asked for already goes on."""
-        if self.child is not None and self.child.poll() is None:
-            self.child.kill()
-            self.cut_at = time.monotonic()
 
     def require(self, commands):
         """Refuses, before anything is made, an image whose CLI has not every command this gate needs."""
@@ -2197,28 +2411,11 @@ class Cli:
         return self._run([*verb.split(), *args, "--config", self.config_file, "--token-file", self.token_file])
 
     def _run(self, words):
-        end, verb = time.monotonic() + CLI_SECONDS, words[0]
+        events, verb = [], words[0]
         try:
-            child = subprocess.Popen([*self.argv, *words], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL)
-        except OSError:
+            code, stdout = self.finish([*self.argv, *words], CLI_SECONDS, self.look, self.poll)
+        except NotDone:
             raise Failure("cli_failed", verb=verb) from None
-        self.child = child
-        with child:
-            try:
-                while True:
-                    try:
-                        stdout, _ = child.communicate(timeout=self.poll)
-                        break
-                    except subprocess.TimeoutExpired:
-                        if time.monotonic() > end:
-                            raise Failure("cli_failed", verb=verb) from None
-                    if self.look is not None:
-                        self.look()
-            except BaseException:
-                self.cut()
-                raise
-        events = []
         for line in stdout.decode("utf-8", "replace").splitlines():
             try:
                 event = json.loads(line)
@@ -2236,7 +2433,7 @@ class Cli:
                                or isinstance(event.get(k), str) and CLI_WORD.match(event[k])})
                 events[-1].setdefault("event", "")
                 events[-1]["line"] = event
-        return child.returncode, events
+        return code, events
 
 
 class Gate:
@@ -2248,7 +2445,7 @@ class Gate:
         self.config, self.section, self.cli, self.proof = config, config["gate"], cli, proof
         scope = cli_config["proxmox"]["scope"]
         low, high = scope["vmidBand"]["min"], scope["vmidBand"]["max"]
-        self.pool, self.site_id = scope["pool"], cli_config["siteId"]
+        self.pool, self.site_id, self.template = scope["pool"], cli_config["siteId"], scope["nodes"][site["node"]]["template"]
         self.slot = f"relay-{self.site_id[:8]}-s01"  # `gate disk` takes the slot number 2 by itself
         self.pve = Pve(site["origin"], config["proxmox"]["ca_file"], cli.token_file, site["node"], range(low, high + 1))
         self.off, self.poll = numbers(config["heat"], "heat", "power_off_seconds", "poll_seconds")
@@ -2268,7 +2465,7 @@ class Gate:
     # --- its time ---
 
     def begin(self):
-        """The run's time, for its steps. The waits for R0 and for a host that is cool enough for the first VM come before it."""
+        """The run's time, for its steps. `wait_to_begin`, and the wait for a host that is cool enough for the first VM, come before it."""
         self.began, self.end = time.time(), time.monotonic() + self.seconds
 
     def on_time(self):
@@ -2478,29 +2675,66 @@ class Gate:
         except (KeyError, TypeError, ValueError, IndexError, AttributeError):
             passed = False
         if not passed:
-            return "r0_not_passed"
+            return R0_NOT_PASSED
         reading = self.outer.reading()
         if reading is None:
             return "outer_not_read"
         return "drill_still_armed" if reading.get("drill_vmid") != 0.0 else None
 
-    def wait_for_r0(self):
-        """R1's pull request may be merged before the last of R0 has arrived: its verdict in Prometheus, and the end of the
-        drill on the host. Nothing is started meanwhile. Without R0's verdict the run ends here; what is wrong with the
-        host after the wait, `verbs` says."""
+    def proxmox_is_not_ready(self):
+        """What `read` or `create` would fail for and what other work ends: (a word, what belongs to it), or (None, {}). The token has not
+        its rights on the template yet: a run of `identity` sets them. Or it sees a VM that is neither the gate's nor an agent's nor the
+        template, the applier's test VM above all: the pool's plan removes it. An agent's VM stays, so nobody waits for it: `read` ends
+        the run.
+
+        Each of the two questions counts for itself: one that Proxmox refuses, or answers in another form, is nothing to wait for, and
+        leaves the other one as it is. Beside the test VM `read` fails, whatever became of the question for the rights."""
+        def ask(path, params):
+            try:
+                return self.pve.request("GET", path, params)
+            except Failure as failure:
+                if passing(failure, busy=True):
+                    raise
+                return None
+
+        template = f"/vms/{self.template}"
+        try:
+            held, seen = ask("/access/permissions", {"path": template}), ask("/cluster/resources", {"type": "vm"})
+        except Failure:
+            return "proxmox_does_not_answer", {}
+        if isinstance(held, dict) and isinstance(held.get(template, {}), dict):
+            # A token may always ask for itself. A right that comes from the pool has the value 0 here: what counts is its name.
+            missing = [right for right in TEMPLATE_RIGHTS if right not in held.get(template, {})]
+            if missing:
+                return TEMPLATE_NOT_GRANTED, {"missing": missing}
+        others = {row["vmid"] for row in (seen if isinstance(seen, list) else []) if isinstance(row, dict)
+                  and type(row.get("vmid")) is int and row.get("pool") != self.pool} - {self.template, *self.pve.vmids}
+        return (OTHER_VM_SEEN, {"vmids": sorted(others)[:20]}) if others else (None, {})
+
+    def wait_to_begin(self):
+        """The pull request of a run may be merged before the last of what it needs is there: R0's verdict in Prometheus, the end of
+        the drill on the host, the token's rights on the template, the removal of the test VM. Nothing is started meanwhile.
+
+        ONLY R0'S VERDICT CAN END THE RUN HERE: no later step asks for it. After every other vain wait the run goes on, and the steps
+        judge: `read` fails without VM.Audit on the template or beside the test VM, `verbs` looks at the host and its drill, and without
+        VM.Clone Proxmox refuses the clone of `create`. So an answer of Proxmox that is taken for something else than it is costs the
+        wait and not the run. What it waited for is in the log. While Proxmox is still away `host` ends the run before `read`, with the
+        failure's code in the record. A look asks Proxmox only when R0 and the drill are over."""
         seconds, = numbers(self.section, "gate", "r0_wait_seconds")
         clock, said = Clock(seconds, self.poll), None
         while True:
-            reason = self.r0_is_not_over()
+            reason, detail = self.r0_is_not_over(), {}
+            if reason is None:
+                reason, detail = self.proxmox_is_not_ready()
             if reason is None:
                 return
-            if reason != said:
-                emit("gate_waiting", reason=reason, seconds=seconds)
-            said = reason
+            if (reason, detail) != said:
+                emit("gate_waiting", reason=reason, seconds=seconds, **detail)
+            said = reason, detail
             try:
                 clock.wait(reason)
             except Failure:
-                if reason == "r0_not_passed":
+                if reason == R0_NOT_PASSED:
                     raise Failure(reason) from None
                 return
 
@@ -2632,7 +2866,7 @@ class Gate:
     def all(self):
         """Nothing is started after a step that shows that the host, the CLI or the template is not as it must be."""
         self.sweep()
-        self.wait_for_r0()
+        self.wait_to_begin()
         self.begin()
         self.cli.look, late = self.on_time, {}
         try:
@@ -2699,10 +2933,10 @@ def forbidden_proof(section, site, config, vmid):
         "TEMPLATE_VMID": str(site["build_vmid"]),
     }
     try:
-        done = subprocess.run(argv, env=env, capture_output=True, timeout=PROOF_SECONDS, check=False)
-    except (OSError, subprocess.SubprocessError):
+        code, stdout = Command().finish(argv, PROOF_SECONDS, env=env)
+    except NotDone:
         return 127, ""
-    return done.returncode, done.stdout.decode("utf-8", "replace")[:MAX_STORED_BYTES // 4]
+    return code, stdout.decode("utf-8", "replace")[:MAX_STORED_BYTES // 4]
 
 def gate_cli_config(config, site, image):
     """The CLI's configuration: what scripts/relay_agent_site.py wrote, with the template the image build published and
@@ -2784,6 +3018,11 @@ def gate_r1(config):
             # A run that began has failed until its end says otherwise, also one that is killed.
             record(False, ended_by="not_ended")
             gate.all()
+            # In here, so that the record names what ended the run also when that comes while the verdict is written.
+            # A `true` is never undeserved: it is written only when every step is good and nothing is left. The later record wins, and
+            # when that one does not land, a `true` that stands beside a failed exit is acceptable.
+            passed = gate.passed()
+            record(passed)
         except BaseException as ended:
             cli.look = None
             try:
@@ -2795,8 +3034,6 @@ def gate_r1(config):
             except (Failure, Refusal) as failure:
                 emit("gate_record_not_written", code=failure.code)
             raise
-    passed = gate.passed()
-    record(passed)
     emit("gate_done", passed=passed, steps=len(gate.steps))
     return 0 if passed else 1
 
@@ -2926,16 +3163,16 @@ def guard_count(result):
 
 
 def image_reading(section):
-    """What the review has to know about the image: {"state", "release", "applied_sequence"}. `state` is `none` while no
-    build was started, and None when it cannot be read; `applied_sequence` is the release that the host which writes the
-    build seed has applied, or None."""
-    out = {"state": None, "release": None, "applied_sequence": None}
+    """What the review has to know about the image: {"state", "release", "ubuntu", "applied_sequence"}. `state` is `none` while no
+    build was started, and None when it cannot be read; `ubuntu` is the day of the Ubuntu image in the last template, None while no
+    run has said it; `applied_sequence` is the release that the host which writes the build seed has applied, or None."""
+    out = {"state": None, "release": None, "ubuntu": None, "applied_sequence": None}
     rows = prometheus(section, section["image_query"])
     try:
         if rows is not None and len(rows) == 1:
             said = {key: rows[0]["metric"].get(exported(key)) or None
-                    for key in (IMAGE_STATE, IMAGE_RELEASE)}
-            out["state"], out["release"] = said[IMAGE_STATE] or "none", said[IMAGE_RELEASE]
+                    for key in (IMAGE_STATE, IMAGE_RELEASE, IMAGE_UBUNTU)}
+            out["state"], out["release"], out["ubuntu"] = said[IMAGE_STATE] or "none", said[IMAGE_RELEASE], said[IMAGE_UBUNTU]
         rows = prometheus(section, section["applied_query"])
         if rows is not None and len(rows) == 1 and float(rows[0]["value"][1]) >= 1:
             out["applied_sequence"] = int(float(rows[0]["value"][1]))
@@ -3093,12 +3330,9 @@ def terminated(_signal, _frame):
     is raised while an object is taken away (a connection that nobody closed), a signal's too, and before 3.13 it does not
     always say so. The end of the pod must not get lost: it is raised again every moment until something handles it."""
     signal.setitimer(signal.ITIMER_REAL, 0.05)
-    handled = sys.exc_info()[1]
-    while handled is not None:
-        if isinstance(handled, Terminated):
-            return  # what ends the VM and gives the lease back is at work, and is not disturbed
-        handled = handled.__context__
-    raise Terminated
+    UNDISTURBED.due = True
+    if not UNDISTURBED.depth:
+        end_of_pod()
 
 
 def swallowed(lost):

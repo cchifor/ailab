@@ -25,6 +25,8 @@ Both refuse a table with an unset gateway address unless the caller says the rea
 What the validator refuses (the S20a success measure, and the reason for each constant below):
   * a row that is a control-plane, Kubernetes node, NAS or hypervisor address, or on the S25a negative list;
   * a row that names OpenBao, in any field, or one of its ports;
+  * an `edge_vip` that is not the registry's `vip`. The hosts' packet table has this address, so both change only with a host
+    release;
   * an `edge` row whose address is not the edge VIP, whose service is not exactly tcp/443, or whose host is not
     a public, natively authenticated, non-gated, published, lan_dns host of the edge registry;
   * an `edge` host set other than AGENT_EDGE_HOSTS;
@@ -71,23 +73,33 @@ GATEWAY_SERVICES = frozenset({
 
 # Addresses that are never a pin, each with why. Sources: plan S25a "Negative" and S20a's success measure;
 # the owners of the addresses are in docs/network-plan.md and inventory/hosts.yml. The test also reads the live
-# registry and inventory, so an address added there later is refused without an edit here.
+# registry and inventory, so an address added there later is refused without an edit here. In a row, an address that nobody has
+# any more is refused all the same, by its network below. `edge_vip` lies in such a network itself: it has to be the registry's
+# `vip`, and none of these names.
 DENIED_ADDRESSES = {
     "192.168.0.1": "the LAN gateway (UXG)",
-    "192.168.0.2": "hypervisor ai-node1",
-    "192.168.0.3": "hypervisor ai-node2",
-    "192.168.0.4": "hypervisor ai-node3",
+    "192.168.2.2": "hypervisor ai-node1",
+    "192.168.2.3": "hypervisor ai-node2",
+    "192.168.2.4": "hypervisor ai-node3",
     "192.168.0.20": "cloudlab host cloud1",
     "192.168.0.21": "cloudlab host cloud2",
     "192.168.0.22": "cloudlab host cloud3",
-    "192.168.0.36": "the registry LXC",
-    "192.168.0.40": "the Kubernetes API VIP",
-    "192.168.0.41": "control plane talos-cp1",
-    "192.168.0.42": "control plane talos-cp2",
-    "192.168.0.43": "control plane talos-cp3",
-    "192.168.0.47": "Kubernetes node agent-node-1",
-    "192.168.0.48": "Kubernetes node agent-node-2",
-    "192.168.0.49": "Kubernetes node agent-node-3",
+    "192.168.2.36": "the registry LXC",
+    "192.168.2.40": "the Kubernetes API VIP",
+    "192.168.2.41": "control plane talos-cp1",
+    "192.168.2.42": "control plane talos-cp2",
+    "192.168.2.43": "control plane talos-cp3",
+    "192.168.2.47": "Kubernetes node agent-node-1",
+    "192.168.2.48": "Kubernetes node agent-node-2",
+    "192.168.2.49": "Kubernetes node agent-node-3",
+    # The same six nodes as scripts/relay_agent_firewall.py names them (KUBERNETES_NODES). That file is on the Proxmox hosts too, so
+    # it gets their addresses of today with a host release, and these rows go then. A test holds the two lists together.
+    "192.168.0.41": "control plane talos-cp1, before its move",
+    "192.168.0.42": "control plane talos-cp2, before its move",
+    "192.168.0.43": "control plane talos-cp3, before its move",
+    "192.168.0.47": "Kubernetes node agent-node-1, before its move",
+    "192.168.0.48": "Kubernetes node agent-node-2, before its move",
+    "192.168.0.49": "Kubernetes node agent-node-3, before its move",
     "192.168.0.52": "Kubernetes node relay-worker-1",
     "192.168.1.225": "the NAS (QNAP ai-storage)",
     "192.168.1.152": "the UniFi Cloud Key",
@@ -107,7 +119,8 @@ DENIED_ADDRESSES = {
 # exception, and only for an `edge` row.
 DENIED_NETWORKS = {
     "192.168.0.0/23": "UniFi network Home (the lab LAN)",
-    "192.168.2.0/24": "UniFi VLAN Lab",
+    "192.168.2.0/24": "UniFi VLAN Infra (named Lab until 2026-12-29)",
+    "192.168.3.0/24": "UniFi network Lab (VLAN 3): the untrusted guests, from C1 (2026-12-29)",
     "192.168.20.0/24": "UniFi VLAN Smarthome",
     "192.168.25.0/24": "UniFi VLAN Automation",
     "192.168.30.0/24": "UniFi VLAN Appliances",

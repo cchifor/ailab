@@ -28,12 +28,12 @@ per-worker overrides: `memory_floating_mib` (12 GiB floor on dw3 and 16 GiB on d
 
 | Host | Node | vmid | IP | Sizing |
 |---|---|---|---|---|
-| dev-worker-1 | ai-node1 | 4201 | 192.168.0.8  | 8 vCPU / 16 GiB (**16** floor = ceiling, node1) / 60+128 GiB |
-| dev-worker-2 | ai-node2 | 4202 | 192.168.0.9  | 8 vCPU / 16 GiB (**8**–16 balloon, node2 floor) / 60+**225** GiB |
-| dev-worker-3 | ai-node1 | 4204 | 192.168.0.10 | 8 vCPU / 16 GiB (**12**–16 balloon, node1 floor) / 60+128 GiB |
-| dev-worker-4 | ai-node2 | 4205 | 192.168.0.11 | 8 vCPU / 16 GiB (**6**–16 balloon, node2 floor) / 60+128 GiB |
-| dev-worker-5 | ai-node1 | 4207 | 192.168.0.45 | 8 vCPU / 16 GiB (4–16 balloon, the uniform floor: ai-node1 has no room for more) / 60+128 GiB (2026-12-27 as dev-worker-7; renamed 2026-12-28) |
-| dev-worker-6 | ai-node2 | 4208 | 192.168.0.46 | 8 vCPU / 16 GiB (**8**–16 balloon) / 60+128 GiB (2026-12-27 as dev-worker-8, after ci-runner-10's retirement; renamed 2026-12-28) |
+| dev-worker-1 | ai-node1 | 4201 | 192.168.3.8 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.8) | 8 vCPU / 16 GiB (**16** floor = ceiling, node1) / 60+128 GiB |
+| dev-worker-2 | ai-node2 | 4202 | 192.168.3.9 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.9) | 8 vCPU / 16 GiB (**8**–16 balloon, node2 floor) / 60+**225** GiB |
+| dev-worker-3 | ai-node1 | 4204 | 192.168.3.10 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.10) | 8 vCPU / 16 GiB (**12**–16 balloon, node1 floor) / 60+128 GiB |
+| dev-worker-4 | ai-node2 | 4205 | 192.168.3.11 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.11) | 8 vCPU / 16 GiB (**6**–16 balloon, node2 floor) / 60+128 GiB |
+| dev-worker-5 | ai-node1 | 4207 | 192.168.3.45 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.45) | 8 vCPU / 16 GiB (4–16 balloon, the uniform floor: ai-node1 has no room for more) / 60+128 GiB (2026-12-27 as dev-worker-7; renamed 2026-12-28) |
+| dev-worker-6 | ai-node2 | 4208 | 192.168.3.46 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.46) | 8 vCPU / 16 GiB (**8**–16 balloon) / 60+128 GiB (2026-12-27 as dev-worker-8, after ci-runner-10's retirement; renamed 2026-12-28) |
 
 **Slot ≠ vmid since 2026-09-23.** The first **dev-worker-6** (ai-node3, 4206, 192.168.0.13) was **retired
 2026-09-21** and **slot 3's original VM** (ai-node3, 4203) on **2026-09-23**, both to fund the second
@@ -68,9 +68,9 @@ rollbacks live there). No dev-worker runs on ai-node3 any more.
 ## The operator VM (`dev-operator`)
 
 The VM the operator session runs on instead of the owner's workstation (2026-12-27, owner decision):
-`dev-operator` (created as `operator-1`, renamed 2026-12-28), vmid 4210 on ai-node2, `192.168.0.13` (user `c4`). The same tofu module and base image
-as the dev workers (`role = "operator"` in `dev_worker_nodes`, tag `operator`), but **not a dev-worker
-slot**:
+`dev-operator` (created as `operator-1`, renamed 2026-12-28), vmid 4210 on ai-node2, `192.168.2.13` on the
+Infra VLAN 2 since C2 (user `c4`). The same tofu module and base image as the dev workers
+(`role = "operator"` in `dev_worker_nodes`, tag `operator`), but **not a dev-worker slot**:
 
 - `scripts/check-slot-enumerations.py` counts only `dev-worker-N` keys, so it is outside the slot
   lists (OpenBao dev-worker roles, platform access, helmtest, per-slot Gitea logins).
@@ -78,14 +78,49 @@ slot**:
   not `dev-worker-N`, and none of the fleet features belong on this VM: no shared LAN web-terminal
   password, no public `dwN.chifor.me` tunnel, no platform observer, no helmtest namespace, no
   dev-worker OpenBao policy. SSH only, with keys.
+- On `Infra` by a hand retag (`infra_vlan_guests`, `kubernetes/infra/dev-workers/infra-vlan.tf`). The
+  undo is by hand too, in the move's order:
+  1. On the guest, still running: the netplan back to Home, not applied:
+     `sudo sed -i -e 's#"192\.168\.2\.13/24"#"192.168.0.13/24"#' -e 's#via: "192\.168\.2\.1"#via: "192.168.0.1"#' /etc/netplan/50-cloud-init.yaml && sudo netplan generate`.
+     Then `sudo grep -rn '192\.168\.' /etc/netplan/` shows only `"192.168.0.13/24"` and `via: "192.168.0.1"`.
+  2. On ai-node2: `qm set 4210 --ipconfig0 ip=192.168.0.13/24,gw=192.168.0.1 --name dev-operator`, then
+     `qm cloudinit update 4210`.
+  3. A graceful stop: `qm shutdown 4210 --timeout 180`, until `qm status 4210` says `stopped`.
+  4. While it is stopped: `qm set 4210 --net0 virtio=BC:24:11:A9:3E:2E,bridge=vmbr0,firewall=0` (no tag),
+     then `qm start 4210`.
+
+  The same change takes `dev-operator` out of `infra_vlan_guests`: otherwise a full apply of the module
+  retags the NIC to VLAN 2.
 - Its guest configuration is `ansible/dev-operator.yml` (role `dev_operator`, `just dev-operator`), never
   `just dev-workers`. The role imports `dev_worker`'s task files one by one for the same tool set as a dev
   worker (packages, Docker, tmux, Node, Claude Code, Codex, the toolchains, kubectl/helm/k9s, gh), and
-  never its fleet files (web terminal, tunnel, jobs, dashboard, the dev-worker OpenBao plumbing, the
-  per-slot Gitea identity). `scripts/tests/test_dev_operator_role.py` holds both lists. On top, it installs
+  never its fleet files (web terminal, tunnel, jobs, the dev-worker OpenBao plumbing, the
+  per-slot Gitea identity). `scripts/tests/test_dev_operator_role.py` holds both lists. Its tmux sessions
+  are a dev worker's (owner, 2026-12-29): the auto-attach `main` session and the 7-window `sessions`
+  dashboard that `claude-dashboard.service` builds at boot (`dashboard.yml`, toggle
+  `dev_worker_enable_dashboard`, on in `group_vars/operators.yml`; `just dev-operator -t dashboard`;
+  what each window shows here is in the next point). On top, it installs
   talosctl (the cluster's version), tofu, sops, age and just, pinned with checksums in
   `ansible/roles/dev_operator/files/operator-tool-manifest.json`, and ansible for `c4` through pipx, at the
-  CI converge venv's pin. The firewall opens SSH and node_exporter only.
+  CI converge venv's pin, and `python3-paramiko` from the Ubuntu archive for `scripts/node-ssh.py`
+  (`dev_operator_apt_packages`; the dev workers' base packages do not carry it). The firewall opens SSH and
+  node_exporter only.
+- What the `sessions` dashboard's windows show on this VM (`ansible/roles/dev_worker/files/claude-dashboard.sh`):
+  - `home` (a shell in `/workspace/c4`), `system` (htop), `docker` (oxker; c4 is in the docker group) and
+    `cheats` (the two cheatsheets `dashboard.yml` installs) work as on a dev worker.
+  - `jobs` follows the whole system journal. There are no `claude-job@` units here (`dev_worker_enable_jobs`
+    is off), so `journalctl -u "claude-job@*.service"` exits with no matching unit and the window falls back
+    to `sudo journalctl -f` (c4 has passwordless sudo). A dev worker whose journal holds no job yet shows
+    the same (dev-worker-1 on 2026-12-29).
+  - `github` shows nothing until c4 logs in to GitHub with `gh auth login`, the dev workers' one-time step
+    above (on 2026-12-29 `gh auth status` failed here). gh-dash has no GitHub token, and the
+    gh-actions-fleet pane prints only its `cchifor/platform` header (it sends gh's errors to /dev/null).
+  - `cluster` shows its retry probe ("k9s exited (retrying in 2s)" and kubectl's error) every 2 s. The
+    window reads `~/.kube/config`, and this VM has none: its kubeconfig is `$KUBECONFIG` (below), and the
+    role links nothing of the admin set to `~/.kube/config`.
+  - `cpu_priority.yml` is not imported, so the unit runs at the default CPU and IO weights. On a dev
+    worker it gets 10 times the default, so that it stays responsive under load. The unit's
+    `After=ttyd.service` names a unit this VM does not have, and systemd ignores that ordering.
 - Owner decision 2026-12-28: it logs in to the forge as `workstation-bot` (the operator session's login,
   moving with the session) and holds the full admin set: the cluster kubeconfig, the talosconfig, the SOPS
   age key and the tofu credentials. The VM's own bao agent (AppRole `dev-operator`) renders all of it
@@ -104,6 +139,24 @@ slot**:
   Each VM tofu module gets `zz-pve-credentials.auto.tfvars`, which sets `pve_api_token` and
   `pve_ssh_key_path`. The Cloudflare token is a file: `export CLOUDFLARE_API_TOKEN="$(cat /var/lib/ailab-admin/cloudflare-api-token)"`. The files are read-only for c4, so `kubectl config use-context` and the like get "permission denied": use `--context` and other flags.
   `~/.ssh/id_ed25519` becomes a link to the Proxmox SSH key when the VM has none.
+- Models (owner, 2026-12-29: "op1 like the dev workers must use the llm router key for models access, not direct
+  logins"): no `claude /login` and no `codex login` on this VM. Codex runs on the LLM router as on the dev workers
+  ("Codex through the router" below; `dev_worker_codex_router_enabled: true` in `group_vars/operators.yml`), with the
+  VM's own key `key_ba5dcb3ab9e6`. The key is field `llm_router_codex_key` of the operator's document, which the bao
+  agent renders to `/var/lib/ailab-admin/llm-router-key`. There is no `cred` here, so
+  `dev_worker_codex_router_key_file` selects the helper that reads that file (`codex-router-key-file.j2`, no cache:
+  the file keeps its last render through an OpenBao outage). `just dev-operator -t openbao,codex`.
+  Claude Code has no model access here yet, because the router refuses unmodified Claude Code (2.1.358). Probed on
+  2026-12-29 with this key through `pool-claude`
+  (`ANTHROPIC_BASE_URL=https://router.chifor.me`, `X-Router-Route: pool-claude`, `apiKeyHelper`):
+  - Its request is refused with `400 UNSUPPORTED_MESSAGES_REQUEST` ("thinking, context_management", then its
+    mid-conversation environment block), and its full model ids with `MODEL_NOT_SUPPORTED`.
+  - With thinking, experimental betas and the full model ids switched off on the client, the seat still refuses
+    with `UNSUPPORTED_SEAT_REQUEST`: provider-claude accepts Claude Code's `anthropic-beta` header and `metadata` only
+    with `clientHints: keep`, and that needs `promptCache`; the explicit controls need `thinking` and
+    `contextManagement` on.
+  - Those four provider-claude settings are a router change for every `pool-claude` client, an owner decision. The
+    dev workers' Claude Code still uses their own claude.ai logins.
 - First converge (from a machine with the age key and ansible, after the enrolment ceremony):
   `just dev-operator`. A `--check` run on a fresh VM stops at the first task that needs what an earlier
   task would have installed, so `--check --diff` is the preview for later changes. Then clone ailab as `c4` into
@@ -165,7 +218,13 @@ A whole-module plan with `-refresh=false` shows these known lines. None of them 
 
 `dev-worker-3`'s live `cpuunits: 200` shows no diff: its entry leaves `cpu_units` null, and null leaves the weight
 to PVE. Until those lines are cleared, apply a new or changed VM by `-target`, from a saved plan checked to hold
-only that VM's change. Do not use `just dev-workers-apply` until then: it is a whole-module apply that plans again.
+only that VM's change. The recipes do only that: `just dev-workers-plan <name>` saves and shows that VM's targeted
+plan (`kubernetes/infra/dev-workers/<name>.tfplan`, with `<name>.tfplan.meta` beside it: the commit, the working tree
+and the time it was planned from), and `just dev-workers-apply <name>` applies that saved file and nothing else, and
+removes the file and its meta once the apply has started, however it ends (so a retry after a failed or interrupted
+apply is a new plan, read first). It refuses without the file or its meta, and refuses a stale plan: one planned at another commit, from a working tree
+that has changed since, or more than 30 minutes ago (`tfplan_max_age_min` in the justfile). Then plan again and read
+it. There is no whole-module apply recipe.
 
 **Renaming a VM (2026-12-28: dev-worker-7/8 -> dev-worker-5/6, operator-1 -> dev-operator).** A `moved` block
 (`moved.tf`) turns the map-key change into a move plus an in-place `name` update. One saved plan targets every
@@ -176,6 +235,362 @@ instance-id: a new hostname, new SSH host keys, the per-instance modules again. 
 at a time: `qm cloudinit update <vmid>`, `qm reboot <vmid>`, check that `ip neigh show <ip>` on the host is the
 VM's `net0` MAC and `/etc/machine-id` is unchanged, then re-pin `known_hosts` (IP renumber, above). Re-sync the
 backup state copy before the VM that holds it reboots, and compare serial and sha256 after.
+
+## VLAN move (C1): Home → Lab, one guest at a time
+
+Owner decision 2026-12-29. Fifteen ailab guests move from `Home` (`192.168.0.N`, untagged on `vmbr0`) to `Lab` (VLAN 3,
+`192.168.3.N/24`, gateway and DNS `192.168.3.1`), with the same host number: `ci-runner-1..6` and `-9`,
+`reviewer-1/2`, `dev-worker-1..6`. cloudlab's seventeen CI runners (`cloud-ci-*`) move the same way, from cloudlab's
+tree ("Cloud runners (cloudlab)", below), and `cloud-ci-18`, never started, goes first. `dev-operator`,
+`relay-worker-1`, the Talos nodes, the registry, the edge VIP, the Proxmox and cloud hosts, and cloudlab's
+`cloud-exec-1/2`, `cloud-llm-3` and `constantin-win-01` stay on `Home`. The addresses are in `docs/network-plan.md`
+(the Lab table); each Home row keeps its address until that guest's checks below pass. It is the IP renumber above
+(three edits, a new instance-id) plus the NIC tag.
+
+**Order** (the C1 spec's): first the controller test, `cloud-ci-18` booting on VLAN 3 ("cloud-ci-18 first", below);
+then the other cloudlab runners, per host, each drained first; then one canary ailab runner, then the other ailab
+runners, then the reviewers, then the dev-workers. Not
+`ci-runner-1` as the canary: it was the dsh validator pin (`ansible/roles/dsh_validator_pin` asserted
+`ansible_host == '192.168.0.14'`), so it moves with the pin's removal (dsh is retired; `dsh.md` § "The conductor
+validator image pin on ci-runner-1"). `kubernetes/apps/apps/dsh/conductor.runtime.json` still names `192.168.0.14`:
+dsh's own config goes with the dsh retirement. `ci-runner-2` (4102, ai-node2) is a plain one. The first tagged guest on each
+Proxmox host is a first for that host (step 8), so take the first guest of ai-node1 and ai-node3 as slowly as the
+canary. `dev-worker-4` holds the runners' and dev-workers' tofu state (above): move it last ("dev-worker-4, last",
+below).
+
+### Before the first guest
+
+- **The edge admits Lab** (`kubernetes/edge/hostnames.yaml`, `trusted_sources.allow`), or every moved guest gets 403
+  from git, router and relay at the VIP. The merge rolls the `edge-proxy` DaemonSet (the ConfigMap's hash suffix):
+  tell the operator first. Check: `kubectl --context admin@ai -n edge get configmap -o yaml | grep -c '192.168.3.0/24'`
+  is not 0, and `kubectl --context admin@ai -n edge rollout status ds/edge-proxy` is done.
+- **The home network side is done** (`cchifor/home`, each write on the owner's yes): network `Lab` and its zone
+  rules, and the hypervisor ports (core 21/22/23 for ai-node1/2/3; core 16, 1 and 2 for cloud1/2/3) carrying `Lab`
+  tagged beside `Home` untagged, and no other tag.
+- **The host's switch port.** Every host with a moving guest (ai-node1..3 on core 21/22/23, cloud1..3 on core 16, 1
+  and 2) hangs off the core switch, whose port form for C1 was measured on 2026-12-29 (the home network's own
+  records). A host on an access switch takes no `Lab` guest in C1.
+- **The Gitea webhook allow** (`kubernetes/apps/apps/gitea/gitea.yaml`, `ALLOWED_HOST_LIST`, the reviewers' Lab /32s)
+  comes in a pull request of its own, merged before the first reviewer moves. Its merge rolls Gitea: give the
+  dev-workers the usual 10-minute notice before the merge, and merge it outside any guest's move (not between a guest's
+  step 5 and its checks).
+- **The bridges of ai-node1..3 are not VLAN-aware.** The C1 spec read this on cloudlab's cloud1–3, not here, so read it
+  on each host: `cat /sys/class/net/vmbr0/bridge/vlan_filtering` → `0` and `grep -n vlan-aware /etc/network/interfaces`
+  prints nothing. If a host says `1`, step 8 does not hold there (Proxmox then tags the guest's port on `vmbr0` and
+  the uplink must carry VID 3 in the bridge's VLAN list): stop and plan that host apart.
+- **A guest is on `Lab` in the tree only once its name is in `lab_vlan_guests`.** Each module (`kubernetes/infra/runners`,
+  `kubernetes/infra/dev-workers`, `kubernetes/infra/reviewers`, and cloudlab's `kubernetes/infra/ci-runners`) has
+  one committed list, the default of `lab_vlan_guests` in its `lab-vlan.tf`, empty at the C1 merge. A listed guest
+  gets `vlan_id = 3` and `192.168.3.<its host number>/24` via `192.168.3.1`; every other guest keeps exactly its
+  entry's Home values (its `192.168.0.N`, no tag). So the tree matches the VMs at every moment: with the list empty a
+  plan of the module changes no guest's network, and an unrelated apply (a quarantine, a memory or disk change, even
+  a whole-module one) re-tags nothing. A guest's move is a small PR that adds its one name (step 2),
+  then its targeted saved plan and apply (steps 6 and 7); its undo is the PR that takes the name out (step 12).
+- **One guest at a time.** One name per list PR, and the next PR only after the previous guest's checks (step 11).
+  Between the merge of a guest's PR and its apply, the tree says `Lab` for a guest that is still stopped on `Home`,
+  so merge it only once that guest is stopped (step 5), apply it straight after, and run no other apply of that module
+  in between. Every apply in this section is `-target` on that one guest, from a saved plan, never a bare `tofu apply`:
+  `just dev-workers-apply <name>` applies only the saved plan of `just dev-workers-plan <name>`, and cloudlab's
+  `just ci-runners-apply <name>` only that of `just ci-runners-plan <name>`. A whole-module `plan` changes nothing.
+- **A plan for an unmoved guest shows no `vlan_id` line.** Its entry is Home and it is not listed, so a targeted plan
+  for it (a `started = false` quarantine, a memory or disk change) carries none. One that does means the tree lists
+  it: do not apply; find out why first.
+- **Where tofu runs.** The runners' and dev-workers' state (and cloudlab's `ci-runners` state) is on `dev-worker-4`
+  ("Which copy counts", above), and `dev-worker-4` moves. Once it is on `Lab`, its tofu needs `192.168.3.11` →
+  `192.168.0.2`–`.4` (and cloudlab's `.20`–`.22`) tcp/8006 and tcp/22, which the C1 flow list does not grant (its rule
+  7 is for `.13` only). Its own move also stops it in the middle of its own apply: "dev-worker-4, last", below.
+- **Address-bound config that follows a guest** is not in the C1 commits, so give each its own change before or with
+  that guest's move: `inventory/hosts.yml` `ansible_host` (until then a converge needs `-e ansible_host=192.168.3.N`),
+  the monitoring Endpoints (`ci-runner-node`, `dev-worker-node`, `reviewer-node` in
+  `kubernetes/apps/infrastructure/monitoring/*-node.yaml`; silence the guest's TargetDown during its move), Gatus,
+  the `dw1`–`dw4` edge backends and cloudflared rules, `scripts/check-ci-runners.py`, and `edge_lan_resolver_server`
+  (`192.168.0.1`; `192.168.3.1` for the moved groups).
+
+### Per guest
+
+Where each step runs: on the guest's Proxmox host as root (`python scripts/node-ssh.py <host> "<cmd>"`), in the guest
+over SSH from `Home` (the workstation or `dev-operator`), and tofu from the state copy that counts ("Which copy
+counts", above), with the wrapper the 2026-12-27 applies used. `<vmid>`, `<name>`, `<host>` and `N` are the guest's row
+in the Lab table. `<module>` and `<address>` are `runners` and `proxmox_virtual_environment_vm.runner["<name>"]`, or
+`dev-workers` and `proxmox_virtual_environment_vm.dev_worker["<name>"]`. The reviewers have no state: "The reviewers",
+below. The order inside each guest: its list PR is opened and reviewed first (step 2), merged once the guest is
+stopped (step 5), and the plan and apply recipe follow at once (steps 6 and 7).
+
+**Why this order.** The tag is the step that takes the guest off `Home`. It comes last, from tofu, with the guest
+stopped, so the start that follows is the guest's first boot on `Lab`, with its netplan and `ipconfig0` already
+saying `192.168.3.N`. What the modules (`kubernetes/infra/{runners,dev-workers}/main.tf`) do:
+- `network_device.vlan_id` is not in `ignore_changes`, so a targeted apply re-tags exactly the VM it targets. On a
+  running VM, PVE's network hotplug (its default; neither module sets `hotplug`) puts the new tag on the NIC at once,
+  while the guest still holds `192.168.0.N`: it drops off both networks, mid-job. So the guest is stopped before
+  the plan.
+- Neither module sets `started`, so it is bpg's default `true`, and bpg refreshes it from the VM's live status (as
+  `docs/runbooks/ci-runners.md`'s quarantine steps and `kubernetes/infra/registry-lxc/main.tf` record). With the guest
+  stopped, the plan shows `started = false -> true` beside the tag, and the apply writes the tag into the stopped
+  VM's config, then starts it. That `started` line is the proof that the guest is stopped.
+- `initialization` is in `ignore_changes`, so tofu never writes `ipconfig0`. `qm set <vmid> --ipconfig0 ... --name
+  ...` plus `qm cloudinit update <vmid>` is therefore the one hand step on Proxmox. It is done while the guest still
+  runs and changes nothing until the next boot, which is the apply's start.
+- The runners module sets `reboot_after_update = false`. The dev-workers module keeps bpg's default `true`, so bpg
+  may reboot a dev worker once more right after starting it, inside the same apply. Step 8 and the ones after it
+  start once the apply has returned.
+
+0. **Quiesce.** A runner: set it `disabled` in Gitea and wait for its running job to end. A reviewer: no review in
+   flight (its journal). A dev worker: the slot's sessions parked, nothing long-running. *Undo:* clear `disabled`, or
+   resume the sessions.
+1. **Record** (keep the output for the undo): on the host `qm status <vmid>` and `qm config <vmid> | grep -E
+   '^(name|net0|ipconfig0|onboot):'` (the MAC is in `net0`); in the guest `cat /etc/machine-id; ls
+   /etc/cloud/cloud.cfg.d/; ip -br addr; ip route`, and `sudo cp /etc/netplan/50-cloud-init.yaml
+   /root/50-cloud-init.yaml.home`. *Undo:* nothing to undo.
+2. **The list PR.** A pull request that adds `"<name>"` to the default of `lab_vlan_guests` in
+   `kubernetes/infra/<module>/lab-vlan.tf`, and nothing else; its entry in `variables.tf` keeps its Home values (the
+   module derives `192.168.3.N` from its `ip = "192.168.0.N"`). Get it reviewed now, and merge it at step 5, once the
+   guest is stopped. The state copy's checkout then moves to that `main`: `git log -1 --oneline` there, and `grep -n
+   lab_vlan_guests kubernetes/infra/<module>/lab-vlan.tf` names the guest. Moving the checkout leaves the state alone
+   (`*.tfstate` is gitignored). *Undo:* before the merge, close the PR; after it, step 12.
+3. **Netplan, in the guest, not applied.** In `/etc/netplan/50-cloud-init.yaml` change `192.168.0.N/24` to
+   `192.168.3.N/24` and the gateway (`via:` or `gateway4:`) `192.168.0.1` to `192.168.3.1`; leave the match, the name
+   and the nameservers. `sudo netplan generate` checks the syntax. Do **not** `netplan apply`: the NIC is still
+   untagged, so the new address cuts the session. Which file boots depends on step 1's
+   `99-disable-network-config.cfg`: present (the 2026-09 in-guest renumbers wrote it), this file is what boots;
+   absent, cloud-init renders the network again from `ipconfig0` at the next boot (new instance-id). After step 4
+   both say `192.168.3.N`. *Undo:* `sudo cp /root/50-cloud-init.yaml.home /etc/netplan/50-cloud-init.yaml && sudo
+   netplan generate`.
+4. **ipconfig0, on the host** (the hand step): `qm set <vmid> --ipconfig0 ip=192.168.3.N/24,gw=192.168.3.1 --name
+   <name>`, then `qm cloudinit update <vmid>`. `qm cloudinit dump <vmid> network` must show `192.168.3.N/24` and
+   gateway `192.168.3.1`, and nothing on `192.168.0`. The guest keeps its address until its next boot. *Undo:*
+   `qm set <vmid> --ipconfig0 <step 1's value> --name <name>`, then `qm cloudinit update <vmid>`.
+5. **Stop the guest:** `qm shutdown <vmid> --timeout 180` (Ubuntu answers ACPI), then `qm status <vmid>` →
+   `stopped`. A power action, not config: step 7's apply starts it again (`started` is `true` in the module). Then
+   merge step 2's PR, and move the state copy's checkout to that `main`. *Undo:* step 12. From here on the guest comes
+   back only through it.
+6. **The targeted plan, saved**, from the state copy's checkout:
+   `tofu -chdir=kubernetes/infra/<module> plan -target='<address>' -out=<name>.tfplan`, then
+   `tofu -chdir=kubernetes/infra/<module> show <name>.tfplan`. In a checkout where a plain `tofu` runs (the recipes do
+   not use the 2026-12-27 wrapper), `just dev-workers-plan <name>` is this step for a dev worker and `just
+   dev-workers-apply <name>` is step 7, with the same file; the runners module has no recipe. Read it all before
+   applying it (it is the plan an interactive apply would ask you to say `yes` to):
+   - `Plan: 0 to add, 1 to change, 0 to destroy.`, and the one change is `<address>` `will be updated in-place`;
+   - inside it, `network_device` `vlan_id = 0 -> 3` and `started = false -> true`, and nothing else: no `name`,
+     `memory`, `disk`, `mac_address`, `bridge`, and no other resource. dev-worker-5 and -6 alone also show the two
+     known read-back lines (`+ pool_id = "ailab"`, `cpu { + flags = [] }`; "State and known plan lines", above),
+     which change no VM;
+   - no `started` line means the guest is running and the apply would re-tag it live: do not apply; stop it (step 5)
+     and plan again. Any other line: do not apply; find out why first.
+
+   *Undo:* delete the plan file (and its `.meta`, if the recipe wrote one).
+7. **Apply the saved plan:** `tofu -chdir=kubernetes/infra/<module> apply <name>.tfplan`, straight after reading it.
+   It writes `tag=3` into the stopped VM's `net0`, then starts the VM: its first boot on `Lab`, with step 4's new
+   instance-id. Then on the host: `qm config <vmid> | grep ^net0` shows step 1's MAC, `bridge=vmbr0` and every other
+   option as before, plus `tag=3`; `qm status <vmid>` → `running`. If the apply fails or is interrupted, do not run
+   it again: plan again (step 6) and read it before any retry. It shows what is left: `No changes.`, or the part the
+   apply did not reach (`started = false -> true` alone if the start did not happen); any other line, do not apply.
+   Never apply the old plan file again. (The apply recipes remove the saved plan and its meta once the apply has
+   started, however it ends, and refuse a stale saved plan: another commit, a changed working tree, older than 30
+   minutes; and tofu refuses a saved plan once the state has changed.) *Undo:* step 12.
+8. **The first tagged guest on a host.** The bridges are not VLAN-aware (checked above), so the first tagged start on
+   a host makes Proxmox create `vmbr0v3` and the uplink's `.3` sub-interface: a host network change. After the first
+   apply on each host, check `ip -br link | grep -E 'vmbr0v3|\.3@'` and that the host's own address is unchanged
+   (`ip -br addr show vmbr0`). The host gets no address on `Lab`. *Undo:* none needed: the bridge has no address and
+   carries nothing once no tagged guest is left.
+9. **The MAC check, before trusting SSH.** The host has no `Lab` address, so the MAC check is done on the host's
+   bridge and at the gateway: on the host `bridge fdb show dev tap<vmid>i0 | grep -i <MAC>` (the VM's tap carries
+   its MAC), and the gateway's neighbour entry for `192.168.3.N` is that MAC (UniFi controller, network `Lab`, client
+   list; read only). If cloud-init's key fingerprints show on the VM console (Proxmox UI → the VM → Console), they
+   must match `ssh-keyscan -t ed25519 192.168.3.N | ssh-keygen -lf -`. *Undo:* step 12 (a MAC that does not match is
+   a failed check: do not SSH in).
+10. **SSH host keys.** The new instance-id made cloud-init regenerate them, so the first SSH to `192.168.3.N` meets an
+    unknown key, and `192.168.0.N`'s pinned key is stale. Only after step 9: `ssh-keygen -R 192.168.3.N`, then
+    `ssh-keyscan -t ed25519 192.168.3.N >> ~/.ssh/known_hosts`, on the workstation (Windows and the WSL converge
+    clone: `ansible.cfg` has `host_key_checking = True`) and on `dev-operator`. Then `cat /etc/machine-id` over SSH
+    must equal step 1's. Remove the `192.168.0.N` line when the Home row is released. *Undo:* `ssh-keygen -R
+    192.168.3.N` in the same places.
+11. **Checks, in the guest.** Every one must pass, or undo (step 12).
+    - `ip -br addr` shows `192.168.3.N/24` and no `192.168.0.N`; `ip route` has `default via 192.168.3.1`.
+    - `getent hosts git.chifor.me` → `192.168.2.51`. Runners read it from `/etc/hosts` (`lan_direct_dns`); one that still
+      says `192.168.0.51` was last converged before the VIP moved (2026-12-30): converge it from the present `main` and
+      check again, no undo for that. Dev workers and reviewers ask the `edge_lan_resolver` drop-in, which still names
+      `192.168.0.1`: if that does not answer from `Lab`, point the drop-in at `192.168.3.1` (`resolvectl status` shows
+      the server in use).
+    - The forge over HTTPS, through the edge's LAN tier: `curl -sS https://git.chifor.me/api/healthz` answers Gitea's
+      JSON (`"status": "pass"`), not the edge's 403 page.
+    - The registry: `getent hosts registry.chifor.me` → `192.168.0.36`, and
+      `curl -sS -o /dev/null -w '%{http_code}\n' https://registry.chifor.me/v2/` → `200`, as `check-ci-runners.py` expects.
+    - OpenBao (dev workers and reviewers): `curl -sS https://openbao.lan.chifor.me:30820/v1/sys/health` shows
+      `"sealed":false` (the name is pinned to `.41`–`.43` in `/etc/hosts`), `systemctl is-active openbao-agent` →
+      `active`, and on a dev worker `cred list` works.
+    - A runner: `systemctl is-active gitea-act-runner` → `active`, `journalctl -u gitea-act-runner -b` shows it
+      declaring to the forge and fetching tasks, and the runner is `online` in Gitea (org `cchifor`, Actions,
+      Runners). Then clear `disabled` and watch its first job end green.
+    - A reviewer: its next review lands on a PR.
+    - A dev worker: `router.chifor.me` and `relay.chifor.me` answer through the edge (not its 403 page), and SSH from
+      the workstation and `dev-operator` works.
+    - The tofu record: `tofu -chdir=kubernetes/infra/<module> plan -target='<address>'` from the state copy shows
+      `No changes.`
+12. **Undo** (a failed check, or a stop at any step from 5 on). The Home address is still free, so the guest can go
+    back, the tag again from tofu:
+    1. The netplan: while the guest answers on `Lab`, `sudo cp /root/50-cloud-init.yaml.home
+       /etc/netplan/50-cloud-init.yaml && sudo netplan generate` (not applied). If it does not answer (or never booted
+       on `Lab`), do not guess: with the VM stopped, put that file back on its root volume from the host.
+    2. On the host: `qm set <vmid> --ipconfig0 <step 1's value> --name <name>`, `qm cloudinit update <vmid>`.
+    3. In the state copy's checkout, the guest's name out of `lab_vlan_guests` (`lab-vlan.tf`; its entry was never
+       edited). Land the same edit on `main` by PR straight after, or a later apply from a checkout of `main` re-tags
+       the guest. If step 2's PR was never merged, close it: there is nothing to take out.
+    4. `qm shutdown <vmid> --timeout 180` (if it runs), then the targeted plan of step 6, read the same way: one
+       in-place update, `vlan_id = 3 -> 0` (absent if step 7 never ran) and `started = false -> true`, nothing else.
+       Apply it.
+    5. The instance-id changes again, so steps 9 and 10 again, with `ip neigh show 192.168.0.N` on the host as the
+       MAC check (the host is on `Home`).
+
+    Break-glass, only when no state copy can run tofu: with the guest stopped, `qm set <vmid> --net0 <step 1's net0
+    value>` and `qm start <vmid>`, then make the tree say the same (3.) before any other apply of that module, and
+    say so in its PR.
+
+### The reviewers (no state)
+
+`kubernetes/infra/reviewers` is declared but in no state (`docs/network-plan.md`, "VMs not managed by OpenTofu"):
+tofu owns nothing live there, and a plan from it would create both VMs again. Never run tofu in it. The reviewers'
+tag is therefore the one tag set by hand in C1: steps 0–5 and 8–11 as above, and in place of steps 6 and 7, with the
+guest stopped, `qm set <vmid> --net0 <step 1's net0 value>,tag=3` (the same `model=MAC`, `bridge=vmbr0` and every
+other option, plus `tag=3` only), `qm config <vmid> | grep ^net0` showing the old MAC, then `qm start <vmid>`. In the
+undo (step 12), parts 3 and 4 become `qm set <vmid> --net0 <step 1's net0 value>` with the guest stopped, then
+`qm start <vmid>`. Step 2's list PR (`kubernetes/infra/reviewers/lab-vlan.tf`) is merged after the reviewer's checks
+pass (step 11), as it only keeps the declaration in step with the VM; the undo takes the name out again. Importing
+the two VMs into a state is a change of its own.
+
+### dev-worker-4, last
+
+`dev-worker-4` holds the state copy that counts, and steps 5–7 stop it in the middle of its own apply: it cannot apply
+its own tag. On `Lab` its tofu has no path to the hosts either ("Where tofu runs", above). So it moves after every
+other guest of both modules (and after cloudlab's runners), and after the dated state handover to `dev-operator`
+("Which copy counts": `dev-worker-4`'s copy renamed `terraform.tfstate.moved-to-dev-operator-<date>`, the note beside
+it). Its steps 2, 6, 7, 11 and 12 then run from `dev-operator`, which stays on `Home`.
+
+### Cloud runners (cloudlab)
+
+The steps of "Per guest", from cloudlab's tree (`../cloudlab/kubernetes/infra/ci-runners`; its state is on
+`dev-worker-4` too, `docs/runbooks/ci-runners.md`), with `<address>` = `proxmox_virtual_environment_vm.runner["<name>"]`,
+the guest user `ubuntu`, and cloudlab's recipes for steps 6 and 7: `just ci-runners-plan <name>` saves that
+runner's targeted plan (the VM and its guest-agent step) as `kubernetes/infra/ci-runners/<name>.tfplan` and shows it;
+read it as step 6 says (`vlan_id = 0 -> 3` and `started = false -> true` only, no `terraform_data` line). Then
+`just ci-runners-apply <name>` applies that saved file and nothing else, and refuses if there is none or it is stale
+(as `just dev-workers-apply` does: "State and known plan lines", above). cloudlab's
+module also sets `reboot_after_update = false`. What differs:
+
+- **The prefix and the netplan.** The cloud runners are on `Home`'s /23 today: cloudlab's `network_prefix` default is
+  `23`, so their `ipconfig0` is `ip=192.168.0.N/23,gw=192.168.0.1` and their netplan says `192.168.0.N/23`. Step 3
+  changes the address and the prefix, to `192.168.3.N/24`; step 4 is `ip=192.168.3.N/24,gw=192.168.3.1`. A /23 kept
+  on `192.168.3.N` makes `192.168.2.0/24` (`Infra`) look on-link. Before step 5, read both sources a boot can take:
+  `qm cloudinit dump <vmid> network` on the host (`192.168.3.N/24`, gateway `192.168.3.1`), and in the guest `grep -rn
+  '192\.168\.' /etc/netplan/` (`192.168.3.N/24` and `192.168.3.1` only) and `ls /etc/cloud/cloud.cfg.d/` (with
+  `99-disable-network-config.cfg` the netplan file boots; without it cloud-init renders `ipconfig0` at the new
+  instance-id). Neither may still say `192.168.0.N` or `/23`: a runner that boots that way on VLAN 3 is reachable
+  only from the console.
+- **The drain and the night.** Step 0 is `disabled` in Gitea and the running job ended. The cloud hosts power off at
+  night (`scripts/cluster-power.sh`): move a runner in the day, never within half an hour of the nightly power-down.
+- **The first tag per host.** cloud1, cloud2 and cloud3 each get `vmbr0v3` and the bond's `bond0.3` at their first
+  tagged start: `cloud-ci-18` makes cloud2's, and the first runner moved on cloud1 and on cloud3 makes theirs. On
+  each, read the bridge first as above (`vlan_filtering` → `0`; the C1 spec read it on 2026-12-29), then step 8: `ip
+  -br link | grep -E 'vmbr0v3|\.3@'`, and the host's own address unchanged: since C3 (2026-12-31), `ip -br addr
+  show vmbr0` shows no IPv4 address and `ip -br addr show vmbr0v2` shows `192.168.2.20/24`, `.21/24` or `.22/24`
+  (before C3, `vmbr0` held `192.168.0.2N/23`). After a later `just network <host> <primary> <mac>` (cloudlab's
+  `converge-network.sh`) on a host with tagged guests, check that `vmbr0v3` is still there.
+- **The MAC check and the keys.** Steps 9 and 10 as above, on the cloud host (`tap<vmid>i0`) and the UniFi client list,
+  then re-pin `192.168.3.N` on the workstation and in the WSL converge clone, from which ailab's `just cloud-runners`
+  configures the pool. Remove the `192.168.0.N` line when the Home row is released.
+- **Registration and config.** A built runner keeps its Gitea registration across the move. Its `cloud_gitea_runners`
+  row in `inventory/hosts.yml` and its address in the `ci-runner-cloud` Endpoints
+  (`kubernetes/apps/infrastructure/monitoring/ci-runners-cloud.yaml`) follow in their own change, as for the ailab
+  guests; until then `just cloud-runners -l <name> -e ansible_host=192.168.3.N`.
+- **The undo.** Step 12 in cloudlab's tree: the netplan and `ipconfig0` back to `ip=192.168.0.N/23,gw=192.168.0.1`
+  (the /23), the runner's name out of cloudlab's `lab_vlan_guests` (`kubernetes/infra/ci-runners/lab-vlan.tf`; its
+  entry was never edited), the runner stopped, then `just ci-runners-plan <name>` (`vlan_id = 3 -> 0`, `started = false ->
+  true`, nothing else) and `just ci-runners-apply <name>`, then the MAC check with `ip neigh show 192.168.0.N` on the
+  host, and the keys again.
+
+### cloud-ci-18 first (the controller test)
+
+`cloud-ci-18` (vmid 6118, cloud2) was created stopped on 2026-12-26 and has never booted: no netplan, no host key and
+no Gitea registration yet, so its first boot is on `Lab`. It proves DNS, the forge, the registry and runner
+registration from VLAN 3 before anything else moves. Before it: "Before the first guest" for cloud2 (core 1 carries
+`Lab` tagged, the edge admits `Lab`), and the memory gate, met on
+2026-12-27 (`docs/network-plan.md`, rows `.44` and `.50`): on cloud2, neither `qm pending 6110` nor `qm pending
+6111` lists a `new memory` line.
+
+1. **Record.** On cloud2: `qm status 6118` → `stopped`, and `qm config 6118 | grep -E
+   '^(name|net0|ipconfig0|agent|onboot):'`: expect `ipconfig0: ip=192.168.0.56/23,gw=192.168.0.1` (the create
+   values), `agent: 1` or `agent: enabled=1` (`guest-agent.tf` set it at create, with the VM stopped), and `onboot: 0`.
+   From the state's checkout: `tofu state list | grep cloud-ci-18` lists the VM and
+   `terraform_data.enable_guest_agent["cloud-ci-18"]`. If one is missing, stop: its create did not finish.
+2. **ipconfig0, before any start** (the hand step): `qm set 6118 --ipconfig0 ip=192.168.3.56/24,gw=192.168.3.1 --name
+   cloud-ci-18`, then `qm cloudinit update 6118`. `qm cloudinit dump 6118 network` shows `192.168.3.56/24` and gateway
+   `192.168.3.1`, and nothing on `192.168.0`. There is no netplan to edit: cloud-init writes it from this at the first
+   boot. *Undo:* `qm set 6118 --ipconfig0 ip=192.168.0.56/23,gw=192.168.0.1 --name cloud-ci-18`, then
+   `qm cloudinit update 6118`.
+3. **The saved plan, still stopped.** From the state's checkout, at a cloudlab `main` where cloud-ci-18's list PR
+   (cloudlab #78) was merged after step 2. That PR adds `"cloud-ci-18"` to `lab_vlan_guests`
+   (`kubernetes/infra/ci-runners/lab-vlan.tf`), and puts `lab_only = true` in place of `started = false` on its entry.
+   `lab_only` means the runner may boot only while it is in `lab_vlan_guests`. The module's `started` and `on_boot` are
+   `started && (!lab_only || listed)` (`main.tf`). So a plan with the list empty or left out keeps cloud-ci-18 down: it
+   never boots on `Home`, where its `ipconfig0` (step 2) would be wrong. And `started = false` still stops it, listed or
+   not, which is its quarantine and step 7's first apply.
+   Then `just ci-runners-plan cloud-ci-18`. Read it as step 6 of "Per guest": `Plan: 0 to
+   add, 1 to change, 0 to destroy.`, `proxmox_virtual_environment_vm.runner["cloud-ci-18"]` updated in-place, and
+   inside it only `network_device` `vlan_id = 0 -> 3`, `started = false -> true` and `on_boot = false -> true`; no
+   `terraform_data` line, nothing else. Any other line: do not apply. *Undo:* delete
+   `kubernetes/infra/ci-runners/cloud-ci-18.tfplan`.
+4. **The apply is its first boot.** `just ci-runners-apply cloud-ci-18` applies that saved plan only: it writes `tag=3`
+   into the stopped VM's `net0`, then starts it, on `Lab`, with step 2's `ipconfig0`. Never `qm start` by hand. Then
+   the apply waits. The VM has `agent: 1` (step 1) and no guest agent until the converge (step 6), and after the start
+   bpg (0.114, cloudlab's lock) reads the VM back by polling the agent for its addresses, for the agent `timeout`,
+   which the module leaves at bpg's default `15m`. So the apply sits about 15 minutes after the start, then ends with
+   the warning `error waiting for network interfaces from QEMU agent` and no error: the tag and the start are done and
+   the state is written. Do not interrupt it. If it is interrupted anyway, or fails, do not run it again: plan again
+   (`just ci-runners-plan cloud-ci-18`) and read it before any retry. It shows what is left: `No changes.`, or only a
+   part of step 3's lines (`started = false -> true` and `on_boot = false -> true` if the start did not happen);
+   any other line, do not apply. Never apply the old plan file again. Until step 6 has installed the agent, a
+   whole-module plan or a plan of cloud-ci-18 waits the same 15 minutes on it. After the apply: `qm config 6118 |
+   grep ^net0` shows step 1's MAC and `tag=3`, and `qm status 6118` → `running`. It is cloud2's first tagged guest:
+   step 8 of "Per guest" on cloud2 (`vmbr0v3`, `bond0.3`, the host's address unchanged: `192.168.0.21/23` on `vmbr0` then, `192.168.2.21/24` on `vmbr0v2` since 2026-12-31). *Undo:* step 7.
+5. **Checks.** The MAC check (step 9: `bridge fdb show dev tap6118i0 | grep -i <MAC>` on cloud2, and the UniFi client
+   list shows `192.168.3.56` with that MAC). Then pin the key, a first one with no stale line:
+   `ssh-keyscan -t ed25519 192.168.3.56 >> ~/.ssh/known_hosts` on the workstation and in the WSL converge clone. In
+   the guest (`ssh ubuntu@192.168.3.56`):
+   - `ip -br addr` → `192.168.3.56/24`; `ip route` → `default via 192.168.3.1`;
+   - DNS: `resolvectl query github.com` answers (the public resolvers, through `Lab`'s Internet), and
+     `dig +short git.chifor.me @192.168.3.1` ends in `192.168.2.51` (the gateway's `edge-vip.lan` record answers on
+     `Lab`: the spec's open DNS question);
+   - the forge through the edge's LAN tier, before the converge pins `/etc/hosts`:
+     `curl -sS --resolve git.chifor.me:443:192.168.2.51 https://git.chifor.me/api/healthz` → Gitea's `"status":
+     "pass"`, not the edge's 403 page;
+   - the registry: `curl -sS -o /dev/null -w '%{http_code}\n' https://registry.chifor.me/v2/` → `200` (its public A
+     record is `192.168.0.36`).
+6. **RAM scan and registration**, as for every cloud2 runner (`inventory/hosts.yml`, the cloud-ci-16/17/18 note): the
+   in-guest RAM scan (8 x `memtester 1200M`, one full loop, 0 failures). Then one ailab PR uncomments cloud-ci-18's
+   inventory entry (prepared at `192.168.3.56`) and adds `192.168.3.56` to the `ci-runner-cloud` Endpoints; then
+   `just cloud-runners -l cloud-ci-18`. Passed when it is `online` in Gitea, its first job ends green, and
+   `getent hosts git.chifor.me` → `192.168.2.51` from `/etc/hosts` (`lan_direct_dns`). An older `192.168.0.51` there
+   means that the checkout of this converge is older than the VIP's move: update it and converge again, no undo.
+7. **Undo** (a failed check). It has no `Home` life to go back to, so the way back is two applies: first stop it,
+   then untag it.
+   1. **Stop first, still tagged on `Lab`.** Put `started = false` on its entry (it keeps `lab_only = true`) in the
+      state copy's checkout, and land the same change on cloudlab `main` by PR straight after (as in step 12). Then run
+      `just ci-runners-plan cloud-ci-18`. The plan must show only `started = true -> false` and
+      `on_boot = true -> false`, with no `vlan_id` line. Apply it with `just ci-runners-apply cloud-ci-18`.
+   2. bpg asks PVE for a shutdown. Before step 6 there is no guest agent to take it, so expect the stop when the module's
+      900 s shutdown timeout runs out. `qm status 6118` must say `stopped` before you go on. Never untag a running
+      cloud-ci-18: a single apply that untags and stops leaves it untagged on `Home` with its `Lab` address for up to
+      those 900 s.
+   3. **Then, to return it to the `Home` addressing as well, a second apply.** Take its name out of `lab_vlan_guests`
+      in the state copy's checkout, and land the same change on cloudlab `main` by PR straight after (as in 7.1). Its
+      entry keeps `ip = "192.168.0.56"`, `started = false` and `lab_only = true`, so it stays down. Do step 2's undo,
+      then plan and apply again. That plan must show only `vlan_id = 3 -> 0`. Afterwards `qm config 6118` must show
+      `net0` with no `tag=`. `.56` stays reserved for it on `Home` until then.
+   4. **Booting it on `Home` ever again** comes only after 7.3, in this order:
+      1. 7.3 is applied: its name is out of `lab_vlan_guests`, and `net0` has no tag.
+      2. Step 2's undo is done, and `qm cloudinit dump 6118 network` shows `192.168.0.56/23` via `192.168.0.1`.
+      3. Then one PR drops both `lab_only = true` and `started = false` from its entry.
+      Never drop `lab_only` and `started = false` while either the tag or the `ipconfig0` is still the `Lab` one: the
+      next plan would start it with one side on `Lab` and the other on `Home`.
 
 ## Pre-flight gate (clear BEFORE `tofu apply`)
 
@@ -256,11 +671,12 @@ leaves it alone, but a recreated VM comes back at the default. Reapply it after 
 # 1. tofu — create the 4 VMs (separate state from runners/Talos)
 cp kubernetes/infra/dev-workers/terraform.tfvars.example kubernetes/infra/dev-workers/terraform.tfvars
 #   fill pve_api_token + dev_worker_ssh_public_key (reuse the runners' values)
-just dev-workers-plan      # expect 1 download_file + 4 VMs (scsi0 60G import + scsi1 128G blank; dw2's 225G)
-just dev-workers-apply
+just dev-workers-plan      # whole module, saves nothing: expect 1 download_file + 4 VMs (scsi0 60G import + scsi1 128G blank; dw2's 225G)
+just dev-workers-plan dev-worker-1    # one VM: saves kubernetes/infra/dev-workers/dev-worker-1.tfplan and shows it
+just dev-workers-apply dev-worker-1   # applies only that saved plan; then the next VM, the same two steps
 
 # 2. reach the guests (c4 is created by cloud-init on first boot)
-just ping-dev-workers      # or: ssh c4@192.168.0.8
+just ping-dev-workers      # or: ssh c4@192.168.3.8
 
 # 3. ansible — configure (Claude Code + Codex + docker + tmux + ttyd/Caddy + dashboard …)
 just dev-workers
@@ -280,7 +696,7 @@ By default **everything runs as `c4`**
 so you log in **once as `c4`** and both the console and the web UI are authenticated:
 
 ```bash
-ssh c4@192.168.0.8           # (.9/.10/.11) — the ttyd web UI is the SAME c4 session
+ssh c4@192.168.3.8           # (.9/.10/.11) — the ttyd web UI is the SAME c4 session
 claude                       # Claude (Max/Pro) OAuth login  → ~/.claude
 codex login                  # Codex (ChatGPT) login         → ~/.codex
 gh auth login                # for the dashboard 'github' window (gh-dash)
@@ -292,7 +708,7 @@ started in one continues seamlessly in the other.
 
 Verify:
 ```bash
-ssh c4@192.168.0.8 'claude --version && codex --version'   # both resolve from ~/.npm-global/bin
+ssh c4@192.168.3.8 'claude --version && codex --version'   # both resolve from ~/.npm-global/bin
 ```
 
 **Codex version + model are ansible-managed** (role `dev_worker`, `tasks/codex.yml`, tag `codex`):
@@ -447,11 +863,18 @@ The router's console (Activity, API keys) shows each worker's requests under its
 | dev-worker-2 | `key_f68566fbf013` | `lrk_zhVO` | `dw-2` |
 | dev-worker-3 | `key_23f0823b6934` | `lrk_C3bB` | `dw-3` |
 | dev-worker-4 | `key_dc874b9d0a75` | `lrk_UNcf` | `dw-4` |
+| dev-worker-5 | `key_f68810a256f5` | `lrk_Kcw6` | `dw-5` |
+| dev-worker-6 | `key_ce5256c63024` | `lrk_dDUG` | `dw-6` |
+| dev-operator (not a slot) | `key_ba5dcb3ab9e6` | `lrk_Gc9y` | `pool-codex` (dw-6's routes with its pointer's target; "The operator VM") |
 
 **Routing.** Each key is limited to its pointer `dw-N`, which points at the smart pool `pool-codex` (every Codex
 subscription, Codex-native, conversation placement). To roll the workers back, repoint `dw-N` → `fallback-codex`.
 It is a plain `usage` route over all five Codex accounts (`*` targets, Codex-native, conversation placement) and does
 not need the `smart-pools` plugin. See `llm-router.md` § "Codex fallback route (2026-10-11)".
+The dev-operator key names `pool-codex` itself, not a pointer, so repointing `dw-N` does not move that VM: to follow a
+rollback, `PATCH /admin/v1/keys/key_ba5dcb3ab9e6` with `routes: ["fallback-codex", "qwen-27b", "pool-claude"]` and
+`defaultRoute: "fallback-codex"`, and back again afterwards. Its key expires on **2027-12-29**; replace it by
+2027-12-15 ([openbao-dev-workers.md, "The router key"](openbao-dev-workers.md#the-operator-vm-dev-operator)).
 
 **Change what a worker's key can reach.** Ask the router's Assistant ("add pool-claude-api to dev-worker-1's key") and
 apply its card, or use Edit routes on the console's API keys page. `PATCH /admin/v1/keys/<id>` with the whole `routes`
@@ -532,8 +955,8 @@ ss -xp | awk -v i="$(ss -xp | grep -F "$s" | grep -v LISTEN | awk '{print $8}' |
 ```
 
 `scripts/validate-codex-fleet.sh` reports `daemon=<version>` next to `codex=` and marks
-`SKEW(cli!=daemon)`. `dev_worker_codex_version` is 0.177.4 (gpt-6.3-astra's floor, 2026-12-13). The
-`auth` command was measured on 0.160.0.
+`SKEW(cli!=daemon)`. `dev_worker_codex_version` is 0.180.0 (2026-12-29; gpt-6.3-astra's own floor is
+0.177.4, 2026-12-13). The `auth` command was measured on 0.160.0.
 
 **Codex upgrades and the app-server daemon.** A CLI upgrade (a `dev_worker_codex_version` bump) does not
 reach everything at once:
@@ -882,7 +1305,7 @@ the session scratchpad clone — hand the tfstate to the main checkout and verif
 > scheduler does: `wsl.exe -e bash -lc "~/.ailab-converge/fleet-converge-daily.sh"`. The
 > tolerant-diff-decode fix once went 22 hours undeployed while platform#1074 failed 66 times on
 > both personas — that is the cost of assuming deployment happened. If you suspect drift:
-> `ssh c4@192.168.0.24 md5sum /usr/local/lib/reviewbot/reviewbot.py` against
+> `ssh c4@192.168.3.24 md5sum /usr/local/lib/reviewbot/reviewbot.py` against
 > `md5sum ansible/roles/pr_reviewer/files/reviewbot.py` on main.
 
 ### Stage the packaged reviewer or roll back
@@ -2545,10 +2968,13 @@ paths, so list any case variant that exists in the tree, or keep such a PR vetoe
 
 **A decided change of `policy.json`** goes in as one commit that the operator sends with
 `scripts/reviewer-policy-edit.py`. The policy is private, so this repository holds only the change, in the code of that
-tool. The present one takes dsh out of its three places, and adds the six paths of ADR 0052, condition 6, and
-`ansible/roles/pr_reviewer/` to the owner's paths of `cchifor/ailab`. An entry in `merge_authors_by_repo` only adds to the
-global `merge_authors`, so taking dsh's two entries out takes a right from dsh and gives nobody one. `epoch` and `v` stay: a
-reviewer that sees another epoch stops until it is restarted.
+tool. The present one (2026-12-30) adds `dev-worker-5-bot` and `dev-worker-6-bot` to the global `merge_authors`, as
+`dev-worker-1-bot` to `-4-bot` are: the role's `pr_reviewer_merge_authors` has named them since the owner's decision of
+2026-12-27, but the live policy did not, so the packaged reviewers reviewed slot 5's and 6's pull requests and never merged
+them. It starts from `chifor/reviewer-coord` `main` `2f2f185d`, the list merge of 2026-12-28 (below). The one before it
+(live 2026-12-28, `d20966384a79`) took dsh out of its three places, and added the six paths of ADR 0052, condition 6, and
+`ansible/roles/pr_reviewer/` to the owner's paths of `cchifor/ailab`. `epoch` and `v` stay: a reviewer that sees another
+epoch stops until it is restarted.
 
 The tool knows two files, the one before and the one after the change, and does nothing while another one is live. It
 finds both itself, through git in the forge's pod, so nobody copies the policy or builds a request. It starts a write only
@@ -2556,16 +2982,17 @@ while `main` there is still the commit that the operator read, and the forge ref
 since. A commit of another file in between does not stop it: the new policy is live then, and the tool names that file.
 Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes it.
 
-1. dsh's access to the five repositories ends first: `dsh-collaborator-readout.sql`, `dsh-collaborator-remove.ops` and
-   the read-out again (`owner-credentials.md`). Until then the tool sends no write: it ends with `NOT LIVE` and names the
-   repository.
+1. dsh has no access to the five repositories (ended 2026-12-28: `dsh-collaborator-readout.sql`,
+   `dsh-collaborator-remove.ops` and the read-out again, `owner-credentials.md`). The write still proves it first: while
+   dsh is a collaborator of one of them, the tool sends no write, ends with `NOT LIVE` and names the repository.
 2. Look at it. This sends nothing, and prints every line it would add or remove:
 
    ```bash
    python3 scripts/reviewer-policy-edit.py write
    ```
 
-   A path that is not in the output has the owner's approval already.
+   A login that is not in the output is a merge author already. A login in another letter case (`Dev-Worker-5-Bot`) is
+   refused, not taken as there: the tool stops with "in another letter case: decide that file by hand", and nothing is sent.
 3. The same with `--execute`. It ends with `LIVE`, the digest that both reviewers must report, and the ids of the new
    commit and file. After `NOT LIVE` its last lines say why, and what comes next: no write was sent, the forge refused it, or
    the answer was lost. After `NOT KNOWN` run `reviewer-policy-edit.py verify` first. The same command may always run again:
@@ -2600,8 +3027,7 @@ and the tool says how things stand:
   `owner-op-reviewer-policy-put-`, deletes it as after exit 5, and then runs `verify`.
 
 If a reviewer refuses the new file, it stops all its work. **To undo**, run `reviewer-policy-edit.py undo`, then the same
-with `--execute`: it puts back the exact bytes from before, also when other files of that `main` have changed since. Undo this
-first, and give dsh its access back only after it.
+with `--execute`: it puts back the exact bytes from before, also when other files of that `main` have changed since.
 For the next change, a reviewed pull request puts the new start and the new change into the tool.
 
 **The act that completes the list** comes after that change, and **not before the owner's yes**. It is a pull request in
@@ -2881,7 +3307,7 @@ staged ones. The `seats` tag provisions WITHOUT touching reviewbot.py or restart
    `/etc/sudoers.d/reviewbot-llm` with every seat user (active and staged) in one validated file.
 3. **Log in DIRECTLY as the seat user** — no scratch HOME, no copy, nothing to delete:
    ```
-   ssh c4@192.168.0.25
+   ssh c4@192.168.3.25
    sudo -n -u codexrunN HOME=/home/codexrunN setsid nohup /usr/bin/codex login --device-auth \
        > /tmp/seat-N-login.log 2>&1 < /dev/null &
    sleep 10 && cat /tmp/seat-N-login.log    # prints the URL and a one-time code, then polls
@@ -2977,12 +3403,12 @@ Three things differ from the codex seats:
    **Logging a seat in** — the CLI prompts for a pasted code on stdin, so the flow runs detached
    with its stdin held open on a fifo (`/home/c4/seat-login.sh`, kept on the host):
    ```
-   ssh c4@192.168.0.24 '/home/c4/seat-login.sh start clauderun2'      # prints the URL to open
+   ssh c4@192.168.3.24 '/home/c4/seat-login.sh start clauderun2'      # prints the URL to open
    # sign in as THE SEAT'S ACCOUNT in a private window (a warm browser session reuses the
    # wrong account silently - it did, on the first attempt), then:
-   ssh c4@192.168.0.24 '/home/c4/seat-login.sh code clauderun2 <pasted code>'
-   ssh c4@192.168.0.24 'sudo -n rm -f /home/clauderun2/.claude/oauth-token'     # BEFORE the check
-   ssh c4@192.168.0.24 'sudo -n -u clauderun2 HOME=/home/clauderun2 /usr/local/lib/reviewbot/claude-usage.py'
+   ssh c4@192.168.3.24 '/home/c4/seat-login.sh code clauderun2 <pasted code>'
+   ssh c4@192.168.3.24 'sudo -n rm -f /home/clauderun2/.claude/oauth-token'     # BEFORE the check
+   ssh c4@192.168.3.24 'sudo -n -u clauderun2 HOME=/home/clauderun2 /usr/local/lib/reviewbot/claude-usage.py'
    ```
    The last line is the check that matters: `"ok": true` with the expected `email`. The
    token file is removed first because both the wrapper and the probe PREFER it when present —
@@ -3506,7 +3932,7 @@ one-person company — so it gets one host, a memory cap, and a kill switch.
   secrets; agent-resume on: the point of the pilot), the `herdr.service` system unit (runs
   `herdr server` headless as c4, memory-capped like agentforge), and the `herdr-pilot-reset` hatch.
 - **Attach:** SSH in (you land in tmux `main` via the auto-attach) and run `herdr` in a pane — or
-  bypass tmux entirely with `ssh -t c4@192.168.0.11 herdr` (a remote command runs a non-login
+  bypass tmux entirely with `ssh -t c4@192.168.3.11 herdr` (a remote command runs a non-login
   shell, so the `/etc/profile.d` hook is never sourced; the hook itself fires for login shells
   with an SSH tty). **Prefix collision:** tmux and herdr both use `ctrl+b`; inside a tmux pane,
   `ctrl+b ctrl+b <key>` reaches herdr.
@@ -3614,7 +4040,7 @@ change with `-t tmux`).
 
 **herdr remote attach (dev-worker-4).** Install herdr ≥ 0.8.2 on the workstation
 (`powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"` — 0.8.2 is the
-first stable with Windows `--remote`), attach with `herdr --remote ssh://c4@192.168.0.11`, copy a
+first stable with Windows `--remote`), attach with `herdr --remote ssh://c4@192.168.3.11`, copy a
 screenshot, focus the agent's pane, press `ctrl+v`: herdr ships the PNG over the SSH connection
 (16 MiB cap), stages it under `/tmp/herdr-clipboard-images-<uid>/` (0600; deleted when the client
 disconnects and after 24 h — have the agent read it before detaching) and bracket-pastes the path. If
@@ -3871,7 +4297,7 @@ Before resizing, check the host's `local-lvm` thin pool: `pvesm status`,
 and `lvs` for data%/metadata% plus the sum of the thin volumes' sizes against the pool.
 
 1. On the host, `qm resize <vmid> scsi1 <N>G`. This grow is online and needed no reboot. A
-   `just dev-workers-apply` of the same size change was NOT tested on a running worker, so don't
+   `just dev-workers-apply <name>` of the same size change was NOT tested on a running worker, so don't
    count on it being reboot-free; use `qm resize`, then the plan in step 3.
 2. In the guest, confirm the device first. `findmnt -no SOURCE,FSTYPE /workspace` must name a whole
    disk with ext4: the role's `dev_worker_workspace_device`, `/dev/sdb`. `lsblk <dev>` must show the
@@ -3944,9 +4370,9 @@ worker at a time:
 cd ansible && export ANSIBLE_CONFIG="$(pwd)/ansible.cfg"
 ansible-playbook dev-workers.yml -l dev-worker-2 -t fstrim --check --diff   # fstab diff, units, the stock timer masked
 ansible-playbook dev-workers.yml -l dev-worker-2 -t fstrim                  # then again: changed=0
-ssh c4@192.168.0.9 'systemctl list-timers dev-worker-fstrim.timer fstrim.timer; findmnt -no OPTIONS /'
+ssh c4@192.168.3.9 'systemctl list-timers dev-worker-fstrim.timer fstrim.timer; findmnt -no OPTIONS /'
 # after its first night:
-ssh c4@192.168.0.9 'journalctl -u dev-worker-fstrim --since -1d --no-pager | tail; cat /var/lib/prometheus/node-exporter/node_fstrim.prom'
+ssh c4@192.168.3.9 'journalctl -u dev-worker-fstrim --since -1d --no-pager | tail; cat /var/lib/prometheus/node-exporter/node_fstrim.prom'
 ```
 
 Kill switch: set `dev_worker_fstrim_enabled: false` in the worker's host_vars and converge with `--tags fstrim`.
@@ -4039,7 +4465,7 @@ networks are drawn from the pool.
 - docker: `docker run --rm hello-world`
 - tmux: `tmux ls` shows `main`; the dashboard is the `sessions` session (`claude-dashboard`)
 - ttyd: `https://dwN.chifor.me` (CF Access login) from anywhere, or `https://192.168.0.N/` on
-  LAN/Tailscale (trust the Caddy local-CA cert, then the `c4` web login) — see § "Remote access"
+  the LAN (trust the Caddy local-CA cert, then the `c4` web login) — see § "Remote access"
 - metrics: `curl -s localhost:9100/metrics | head`
 - agents (both `c4` + `claude-agent`): `which claude codex` resolve under `~/.npm-global/bin`;
   `claude --version`, `codex --version`; `getfacl ~/.claude ~/.codex` shows c4 `rx`
@@ -4063,7 +4489,7 @@ checked the WebSocket's Origin (plans/2026-09-28-dw-web-terminal-auth-and-file-p
 | Path | URL | Authentication |
 |---|---|---|
 | Public (anywhere) | `https://dwN.chifor.me` (Homepage **Dev Workers** tile) | Cloudflare Access login; the worker then validates Access's JWT itself |
-| LAN / Tailscale | `https://192.168.0.N/` (`https://dev-worker-N/`) | web login `c4` + the fleet LAN password, once per browser session |
+| LAN | `https://192.168.0.N/` (`https://dev-worker-N/`) | web login `c4` + the fleet LAN password, once per browser session |
 | SSH | `ssh c4@192.168.0.N` | unchanged (keys) |
 
 **How the gate works** (`ansible/roles/dev_worker/tasks/web_gate.yml`, `templates/Caddyfile.j2`).

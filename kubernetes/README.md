@@ -13,7 +13,7 @@ Architecture **decided** 2026-06-14 (full design: `docs/k8s-architecture.md`; ra
   exposed to k8s via an `ExternalName` service. (iGPU-in-VM ruled out; bare-metal Talos deferred.)
 - **Observability:** kube-prometheus-stack + Loki + Grafana Alloy; GPU metrics via `node_exporter` sysfs.
 - **Ingress/exposure:** Traefik + cert-manager (Cloudflare DNS-01 `*.chifor.me`); Cloudflare Tunnel +
-  Access (public); Tailscale operator (admin). `ingress-nginx` is EOL — not used.
+  Access (public). `ingress-nginx` is EOL — not used.
 
 ## Layout
 ```
@@ -29,4 +29,4 @@ kubernetes/
 4. Observability  5. Ingress + internet exposure
 
 See `docs/k8s-architecture.md` for topology, sizing, the storage-networking decision, and the manual
-prerequisites (Cloudflare/Tailscale accounts, SOPS age key, BIOS VRAM, QNAP iSCSI LUN).
+prerequisites (Cloudflare account, SOPS age key, BIOS VRAM, QNAP iSCSI LUN).

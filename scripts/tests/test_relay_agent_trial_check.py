@@ -5,12 +5,17 @@ import contextlib
 import copy
 import io
 import json
+import os
 import pathlib
+import re
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
+
+import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -210,7 +215,7 @@ class Reading(unittest.TestCase):
 
     def test_a_source_that_does_not_answer_is_named_and_the_others_are_read(self):
         def get(base, path, **query):
-            if base == trial.LOKI:
+            if base == trial.where()[1]:
                 raise OSError("down")
             if "pve_guest_info" in query["query"]:
                 return [{"metric": {"id": VM}, "values": [[1, "1"]]}]
@@ -218,6 +223,14 @@ class Reading(unittest.TestCase):
             return [{"metric": {}, "values": [[1, "4"]]}]
         got = trial.sources(0, 9, 'local "x"', get)
         self.assertEqual(got, {"unread": {"log": "OSError"}, "log": None, "vms": [[VM, [1.0]]], "requests": [[[1.0, 4.0]]]})
+
+    def test_the_two_sources_are_where_the_cluster_has_them(self):
+        """The control planes move to another network, one after the other: the address is the one in the cluster's own file."""
+        node = re.search(r'\n    cp1 = \{[^}]*? ip = "([\d.]+)"', (ROOT / "kubernetes/infra/variables.tf").read_text(encoding="utf-8"))[1]
+        for base, name in zip(trial.where(), ("prometheus", "loki"), strict=True):
+            text = (ROOT / f"kubernetes/apps/infrastructure/monitoring/{name}-lan.yaml").read_text(encoding="utf-8")
+            (port,) = [port["nodePort"] for doc in yaml.safe_load_all(text) if doc["kind"] == "Service" for port in doc["spec"]["ports"]]
+            self.assertEqual(f"http://{node}:{port}", base)
 
     def test_the_band_of_the_agents_ends_where_the_holders_of_their_disks_begin(self):
         band = trial.agent_band()
@@ -331,6 +344,32 @@ class Commands(unittest.TestCase):
             with self.subTest(last):
                 code, said, left = self.record(self.HEAD, first, last)
                 self.assertEqual((code, said, left), (1, "", True))
+
+    def test_only_a_record_asks_where_the_cluster_is(self):
+        """The import, `--help` and the watch do without that file. A record without it ends with 2 and names it."""
+        alone = subprocess.run([sys.executable, "-B", "-c", "import sys, relay_agent_trial_check; "
+                                "sys.exit(any(name in sys.modules for name in ('relay_agent_network_rows', 'agent_pins')))"],
+                               cwd=ROOT / "scripts", check=False)
+        self.assertEqual(alone.returncode, 0)
+        with mock.patch("relay_agent_network_rows.CLUSTER", "kubernetes/infra/not-there.tf"):
+            with self.assertRaises(SystemExit) as ended:
+                trial.main(["--help"])
+            self.assertEqual(ended.exception.code, 0)
+            self.assertEqual(self.watch([look(m) for m in range(9)], minutes=5), 1)
+            code, said, left = self.record(self.HEAD, look(0), read=trial.sources)
+        self.assertEqual((code, left, len(said.splitlines())), (2, False, 1), said)
+        self.assertIn("where Prometheus and Loki are: kubernetes/infra/not-there.tf: cannot be read", said)
+
+    def test_it_finds_the_module_beside_it_from_another_directory(self):
+        """Loaded by its path, as another program would load it: nothing but the program itself has named the folder of its neighbours. A
+        second question adds nothing to where Python looks."""
+        load = ("import importlib.util, sys; spec = importlib.util.spec_from_file_location('trial', sys.argv[1]); "
+                "trial = importlib.util.module_from_spec(spec); spec.loader.exec_module(trial); print(*trial.where()); "
+                "path = [*sys.path]; trial.where(); print(sys.path == path)")
+        done = subprocess.run([sys.executable, "-B", "-c", load, str(ROOT / "scripts/relay_agent_trial_check.py")], cwd=self.dir,
+                              env={name: value for name, value in os.environ.items() if name != "PYTHONPATH"},
+                              capture_output=True, text=True, check=False)
+        self.assertEqual((done.returncode, done.stdout.split()), (0, [*trial.where(), "True"]), done.stderr)
 
     def test_a_fault_while_the_sources_are_read_is_no_wrong_file(self):
         for fault in (TypeError, OverflowError):

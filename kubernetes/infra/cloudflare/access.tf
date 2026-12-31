@@ -166,8 +166,7 @@ resource "cloudflare_zero_trust_access_application" "pi" {
 # `cloudflare_zero_trust_access_identity_provider.authelia` above — so the login can be a passkey
 # (Windows Hello) instead of an emailed PIN. Still NOT enforced MFA: Authelia's policy for this client
 # is `one_factor`, i.e. a strong single factor, so a `require` rule still has nothing to require. Raise
-# the client to `two_factor` in authelia-config.yaml first, then add `require` here — or keep
-# Alertmanager on the Tailscale admin mesh.
+# the client to `two_factor` in authelia-config.yaml first, then add `require` here.
 resource "cloudflare_zero_trust_access_application" "admin_uis" {
   for_each = {
     proxmox      = "Proxmox VE"

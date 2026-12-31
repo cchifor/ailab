@@ -272,8 +272,12 @@ into another conntrack zone. That rule is prevented first and judged second:
   nftables rule (the outer table's too), every `iptables-save` and `ip6tables-save` rule, every
   forwarding switch and the `bridge-nf-call` switches: `/var/lib/relay-agent-sdn-guard/rules.json`.
   Each run of the pull timer takes it again and logs what moved since. In a watch the guard reads again
-  and allows one difference: `net.ipv4.conf.<vnet>.forwarding` of this host's own VNet is 1 now. An apply
-  that turns it off, or brings the VNet up without it, is undone: the agent VMs would have no way out. Counters,
+  and allows two differences, both of this host's own VNet: `net.ipv4.conf.<vnet>.forwarding` is 1 now, and
+  so is `net.ipv6.conf.<vnet>.forwarding`. An apply that turns the first off, or brings the VNet up without it, is
+  undone: the agent VMs would have no way out. The second comes with the first: `ifupdown2` turns both on for every
+  bridge with an address. It is allowed only while `net.ipv6.conf.all.forwarding` reads 0 after the apply, because the
+  kernel forwards IPv6 only when that one is 1. With 1 there the apply is undone, and so is a later one that turns the
+  VNet's IPv6 switch off, or an apply that turns on the switch of another interface. Counters,
   the chains of `pve-firewall` and the jumps to them, empty chains whose policy is accept, and the interfaces
   of a guest that started or stopped are not compared. Anything else is red, a rule that went or moved as
   much as one that came. `nft`, `iptables-save` and `ip6tables-save` have to be on every host that has

@@ -42,7 +42,7 @@ data:
   # workspaces plan from (source.yaml). An approval never moves it. NOT a module variable. Empty until the
   # Proxmox API of the site is decided; the one value that is not refused in the cluster while empty
   # (source.yaml says what refuses it instead).
-  plan_commit: "20eab8eb2c4c4f4861840329bbfe119751210d15"
+  plan_commit: "694186e149aea63c682d2b705d221d8b9c117d97"
   # site.yaml release.signing_key: the transit key of the host-tier releases. For the OpenBao
   # provision Job, which refuses an empty name; not a module variable.
   signing_key_name: "relay-agent-host-release"
@@ -54,11 +54,11 @@ data:
   bootstrap_open_until: "closed"
   # inventory/hosts.yml: the address of identity.yaml's node, once site.yaml proxmox.insecure is
   # decided
-  pve_endpoint: "https://192.168.0.4:8006/"
+  pve_endpoint: "https://192.168.2.4:8006/"
   # site.yaml proxmox.insecure
   pve_insecure: "false"
   # the same address as a /32. NetworkPolicy only; not a module variable.
-  pve_api_cidr: "192.168.0.4/32"
+  pve_api_cidr: "192.168.2.4/32"
   # host-facts.yaml proxmox_ca_certificate: the CA of the hosts' API certificates (public), for
   # the runners' trust (pve-ca.yaml); not a module variable. Empty: every connection to the API is refused.
   pve_ca_certificate: "-----BEGIN CERTIFICATE-----\nMIIF3TCCA8WgAwIBAgIUXq27Dzak+2oIibjeULr7kGOF+9IwDQYJKoZIhvcNAQEL\nBQAwdjEkMCIGA1UEAwwbUHJveG1veCBWaXJ0dWFsIEVudmlyb25tZW50MS0wKwYD\nVQQLDCQ4MzllZGJhZC03MDA0LTRkNmItYjFjNS01YzczZTFjMDFjMDMxHzAdBgNV\nBAoMFlBWRSBDbHVzdGVyIE1hbmFnZXIgQ0EwHhcNMjYwNjEyMTExMjQ1WhcNMzYw\nNjA5MTExMjQ1WjB2MSQwIgYDVQQDDBtQcm94bW94IFZpcnR1YWwgRW52aXJvbm1l\nbnQxLTArBgNVBAsMJDgzOWVkYmFkLTcwMDQtNGQ2Yi1iMWM1LTVjNzNlMWMwMWMw\nMzEfMB0GA1UECgwWUFZFIENsdXN0ZXIgTWFuYWdlciBDQTCCAiIwDQYJKoZIhvcN\nAQEBBQADggIPADCCAgoCggIBANRjHuUMlBedrv+iDHUhAtZG00IokBbj2M/Ec3EE\nttOw/jeSTc6nNFOVEXrWdZzGZVZADKIJsMk8aUp711AtrfnWp/DO9J4SYqMVgq5O\n4OyLQrVVcNMGNuL1mED2MJFNT3GcfhUx2C/R5yFZTtr1X5tJAJS3E8ZXT5NyBt/6\nIYJTy2d8ju+/lle5lTq4Vtnlj4tf5/2Y12a8OY+jxfpLV6yR/mJQG066pZ8TvY1e\nXM5TvWYY0Y+MzxCWU9l8yIXNEhbdqm8lUZbFqi9Kw4DRQOh6L+w0XrZ/u2NsboTY\nNq0bPORI9AZuh8YLF9hEz9KswND0g2vFM69Xqpc+PrRDHbPw9KnhYew0psgT3ktn\nBgx3t/SLQlglxr7uhIwYFRsOz8VkCZDEwBvG4z9m+bP4Jsl8NgJY3JmLZbzVdIay\nFW9kBY3haTg08Xslmv5IcR+WJLR3igGP0r/9hGwzkbdtrRkrR3zFETnE8+txApae\nYuO+1m9FtRYMT5aEYU5j1bS1FbVHI/V9KS+7muJDIs+/DjOJAwA7tjGsYDx0nXb2\nrGZOWvIeaHAHn/zYrarmRASClw9DyqYsJ8e5Q3j6iRH2nDkt0aB9pzdgWJBYE+kP\nSww+accrHMC/xU2H7ykB0vnKVbbofnodS/Fq90WfiwmJpyxpaISmGHoX9Z0R25AC\neZKtAgMBAAGjYzBhMB0GA1UdDgQWBBSVTDYeyQAp86HEFiFez6zimzD7FDAfBgNV\nHSMEGDAWgBSVTDYeyQAp86HEFiFez6zimzD7FDAPBgNVHRMBAf8EBTADAQH/MA4G\nA1UdDwEB/wQEAwIBBjANBgkqhkiG9w0BAQsFAAOCAgEArCgr+itnOI7Yq94k+dWp\nXB6LEnFLkqZh2L6kshAfCG949SxW7PwUDQEn2nlY/CYbjKmp8/bUFMElwexUxl/+\nE//jH1YG5TO/tbdBJYP1bFZ0xDfj6MFVhBInlBLtWAxTDor1ZJY0+mRPXudYLXBt\nL9xkiEPyBOWdbgfJbPoTZGPlCTeqdLx1k/7C2gukF05y2NHTGP61FF90j101Vtcm\nXnEfzHNX2reBQnQso641bi0ljCrnXMK4ii9RKBJvAkFCPNo9upEW9NItCazGogDZ\neFxoIA99shP1P1ytQ4Lnu5e9ufT+VHEDSjWAJJJSWZqFQZC54yVJKzirp8wjNB9K\ns1bSlAD7ZtrMhz4IsigU9jZvgwJ5/Pi+2xjtG2r/MukVOBuJY/l56JnbtW87g2D1\np5OsqrUnqAGSya7rvu3n8ydO5KtmOe9AHPedQZbJhJUdKttrqANP5SLitt9Xb/DT\nsgnb1p4IG9A+nsqpH1TL/8wPbMnu6VMFRJLrtcLC4jG2gkPAoJJgNQbriGf10fPd\nteBF00XAc56Rzw/FA7PTA5sde4VnqECLEQLcGzmCRsAscgaKmNWEzGbkPmUYDeAU\nlKMnZNiS9zAM12VUsBLuQy3L3e9wp3tH1C2ET1AjZAfOlFYULSgv6Uf+fQl1xuwV\nXmyS2K0Gej54vxhNUqHYRcM=\n-----END CERTIFICATE-----\n"
@@ -82,12 +82,12 @@ data:
   image_file_name: "ubuntu-24.04-server-cloudimg-amd64-20261213.qcow2"
   # git: the commit of the release tag host-facts.yaml names (image_release_tag): the ailab commit
   # the build VM builds from, which the host tier verified when it wrote the seed.
-  source_commit: ""
+  source_commit: "78ff099c7d9f7a706896629fd2133a5449510e8f"
   # the seed of that release, one file per release: the seed role's snippet prefix (the node's
   # host_vars, else the role default) and the tag. The host tier writes it under snippets/ on the image storage.
-  seed_file_name: ""
+  seed_file_name: "relay-agent-vm-build-user-data-relay-agent-host-4.yaml"
   # the name of that release tag. A change replaces the build VM.
-  seed_version: ""
+  seed_version: "relay-agent-host-4"
   # site.yaml template.cores
   cores: "4"
   # site.yaml template.memory_mib

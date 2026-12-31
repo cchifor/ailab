@@ -43,7 +43,7 @@ spec:
       # to an edge-proxy pod on 8443 (egress grant specpulse-hosted-to-edge), whose certificate for both names is the
       # public one (Let's Encrypt). The VIP is kubernetes/edge/hostnames.yaml `vip`.
       hostAliases:
-        - ip: 192.168.0.51
+        - ip: 192.168.2.51
           hostnames: [specpulse.ai, auth.specpulse.ai]
       securityContext:
         runAsNonRoot: true
@@ -58,7 +58,7 @@ spec:
       initContainers:
         # The image's HOME (/data/home) exists in the image, which a compose named volume inherits and a PVC does not.
         - name: prepare
-          image: registry.chifor.me/specpulse/specpulse@sha256:b5acfd5b753a52bb620f3cb8daf24ffbdd1ab0bf2a60280ec4f9a40ba88e8d92
+          image: registry.chifor.me/specpulse/specpulse@sha256:c44c86b95d16cc17c2dd23ab745b6052567c08503845d077982539df20faa310
           command: ["python", "-c", "import os; os.makedirs('/data/home', mode=0o700, exist_ok=True)"]
           securityContext: &restricted
             allowPrivilegeEscalation: false
@@ -80,7 +80,7 @@ spec:
         # `migrate` has to be told of every role that may replicate or read statistics. Kind `server` gives nothing;
         # `connect` lets the metrics exporter connect to the database, which it would skip in silence, and no more.
         - name: migrate
-          image: registry.chifor.me/specpulse/specpulse@sha256:b5acfd5b753a52bb620f3cb8daf24ffbdd1ab0bf2a60280ec4f9a40ba88e8d92
+          image: registry.chifor.me/specpulse/specpulse@sha256:c44c86b95d16cc17c2dd23ab745b6052567c08503845d077982539df20faa310
           args:
             - migrate
             - --db
@@ -111,7 +111,7 @@ spec:
             - { name: tmp-web, mountPath: /tmp }
       containers:
         - name: web
-          image: registry.chifor.me/specpulse/specpulse@sha256:b5acfd5b753a52bb620f3cb8daf24ffbdd1ab0bf2a60280ec4f9a40ba88e8d92
+          image: registry.chifor.me/specpulse/specpulse@sha256:c44c86b95d16cc17c2dd23ab745b6052567c08503845d077982539df20faa310
           command: ["python", "-m", "specpulse.hosted"]
           args: ["web"]
           env:
@@ -172,7 +172,7 @@ spec:
             - { name: customers, mountPath: /data }
             - { name: tmp-web, mountPath: /tmp }
         - name: provision
-          image: registry.chifor.me/specpulse/specpulse@sha256:b5acfd5b753a52bb620f3cb8daf24ffbdd1ab0bf2a60280ec4f9a40ba88e8d92
+          image: registry.chifor.me/specpulse/specpulse@sha256:c44c86b95d16cc17c2dd23ab745b6052567c08503845d077982539df20faa310
           command: ["python", "-m", "specpulse.hosted"]
           args: ["provision"]
           env:

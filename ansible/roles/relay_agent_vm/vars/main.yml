@@ -122,6 +122,21 @@ relay_agent_vm_rust: "{{ lookup('ansible.builtin.file', role_path ~ '/files/rust
 # Where they are during the install (tasks/toolchains.yml), and gone after it.
 relay_agent_vm_rust_files: /var/tmp/relay-agent-vm-rust
 
+# ---- what the image does not do by itself: Ubuntu's own upgrades ----
+# Ubuntu upgrades a machine every day: two timers of the package `apt`, and unattended-upgrades behind the second one. In an agent
+# VM that would change packages and the kernel under an agent's work, and needrestart then restarts the services that use a changed
+# library. It would also come early: both timers are `Persistent`, so in a clone that starts on a later day than its image was built
+# both are overdue from its first boot on.
+# An agent VM is replaced and not upgraded: a new image takes the upgrades' place (docs/runbooks/relay-agent-vm-image.md, "How old an
+# image gets"). tasks/own_upgrades.yml masks these units, so that nothing starts them, neither a timer nor a package that is
+# installed later. The packages stay: `apt` works as before for whoever calls it, and `systemctl unmask` takes the masks away.
+relay_agent_vm_units_off:
+  - apt-daily.timer
+  - apt-daily.service
+  - apt-daily-upgrade.timer
+  - apt-daily-upgrade.service
+  - unattended-upgrades.service
+
 # ---- operating-system packages that are not manifest tools ----
 # python3-debian: ansible's deb822_repository needs it on the target. apparmor: apparmor_parser, which checks and
 # loads the bwrap profile (the cloud image has it; a bare container does not).
@@ -286,6 +301,17 @@ relay_agent_vm_playwright_packages:
   - libx264-164
   - libavif16
 
+# Where Playwright puts the browsers it downloads for the relay user. The AppArmor profile of its Chromium names each of
+# these directories (templates/apparmor-relay-agent-chromium.j2).
+# The first is in the user's own home, on the root disk. The parity probe's browsers go there (templates/relay-toolchain-env.conf.j2),
+# and a harness's with a relay release whose guest launcher sets PLAYWRIGHT_BROWSERS_PATH to it (relay repository,
+# packages/worker-runtime/vm-guest-launch.mjs; planned for v0.31.1).
+# The second is for an older release only: there the browsers go below the home that the launcher gives a harness, in memory.
+# Take it out once the image has a release that sets the variable (relay-agent-vm-image-inputs.yml has the pin).
+relay_agent_vm_browser_dirs:
+  - "{{ relay_agent_vm_home }}/.cache/ms-playwright"
+  - /run/relay/harness/.cache/ms-playwright
+
 # ==== the image contract: a relay release, and what it needs in the image ====
 # WHAT A RELEASE HOLDS IS NOT LISTED HERE. Its guest artifact says it: every unit, program, link and mode
 # (relay repository, deploy/vm-guest/README.md, "Guest artifact"). The estate pins the artifact by one digest
@@ -444,11 +470,15 @@ relay_agent_vm_excluded_commands:
 #     machine (it matches that machine's MAC address, so a clone would get no network from it) and its state
 #     directory (which holds the build machine's user data); and its systemd generator, which the purge does
 #     remove and which is what would read the SMBIOS serial at boot (it runs ds-identify);
+#   * the sudo rule and the home of the user that cloud-init makes (relay_agent_vm_excluded_users below);
 #   * disk swap: the plan allows zram only. The role removes neither a swap file nor an fstab line; like a user
 #     key, one in a build machine means the base was wrong, and the image check fails;
 #   * an OpenBao agent's or server's configuration directory.
 relay_agent_vm_absent_paths:
   - /etc/netplan/50-cloud-init.yaml
+  - /etc/ssh/sshd_config.d/50-cloud-init.conf
+  - /etc/sudoers.d/90-cloud-init-users
+  - /home/ubuntu
   - /var/lib/cloud
   - /usr/lib/systemd/system-generators/cloud-init-generator
   - /lib/systemd/system-generators/cloud-init-generator
@@ -457,10 +487,19 @@ relay_agent_vm_absent_paths:
   - /etc/openbao-agent
   - /etc/openbao
   - /etc/vault.d
-# What tasks/exclusions.yml removes of the list above: cloud-init's leftovers only.
+# What tasks/exclusions.yml removes of the list above: cloud-init's leftovers only. The home goes with its user.
 relay_agent_vm_cloud_init_leftovers:
   - /etc/netplan/50-cloud-init.yaml
+  - /etc/ssh/sshd_config.d/50-cloud-init.conf
+  - /etc/sudoers.d/90-cloud-init-users
   - /var/lib/cloud
+# Accounts that must not be in the image. `ubuntu` is the default user of Ubuntu's cloud image (`system_info.default_user` in
+# cloud-init's /etc/cloud/cloud.cfg): cloud-init makes it at the build machine's first boot, with a sudo rule of its own. No
+# unit and no program of the image runs as it, and the contract names one user, relay_agent_vm_user.
+relay_agent_vm_excluded_users:
+  - ubuntu
+# What is in such a home when nobody has put anything there: /etc/skel's files, and the directory that cloud-init makes for SSH.
+relay_agent_vm_untouched_home: [.bash_logout, .bashrc, .profile, .ssh]
 # Paths below a home directory (/root and each /home/<user>) that would be a user key or a credential. A name
 # ending in `*` is a prefix match in that directory. The check reports the path, never the content.
 relay_agent_vm_excluded_home_paths:
@@ -482,12 +521,13 @@ relay_agent_vm_excluded_system_paths:
   - /root/.docker/config.json
 
 # Ranges no Docker address pool may overlap. A Docker network on a range the guest must reach makes that range
-# unreachable from every container. The list is the one plan section D gives for O1: the home LAN (a /23,
-# docs/network-plan.md), the pod and service CIDRs (docs/network-plan.md) and 10.55.0.0/23 (the plan's two
+# unreachable from every container. The list is the one plan section D gives for O1, with one range wider: the
+# whole of 192.168.0.0/16 and not only the home LAN, because every VLAN of docs/network-plan.md has its range there and
+# a new one needs no change here; the pod and service CIDRs (docs/network-plan.md) and 10.55.0.0/23 (the plan's two
 # storage ranges; not in docs/network-plan.md at the time of writing). relay_agent_vm_segment_cidr
 # (defaults/main.yml) is added when it is set.
 relay_agent_vm_docker_pool_forbidden_cidrs:
-  - 192.168.0.0/23
+  - 192.168.0.0/16
   - 10.244.0.0/16
   - 10.96.0.0/12
   - 10.55.0.0/23

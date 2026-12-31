@@ -216,7 +216,7 @@ and then checks the worker's grant. Verify each independently. None of these pri
 ## Phase 3: the edge for the LAN and cluster tiers (live verification, in this order)
 
 Phase 3 serves `specpulse.ai` (to the app, 8000) and `auth.specpulse.ai` (to Keycloak, 8080) on the edge VIP
-192.168.0.51. Only the LAN tier and the cluster tier reach them. Both hosts are `publish: false`, which means:
+192.168.2.51. Only the LAN tier and the cluster tier reach them. Both hosts are `publish: false`, which means:
 - no Cloudflare record;
 - no tunnel route (the tunnel listener answers 404);
 - the WAN gets 403 on the direct listener.
@@ -257,7 +257,7 @@ The routes are in `kubernetes/edge/hostnames.yaml` (`specpulse-ai`, `specpulse-a
    `staged specpulse-ai` and then `activated the site of specpulse-ai`:
    `kubectl --context admin@ai -n edge logs <pod> -c cert-reloader`, for each pod of `ds/edge-proxy`.
    - Check the pair from the LAN for both names:
-     `openssl s_client -connect 192.168.0.51:443 -servername specpulse.ai </dev/null 2>/dev/null | openssl x509 -noout -issuer -ext subjectAltName -enddate`.
+     `openssl s_client -connect 192.168.2.51:443 -servername specpulse.ai </dev/null 2>/dev/null | openssl x509 -noout -issuer -ext subjectAltName -enddate`.
      Expect Let's Encrypt as the issuer and both names in the SAN.
    - `-servername edge-canary.chifor.me` must still get `*.chifor.me`.
    - In Prometheus, `edge_cert_probe_success{sni=~"(auth[.])?specpulse[.]ai"}` must be 1 for both.
@@ -281,7 +281,7 @@ The routes are in `kubernetes/edge/hostnames.yaml` (`specpulse-ai`, `specpulse-a
      K exec -i deploy/specpulse-hosted -c web -- python - <<'PY'
      import json, socket, urllib.error, urllib.request
      for n in ("specpulse.ai", "auth.specpulse.ai"):
-         print(n, socket.gethostbyname(n))                                  # 192.168.0.51
+         print(n, socket.gethostbyname(n))                                  # 192.168.2.51
      d = json.load(urllib.request.urlopen("https://auth.specpulse.ai/realms/sp-login/.well-known/openid-configuration"))
      print(d["issuer"], urllib.request.urlopen(d["jwks_uri"]).status)     # .../realms/sp-login 200
      for u in ("https://auth.specpulse.ai/realms/master/.well-known/openid-configuration",
@@ -306,7 +306,7 @@ The routes are in `kubernetes/edge/hostnames.yaml` (`specpulse-ai`, `specpulse-a
        `K logs deploy/identity -c keycloak --since=1h | grep -iE 'pkix|sslhandshake'` must be empty.
    - **Audit.** `just edge-callers-audit` lists `specpulse-hosted/identity` and `specpulse-hosted/specpulse-hosted`
      as OK, with 0 blocked.
-6. **Refusals through the VIP**, from the LAN. With `R="--resolve auth.specpulse.ai:443:192.168.0.51"`,
+6. **Refusals through the VIP**, from the LAN. With `R="--resolve auth.specpulse.ai:443:192.168.2.51"`,
    `curl -s -o /dev/null -w '%{http_code}\n' $R <url>` gets 404 for each of these:
    - `https://auth.specpulse.ai/realms/master/.well-known/openid-configuration`;
    - `.../admin/master/console/`;
@@ -318,7 +318,7 @@ The routes are in `kubernetes/edge/hostnames.yaml` (`specpulse-ai`, `specpulse-a
    `curl -s -o /dev/null -w '%{http_code}\n' --resolve specpulse.ai:443:$(dig +short chifor.me @1.1.1.1) https://specpulse.ai/`.
    Run it again from a phone hotspot (a WAN source); both answer 403.
 7. **The form POST callback**, before any real login. Send
-   `curl -s -o /dev/null -w '%{http_code}\n' --resolve specpulse.ai:443:192.168.0.51 -X POST -d 'state=p3check&code=p3check&iss=https%3A%2F%2Fauth.specpulse.ai%2Frealms%2Fsp-login' https://specpulse.ai/auth/callback`.
+   `curl -s -o /dev/null -w '%{http_code}\n' --resolve specpulse.ai:443:192.168.2.51 -X POST -d 'state=p3check&code=p3check&iss=https%3A%2F%2Fauth.specpulse.ai%2Frealms%2Fsp-login' https://specpulse.ai/auth/callback`.
    - The answer must be the app's own refusal of an unknown state, not the edge's 403 or 404.
    - `kubectl --context admin@ai -n edge logs -l app.kubernetes.io/name=edge-proxy -c caddy --since=10m --tail=-1 | grep -c p3check`
      must print 0.
@@ -2838,7 +2838,7 @@ in progress on this site. The merge restarts the site (Recreate): visitors see 5
 
 ```sh
 K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}{range .items[*].status.containerStatuses[*]}{.name}={.restartCount}{"\n"}{end}'
-logs=$(K logs deploy/specpulse-hosted -c web) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /Request failed/ {r++} /Traceback/ {t++} END {print "UnsupportedSQL", u+0, "Request failed", r+0, "Traceback", t+0}'
+K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].status.containerStatuses[*]}{.name}={.restartCount}{"\n"}{end}' && logs=$(K logs deploy/specpulse-hosted -c web) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /Request failed/ {r++} /Traceback/ {t++} END {print "UnsupportedSQL", u+0, "Request failed", r+0, "Traceback", t+0}'
 ```
 
 - The first prints `prepare`, `migrate`, `web` and `provision`, each with
@@ -2847,14 +2847,75 @@ logs=$(K logs deploy/specpulse-hosted -c web) && printf '%s\n' "$logs" | awk '/U
 - A member of a workspace signs in, opens **Iterations**, which compares two runs, and on a feature set the
   **History** and **Code** tabs, which show a run's metric evidence and the commits of the period. Their requests
   (`/api/v1/pages/iterations`, `/api/v1/pages/feature` with `tab=hist` and with `tab=code`) answer 200.
-- Only then the second command: it prints `UnsupportedSQL 0 Request failed 0 Traceback 0`. A count before the pages
-  were opened says nothing about #264. When the log cannot be read it prints kubectl's error and no counts: that is
-  no result.
+- Only then the second command: it prints `web=0` and `provision=0` again, then
+  `UnsupportedSQL 0 Request failed 0 Traceback 0`. A count before the pages were opened says nothing about #264.
+  When the log cannot be read it prints kubectl's error and no counts: that is no result. The log is of the latest
+  start alone: when `web` is above 0, the start before it is counted the same way with `--previous` on `K logs`,
+  and what stopped it is read there first.
 
 **Going back to `efeb57c5` is a re-pin**: put
 `sha256:efeb57c58fa7e421d74947b3f67d3747f585085393892bb0a18c08fe51c53380` back in the places that "Pins" names.
 With no Job listed it runs nothing but the site's own Recreate. Both builds have the same schema, and this release
 stores nothing in a new form, so `efeb57c5` reads everything that `b5acfd5b` wrote.
+
+2026-12-29: moves from `b5acfd5b` (specpulse `40f3dcca`, publish run 216785) to `c44c86b9` (specpulse `7a9565b9`,
+publish run 216968). In between is #266 alone. The standalone takes the same build in a pull request of its own,
+which is merged and checked first. Use `no-automerge` to hold the pull request, and do not merge it while a run is
+in progress on this site. The merge restarts the site (Recreate): visitors see 503 until the new pod is Ready.
+
+- **#266 makes `secret-set` and `secret-check` work on a workspace whose database is on PostgreSQL.** Until this
+  build each ended there with exit 2 and `error: the command failed (UnsupportedSQL)`, before it read or wrote a row:
+  the key check of "Once `cchifor/specpulse` #122 is deployed" below could not be made for such a workspace.
+  Both commands now open the database that `SP_PG_TARGETS` names, as the web does, and have the outcomes and exit
+  codes they have on a file. `secret-set` writes through the write gate of every write of the web.
+- **A state of that database that is in the way has a sentence of its own**, exit 2 and one line on stderr that
+  says what to do next: a database that takes no write of the application now (not opened, on another timeline,
+  restored or copied, a standby, sessions that begin read-only), one that is marked for another workspace or
+  generation, a missing `SPECPULSE_PG_PREVIEW`, a server that takes no connection, and a commit whose end is not
+  known. No sentence holds a host, the name of a database or a word of what a server said. `secret-check` still
+  reads the rows of a database that the web refuses to read, and then adds one line of warning on stderr.
+- **Nothing of the web changes**: no page, route or read.
+- **No migration**, for a workspace or for the identity database, and no change of the schema. There is no new
+  setting, dependency, environment variable or Secret.
+- **No restore point is taken for this roll, and no Job runs.** A release without a migration does not wait for a
+  dump, and `kubernetes/apps/specpulse-hosted-move` lists no Job.
+- **Pins:** the four image lines of `app/deployment.yaml` (`prepare`, `migrate`, `web` and `provision`), the digest
+  in `kubernetes/apps/specpulse-hosted-move/kustomization.yaml`, which a test keeps equal to them, `IMAGE` in
+  `scripts/tests/test_specpulse_hosted_phase2.py`, and the digest in `registry-copy/kustomization.yaml`, which the
+  nightly copy of the registry runs in and a test keeps equal to the site's. Never the install Job.
+
+**After the merge**, both read only, from outside the container:
+
+```sh
+K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}{range .items[*].status.containerStatuses[*]}{.name}={.restartCount}{"\n"}{end}'
+K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].status.containerStatuses[*]}{.name}={.restartCount}{"\n"}{end}' && logs=$(K logs deploy/specpulse-hosted -c web) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /Request failed/ {r++} /Traceback/ {t++} END {print "UnsupportedSQL", u+0, "Request failed", r+0, "Traceback", t+0}'
+```
+
+- The first prints `prepare`, `migrate`, `web` and `provision`, each with
+  `registry.chifor.me/specpulse/specpulse@sha256:c44c86b95d16cc17c2dd23ab745b6052567c08503845d077982539df20faa310`,
+  then `web=0` and `provision=0`. The pod stays 2/2 Ready for at least 2 minutes.
+- A member of a workspace signs in and opens the dashboard and one feature set, so that the log holds requests of
+  this start.
+- Only then the second command: it prints `web=0` and `provision=0` again, then
+  `UnsupportedSQL 0 Request failed 0 Traceback 0`. When the log cannot be read it prints kubectl's error and no
+  counts: that is no result. The log is of the latest start alone: when `web` is above 0, the start before it is
+  counted the same way with `--previous` on `K logs`, and what stopped it is read there first.
+
+**#266 itself is not checked at the roll**: nothing is run in the container for it. It shows the next time a
+secret is set or the key is checked for a workspace on PostgreSQL ("Once `cchifor/specpulse` #122 is deployed",
+below): `K exec deploy/specpulse-hosted -c web -- python -m specpulse.hosted secret-check "$R"` then prints one line
+for each stored secret, its name (`(other)` for a name the check does not know), its fingerprint and `readable`, and
+exits 0; with nothing stored it prints `no stored secrets (this does not test the key)` and exits 0. It writes
+nothing. Exit 2 with `error: the command failed (UnsupportedSQL)` is the build before this one: the pod is not the
+new one. Exit 2 with one of the sentences above names a state of the database, which is then the thing to look at,
+not the pin. A line with `mismatch` or `unreadable` is the key check's own finding, and neither comes from this
+build.
+
+**Going back to `b5acfd5b` is a re-pin**: put
+`sha256:b5acfd5b753a52bb620f3cb8daf24ffbdd1ab0bf2a60280ec4f9a40ba88e8d92` back in the places that "Pins" names.
+With no Job listed it runs nothing but the site's own Recreate. Both builds have the same schema, and this release
+stores nothing in a new form, so `b5acfd5b` reads everything that `c44c86b9` wrote. Under `b5acfd5b` the two
+commands end with `UnsupportedSQL` again.
 
 ## Delete the old restore points
 

@@ -20,6 +20,8 @@ override.tf
 override.tf.json
 tfplan
 *.tfplan
+# what a saved plan was made from (the plan recipes write it beside <name>.tfplan)
+*.tfplan.meta
 
 # ---- Ansible ----
 *.retry

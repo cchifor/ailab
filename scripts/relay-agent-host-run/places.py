@@ -12,7 +12,7 @@ import socket
 
 # There are four places. The fourth is port SSH of the one host that `--host` names.
 GITHUB = ("github.com", 443)  # main, from the public mirror, without a login
-CLUSTER = ("192.168.0.40", 6443)  # the API of the cluster: `cluster_vip` of kubernetes/infra/variables.tf
+CLUSTER = ("192.168.2.40", 6443)  # the API of the cluster: `cluster_vip` of kubernetes/infra/variables.tf
 FORGE = ("git.chifor.me", 443)  # that the forge token of forge_token.py is refused after its end
 SSH = 22
 

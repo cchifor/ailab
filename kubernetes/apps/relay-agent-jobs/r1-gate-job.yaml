@@ -6,9 +6,12 @@
 #                      changes nothing. An image that lacks one is refused here: `gate_image_lacks_command`, with
 #                      their names
 #   sweep              what an earlier run left is removed: VMs of the gate's part of the band with the gate's site id
-#   wait               at most an hour, until Prometheus shows that R0 passed with this run, image, table and probe, and
-#                      the host says that the drill is off. Nothing runs meanwhile; without R0's verdict it ends here
-#   read               the CLI reads the version, the listing, the template and the storage
+#   wait               at most an hour, until Prometheus shows that R0 passed with this run, image, table and probe, the host says
+#                      that the drill is off, and Proxmox that the token has its rights on the template and sees no VM but the
+#                      gate's, an agent's and the template. Nothing runs meanwhile; without R0's verdict it ends here, and after
+#                      every other vain wait it goes on and the steps judge
+#   read               the CLI reads the version, the listing, the template and the storage; it fails here without VM.Audit on
+#                      the template or beside a VM that is neither the gate's nor the template
 #   create             the CLI, with the provider's TEST token, in the gate's part of the agent band (clause 1)
 #   forbidden proof    pve-403-proof.sh with the same token, the created (stopped) VM as its scratch
 #                      VM: every probe must be refused with exactly 403 (clause 4)
@@ -34,6 +37,8 @@
 # So this Job has no `ttlSecondsAfterFinished`: when the cluster removes a Job that Flux declares, Flux makes it again. And
 # NO NEW `runs.gate` AND NO CHANGE OF THE SCRIPTS WHILE A RUN IS ON: Flux then starts a second gate beside the first, and
 # each removes the VMs of the other.
+# AND NONE WHILE THE APPLIER'S TEST VM EXISTS: the test token sees it, and `read` refuses a VM that is neither the gate's nor the
+# template. The run waits for its end for an hour and is used up then (docs/runbooks/relay-agent-jobs.md, "Before a run of the gate").
 #
 # IT HAS THE TEST TOKEN AND NO OTHER, in a namespace of its own (gate-namespace.yaml).
 #
@@ -41,9 +46,10 @@
 # them over: when the pod dies, the host stops a VM at its deadline, at most `vm_deadline_seconds` after it was made
 # (30 minutes), and the next run of the gate removes it. The host's temperature alerts are there the whole time.
 #
-# SUSPENDED until R1: no released image holds the CLI yet (`gate_image` of probe-config.yaml is a name that never
-# resolves). The R1 pull request sets `runs.gate_image` and `runs.gate` in site.yaml and removes the `suspend` line below,
-# nothing else. The manifest test refuses a gate that is not suspended while its image is the placeholder.
+# WHILE NO RUN IS NAMED (`runs.gate` of site.yaml is `unset`) this Job is committed with `suspend: true`, and `gate_image` of
+# probe-config.yaml is a name that never resolves. The pull request of the first run sets `runs.gate_image` and `runs.gate` in
+# site.yaml and removes the `suspend` line; a later run needs no change here. The manifest test refuses a gate that is not
+# suspended while its run or its image is the placeholder.
 #
 # The main container is the gate image, so it is the one container here that is not a stock python: it must
 # run as a non-root user with a read-only root file system, like the others.
@@ -64,7 +70,6 @@ metadata:
     app.kubernetes.io/name: relay-agent-vm-gate-r1
     app.kubernetes.io/part-of: relay-agent-jobs
 spec:
-  suspend: true
   backoffLimit: 0
   # The wait for R0 and for a cooler host, the run, a sweep before and after, a stop, and the host's next count of the disks
   # that are left (gate.volumes_wait_seconds): test_relay_agent_jobs_manifests adds

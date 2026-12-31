@@ -232,7 +232,7 @@ class Group(unittest.TestCase):
     def test_estate_allows_are_the_pin_table(self):
         literal = {(r["dest"], r["proto"], r["dport"]) for r in self.rules
                    if r["action"] == "ACCEPT" and not r["dest"].startswith("+")}
-        want = {("192.168.0.51/32", "tcp", "443")}
+        want = {("192.168.2.51/32", "tcp", "443")}
         for gateway in FIXTURE_GATEWAYS.values():
             want |= {(f"{gateway}/32", "udp", "53"), (f"{gateway}/32", "tcp", "53")}
         self.assertEqual(literal, want)
@@ -245,13 +245,15 @@ class Group(unittest.TestCase):
     def test_what_the_group_does(self):
         gateway = FIXTURE_GATEWAYS["ai-node3"]
         rows = [
-            ("192.168.0.51", "tcp", 443, "ACCEPT", "the edge VIP"),
-            ("192.168.0.51", "tcp", 80, "DROP", "the edge VIP on another port"),
-            ("192.168.0.51", "udp", 443, "DROP", "the edge VIP on udp"),
-            ("192.168.0.4", "tcp", 8006, "DROP", "a hypervisor's API"),
-            ("192.168.0.4", "tcp", 22, "DROP", "a hypervisor's SSH"),
-            ("192.168.0.41", "tcp", 6443, "DROP", "a control plane"),
-            ("192.168.0.47", "tcp", 30820, "DROP", "the OpenBao NodePort"),
+            ("192.168.2.51", "tcp", 443, "ACCEPT", "the edge VIP"),
+            ("192.168.2.51", "tcp", 80, "DROP", "the edge VIP on another port"),
+            ("192.168.2.51", "udp", 443, "DROP", "the edge VIP on udp"),
+            ("192.168.0.51", "tcp", 443, "DROP", "the same number in Home"),
+            ("192.168.2.4", "tcp", 8006, "DROP", "a hypervisor's API"),
+            ("192.168.2.4", "tcp", 22, "DROP", "a hypervisor's SSH"),
+            ("192.168.2.41", "tcp", 6443, "DROP", "a control plane"),
+            ("192.168.2.47", "tcp", 30820, "DROP", "the OpenBao NodePort"),
+            ("192.168.0.52", "tcp", 30820, "DROP", "the OpenBao NodePort of a node in Home"),
             ("192.168.1.225", "tcp", 2049, "DROP", "the NAS"),
             ("192.168.0.1", "udp", 53, "DROP", "the LAN gateway as a resolver"),
             ("10.96.0.1", "tcp", 443, "DROP", "the Kubernetes API service"),
@@ -287,7 +289,7 @@ class Group(unittest.TestCase):
 
     def test_nothing_reaches_the_policy(self):
         # The group ends in a drop of its own, so the result does not rest on the VM's policy_out.
-        for dest in ("203.0.113.9", "192.168.0.51", "2001:db8::1"):
+        for dest in ("203.0.113.9", "192.168.2.51", "2001:db8::1"):
             self.assertNotEqual(evaluate(self.rules, self.entries, dest, "sctp", 1), "POLICY")
 
     def test_mutants_are_refused(self):
@@ -319,7 +321,7 @@ class Group(unittest.TestCase):
             "no drop of tcp/25": lambda r, e: r.pop(next(i for i, x in enumerate(r) if x["action"] == "DROP"
                                                           and x.get("proto") == "tcp" and x.get("dport") == "25")),
             "no default drop": lambda r, e: r.pop(),
-            "an ingress rule": lambda r, e: r.insert(1, {"type": "in", "action": "ACCEPT", "dest": "192.168.0.51/32",
+            "an ingress rule": lambda r, e: r.insert(1, {"type": "in", "action": "ACCEPT", "dest": "192.168.2.51/32",
                                                          "proto": "tcp", "dport": "22", "log": "nolog"}),
             "a drop with no log": lambda r, e: r[deny].update(log="nolog"),
             "a disabled rule": lambda r, e: r[deny].update(enabled=False),
@@ -354,10 +356,10 @@ class Hash(unittest.TestCase):
     def test_proxmox_spelling_of_the_same_rules_is_the_same_hash(self):
         variants = {
             "no comments": re.sub(r" # .*", "", self.text),
-            "a bare host for a /32": self.text.replace("192.168.0.51/32", "192.168.0.51"),
+            "a bare host for a /32": self.text.replace("192.168.2.51/32", "192.168.2.51"),
             "no -log on an accept": self.text.replace(" -log nolog", ""),
-            "option order": self.text.replace("-dest 192.168.0.51/32 -p tcp -dport 443",
-                                              "-p tcp -dport 443 -dest 192.168.0.51/32"),
+            "option order": self.text.replace("-dest 192.168.2.51/32 -p tcp -dport 443",
+                                              "-p tcp -dport 443 -dest 192.168.2.51/32"),
             "long option names": self.text.replace(" -p tcp", " -proto tcp").replace(" -dest ", " --dest "),
             "upper case headers": self.text.replace("[group ", "[GROUP ").replace("[IPSET ", "[ipset "),
             "set entries in another order": re.sub(r"(0\.0\.0\.0/1.*\n)(128\.0\.0\.0/1.*\n)", r"\2\1", self.text),
@@ -382,11 +384,11 @@ class Hash(unittest.TestCase):
             "the set unscoped": self.text.replace("+dc/agent-public-v4", "+agent-public-v4"),
             "a log level changed": self.text.replace("OUT DROP -dest ::/0 -log info", "OUT DROP -dest ::/0 -log nolog"),
             "a port changed": self.text.replace("-dport 443", "-dport 8443"),
-            "a pin widened": self.text.replace("192.168.0.51/32", "192.168.0.0/24"),
+            "a pin widened": self.text.replace("192.168.2.51/32", "192.168.2.0/24"),
             "a rule added": self.text + "OUT ACCEPT -dest 192.168.0.4/32 -p tcp -dport 8006 -log nolog\n",
             "an ingress rule added": self.text + "IN ACCEPT -p tcp -dport 22\n",
             "an entry added": self.text.replace("128.0.0.0/1 ", "192.168.0.4\n128.0.0.0/1 "),
-            "a macro": self.text.replace("OUT ACCEPT -dest 192.168.0.51/32", "OUT HTTPS(ACCEPT) -dest 192.168.0.51/32"),
+            "a macro": self.text.replace("OUT ACCEPT -dest 192.168.2.51/32", "OUT HTTPS(ACCEPT) -dest 192.168.2.51/32"),
         }
         for name, text in changes.items():
             with self.subTest(change=name):
@@ -766,6 +768,7 @@ class ModuleFiles(unittest.TestCase):
         block = re.search(r'(?ms)^variable "pve_endpoint" \{\n(.*?)^\}', self.variables).group(1)
         listed = re.search(r"(?s)condition = contains\(\[(.*?)\], var\.pve_endpoint\)\n", block)
         self.assertIsNotNone(listed, "pve_endpoint has no list of the endpoints it accepts")
+        self.assertEqual(len(hosts), 3)
         self.assertEqual(re.findall(r'"([^"]*)"', listed.group(1)),
                          [f"https://{hosts[name]['ansible_host']}:8006/" for name in sorted(hosts)])
 

@@ -146,9 +146,11 @@
 #      [profiles.chatgpt] table), as the escape hatch back to the host's own login: `codex -p chatgpt`.
 # Turning it off removes 1 and 2 (the profile is harmless and stays). A running TUI or app-server daemon
 # keeps the provider it started with: `codex app-server daemon restart` after a change.
+# The fleet's helper reads `cred`; a host with dev_worker_codex_router_key_file set (the operator VM) gets the
+# helper that reads that file instead. Same path, same contract: the key on stdout and nothing else.
 - name: Install the router-key helper codex's provider auth runs
   ansible.builtin.template:
-    src: codex-router-key.j2
+    src: "{{ 'codex-router-key-file.j2' if dev_worker_codex_router_key_file | default('', true) | length > 0 else 'codex-router-key.j2' }}"
     dest: /usr/local/bin/codex-router-key
     owner: root
     group: root

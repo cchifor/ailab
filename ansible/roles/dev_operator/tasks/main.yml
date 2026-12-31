@@ -7,7 +7,7 @@
 # in the dev_worker role's context (its defaults, files, templates and the tool-manifest.json lookup), so the
 # operator VM gets exactly what a dev worker gets from each file, and dev_worker itself is not changed.
 # dev_worker's main.yml is never imported: its slot assert stays the fleet's gate. The fleet-only files
-# (web terminal, tunnel, jobs, dashboard, the dev-worker OpenBao plumbing, the per-slot Gitea identity,
+# (web terminal, tunnel, jobs, the dev-worker OpenBao plumbing, the per-slot Gitea identity,
 # the registry pull login, the qwen agent, the slot's firewall with 80/443) are never imported either;
 # scripts/tests/test_dev_operator_role.py holds both lists. Order and tags follow dev_worker/tasks/main.yml.
 
@@ -108,8 +108,10 @@
   ansible.builtin.import_role: { name: dev_worker, tasks_from: claude_code.yml }
   tags: [claude_code]
 
-# group_vars/operators.yml turns the router provider off: this VM uses its own `codex login`.
-- name: Codex (dev_worker; version floor, model pin)
+# Through the LLM router with this VM's own key, as on the dev workers (owner, 2026-12-29). group_vars/operators.yml
+# turns the router provider on and points its helper at the key file tasks/openbao.yml renders (last in this play:
+# until then the helper says the file is missing, and codex has no bearer).
+- name: Codex (dev_worker; version floor, model pin, router provider)
   ansible.builtin.import_role: { name: dev_worker, tasks_from: codex.yml }
   tags: [codex]
 
@@ -133,6 +135,16 @@
 
 - name: GitHub TUI tooling (dev_worker; gh, gh-dash)
   ansible.builtin.import_role: { name: dev_worker, tasks_from: tooling_extras.yml }
+
+# The tmux sessions a dev worker starts with (owner, 2026-12-29: the operator VM starts like a dev worker):
+# beside the auto-attach `main` session (tmux.yml), the 7-window `sessions` session (home, system, jobs,
+# github, docker, cluster, cheats), built at boot by claude-dashboard.service under c4's lingering user.
+# After tooling_extras.yml, whose gh-dash and gh-actions-fleet its github window runs. Gated by the same
+# toggle as in dev_worker/tasks/main.yml (group_vars/operators.yml sets it). Own tag: --tags dashboard.
+- name: The claude-dashboard `sessions` tmux session (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: dashboard.yml }
+  when: dev_worker_enable_dashboard | bool
+  tags: [dashboard]
 
 # ---- operator-only --------------------------------------------------------------------------------------
 - name: Operator tools (talosctl, tofu, sops, age; pinned with checksums)

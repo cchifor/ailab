@@ -289,6 +289,24 @@ def with_permissions(answers, plan):
     return answers
 
 
+def permissions_of_the_rows(answers, plan):
+    """Add the effective permissions Proxmox computes for each token from the rows that are there: on a guest those on its VMID and those
+    on its pool together, and of a token's no more than its user has."""
+    answers = copy.deepcopy(answers)
+    roles = {role["roleid"]: set(role["privs"].split(",")) for role in answers["roles"]}
+    guests = {f"/vms/{guest['vmid']}": f"/pool/{guest['pool']}" for guest in answers["resources"]}
+
+    def held(kind, who, path):
+        return {privilege for row in answers["acl"] if (row["type"], row["ugid"]) == (kind, who)
+                and row["path"] in (path, guests.get(path)) for privilege in roles[row["roleid"]]}
+
+    for token in plan["tokens"]:
+        found = {path: held("user", token["user"], path) & held("token", lib.token_full_id(token), path)
+                 for path in {row["path"] for row in answers["acl"]} | set(guests)}
+        answers[f"permissions.{token['name']}"] = {path: dict.fromkeys(sorted(rights), 1) for path, rights in found.items() if rights}
+    return answers
+
+
 def stub_key(argv):
     """The file name the shell test's stand-in pvesh/pveum looks an answer up by: its arguments, flattened."""
     return "".join(c if c.isalnum() else "_" for c in " ".join(argv))
@@ -616,6 +634,75 @@ class StepsTest(unittest.TestCase):
             ("run", "pveum", "acl", "delete", "/vms/123", "--tokens", "relay-vm@pve!agent", "--roles",
              "RelayAgentVmTemplate"),
         ])
+
+    def test_the_template_s_rows_move_from_its_vmid_to_its_pool(self):
+        """A host as the plan before this one left it, with the template and with the test VM or without: eight changes and no
+        moment without a row."""
+        before = copy.deepcopy(self.plan)
+        before["acls"] = [{**row, "path": "/vms/9300"} if row["role"] == "RelayAgentVmTemplate" else row for row in before["acls"]]
+        principals = [("--users", "relay-vm-test@pve"), ("--users", "relay-vm@pve"),
+                      ("--tokens", "relay-vm-test@pve!agent"), ("--tokens", "relay-vm@pve!agent")]
+        for guests in ((9300,), (9300, 9200)):
+            with self.subTest(guests):
+                answers = applied_answers(before)
+                answers["resources"] += [{"type": "qemu", "vmid": vmid, "node": "ai-node3", "pool": "relay-agent-vms-build"}
+                                         for vmid in guests]
+                self.assertEqual(lib.preflight(self.plan, state_of(answers, self.plan)), [])
+                steps = [step for step in self.identity(answers) if step[0] != "note"]
+                self.assertCountEqual(steps, [
+                    *(("run", "pveum", "acl", "modify", "/pool/relay-agent-vms-build", kind, who, "--roles",
+                       "RelayAgentVmTemplate", "--propagate", "0") for kind, who in principals),
+                    *(("run", "pveum", "acl", "delete", "/vms/9300", kind, who, "--roles", "RelayAgentVmTemplate")
+                      for kind, who in principals),
+                ])
+                verbs = [step[3] for step in steps]
+                self.assertEqual(verbs, sorted(verbs, reverse=True), "the new rows are there before an old one goes")
+                after = with_permissions(apply(answers, self.plan, steps), self.plan)
+                self.assertEqual(lib.verify(self.plan, state_of(after, self.plan), NOW), [])
+
+    def test_a_move_that_stopped_is_finished_by_a_repeat_and_after_a_new_image_too(self):
+        """The same move with only its first changes made, from none to seven. Each token still has its rights on the template, `verify`
+        is not empty, and the next run makes the rest and nothing else. Then a new image: Proxmox deletes the rows on the VMID with the
+        VM. A token without both of its rows on the pool has no right on the new one, no token has another right, and the next run sets
+        the missing rows and does nothing else."""
+        old, new, rights = "/vms/9300", "/pool/relay-agent-vms-build", {"VM.Clone", "VM.Audit"}
+        before = copy.deepcopy(self.plan)
+        before["acls"] = [{**row, "path": old} if row["role"] == "RelayAgentVmTemplate" else row for row in before["acls"]]
+        providers = {"provider-test": "relay-vm-test@pve", "provider": "relay-vm@pve"}
+
+        def left(answers):
+            return [step for step in self.identity(answers) if step[0] != "note"]
+
+        def problems(answers):
+            return lib.verify(self.plan, state_of(answers, self.plan), NOW)
+
+        for guests in ((9300,), (9300, 9200)):
+            host = applied_answers(before)
+            host["resources"] += [{"type": "qemu", "vmid": vmid, "node": "ai-node3", "pool": "relay-agent-vms-build"} for vmid in guests]
+            steps = left(host)
+            self.assertEqual(len(steps), 8)
+            for made in range(8):
+                with self.subTest(guests=guests, made=made):
+                    stopped = permissions_of_the_rows(apply(host, self.plan, steps[:made]), self.plan)
+                    for token in providers:
+                        self.assertEqual(set(stopped[f"permissions.{token}"].get(old, ())), rights)
+                    self.assertEqual(lib.preflight(self.plan, state_of(stopped, self.plan)), [])
+                    self.assertNotEqual(problems(stopped), [])
+                    self.assertEqual(left(stopped), steps[made:])
+
+                    replaced = {**stopped, "acl": [row for row in stopped["acl"] if row["path"] != old]}
+                    replaced = permissions_of_the_rows(replaced, self.plan)
+                    missing = [step for step in steps[made:] if step[3] == "modify"]
+                    self.assertEqual({step[4] for step in missing}, {new} if made < 4 else set())
+                    for token, user in providers.items():
+                        lacks = any(step[6] in (user, f"{user}!agent") for step in missing)
+                        self.assertEqual(set(replaced[f"permissions.{token}"].get(old, ())), set() if lacks else rights)
+                    self.assertEqual(left(replaced), missing)
+                    said = problems(replaced)
+                    self.assertEqual(bool(said), bool(missing))
+                    self.assertCountEqual([text for text in said if ": no ACL " in text], [
+                        f"{step[5][2:-1]} {step[6]}: no ACL RelayAgentVmTemplate on {new}" for step in missing])
+                    self.assertEqual(problems(permissions_of_the_rows(apply(replaced, self.plan, missing), self.plan)), [])
 
     def test_a_row_with_the_wrong_propagate_is_set_again(self):
         answers = applied_answers(self.plan)
@@ -966,6 +1053,10 @@ class ReadBackTest(unittest.TestCase):
             # a pool grant reaches every member of the pool: a guest that is not the plan's and a storage are findings
             ("holds ['VM.Audit'] on /vms/4001", lambda a: a["permissions.provider"].__setitem__("/vms/4001", {"VM.Audit": 0})),
             ("holds ['VM.Audit'] on /storage/local", lambda a: a["permissions.provider"].__setitem__("/storage/local", {"VM.Audit": 0})),
+            # ... and so is a right on a guest of the plan that the token has on another pool only
+            *((f"holds ['{right}'] on /vms/{vmid}",
+               lambda a, right=right, vmid=vmid: a["permissions.provider"].__setitem__(f"/vms/{vmid}", {right: 0}))
+              for vmid in (9300, 9200) for right in ("VM.PowerMgmt", "VM.Allocate")),
             ("were not read", lambda a: a.pop("permissions.iac-sdn")),
             ("next-id is", lambda a: a["options"].__setitem__("next-id", "lower=100,upper=999999")),
         )
@@ -980,8 +1071,42 @@ class ReadBackTest(unittest.TestCase):
         answers = copy.deepcopy(self.applied)
         # a member of the pool, and the VNet under the zone the VM token's propagating row names
         answers["permissions.provider"]["/vms/9100"] = {"VM.Audit": 0, "VM.PowerMgmt": 0}
+        for vmid in (9300, 9200):
+            answers["permissions.provider"][f"/vms/{vmid}"] = {"VM.Audit": 0, "VM.Clone": 0}
+        answers["permissions.iac-vm"]["/vms/9200"] = {"VM.Audit": 0, "VM.PowerMgmt": 0}
         answers["permissions.iac-vm"]["/sdn/zones/agentz3/agentv3"] = {"SDN.Use": 1, "SDN.Audit": 1}
         self.assertEqual(self.verify(answers), [])
+
+    def test_what_the_provider_tokens_hold_on_each_guest(self):
+        """What a token holds on a guest comes from the rows on the guest's VMID and from those on its pool. Proxmox deletes the
+        first together with the guest. The row on the build pool is there while an image is built, when it is a template, and
+        for the image after it. It reaches the test VM too, as long as there is one: to clone it and to look, and no more."""
+        roles = {role["id"]: set(role["privileges"]) for role in self.plan["roles"]}
+        building = {9300: "relay-agent-vms-build"}
+        estate = {**building, 9100: "relay-agent-vms", 4001: "existing-pool"}
+        with_the_test_vm = {**estate, 9200: "relay-agent-vms-build"}
+
+        def holds(rows, guests):
+            found = {vmid: set().union(*(roles[role] for path, role in rows if path in (f"/vms/{vmid}", f"/pool/{pool}")))
+                     for vmid, pool in guests.items()}
+            return {vmid: rights for vmid, rights in found.items() if rights}
+
+        def after_a_new_image(rows):
+            return [(path, role) for path, role in rows if path != "/vms/9300"]
+
+        for name in ("provider-test", "provider"):
+            with self.subTest(name):
+                rows = [(row["path"], row["role"]) for row in self.plan["acls"] if row["token"] == name]
+                look_and_clone, agents = {"VM.Clone", "VM.Audit"}, roles["RelayAgentVmPool"]
+                self.assertEqual(holds(rows, building), {9300: look_and_clone})
+                self.assertEqual(holds(after_a_new_image(rows), building), {9300: look_and_clone})
+                self.assertEqual(holds(rows, estate), {9300: look_and_clone, 9100: agents})
+                self.assertEqual(holds(rows, with_the_test_vm), {9300: look_and_clone, 9200: look_and_clone, 9100: agents})
+                # A listing names a guest's pool only with Pool.Audit on it: nothing of the build pool counts as an agent VM.
+                self.assertEqual([vmid for vmid, rights in holds(rows, with_the_test_vm).items() if "Pool.Audit" in rights], [9100])
+                # The row by VMID, which this one replaces: gone with the first new image.
+                by_vmid = [("/vms/9300", role) if path == "/pool/relay-agent-vms-build" else (path, role) for path, role in rows]
+                self.assertEqual((holds(by_vmid, building), holds(after_a_new_image(by_vmid), building)), ({9300: look_and_clone}, {}))
 
     def test_preflight_passes_a_sound_host_and_names_what_is_missing(self):
         fresh = fresh_answers(self.plan)

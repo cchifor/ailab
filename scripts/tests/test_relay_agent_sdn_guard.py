@@ -11,7 +11,8 @@ Pinned here: a last-known-good copy is taken only while the host is healthy and 
 not ready while /etc/network/interfaces.new exists; a changed SDN file that the host survives becomes the new
 last-known-good; health that stays red makes the dead-man script's `fire` put both files back and reload; a
 main file activated from a staged one is undone too; a change to the main file alone is never undone; an apply that adds
-any rule, moves any forwarding switch beyond the host's own agent VNet, or turns that VNet's off, is undone and reported,
+any rule, moves any forwarding switch beyond the host's own agent VNet, turns that VNet's off, or leaves its IPv6 one on while the
+host forwards IPv6, is undone and reported,
 Proxmox's own `fwbr+` conntrack rule among them; a host without nft, iptables-save or ip6tables-save is not ready; and the
 role, its units and its defaults.
 
@@ -162,6 +163,7 @@ class Host(unittest.TestCase):
         for family in ("ipv4", "ipv6"):
             for interface in ("all", "default", "vmbr0", "fwbr4003i0"):
                 self.switch(f"{family}/conf/{interface}/forwarding", 0)
+        self.switch("ipv6/conf/vmbr0/forwarding", 1)   # ifupdown2 does that on every bridge with an address
         for name in ("systemctl", "ifreload", "systemd-run", "nft", "iptables-save", "ip6tables-save", "iptables",
                      "ip6tables"):
             if shutil.which(name, path=self.env["PATH"]) != (self.stubs / name).as_posix():
@@ -670,12 +672,13 @@ class Guard(Host):
 
     # ---- the host's rules around an apply ----
     def apply(self, vnet="testvn2"):
-        """A healthy host with a reading of its rules, and then the apply that brings `vnet` up."""
+        """A healthy host with a reading of its rules, and then the apply that brings `vnet` up, as a real host does it: ifupdown2
+        turns both switches of a bridge with an address on, and leaves `all` and `default` alone."""
         self.configure(vnet=vnet)
         self.snapshot()
         self.sdn.write_text(NEW_SDN, encoding="utf-8")
-        self.switch(f"ipv4/conf/{vnet}/forwarding", 1)
-        self.switch(f"ipv6/conf/{vnet}/forwarding", 0)
+        for family in ("ipv4", "ipv6"):
+            self.switch(f"{family}/conf/{vnet}/forwarding", 1)
 
     def undone(self):
         code, out = self.guard("watch")
@@ -800,17 +803,22 @@ class Guard(Host):
                 (self.root / before[0]).write_text(before[1], encoding="utf-8")
 
     def test_a_forwarding_switch_beyond_the_vnet_undoes_the_apply_and_is_put_back(self):
-        for name in ("ipv4/ip_forward", "ipv4/conf/vmbr0/forwarding", "ipv4/conf/all/forwarding", "ipv6/conf/all/forwarding",
-                     "ipv4/conf/othervn/forwarding"):
+        for name in ("ipv4/ip_forward", "ipv4/conf/vmbr0/forwarding", "ipv4/conf/all/forwarding", "ipv6/conf/fwbr4003i0/forwarding",
+                     "ipv6/conf/all/forwarding", "ipv4/conf/othervn/forwarding", "ipv6/conf/othervn/forwarding"):
             with self.subTest(name):
                 self.sdn.unlink(missing_ok=True)
+                shutil.rmtree(self.root / "var/lib/relay-agent-sdn-guard", ignore_errors=True)
+                shutil.rmtree(self.root / "proc/sys/net/ipv6/conf/testvn2", ignore_errors=True)
                 self.apply()
                 self.switch(name, 1)
                 out = self.undone()
                 self.assertIn(f"{name}: ", out)
+                # The VNet's own IPv6 switch is no reason beside it, but for the one that makes the host forward IPv6.
+                self.assertIs("beyond what the apply may change: ipv6/conf/testvn2/forwarding: None -> 1" in out,
+                              name == "ipv6/conf/all/forwarding", out)
                 if "othervn" in name:   # another VNet's bridge: the reload removes it, and nothing was there to put back
                     self.assertEqual("1", self.metric("relay_agent_sdn_guard_rules_changed"))
-                    shutil.rmtree(self.root / "proc/sys/net/ipv4/conf/othervn")
+                    shutil.rmtree((self.root / "proc/sys/net" / name).parent)
                 else:
                     self.assertEqual("0", self.switch(name))
                     self.assertEqual("1", self.metric("relay_agent_sdn_guard_ready"))
@@ -849,6 +857,52 @@ class Guard(Host):
                 self.assertIn(f"beyond what the apply may change: {own}: {before} -> {after}", self.undone())
                 if before:
                     self.assertEqual(("1", "1"), (self.switch(own), self.metric("relay_agent_sdn_guard_ready")), "put back")
+
+    def test_the_vnets_own_ipv6_switch_may_be_on_only_while_the_host_forwards_no_ipv6(self):
+        """The host's tools turn it on, and the kernel forwards IPv6 only while `all` is 1."""
+        own, everywhere = "ipv6/conf/testvn2/forwarding", "ipv6/conf/all/forwarding"
+        # (`all` before, `default`, own before, `all` after). With `default` 1 too this host makes every new interface so.
+        for all_before, default, before, all_after in ((0, 0, None, 0), (0, 0, 0, 0), (0, 0, None, 1), (0, 0, 0, 1), (1, 0, None, 1),
+                                                       (1, 1, None, 1), (1, 1, 0, 1)):
+            with self.subTest(all_before=all_before, default=default, own_before=before, all_after=all_after):
+                self.sdn.unlink(missing_ok=True)
+                shutil.rmtree(self.root / "var/lib/relay-agent-sdn-guard", ignore_errors=True)
+                shutil.rmtree((self.root / "proc/sys/net" / own).parent, ignore_errors=True)
+                self.switch(everywhere, all_before)
+                self.switch("ipv6/conf/default/forwarding", default)
+                if before is not None:
+                    self.switch(own, before)
+                self.apply()
+                self.switch(everywhere, all_after)
+                if all_after == 0:
+                    code, out = self.guard("watch")
+                    self.assertEqual((0, True), (code, self.sdn.exists()), out)
+                    self.assertNotIn("beyond what the apply may change", out)
+                    self.assertEqual(("0", "1"), (self.metric("relay_agent_sdn_guard_rules_changed"), self.metric("relay_agent_sdn_guard_ready")))
+                    continue
+                self.assertIn(f"beyond what the apply may change: {own}: {before} -> 1", self.undone())
+                self.assertEqual(str(all_before), self.switch(everywhere))
+                if before is not None:
+                    self.assertEqual(("0", "1"), (self.switch(own), self.metric("relay_agent_sdn_guard_ready")), "put back")
+
+    def test_a_later_apply_may_leave_the_vnets_ipv6_switch_on_and_not_turn_it_off(self):
+        own = "ipv6/conf/testvn2/forwarding"
+        self.apply()
+        self.assertEqual(0, self.guard("watch")[0])
+        reading = json.loads((self.root / "var/lib/relay-agent-sdn-guard/rules.json").read_text(encoding="utf-8"))
+        self.assertEqual("1", reading["switches"][own], "the reading that the next apply is compared with")
+        kept = NEW_SDN + "# another apply\n"
+        self.sdn.write_text(kept, encoding="utf-8")
+        code, out = self.guard("watch")
+        self.assertEqual((0, kept), (code, self.good("sdn").read_text(encoding="utf-8")), out)
+        self.sdn.write_text(kept + "# and one more\n", encoding="utf-8")
+        self.switch(own, 0)
+        code, out = self.guard("watch")
+        self.assertEqual((1, kept), (code, self.sdn.read_text(encoding="utf-8")), out)
+        self.assertIn(f"beyond what the apply may change: {own}: 1 -> 0", out)
+        self.assertIn("are as they were before the apply", out)
+        self.assertEqual(("1", "0", "1"), (self.switch(own), self.metric("relay_agent_sdn_guard_rules_changed"),
+                                           self.metric("relay_agent_sdn_guard_ready")), "put back")
 
     def test_a_blip_of_the_rules_inside_the_window_is_survived(self):
         self.apply()

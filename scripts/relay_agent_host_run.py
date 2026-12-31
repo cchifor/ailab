@@ -2,7 +2,7 @@
 """Runs the owner bootstrap of the Relay agent VM automation on ONE Proxmox host, from a commit of main, and nothing else.
 
     relay_agent_host_run.py archive --commit <40 hex>
-    relay_agent_host_run.py run --host 192.168.0.4 --approved "<the line>" [--dry-run] host|identity|teardown [--host-only]
+    relay_agent_host_run.py run --host 192.168.2.4 --approved "<the line>" [--dry-run] host|identity|teardown [--host-only]
 
 IT RUNS IN A CONTAINER and not on the workstation itself: scripts/relay-agent-host-run/compose.yaml has the commands as they are typed,
 what the container is lent of the workstation, and what holds it to its places and what does not.

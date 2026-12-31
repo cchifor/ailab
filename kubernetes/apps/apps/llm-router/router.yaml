@@ -533,6 +533,22 @@ spec:
         - {protocol: TCP, port: 11434}
         - {protocol: TCP, port: 1234}
         - {protocol: TCP, port: 8000}
+    # C2: the three cloudlab model servers move to Infra (VLAN 2) with the same host numbers
+    # (docs/network-plan.md). Each /32 gets only the port its server serves (the servers listen on
+    # nothing else the Home rule's ports cover); nothing else on Infra is opened. This rule is ahead of
+    # ROUTER_PLUGIN_CONFIG on purpose: that list only names the hosts a discovery scan checks (the
+    # accounts reach their servers by their own baseUrl). At the next router roll, since changing it
+    # restarts the router, the three move into its `servers` list, which a scan probes on each URL's own
+    # port only; Infra is not added to its `networks`.
+    - to:
+        - ipBlock: {cidr: 192.168.2.26/32}  # cloud-llm-3 (CT 5101, cloud3), llama-swap
+        - ipBlock: {cidr: 192.168.2.27/32}  # cloud-exec-1 (CT 5102, cloud1), llama-swap
+      ports:
+        - {protocol: TCP, port: 8080}
+    - to:
+        - ipBlock: {cidr: 192.168.2.28/32}  # cloud-exec-2 (CT 5103, cloud2), vLLM
+      ports:
+        - {protocol: TCP, port: 18020}
     # The browser-auth store (llm-router#121): the `router_auth` database on CNPG infra-pg. Only the
     # Keycloak (OIDC) mode uses it; bearer API keys never touch it. Keycloak itself is reached over the
     # public HTTPS rule above (https://id.chifor.me, through Cloudflare), not in-cluster.

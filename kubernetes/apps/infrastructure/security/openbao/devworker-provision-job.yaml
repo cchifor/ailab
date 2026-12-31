@@ -466,7 +466,7 @@ spec:
         # this Job (the force annotation above), so the new policies are live minutes after the merge
         # instead of at the next daily reap. The three syncs that share the k8stoken-sync policy
         # (k8stoken-sync, platform pg-sync, trueswarm e2e token sync) fail on a new slot until then.
-        ailab.io/provision-script-rev: "2026-12-28-dev-operator-approle"
+        ailab.io/provision-script-rev: "2026-12-30-dev-worker-6-github-token"
       labels:
         app.kubernetes.io/name: openbao-devworker-provision
         app.kubernetes.io/component: bootstrap

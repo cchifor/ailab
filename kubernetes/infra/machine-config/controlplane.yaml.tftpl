@@ -4,6 +4,14 @@ machine:
   nodeLabels:
     node.kubernetes.io/exclude-from-external-load-balancers: "" # Talos default for control planes — keep it
     ailab.io/storage-tier: ${storage_tier}
+    # C2 (docs/runbooks/infra-zone-move.md): the subnet this node is on, "home" (192.168.0.0/24, untagged) or
+    # "infra" (192.168.2.0/24, VLAN 2). The MetalLB L2 advertisements AND it with the control-plane role
+    # (infrastructure/metallb-config/pool.yaml), so a CP answers ARP only for its own subnet's edge VIP.
+    # Talos applies nodeLabels live (no reboot).
+    ailab.io/net-zone: ${net_zone}
+  # C2: the Talos API certificate's extra IP SANs (both API VIPs, every CP address of both subnets), so
+  # talosctl reaches a CP on either address during the move. Live, no reboot.
+  certSANs: ${jsonencode(cert_sans)}
   install:
     disk: /dev/sda
     # The node's own factory installer (schematic = its extensions). Used only by install/reset;
@@ -164,6 +172,18 @@ cluster:
   #   v1.11.2, a KubeAuditPolicyConfig document conflicts with the generated field and is refused.
   # scripts/tests/test_talos_apiserver_audit_policy.py pins it.
   apiServer:
+    # C2: the API server certificate's extra IP SANs (variables.tf api_cert_sans): a client may reach this CP
+    # through either API VIP (192.168.0.40 / 192.168.2.40) or any CP address of either subnet. Talos adds the
+    # node's own addresses and the endpoint host itself. A change reissues the certificate and restarts
+    # kube-apiserver on this CP only (static pod, no reboot): one CP at a time, etcd 3/3 between.
+    certSANs: ${jsonencode(cert_sans)}
+    # C2 S5 (2026-12-30): the endpoint moved to https://192.168.2.40:6443, and the cluster keeps the former one as
+    # its token identity. Both flags default to the endpoint; without these pins every token minted before is
+    # refused ("token audiences ... is invalid") until the kubelet rotates it, up to an hour. It is a string:
+    # nothing has to answer at that address. docs/runbooks/infra-zone-move.md, "The API endpoint (S5)".
+    extraArgs:
+      service-account-issuer: https://192.168.0.40:6443
+      api-audiences: https://192.168.0.40:6443
     auditPolicy:
       apiVersion: audit.k8s.io/v1
       kind: Policy
@@ -183,7 +203,9 @@ cluster:
           omitStages: ["RequestReceived"]
         - level: Metadata
 ---
-# etcd client + peer ports accept only the three control planes (2026-09-27). Talos ingress firewall,
+# etcd client + peer ports accept only the three control planes (2026-09-27). During C2 the list is every CP's
+# current address plus the Infra addresses they move to (talos.tf local.etcd_peer_ips), so a moved CP and the two
+# still on Home accept each other (docs/runbooks/infra-zone-move.md). Talos ingress firewall,
 # default action pinned to ACCEPT just below (so this rule's meaning cannot silently invert if a
 # later change flips the default to block): the rule drops 2379-2380 from every other source and
 # touches nothing else; loopback is always allowed (the apiserver reaches etcd on ::1/127.0.0.1).

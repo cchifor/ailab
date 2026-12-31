@@ -17,7 +17,9 @@ DEFAULT_EGRESS = ("archive.ubuntu.com", "security.ubuntu.com", "quay.io", "*.qua
 # replacement, bpf-lb-sock=false) evaluates it against the UNtranslated kube-dns ClusterIP: the
 # toEndpoints kube-dns rule never matches it (operator spike, 2026-11-09). A /32 toCIDR rule on that
 # ClusterIP (pinned in runtime-pins.json, verified live before apply) gets its own identity and does.
-DENIED_NETS = tuple(ipaddress.ip_network(n) for n in ("192.168.0.0/23", "172.16.0.0/12", "100.64.0.0/10"))
+# 192.168.3.0/24 is the Lab VLAN (C1, 2026-12-29): the dev-workers, CI runners and reviewers moved off Home onto it.
+DENIED_NETS = tuple(ipaddress.ip_network(n) for n in ("192.168.0.0/23", "192.168.3.0/24", "172.16.0.0/12",
+                                                      "100.64.0.0/10"))
 
 
 def check_kube_dns_ip(value) -> str:
@@ -78,9 +80,11 @@ def render(ev: dict, launcher_image: str, cloud_init: str, kube_dns_ip: str,
          "spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}},
         {"apiVersion": "cilium.io/v2", "kind": "CiliumNetworkPolicy", "metadata": _meta("kv-spike-launcher-egress"),
          "spec": {"endpointSelector": {"matchLabels": {"kubevirt.io": "virt-launcher"}},
-                  # Deny wins over allow: an FQDN that resolves into the estate LAN/tailnet stays blocked.
+                  # Deny wins over allow: an FQDN that resolves into the estate LAN or CGNAT stays blocked.
                   # (Cluster 10.x pod/service ranges are NOT denied here: kube-dns lives there.)
-                  "egressDeny": [{"toCIDR": ["192.168.0.0/23", "172.16.0.0/12", "100.64.0.0/10", "10.55.0.254/32"]}],
+                  # 192.168.3.0/24: the Lab VLAN, where the estate's guests sit since C1 (DENIED_NETS above).
+                  "egressDeny": [{"toCIDR": ["192.168.0.0/23", "192.168.3.0/24", "172.16.0.0/12", "100.64.0.0/10",
+                                             "10.55.0.254/32"]}],
                   "egress": [
                       {"toEndpoints": [{"matchLabels": {"k8s:io.kubernetes.pod.namespace": "kube-system",
                                                         "k8s-app": "kube-dns"}}],

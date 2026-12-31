@@ -14,16 +14,18 @@ What it checks (relay repository, docs/plans/2026-12-25-vm-provider/plan.md, sec
 deploy/vm-guest/README.md):
 
   excluded   none of the excluded packages is installed or left half-removed (read from dpkg's status file),
-             none of the excluded units or commands exists, and no user key or credential file is in /root or
-             in a home directory, nor an SSH host key in /etc/ssh. A found path is named; its content is never
-             read, except an .npmrc, which is searched for an auth setting and never printed. The lists hold
-             the SSH server, ttyd, Caddy, cloudflared, cloud-init, and every OpenBao client and the `cred`
-             helper (plan A4, D13).
-  absent     each path that must not exist: what cloud-init generated, a swap file, an OpenBao client's
-             configuration directory.
+             none of the excluded units, commands or users exists, and no user key or credential file is in
+             /root or in a home directory, nor an SSH host key in /etc/ssh. A found path is named; its content
+             is never read, except an .npmrc, which is searched for an auth setting and never printed. The
+             lists hold the SSH server, ttyd, Caddy, cloudflared, cloud-init and its default user, and every
+             OpenBao client and the `cred` helper (plan A4, D13).
+  absent     each path that must not exist: what cloud-init generated, its default user's home, a swap file,
+             an OpenBao client's configuration directory.
   contract   the relay user and group with their fixed numbers; Docker's data-root below the cache path, its
              address pool, no TCP listener and docker.service enabled; qemu-guest-agent, not masked, and the udev
-             rule that starts it; the kernel-panic setting; the bwrap AppArmor profile; no leftover build guard.
+             rule that starts it; the kernel-panic setting; the bwrap AppArmor profile, and the one of Playwright's
+             Chromium with each directory it is for; no leftover build guard; and each unit of Ubuntu's own upgrades
+             off: the first file of its name that systemd finds is a link to /dev/null.
   release    the relay release, against its own list, which the image role left in the image: each directory, file
              and link with its owner and mode, a file's sha256, a link's target; nothing else in the release's
              directories below /opt but the hub's CA; each unit enabled where the release enables it and nowhere
@@ -72,15 +74,21 @@ COMMAND_DIRS = ("usr/local/sbin", "usr/local/bin", "usr/sbin", "usr/bin", "sbin"
 DPKG_PRESENT = ("installed", "unpacked", "half-installed", "half-configured", "triggers-awaited", "triggers-pending",
                 "config-files")
 NPMRC_AUTH = ("_auth", "_password", ":username", ":email")
-LIST_KEYS = ("excluded_packages", "excluded_units", "excluded_commands", "excluded_home_paths",
+LIST_KEYS = ("excluded_packages", "excluded_units", "units_off", "excluded_commands", "excluded_users", "excluded_home_paths",
              "excluded_system_paths", "absent_paths", "required_packages", "docker_address_pools",
              "release_not_installed", "release_drop_ins", "kernel_modules", "probe_units", "guest_programs",
-             "harness_programs", "search_programs", "harness_program_dirs")
+             "harness_programs", "search_programs", "harness_program_dirs", "browser_dirs")
 TEXT_KEYS = ("user", "group", "release_record", "hub_ca_file", "cache_mount", "cache_mount_unit", "cache_label",
              "zram_size", "netplan_file", "probe_dir", "probe_root_prefix")
 BOOL_KEYS = ("kernel_checks", "cache_disk")
 PROBE_RUNNER = "/usr/local/sbin/relay-agent-vm-probe-run"
 PROBE_TMPFILES = "/etc/tmpfiles.d/relay-agent-vm-probe.conf"
+BROWSER_PROFILE = "/etc/apparmor.d/relay-agent-chromium"
+# Every line of it but the comments, as templates/apparmor-relay-agent-chromium.j2 of the role has them.
+BROWSER_PROFILE_LINES = ("abi <abi/4.0>,", "include <tunables/global>", "@{relay_browsers} = %s",
+                         "profile relay-agent-chromium @{relay_browsers}/chromium{,_headless_shell}-[0-9]*/chrome*-linux*/"
+                         "{chrome,chrome-headless-shell,headless_shell} flags=(unconfined) {",
+                         "userns,", "include if exists <local/relay-agent-chromium>", "}")
 MODPROBE_DIRS = ("etc/modprobe.d", "usr/lib/modprobe.d", "lib/modprobe.d", "run/modprobe.d")
 MODULE_DIRS = ("usr/lib/modules", "lib/modules")
 # In the order systemd reads them: a file hides the one of the same name in a later directory.
@@ -283,6 +291,8 @@ def check_excluded(root, c):
     for cmd in c["excluded_commands"]:
         hits = [d for d in COMMAND_DIRS if os.path.lexists(under(root, d + "/" + cmd))]
         out.append((not hits, "no command %s" % cmd, "in /" + ", /".join(hits)))
+    for name in c["excluded_users"]:
+        out.append((passwd_entry(root, "/etc/passwd", name) is None, "no user %s" % name, "in /etc/passwd"))
     found = []
     for h in homes(root):
         for pattern in c["excluded_home_paths"]:
@@ -359,9 +369,37 @@ def check_contract(root, c):
                 "kernel.panic is %s in /etc/sysctl.d/99-kernel-panic.conf" % ("not set" if panic is None else panic)))
     out.append((os.path.isfile(under(root, "/etc/apparmor.d/bwrap-userns")), "bwrap-userns AppArmor profile",
                 "no /etc/apparmor.d/bwrap-userns"))
+    problem = browser_profile_problem(root, c)
+    out.append((not problem, "relay-agent-chromium AppArmor profile", problem))
     out.append((not os.path.lexists(under(root, "/usr/sbin/policy-rc.d")), "no leftover build guard",
                 "/usr/sbin/policy-rc.d is still there: no package's service would start"))
+    for u in c["units_off"]:
+        files = ["/%s/%s" % (d, u) for d in UNIT_OVERRIDES + UNIT_DIRS if os.path.lexists(under(root, d + "/" + u))]
+        out.append((bool(files) and link_target(under(root, files[0])) == "/dev/null", "unit %s is off" % u,
+                    "%s is no link to /dev/null" % files[0] if files else "nothing masks it"))
     return out
+
+
+def browser_profile_problem(root, c):
+    """Why Playwright's Chromium could not build its sandbox from one of the directories it is put in, or which line the profile
+    has that the role does not write, or ''. That the profile parses is the image role's check, and that it works is its other
+    one, on the build machine's kernel. What the file below local/ says, if somebody puts one there, is not read."""
+    text = read_text(under(root, BROWSER_PROFILE))
+    if text is None:
+        return "no " + BROWSER_PROFILE
+    # `#include` is an include for AppArmor and no comment.
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    lines = [line for line in lines if line and (line.startswith("#include") or not line.startswith("#"))]
+    if "userns," not in lines:
+        return "%s does not allow a user namespace" % BROWSER_PROFILE
+    left_out = [d for d in c["browser_dirs"] if not any(d in line.split() for line in lines)]
+    if left_out:
+        return "%s does not name %s" % (BROWSER_PROFILE, ", ".join(left_out))
+    expected = [line.replace("%s", " ".join(c["browser_dirs"])) for line in BROWSER_PROFILE_LINES]
+    if lines != expected:
+        other = [line for line in lines if line not in expected]
+        return "%s is not what the role writes: %s" % (BROWSER_PROFILE, "; ".join(other) or "a line is missing, or not in its place")
+    return ""
 
 
 def owner_of(root):
@@ -771,7 +809,7 @@ def check_sealed(root):
              "it is there and holds something else (an empty file is not a first boot either)")]
 
 
-def run(root, config, sealed=False, out=None):
+def run(root, config, sealed=False, out=None, names=False):
     out = out or sys.stdout
     results = (check_excluded(root, config) + check_contract(root, config) + check_release(root, config)
                + check_programs(root, config) + check_first_boot(root, config)
@@ -779,6 +817,10 @@ def run(root, config, sealed=False, out=None):
                + check_cloud_init_off(root) + check_network(root, config))
     if sealed:
         results += check_sealed(root)
+    if names:
+        failed = [name for ok, name, _ in results if not ok]
+        print("".join(name + "\n" for name in failed), end="", file=out)
+        return 1 if failed else 0
     failed = 0
     for ok, name, detail in results:
         failed += 0 if ok else 1
@@ -792,6 +834,7 @@ def main(argv=None):
     ap.add_argument("--root", default="/", help="the image's root directory (default: /)")
     ap.add_argument("--config", default=None, help="the settings file (default: %s below --root)" % DEFAULT_CONFIG)
     ap.add_argument("--sealed", action="store_true", help="also fail unless /etc/machine-id is sealed")
+    ap.add_argument("--names", action="store_true", help="print the names of the failed checks and nothing of what they found")
     a = ap.parse_args(argv)
     try:
         config = load_config(a.config or under(a.root, DEFAULT_CONFIG))
@@ -799,7 +842,7 @@ def main(argv=None):
     except ConfigError as e:
         print("relay-agent-vm-image-check: %s" % e, file=sys.stderr)
         return 2
-    return run(a.root, config, a.sealed)
+    return run(a.root, config, a.sealed, names=a.names)
 
 
 if __name__ == "__main__":

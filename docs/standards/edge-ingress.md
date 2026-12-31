@@ -1,6 +1,6 @@
 # Standard: edge ingress (`*.chifor.me`, `specpulse.ai`)
 
-**Status:** adopted 2026-10-27 (ADR 0040; amendments 2026-12-08, 2026-12-14 and 2026-12-25). Plan and review trail:
+**Status:** adopted 2026-10-27 (ADR 0040; amendments 2026-12-08, 2026-12-14, 2026-12-25, 2026-12-26 and 2026-12-30). Plan and review trail:
 `plans/2026-10-27-edge-ingress-plan.md`. Operations: `docs/runbooks/edge-ingress.md`.
 
 This standard defines how the estate's web hostnames reach their backends, from the internet and
@@ -30,7 +30,7 @@ Out of scope, and unchanged by this standard:
   A host's **effective mode** is its own `edge` pin, else the registry's `edge_default`; the global
   `force_tunnel` overrides both.
 - **Edge proxy**: the Caddy DaemonSet `edge/edge-proxy`, the single front door for both modes.
-- **VIP**: the proxy's LAN address, **192.168.0.51**, announced by MetalLB.
+- **VIP**: the proxy's LAN address, **192.168.2.51** on the Infra VLAN, announced by MetalLB.
 - **Trusted sources**: the LAN and VPN ranges allowed to reach private hosts (§5.3).
 
 ## 3. The registry
@@ -146,8 +146,10 @@ only record is an A to the VIP). A local A record per host is not enough: the re
 AAAA queries for the name, and a dual-stack client then takes Cloudflare's IPv6. A CNAME to an A-only
 name in the resolver's own local domain answers AAAA with no data. That is intended: the VIP is IPv4 only, so
 on the gateway resolver a `lan_dns` host has no AAAA at all. Dual-stack clients use the A record; an
-IPv6-only LAN client would need an IPv6 VIP, which is not designed (the LAN has none today). A wildcard host's
-local record is one wildcard CNAME; `lan-hosts.json` leaves wildcards out (it feeds `/etc/hosts`).
+IPv6-only LAN client would need an IPv6 VIP, which is not designed (the LAN has none today). A wildcard host
+keeps `lan_dns: false` until a form of its local record is known that the gateway's controller accepts: it refuses a
+wildcard CNAME (HTTP 400, 2026-12-30; `docs/runbooks/edge-ingress.md`, "A wildcard"). `lan-hosts.json` leaves
+wildcards out (it feeds `/etc/hosts`).
 
 ## 5. Trust model
 
@@ -179,7 +181,9 @@ and `cloudflared` in their NetworkPolicy.
   field; a browser enforces every field, so it tightens any policy and never loosens one. An upstream's own policy
   passes unchanged. An answer without one gets `default-src 'none'` as well, and so does every answer the edge writes
   itself: the 403, a reverse_proxy error (the site's error route, for every status), and the redirect listener's 404,
-  403 and 308 for every name at or under `sandbox.chifor.me`. Every `:8443` fallback 404 carries both too. Known
+  403 and 308 for every name at or under `sandbox.chifor.me`. Every `:8443` fallback 404 carries both too.
+  **One exception**: the direct listener's 403 to the agent tier (5.3) carries no header of the host, so no policy
+  either. No App page is ever served to that tier, so no App script runs there that could make use of it. Known
   gap: Go's own 431 for a head over the direct listener's 64 KB cap has no policy (ADR 0040, amendment 2026-12-26).
 - **In access logs**, redact credentials (`Authorization`, `Cookie`, `Cf-Access-Jwt-Assertion`,
   `Cf-Access-Client-*`, `Cf-Access-Authenticated-User-Email`) and replace query strings. Also drop `Referer`,
@@ -190,17 +194,26 @@ and `cloudflared` in their NetworkPolicy.
 
 Source trust is decided by the **TCP peer only**, never by a header. There are four tiers.
 
-- **LAN**: 192.168.0.0/23, 192.168.50.0/24 (Trusted VLAN), 192.168.99.0/24 (Mgmt VLAN) and the VPN
+- **LAN**: 192.168.0.0/23, 192.168.50.0/24 (Trusted VLAN), 192.168.99.0/24 (Mgmt VLAN), 192.168.3.0/24
+  (Lab VLAN 3, the untrusted guests, since C1 on 2026-12-29) and the VPN
   range, **minus** the gateway 192.168.0.1 (the NAT-loopback source), the Talos node addresses and the
-  Proxmox host addresses 192.168.0.2-.4 (the agent tier below).
+  Proxmox host addresses (the agent tier below), each by name in `trusted_sources.exclude`.
   A tunnel-mode host that is not `access_gated` is served to the LAN on the direct listener; so is
   the HTTP redirect.
-- **Admin**: the LAN **minus the lab statics block** 192.168.0.0–.51, plus named exceptions (the
-  owner's Windows VM .38). That block is infrastructure and automation: the dev-workers, CI runners,
-  reviewers and cloudlab runners run agent- and PR-written code, and must not reach admin surfaces
-  even with the right Host. People's devices take DHCP addresses (.52 and up) or sit on the Trusted
-  and Mgmt VLANs. **Private hosts, `access_gated` hosts in tunnel mode and restricted paths** are
-  served only to this tier.
+- **Admin**: the LAN **minus the lab statics block** 192.168.0.0–.56 **and the whole Lab VLAN**
+  192.168.3.0/24, plus named exceptions (the owner's Windows VM .38). Those are infrastructure and
+  automation: the dev-workers, CI runners, reviewers and cloudlab runners run agent- and PR-written code,
+  and must not reach admin surfaces even with the right Host. People's devices take DHCP addresses (.57
+  and up) or sit on the Trusted and Mgmt VLANs. **Private hosts, `access_gated` hosts in tunnel mode and
+  restricted paths** are served only to this tier.
+  The networks where people's devices sit are listed in `admin_sources.networks`. Every other
+  `trusted_sources.allow` entry MUST be wholly out of the admin tier (in `admin_sources.exclude`, but for an
+  address named in `admin_sources.include`); the renderer refuses a registry where one is not. Adding a
+  guest network to the LAN tier and excluding it from the admin tier are one change.
+  The Lab VLAN 192.168.3.0/24 is never admin, with no exception: the renderer (`NEVER_ADMIN` in
+  `scripts/edge/render.py`) refuses an `admin_sources.include` or `admin_sources.networks` entry that
+  overlaps it, and any rendered admin tier that reaches it. A named exception for a machine on Lab is
+  therefore not possible; such a machine belongs on another network.
 - **Cluster**: the pod CIDR (`cluster_sources`, 10.244.0.0/16). Pods reach the VIP with their own pod
   IP (no SNAT; measured 2026-12-08), so they are not in the LAN. A host with `cluster_access: true`
   admits LAN **or** cluster sources on the **direct listener only** (`@not_lan_or_cluster`); every
@@ -218,7 +231,7 @@ Source trust is decided by the **TCP peer only**, never by a header. There are f
   own authentication is the boundary. Each caller in a namespace that restricts egress needs a grant to edge-proxy
   TCP 8443. `just edge-callers-audit` checks every name in `cluster_access_hosts`.
 
-- **Agent**: the addresses Relay agent VMs arrive from (`agent_sources`: 192.168.0.2, .3 and .4, the
+- **Agent**: the addresses Relay agent VMs arrive from (`agent_sources`: 192.168.2.2, .3 and .4, the
   Proxmox hosts, which SNAT their agent VNets; ADR 0040, amendment 2026-12-25). A host with
   `agent_access: true` admits LAN **or** agent sources on the **direct listener only**
   (`@not_lan_or_agent`; with `cluster_access` as well, `@not_lan_or_cluster_or_agent`); every other
@@ -233,6 +246,8 @@ Source trust is decided by the **TCP peer only**, never by a header. There are f
   - `agent_access` is allowed only on `auth: native`, non-`access_gated`, non-admin (not private, no
     `restricted_paths`), published hosts with `lan_dns: true`: the host must authenticate every
     request itself, because the caller is a guest that runs arbitrary code as root.
+  - On the direct listener its refusal is the same on every host: a 403 with an empty body and no header of the
+    host. Where a host sets headers before it refuses, the renderer writes `respond @agent 403` ahead of them.
   - The tier is never a maintenance-window bypass, and never reaches the admin tier.
   - **The address is a host, not an agent.** Every agent VM of a Proxmox host, and the host itself,
     share it. Nothing MAY ban, rate-limit or authorize by it; a backend that receives it in
@@ -246,8 +261,8 @@ Source trust is decided by the **TCP peer only**, never by a header. There are f
 
 The registry (`trusted_sources`, `admin_sources`, `cluster_sources`, `agent_sources`) holds the lists, and the renderer turns each tier
 into explicit CIDRs. Every new path into the LAN (a VLAN, a VPN, a loopback) MUST be measured before it
-is trusted, and a new lab static MUST land inside `.2`–`.51` (docs/network-plan.md), which keeps it out
-of the admin tier by construction.
+is trusted, and a new lab static MUST land inside `.2`–`.51` (docs/network-plan.md) or on the Lab VLAN
+192.168.3.0/24, which keeps it out of the admin tier by construction.
 
 ### 5.4 Authentication
 
@@ -264,7 +279,7 @@ Authentication never depends on the edge mode.
 | Component | Contract |
 |---|---|
 | Edge proxy | Caddy (pinned digest), DaemonSet on the control-plane nodes. Listeners: 8443 TLS, 8081 redirect, 8080 tunnel (ClusterIP only), 8082 health (503 while `/config/drain` exists), 9180 metrics. No HTTP/3, no proxy response timeouts, `stream_close_delay 5m`, `grace_period 90s` |
-| Address | MetalLB L2, `loadBalancerClass: metallb.io/metallb`, pool `edge` = the VIP only (`autoAssign: false`), advertised from control-plane nodes only. `externalTrafficPolicy: Local`, because MetalLB elects the announcing node among nodes with a ready endpoint. The Service names the pool and the IP explicitly |
+| Address | MetalLB L2, `loadBalancerClass: metallb.io/metallb`, pool `edge-infra` = the VIP only (`autoAssign: false`), advertised only from control-plane nodes on the VIP's own VLAN (node label `ailab.io/net-zone: infra`). `externalTrafficPolicy: Local`, because MetalLB elects the announcing node among nodes with a ready endpoint. The Service names the pool and the IP explicitly |
 | Certificate | One cert-manager Certificate per registry zone (DNS-01, `letsencrypt-cloudflare`). The base pair is the wildcard `*.chifor.me` (`edge-wildcard`), the catch-all pair for no SNI or an unknown name; the Caddyfile reads it from its mount, which is required. Every other zone's pair (`specpulse-ai` for `specpulse.ai` and `auth.specpulse.ai`, `sandbox-c1` for `*.c1.sandbox.chifor.me`) issues in the Flux layer `edge-certificates`, which nothing depends on. Its mount is optional and only the reloader reads it. Its site is a separate file that Caddy loads only after the reloader has validated that pair alone (it loads, pairs, and covers every name of the site) and staged a copy. No other zone's pair, missing, stuck or broken, can stop the base pair from loading or renewing. A new base pair is loaded only if it also covers every default-zone host (the Caddyfile's generated `# base-names:` line); a valid pair for another domain keeps the working one served. Caddy picks the pair by SNI. The reloader judges each pair alone and reloads only with validated pairs. A probe checks the served certificate for each name. Both alert per certificate or SNI on failure or near expiry |
 | Gateway reconciler | `scripts/edge/gateway.py`. Owns only the objects recorded in `kubernetes/edge/gateway-state.yaml`. Plan/apply bound by hash; aborts on partial reads, collisions and drift |
 | Cloudflare | DNS records from the registry's published hosts (`kubernetes/infra/cloudflare`), one zone id per registry zone that holds one. Access stays only where `access_gated` hosts remain in tunnel mode |

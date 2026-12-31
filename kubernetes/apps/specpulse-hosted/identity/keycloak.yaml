@@ -39,7 +39,7 @@ spec:
       # connect to the VIP into one to an edge-proxy pod on 8443 (egress grant identity-to-edge), whose certificate
       # for the name is the public one (Let's Encrypt). The VIP is kubernetes/edge/hostnames.yaml `vip`.
       hostAliases:
-        - ip: 192.168.0.51
+        - ip: 192.168.2.51
           hostnames: [auth.specpulse.ai]
       securityContext:
         runAsNonRoot: true

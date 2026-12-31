@@ -62,7 +62,9 @@ the template owns the NIC (O13), so no runtime token holds `VM.Config.Network`.
 The validator refuses: a band or a `next-id` range that touches 4000-6999 (every guest of ailab and cloudlab
 is there, see `CLAUDE.md`, Inventory); bands or the `next-id` range that overlap; a template VMID inside a band;
 the template in the agent pool; an ACL path or a privilege outside the forms it lists for that
-token; propagation anywhere but `/sdn` for the SDN token and the zone path for the VM token.
+token; a role on a pool without `VM.Audit`, or without `Pool.Audit` but for the template's rows, by name ([the
+runtime ACLs](#the-runtime-acls)); propagation anywhere but `/sdn` for the SDN token and the zone path for the VM
+token.
 
 `check --complete` and `plan` also refuse while anything is `null`, the node's row of `vnets.yaml`
 included. The guest's size is not in `identity.yaml`: it is `template` and `test_vm` of `site.yaml`,
@@ -109,13 +111,13 @@ The privilege tables of T-vm and T-sdn are in
 
 ## The runtime ACLs
 
-The Relay provider's tokens hold four rows, each set for the user and for its token, none
-propagating:
+Each of the Relay provider's two tokens has a role on these four paths. Every row is set twice, for the
+user and for its token, and none propagates:
 
 | Path | Role | Privileges |
 | --- | --- | --- |
 | `/pool/<agent pool>` | `RelayAgentVmPool` | `VM.Allocate`, `VM.Audit`, `VM.PowerMgmt`, `VM.Config.Options`, `VM.Config.CPU`, `VM.Config.Memory`, `VM.Config.Disk`, `VM.GuestAgent.Audit`, `VM.GuestAgent.FileWrite`, `Pool.Audit` |
-| `/vms/<template VMID>` | `RelayAgentVmTemplate` | `VM.Clone`, `VM.Audit` |
+| `/pool/<build pool>` | `RelayAgentVmTemplate` | `VM.Clone`, `VM.Audit` |
 | `/storage/<VM disk storage>` | `RelayAgentVmStorage` | `Datastore.AllocateSpace`, `Datastore.Audit` |
 | `/sdn/zones/<zone>/<vnet>` | `RelayAgentVmBridge` | `SDN.Use` |
 
@@ -126,6 +128,23 @@ VNet even though it can never change a NIC. It is granted on the VNet's own path
 
 **The template is in the build pool, never the agent pool.** The runtime tokens hold `VM.Allocate`
 on the agent pool, which is the right to delete a member.
+
+**The template's rows are on its pool, not on its VMID.** They are four: the user and the token of each of the
+two. Proxmox deletes the rights on a VMID when it destroys the VM, and every new image replaces the VM. A row on
+the pool stays, so nothing is set again after an image
+([relay-agent-jobs.md](relay-agent-jobs.md#the-rights-on-the-template)).
+
+**They reach every VM of that pool.** From the first minute of a build the tokens see the build VM and may clone
+it, and the test VM while there is one. Neither holds a credential, and none may be put into them. The tokens can
+change neither: `VM.Clone` and `VM.Audit` are all that the validator allows them on this path, so Proxmox refuses
+them a start, a stop, a setting or a delete there. The provider asks for none of it. Its client refuses a VMID
+outside the agents' band before there is a request, except to read and to clone the template (relay,
+`packages/vm-provider-proxmox/client.ts`, `segment`), and its list of VMs, from which the report of orphans and the
+stop at the deadline work, takes VMIDs of that band only (`backend.ts`, `listByOwner`).
+
+**These rows have no `Pool.Audit`,** and no other row on a pool may be without it. A token that lacks it on its own
+pool reads that pool as empty. The build pool is not the provider's own: the provider asks for the template by its
+VMID.
 
 **The band is not enforced by Proxmox.** `VM.Allocate` on the pool lets the token create a VM with
 any free VMID, as long as it goes into the pool. The band is enforced by the client's scope check
@@ -156,9 +175,13 @@ How to read its report:
 - The fourth control must show the VM together with its pool. A token without `VM.Audit` or
   `Pool.Audit` is refused nothing there: Proxmox leaves out what it may not see, and relay's provider
   would take a site full of VMs for an empty one. `relay_agent_identity.py check` refuses such a role.
-- A probe passes on 403 only. 401 means the token is dead. 500 or 200 means Proxmox did not refuse
-  on permission; the probes are built so that such a call still changes nothing (a wrong digest, a
-  VMID that exists, a protected template), but read the row before anything else is done.
+- A probe passes on 403 only. 401 means the token is dead. 400 comes after the permission of the API
+  path: that one was passed, then the parameters were refused, and the right that the handler asks for
+  was not reached. So the row says nothing about that right. A row `Network of <host>` has no second
+  right: there 400 means that the token holds `Sys.Modify` on the host, and that only the interface
+  does not exist. 500 or 200 means Proxmox did not refuse on permission; the probes are built so that
+  such a call still changes nothing (a wrong digest, a VMID that exists, a protected template), but
+  read the row before anything else is done.
 - Every row was read against the public source of Proxmox VE 9.2.2, and
   `scripts/tests/test_relay_agent_403_proof.py` holds the script against a model of those checks, with
   the rights of `identity.yaml`. What the hosts answer, only the gate shows.

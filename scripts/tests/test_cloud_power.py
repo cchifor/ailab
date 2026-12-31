@@ -1781,5 +1781,49 @@ class WolMacTests(unittest.TestCase):
         self.assertEqual({n["name"]: n["mac"] for n in app.NODES}, hosts)
 
 
+class InfraAddressTests(unittest.TestCase):
+    """C3, 2026-12-31: the hosts' management addresses moved from Home to Infra (192.168.2.0/24),
+    and the firewall blocks Infra -> Home, so a Home address here is a host this service cannot reach."""
+
+    def test_nodes_are_the_infra_addresses(self):
+        self.assertEqual({n["name"]: n["ip"] for n in app.NODES},
+                         {"cloud1": "192.168.2.20", "cloud2": "192.168.2.21", "cloud3": "192.168.2.22"})
+        infra = app.ipaddress.ip_network("192.168.2.0/24")
+        for n in app.NODES:
+            self.assertIn(app.ipaddress.ip_address(n["ip"]), infra, n["name"])
+
+    def test_wake_sends_the_infra_directed_broadcast(self):
+        sent = []
+
+        class FakeSocket:
+            def __init__(self, *args):
+                pass
+
+            def setsockopt(self, *args):
+                pass
+
+            def settimeout(self, *args):
+                pass
+
+            def sendto(self, pkt, addr):
+                sent.append((pkt, addr))
+
+            def close(self):
+                pass
+
+        real = app.socket.socket
+        app.socket.socket = FakeSocket
+        try:
+            out = app.wake_all()
+        finally:
+            app.socket.socket = real
+        per_node = len(app.BROADCASTS) * len(app.WOL_PORTS)
+        self.assertEqual([o["packets"] for o in out], [per_node] * len(app.NODES))
+        for n in app.NODES:
+            pkt = app.magic(n["mac"])
+            for addr in (("192.168.2.255", 9), ("192.168.2.255", 7), ("255.255.255.255", 9)):
+                self.assertIn((pkt, addr), sent, (n["name"], addr))
+
+
 if __name__ == "__main__":
     unittest.main()
