@@ -206,7 +206,7 @@ class Committed(unittest.TestCase):
             for name, value in re.findall(r"(?m)^[ -]*([a-z0-9_]+): *(.*?)\s*$", path.read_text(encoding="utf-8")):
                 if site.ROLE_VARIABLE.fullmatch(name):
                     found.setdefault(rel, {})[name] = value
-        nodes = sorted(site._pve_nodes(ROOT))
+        nodes = sorted(site._group(ROOT, "pve_nodes"))
         self.assertEqual(found.pop("ansible/relay-agent-host.yml"), {
             "relay_agent_vm_build_seed_state": '"{{ relay_agent_host_want.build_seed }}"',
             "relay_agent_vm_build_seed_storage": '"{{ relay_agent_host_identity.storage.image }}"',
