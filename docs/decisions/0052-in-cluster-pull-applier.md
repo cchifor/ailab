@@ -190,10 +190,10 @@ This change installs none. Each of these is a condition for one. Conditions 6, 7
 
 1. The proof has passed on the cluster, and its evidence is recorded in the runbook. The Roles and the admission rule
    ran with the real images against a local API server (runbook, "What has been run"). The network rules have not.
-2. **The runner's OpenTofu is recent enough.** v0.17.0 bundles OpenTofu 1.12.1, while 1.12.15 is current. The releases
-   between them fix security defects, among them GHSA-6v8p-grxf-g7q5 and GHSA-3mc8-9hxh-qf8w, through which a
-   third-party module can read local files during `init`. The proof is not exposed: it calls no module and downloads
-   nothing. A credentialed workspace waits for a runner with a fixed version, or records why it is not exposed.
+2. **The runner's OpenTofu is recent enough.** v0.17.0 bundles OpenTofu 1.12.1; 1.12.15 was current when this was
+   written. The releases between them fix security defects, among them GHSA-6v8p-grxf-g7q5 and GHSA-3mc8-9hxh-qf8w,
+   through which a third-party module can read local files during `init`. The proof is not exposed: it calls no module
+   and downloads nothing. A credentialed workspace waits for a runner with a fixed version, or records why it is not exposed.
 3. It has its own pair of namespaces, controller instance, passphrase document, admission rule and network rules
    (condition 1 of the Decision), and it adds only the egress its provider needs.
 4. The provider archive has a reviewed path into the runner. The runner here has no internet access.
