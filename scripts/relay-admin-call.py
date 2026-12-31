@@ -104,10 +104,10 @@ OPs (the allowlist; nothing else is reachable):
     approve-host ID --expect-name NAME --expect-revision N --expect-account ACCOUNT --expect-sockets default
                  --owner-decision KEY
                                         Fleet's Approve of ONE waiting host. This is the ONLY approval the tool can
-                                        make, and only for the two names the APPROVE_DECISIONS entry KEY lists,
-                                        dev-worker-5 and dev-worker-6, with the account of these hosts, while the
-                                        entry is `granted` and before its `notAfter`: anything else is refused
-                                        before a request is sent. GET /api/connectors: exactly one host has ID, with
+                                        make, and only for the names the APPROVE_DECISIONS entry KEY lists, with the
+                                        account of these hosts, while the entry is `granted` and before its
+                                        `notAfter`: anything else is refused before a request is sent, and without
+                                        an entry every host is. GET /api/connectors: exactly one host has ID, with
                                         exactly NAME, revision N, access_state `pending`, an expires_at that is at
                                         least a minute to come, revoked true (as every waiting host has it),
                                         lifecycle_owner `external`, owner_id null, connect_origin `anonymous` (no
@@ -699,19 +699,12 @@ REMOVE_NS = uuid.UUID("0b6f3c1e-5d0a-4c0e-9a51-1003c1a5a9e1")
 CLUSTER_AGENT_FIELDS = ("workerId", "name", "state", "removed", "holdsStorage", "pendingOperationIds", "deletedAt",
                         "leaseExpiresAt", "slot")
 # Owner decisions approve-host --owner-decision accepts, each with the exact names of the hosts it lets this tool
-# approve; nothing else is approvable. They are apart from OWNER_DECISIONS on purpose: delete-host and
-# batch-delete-hosts accept every key of that one. An entry approves only while `granted` is true, and only until
-# `notAfter`: without either it approves nothing. It is taken out once all its hosts are approved.
-APPROVE_DECISIONS = {
-    "2026-12-31-dev-workers-5-6": {
-        "text": "the owner, 2026-12-31 about 18:06Z: \"yes on the approve step for dw5 and dw6\", asked whether "
-                "this tool may approve the hosts dev-worker-5 and dev-worker-6",
-        "granted": True,
-        "notAfter": "2027-01-08T00:00:00Z",
-        "hosts": ("dev-worker-5", "dev-worker-6"),
-        "account": "c4",  # not in the owner's words: the user of the group dev_workers in inventory/hosts.yml
-    },
-}
+# approve; nothing else is approvable, so while there is none this tool approves no host. They are apart from
+# OWNER_DECISIONS on purpose: delete-host and batch-delete-hosts accept every key of that one. An entry has `text` (the
+# owner's words, and when), `hosts` (the exact names), `account` (the one their connectors run as), `granted` and
+# `notAfter`. It approves only while `granted` is true, and only until `notAfter`: without either it approves nothing.
+# It is taken out once all its hosts are approved; docs/runbooks/relay.md says what was approved this way.
+APPROVE_DECISIONS: dict[str, dict] = {}
 APPROVE_MARGIN_S = 60  # approve-host refuses a request that ends sooner: this clock may be behind the hub's
 APPROVE_SOCKETS = {"default": [""]}  # --expect-sockets: metadata.sockets of a request for the default socket only
 APPROVE_FIELDS = ("id", "name", "access_state", "revoked", "revision", "lifecycle_owner", "owner_id", "requested_at",
@@ -1095,6 +1088,8 @@ def delete_host(c: Client, hid: str, name: str, revision: int, last_seen: str | 
 def approval_decision_refusal(decision: str, name: str, account: str, now: float | None = None) -> str | None:
     """Why the owner decision does not let this tool approve a host of this name and account now, or None. Needs no
     request."""
+    if not APPROVE_DECISIONS:
+        return "no owner decision names a host now, so this tool approves none; an administrator does it in Fleet"
     entry = APPROVE_DECISIONS.get(decision)
     if entry is None:
         return "unknown owner decision"
@@ -1440,7 +1435,7 @@ def main() -> int:
     ah = sub.add_parser("approve-host"); ah.add_argument("id"); ah.add_argument("--expect-name", required=True)
     ah.add_argument("--expect-revision", type=int, required=True); ah.add_argument("--expect-account", required=True)
     ah.add_argument("--expect-sockets", required=True, choices=sorted(APPROVE_SOCKETS))
-    ah.add_argument("--owner-decision", required=True, choices=sorted(APPROVE_DECISIONS),
+    ah.add_argument("--owner-decision", required=True,  # without `choices`: approval_decision_refusal says it in words
                     help="the owner decision that names this host (APPROVE_DECISIONS)")
     a = p.parse_args()
     if getattr(a, "id", None) is not None and not UUID_RE.fullmatch(a.id):

@@ -510,7 +510,7 @@ class CallLifecycle(unittest.TestCase):
     def test_approve_host_is_handed_on_and_its_6_comes_back(self):
         """`call` has no list of operations of its own and maps no code: the runbook's "6: do not send it again" hangs on that."""
         op = ["approve-host", "5b5b5b5b-0000-4000-8000-000000000007", "--expect-name", "dev-worker-5", "--expect-revision", "1",
-              "--expect-account", "c4", "--expect-sockets", "default", "--owner-decision", "2026-12-31-dev-workers-5-6"]
+              "--expect-account", "c4", "--expect-sockets", "default", "--owner-decision", "a-decision-of-this-test"]
         ran, sink = [], io.BytesIO()
 
         def not_confirmed(args, **kw):
