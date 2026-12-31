@@ -1,0 +1,102 @@
+#!/bin/bash
+# One state of Ubuntu's archives (tasks/apt_snapshot.yml), with real apt and the real archive. Runs INSIDE a container of its own (a plain
+# ubuntu:24.04, root, no systemd as PID 1, not privileged), started by ../test-converge-docker.sh, which mounts the repository at /repo and
+# this directory at /t. Exit 1 if any case fails. A few minutes.
+#
+# NEEDS THE NETWORK: Ubuntu's archive, snapshot.ubuntu.com, github.com release downloads. No credential.
+#
+# What it shows: when the snapshot archive cannot be reached the role stops, and it takes nothing from the archives of the day although
+# their lists are there; it stops too when apt was not told of the state, or of another one; with the state it upgrades what is behind it,
+# installs from it and leaves the kernel as it is; a second run changes nothing; and neither the setting nor a hold is left.
+# What it cannot show: the serial of the disk and cloud-init's `bootcmd`, which bring the state into the build VM. That is the build in a
+# virtual machine (../build-vm).
+set -u
+export DEBIAN_FRONTEND=noninteractive ANSIBLE_NOCOLOR=1 ANSIBLE_LOCALHOST_WARNING=False ANSIBLE_ROLES_PATH=/repo/ansible/roles
+export ANSIBLE_STDOUT_CALLBACK=default ANSIBLE_CALLBACK_RESULT_FORMAT=yaml
+
+# A state that is over, and hardly older than what is installed below before apt is told of it.
+STATE="${APT_SNAPSHOT:-$(date -u -d '2 hours ago' +%Y%m%dT%H%M%SZ)}"
+OTHER=20260901T000000Z
+SETTING=/etc/apt/apt.conf.d/50relay-agent-vm-build
+# The kernel of Ubuntu 24.04 on its first day. Every state has a newer one.
+KERNEL=6.8.0-31
+
+fail=0
+ok() { echo "PASS: $*"; }
+bad() {
+  echo "FAIL: $*"
+  fail=1
+}
+eq() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: expected '$2', got '$3'"; fi; }
+run() { # $1 label, then ansible-playbook args; leaves the PLAY RECAP line in RECAP
+  local label=$1 rc
+  shift
+  ansible-playbook -i localhost, /t/play.yml -e @/t/vars.yml -e @/tmp/release.yml -t relay_agent_vm_packages "$@" > "/tmp/run-$label.log" 2>&1
+  rc=$?
+  RECAP=$(grep -E '^localhost +:' "/tmp/run-$label.log" | tail -1)
+  echo "== $label: rc=$rc  $RECAP"
+  return $rc
+}
+says() { tr -s '\n ' ' ' < "/tmp/run-$1.log" | grep -qF "$2"; }
+stops() { # $1 label, $2 what it has to say, then the arguments of the run
+  local label=$1 word=$2
+  shift 2
+  if run "$label" "$@"; then bad "the role went on ($label)"; else ok "the role stops ($label)"; fi
+  says "$label" "$word" && ok "and it says why" || { bad "stopped for another reason"; tail -40 "/tmp/run-$label.log"; }
+  eq "and no package was changed" "$BEFORE" "$(packages)"
+}
+packages() { dpkg-query -W -f '${Package} ${Version} ${Architecture}\n' | sort | sha256sum | cut -d' ' -f1; }
+version() { dpkg-query -W -f '${Version}' "$1" 2> /dev/null || echo none; }
+# As the build VM's seed writes it (roles/relay_agent_vm_build_seed/templates/user-data.yaml.j2).
+tell_apt() {
+  printf '%s "%s";\n' APT::Snapshot "$1" APT::Get::Never-Include-Phased-Updates true APT::Update::Error-Mode any > "$SETTING"
+}
+
+apt-get update -q > /dev/null && apt-get install -y -q --no-install-recommends ca-certificates python3 python3-yaml python3-apt systemd \
+  ansible-core "linux-image-virtual=$KERNEL.31" "linux-image-$KERNEL-generic" > /tmp/seed.log 2>&1 \
+  || { echo "seed install failed"; tail -20 /tmp/seed.log; exit 1; }
+# A made-up relay release: the role asks for one on every run, and installs nothing of it here.
+rm -rf /work && mkdir -p /work && cp -r /repo/ansible /repo/scripts /work/
+digest=$(python3 /work/scripts/tests/relay_guest_release.py /tmp/fetched) \
+  && sed -i "s/^  relay_artifact: .*/  relay_artifact: $digest/" /work/ansible/relay-agent-vm-image-inputs.yml \
+  && python3 /work/scripts/relay_agent_guest_units.py render --artifact /tmp/fetched \
+  && python3 /work/scripts/relay_agent_guest_units.py unpack --from /tmp/fetched/rootfs.tar --into /tmp/release \
+  || { echo "the made-up release could not be unpacked"; exit 1; }
+echo "relay_agent_vm_release_dir: /tmp/release" > /tmp/release.yml
+BEFORE=$(packages)
+echo "note: the state $STATE; $(apt-get -s upgrade 2> /dev/null | grep -c '^Inst ') packages behind today's archives, without a second kernel"
+
+# ---- the archive is not there: nothing else takes its place ----
+hosts=$(cat /etc/hosts)
+echo "127.0.0.1 snapshot.ubuntu.com" >> /etc/hosts
+tell_apt "$STATE"
+stops unreachable "Failed to update apt cache" -e "relay_agent_vm_apt_snapshot=$STATE"
+printf '%s\n' "$hosts" > /etc/hosts
+
+# ---- apt and the site do not agree ----
+rm -f "$SETTING"
+stops untold "apt has lists that are not of the state $STATE" -e "relay_agent_vm_apt_snapshot=$STATE"
+tell_apt "$STATE"
+stops another "apt has lists that are not of the state $OTHER" -e "relay_agent_vm_apt_snapshot=$OTHER"
+tell_apt "$STATE"
+stops form "relay_agent_vm_apt_snapshot must be" -e "relay_agent_vm_apt_snapshot=2026-12-24"
+
+# ---- the state ----
+tell_apt "$STATE"
+started=$SECONDS
+run state -e "relay_agent_vm_apt_snapshot=$STATE" && ok "the role goes to the state" || { bad "the role stopped"; tail -60 /tmp/run-state.log; }
+echo "note: it took $((SECONDS - started)) seconds, with the base packages"
+eq "the setting is gone" absent "$([ -e "$SETTING" ] && echo present || echo absent)"
+eq "the kernel is the one from before" "$KERNEL.31" "$(version linux-image-virtual)"
+eq "and it is the only one" "/boot/vmlinuz-$KERNEL-generic" "$(ls /boot/vmlinuz-* | paste -sd' ')"
+eq "nothing is held" "" "$(apt-mark showhold)"
+eq "a package that the role installs is there" yes "$([ "$(version qemu-guest-agent)" != none ] && echo yes)"
+left=$(tell_apt "$STATE" && apt-get update -q > /dev/null 2>&1 && apt-get -s upgrade 2> /dev/null | sed -nE 's/^Inst ([^ ]+) .*/\1/p' | paste -sd' ')
+eq "and nothing but the kernel is behind that state" "" "$(tr ' ' '\n' <<< "$left" | grep -v '^linux-' | paste -sd' ')"
+again=$(packages)
+run second -e "relay_agent_vm_apt_snapshot=$STATE" || { bad "the second run stopped"; tail -40 /tmp/run-second.log; }
+eq "a second run changes no package" "$again" "$(packages)"
+eq "and nothing else but the setting that was put back for it" 0 "$(sed -nE 's/.*changed=([0-9]+).*/\1/p' <<< "$RECAP")"
+
+[ "$fail" -eq 0 ] && echo "ALL PASSED" || echo "FAILED"
+exit "$fail"

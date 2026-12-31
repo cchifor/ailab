@@ -7,6 +7,32 @@
 # the guest agent.
 ssh_pwauth: false
 disable_root: true
+# WHICH STATE OF UBUNTU'S ARCHIVES THIS BUILD USES (`apt_snapshot` of kubernetes/infra/relay-agent-identity/site.yaml). It is not in this
+# file, which belongs to a host release: the template workspace gives it as the serial of the disk with the relay release, scsi3, which
+# goes before the VM becomes the template. `bootcmd` runs before the packages below are installed, so they are of that state too.
+# It writes down what the disk says and judges nothing: the build program does that first of all, and stops at anything but the exact form.
+# Only a time in that form becomes a setting of apt. Three lines of it: the state itself; no update that Ubuntu is still handing out in
+# phases, because which machines get one of those hangs on their machine id; and an error for every list that cannot be fetched.
+bootcmd:
+  - - sh
+    - -c
+    - |
+      root="${RELAY_AGENT_BUILD_ROOT:-}"
+      waited=0
+      until ls -d "$root"/sys/class/scsi_disk/*:0:0:3 > /dev/null 2>&1 || [ "$waited" -ge 30 ]; do
+        sleep 1
+        waited=$((waited + 1))
+      done
+      # Page 0x80 of the disk: four bytes, and then the serial. A disk without one has no such page.
+      snapshot="$(cat "$root"/sys/class/scsi_disk/*:0:0:3/device/vpd_pg80 2> /dev/null | tail -c +5 | tr -cd 'A-Za-z0-9._-')"
+      mkdir -p "$root/run/relay-agent-vm-build"
+      printf '%s\n' "${snapshot:-none}" > "$root/run/relay-agent-vm-build/apt-snapshot"
+      case "$snapshot" in
+        [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z)
+          printf '%s "%s";\n' APT::Snapshot "$snapshot" APT::Get::Never-Include-Phased-Updates true \
+            APT::Update::Error-Mode any > "$root{{ relay_agent_vm_build_seed_apt_setting }}"
+          ;;
+      esac
 package_update: true
 package_upgrade: false
 packages:

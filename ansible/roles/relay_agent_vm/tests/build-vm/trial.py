@@ -4,7 +4,8 @@
 
 What is real here: the pinned cloud image, booted by QEMU with its own kernel; cloud-init, with the seed role's own
 user-data; the build program and the role of the commit under test; the pinned relay release on the disk where the build
-looks for it; the guest agent of Ubuntu's package. And the other side: the image-build Job's own `attend_build`
+looks for it, with the time of Ubuntu's snapshot archive as its serial when the commit's site.yaml names one, and then the packages
+from that archive; the guest agent of Ubuntu's package. And the other side: the image-build Job's own `attend_build`
 (kubernetes/apps/relay-agent-jobs/relay_agent_vm_job.py) starts the machine, reads the verdict, writes the acknowledgement
 and waits for the sealed image and the power-off. It asks `Machine` below, which speaks to the guest agent's socket and to
 QEMU, instead of the Proxmox API.
@@ -218,11 +219,12 @@ class Watch:
 
 def command(name, root, extra):
     """QEMU as Proxmox starts it for this VM, as far as the guest can see it: the disks' names, the agent's channel, a virtio NIC."""
-    def disk(number, path, form):
+    def disk(number, path, form, serial=None):
         return ("-device", f"virtio-scsi-pci,id=virtioscsi{number}",
                 "-drive", f"file={path},if=none,id=drive-scsi{number},format={form},cache=unsafe,discard=on,detect-zeroes=unmap",
                 "-device", f"scsi-hd,bus=virtioscsi{number}.0,channel=0,scsi-id=0,lun={number},drive=drive-scsi{number},"
-                           f"id=scsi{number},device_id=drive-scsi{number}" + (",bootindex=100" if number == 0 else ""))
+                           f"id=scsi{number},device_id=drive-scsi{number}" + (",bootindex=100" if number == 0 else "")
+                           + (f",serial={serial}" if serial else ""))
 
     argv = ["qemu-system-x86_64", "-name", name, "-machine", "pc,accel=kvm", "-cpu", "host", "-smp", CORES, "-m", MEMORY_MIB,
             "-display", "none", "-monitor", "none", "-serial", f"file:{HERE / name}.console.log", "-no-reboot",
@@ -230,8 +232,8 @@ def command(name, root, extra):
             "-device", "virtserialport,chardev=qga0,name=org.qemu.guest_agent.0", "-device", "virtio-balloon-pci",
             "-netdev", "user,id=net0,ipv6=off", "-device", f"virtio-net-pci,netdev=net0,mac={extra.get('mac', MAC)},romfile=",
             *disk(0, root, "qcow2")]
-    for number, path, form in extra.get("disks", ()):
-        argv += disk(number, path, form)
+    for one in extra.get("disks", ()):
+        argv += disk(*one)
     if "seed" in extra:
         argv += ["-drive", f"file={extra['seed']},if=none,id=drive-ide2,media=cdrom,format=raw", "-device", "ide-cd,bus=ide.1,unit=0,drive=drive-ide2"]
     return argv
@@ -326,7 +328,7 @@ def tell_why(machine, sealing=False):
     shown("the container's memory: oom_kill has to be 0", file_text("/sys/fs/cgroup/memory.events"))
     try:
         agent.ask("guest-ping")
-        for log in ("pins", "relay", "role", "image-check", "tools-parity"):
+        for log in ("apt-snapshot", "pins", "relay", "role", "image-check", "tools-parity"):
             try:
                 text = agent.read(f"{LOGS}{log}.log")[0]
             except GuestError:
@@ -357,8 +359,9 @@ def told(job, problem):
     return "".join(traceback.format_exception(problem)).rstrip()
 
 
-def build(job, settings, commit, disks, drive, root):
-    """The build, as the Job attends it. -> (whether it is sealed and off, the build machine's own id)."""
+def build(job, settings, commit, snapshot, disks, drive, root):
+    """The build, as the Job attends it: it takes no image whose packages are of another state of Ubuntu's archives than SNAPSHOT.
+    -> (whether it is sealed and off, the build machine's own id)."""
     facts = {"step": None, "machine-id": None, "console": None}
     agent, console = Agent(HERE / "build.qga"), HERE / "build.console.log"
 
@@ -379,7 +382,7 @@ def build(job, settings, commit, disks, drive, root):
     section = {**settings["build"], "deadline_seconds": BUILD_SECONDS, "poll_seconds": 5}
     vm_config = machine.request("GET", "config")
     try:
-        result = job.attend_build({}, section, machine, 1, vm_config, Watch(5), commit, "", "", False, lambda: None)
+        result = job.attend_build({}, section, machine, 1, vm_config, Watch(5), commit, snapshot, "", "", False, lambda: None)
         word, rest = job.build_state(machine.request("GET", "config"))
         # QEMU ends with 0 when the guest switched itself off, and with `-no-reboot` also when it started again or its kernel panicked. So the
         # kernel's own line is asked for too, `reboot: Power down`. The kernel writes it at its highest level, which no log level holds back,
@@ -488,7 +491,9 @@ def main():
     site = yaml.safe_load((REPO / "kubernetes/infra/relay-agent-identity/site.yaml").read_text(encoding="utf-8"))
     pin = yaml.safe_load((REPO / "ansible/relay-agent-vm-image-inputs.yml").read_text(encoding="utf-8"))["relay_agent_vm_relay_release"]
 
-    say(f"commit {commit}, relay {pin['version']}")
+    # As the template workspace gives it to the build VM: as the serial of the disk with the release, and without one while it is `none`.
+    snapshot = site["image"].get("apt_snapshot", job.NO_SNAPSHOT)
+    say(f"commit {commit}, relay {pin['version']}, Ubuntu's archives as of {snapshot}")
     image = fetched_image(site)
     say("the pinned cloud image is here")
     root, release = HERE / "root.qcow2", HERE / "release.raw"
@@ -497,7 +502,8 @@ def main():
     os.truncate(release, 1024 ** 3)  # as the template workspace makes it: whole GiB, zeros after the tar
     server = served()
     try:
-        good, built_as = build(job, settings, commit, [(3, release, "raw")], seed(commit), root)
+        disk = (3, release, "raw", None if snapshot == job.NO_SNAPSHOT else snapshot)
+        good, built_as = build(job, settings, commit, snapshot, [disk], seed(commit), root)
         if good:
             say("the sealed disk is started once more, as a clone")
             good = clone(job, root, built_as)

@@ -28,6 +28,9 @@ ansible/roles/relay_agent_vm/tests/test-converge-docker.sh. Pinned here:
   * the image check (files/relay-agent-vm-image-check.py) against a fake image root: a clean image passes, and
     each excluded package, unit, command, key or credential, and each missing part of the contract, fails it;
     it reads files only and never prints a file's content;
+  * the state of Ubuntu's archives (tasks/apt_snapshot.yml): the packages are upgraded to it with the kernel held, no step of the role names
+    a state or a source of its own, the finished image is held to none; and what the role's program says of the lists of packages
+    (files/relay-agent-vm-apt-snapshot.py) with stand-ins for python-apt;
   * the wiring: a dedicated playbook for a group that the estate inventory does not have, and site.yml does not
     carry the role; the role types no agent address (docs/network-plan.md allocates them).
 
@@ -113,6 +116,9 @@ try:
     _spec = importlib.util.spec_from_file_location("relay_agent_vm_base_image", ROLE / "tests/base-image-kernel.py")
     base_image = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(base_image)
+    _spec = importlib.util.spec_from_file_location("relay_agent_vm_apt_snapshot", ROLE / "files/relay-agent-vm-apt-snapshot.py")
+    snapshot = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(snapshot)
     if POSIX:
         _spec = importlib.util.spec_from_file_location("relay_agent_vm_probe_run", RUNNER)
         runner = importlib.util.module_from_spec(_spec)
@@ -267,6 +273,9 @@ class RoleShape(unittest.TestCase):
         self.assertEqual(sorted(imported), on_disk)
         self.assertEqual(imported[:3], ["preflight.yml", "manifest.yml", "build_guard.yml"])
         self.assertEqual(imported[-2:], ["exclusions.yml", "checks.yml"])
+        # The upgrade: with nothing that starts by itself beside it, and before anything is installed.
+        at = imported.index("apt_snapshot.yml")
+        self.assertEqual(imported[at - 2:at + 2], ["build_guard.yml", "own_upgrades.yml", "apt_snapshot.yml", "packages.yml"])
 
     def test_preflight_and_manifest_run_on_every_tag(self):
         main = yaml.safe_load((ROLE / "tasks/main.yml").read_text(encoding="utf-8"))
@@ -1122,6 +1131,178 @@ class GuestContractInTheTasks(unittest.TestCase):
         site = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-identity/site.yaml").read_text(encoding="utf-8"))
         self.assertEqual(base_image.address(), site["image"]["url"][:-len(".img")] + ".manifest")
         self.assertTrue(base_image.address().startswith("https://cloud-images.ubuntu.com/releases/noble/release-"))
+
+
+STATE = "20261224T000000Z"
+
+
+def package(name, installed, *listed, source=None, phased=None, upgradable=None):
+    """A package as python-apt shows it: the version that is installed or None, and the ones that the lists have, the newest first."""
+    def version(number, archive):
+        return types.SimpleNamespace(version=number, source_name=source or name, origins=[types.SimpleNamespace(archive=archive)],
+                                     record={} if phased is None else {"Phased-Update-Percentage": str(phased)})
+    now = installed and version(installed, "now")
+    versions = [version(number, "noble-updates") for number in listed] + ([now] if now else [])
+    newest = versions[0] if versions else None
+    can = bool(now and newest.version != installed) if upgradable is None else upgradable
+    return types.SimpleNamespace(name=name, installed=now, versions=versions, candidate=newest, is_upgradable=can)
+
+
+class Lists(dict):
+    """python-apt's cache: the packages by name, and all of them one after the other."""
+    def __init__(self, *packages):
+        super().__init__((one.name, one) for one in packages)
+
+    def __iter__(self):
+        return iter(self.values())
+
+
+class AptSnapshot(unittest.TestCase):
+    """The packages of Ubuntu's image are brought to one state of Ubuntu's archives (tasks/apt_snapshot.yml). What apt itself does with
+    the setting is not shown here: the converge check has it (tests/converge/apt-snapshot.sh)."""
+
+    @staticmethod
+    def lists(state=STATE, *more):
+        def one(filename, origin, archive):
+            return types.SimpleNamespace(filename=filename, origin=origin, archive=archive)
+        site_, now = f"/var/lib/apt/lists/snapshot.ubuntu.com_ubuntu_{state}_dists_", one("/var/lib/dpkg/status", "", "now")
+        return [one(f"{site_}{suite}_{part}_binary-amd64_Packages", "Ubuntu", suite)
+                for suite in ("noble", "noble-updates", "noble-security") for part in ("main", "universe")] + [
+            one("/var/lib/apt/lists/download.docker.com_linux_ubuntu_dists_noble_stable_binary-amd64_Packages", "Docker", "noble"), now, *more]
+
+    def test_the_form_is_the_sites_and_none_changes_nothing(self):
+        self.assertEqual(DEFAULTS["relay_agent_vm_apt_snapshot"], job.NO_SNAPSHOT)
+        (check_form, block) = yaml.safe_load((ROLE / "tasks/apt_snapshot.yml").read_text(encoding="utf-8"))
+        e = env()
+        e.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
+        that = check_form["ansible.builtin.assert"]["that"]
+        for given in ("none", STATE, "", "None", "20261224", STATE[:-1], STATE + "Z", " " + STATE, "20261224T00:00:00Z", None, 20261224, "latest"):
+            fine = isinstance(given, str) and job.APT_SNAPSHOT.fullmatch(given) is not None
+            self.assertEqual(all(e.compile_expression(c)(relay_agent_vm_apt_snapshot=given) for c in that), fine, given)
+        # Every other step of the file is in one block, and that one is for a state alone.
+        when = e.compile_expression(block["when"])
+        self.assertEqual([when(relay_agent_vm_apt_snapshot=given) for given in ("none", STATE)], [False, True])
+
+    def test_the_kernel_is_held_for_the_upgrade_and_not_after_it(self):
+        block = yaml.safe_load((ROLE / "tasks/apt_snapshot.yml").read_text(encoding="utf-8"))[1]["block"]
+        read, before, hold, apt, after, unhold = block
+        self.assertEqual(read["ansible.builtin.apt"], {"update_cache": True})  # no `cache_valid_time`: the lists may be of another state
+        # `apt-get upgrade --with-new-pkgs` in ansible's module: it takes no package away, and it may install one that a newer one needs.
+        self.assertEqual(apt["ansible.builtin.apt"], {"upgrade": "safe", "force_apt_get": True})
+        for task, verb in ((hold, "hold"), (unhold, "unhold")):
+            said = {before["register"]: {"stdout_lines": ["linux-virtual", "linux-image-virtual"]}}
+            self.assertEqual(expr(task["ansible.builtin.command"]["argv"], **said), ["apt-mark", verb, "linux-virtual", "linux-image-virtual"])
+            self.assertTrue(env().compile_expression(task["when"])(**said))
+            self.assertFalse(env().compile_expression(task["when"])(**{before["register"]: {"stdout_lines": []}}))
+        # The program is asked before and after, for the kernel that runs where the machine has one of its own.
+        for task, kernel, said in ((before, True, f"before {STATE} --kernel 6.8.0-155-generic"), (before, False, f"before {STATE}"),
+                                   (after, True, f"after {STATE}")):
+            script = task["ansible.builtin.script"]
+            self.assertEqual(script["executable"], "/usr/bin/python3")
+            self.assertEqual(env().from_string(script["cmd"]).render(
+                relay_agent_vm_apt_snapshot=STATE, relay_agent_vm_kernel_checks=kernel, ansible_facts={"kernel": "6.8.0-155-generic"}),
+                "relay-agent-vm-apt-snapshot.py " + said)
+            self.assertNotIn("failed_when", task)
+            self.assertNotIn("ignore_errors", task)
+        self.assertEqual(DEFAULTS["relay_agent_vm_kernel_extra_packages"], [snapshot.MODULES + "{{ ansible_facts['kernel'] }}"])
+
+    def test_no_step_goes_round_the_state(self):
+        """A state that a command names wins over the one that apt is set to, and so does a source of one's own. So no step of the role
+        names either for Ubuntu's archives, and apt is asked by nothing but ansible's module and the few commands that are listed here."""
+        with self.subTest(what="ansible's module"):
+            taken = set()
+            for name, task in all_tasks():
+                module, args = module_of(task)
+                self.assertNotIn(module, ("ansible.builtin.apt_repository", "ansible.builtin.package", "ansible.builtin.dpkg_selections"))
+                if module == "ansible.builtin.apt":
+                    taken |= set(args)
+                self.assertNotIn("environment", {key for key in task if "APT" in str(task[key])})
+            # Not among them: default_release, deb, dpkg_options, allow_downgrade, a source or an option of apt.
+            self.assertEqual(taken, {"name", "state", "update_cache", "cache_valid_time", "install_recommends", "purge", "upgrade", "force_apt_get"})
+        with self.subTest(what="sources"):
+            sources = [(name, module_of(task)[1]) for name, task in all_tasks() if module_of(task)[0] == "ansible.builtin.deb822_repository"]
+            self.assertEqual([name for name, _ in sources], ["apt_repo.yml"])
+            self.assertTrue(sources[0][1]["uris"].startswith("{{ relay_agent_vm_manifest.apt_repos[relay_agent_vm_repo].uri "))
+            for repo in VARS["relay_agent_vm_apt_keyrings"]:
+                self.assertNotIn("ubuntu.com", MANIFEST["apt_repos"][repo]["uri"])
+        with self.subTest(what="files"):
+            files = [p for p in role_files(".yml", ".j2", ".py", ".sh") if "tests" not in p.parts] + [ROOT / "ansible/relay-agent-vm-image.yml"]
+            text = "\n".join(line for p in files for line in code_lines(p))
+            self.assertNotRegex(text, r"--snapshot|APT::|archive\.ubuntu\.com|security\.ubuntu\.com|sources\.list|APT_CONFIG")
+            # The build program asks for the lists and for what apt is set to. The seed is the one place that sets it.
+            wrapper = "\n".join(code_lines(ROOT / "scripts/relay-agent-vm-build-guest.sh"))
+            self.assertEqual(re.findall(r"(?:apt-get|apt-config|apt|aptitude) [^;)]+", wrapper), [
+                "apt-config dump --format '%v' APT::Snapshot", 'apt-get update > "$LOG/apt-snapshot.log" 2>&1'])
+        with self.subTest(what="commands"):
+            asked = []
+            for _, task in all_tasks():
+                module, args = module_of(task)
+                if module in ("ansible.builtin.command", "ansible.builtin.shell", "ansible.builtin.raw"):
+                    text = json.dumps(args)
+                    asked += [task["name"]] if re.search(r"\b(apt|apt-get|apt-mark|aptitude|dpkg|snap)\b", text) else []
+            self.assertEqual(asked, ["Hold the kernel", "Hold the kernel no longer"])
+
+    def test_nothing_restarts_the_units_of_the_build(self):
+        play, = yaml.safe_load(PLAYBOOK.read_text(encoding="utf-8"))
+        self.assertEqual(play["environment"], {"NEEDRESTART_SUSPEND": "1"})
+        for name, task in all_tasks():
+            self.assertNotIn("NEEDRESTART", str(task.get("environment")), name)
+
+    def test_the_finished_image_is_held_to_no_state(self):
+        setting = VARS["relay_agent_vm_apt_setting"]
+        self.assertIn(setting, VARS["relay_agent_vm_absent_paths"])
+        tasks = yaml.safe_load((ROLE / "tasks/checks.yml").read_text(encoding="utf-8"))
+        at = next(i for i, t in enumerate(tasks) if (t.get("ansible.builtin.file") or {}).get("path") == "{{ relay_agent_vm_apt_setting }}")
+        self.assertEqual((tasks[at]["ansible.builtin.file"]["state"], tasks[at]["tags"]), ("absent", ["always"]))
+        self.assertLess(at, next(i for i, t in enumerate(tasks) if t["name"] == "Run the image check"))
+        self.assertFalse([t["name"] for t in tasks if module_of(t)[0] == "ansible.builtin.apt"])
+
+    def test_before_the_upgrade(self):
+        kernel = "6.8.0-155-generic"
+        meta = [package(name, "6.8.0-155.155", "6.8.0-163.163", source="linux-meta") for name in ("linux-virtual", "linux-image-virtual")]
+        cache = Lists(package("bash", "5.2-1", "5.2-2"), package("linux-libc-dev", "6.8.0-155.155", "6.8.0-163.163", source="linux"),
+                      package("linux-image-generic", None, "6.8.0-163.163", source="linux-meta"),
+                      package("linux-headers-aws", "6.8.0-1", source="linux-meta-aws"), *meta, package(snapshot.MODULES + kernel, None, "6.8.0-155.155"))
+
+        def said(files, kernel_=kernel, have=cache):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                problem = snapshot.before(have, files, STATE, kernel_)
+            return problem, out.getvalue().split()
+        # The metapackages that are installed, and no other package that is built from the kernel's source.
+        self.assertEqual(said(self.lists()), (None, ["linux-headers-aws", "linux-image-virtual", "linux-virtual"]))
+        self.assertEqual(said(self.lists(), None)[0], None)
+        problem, out = said(self.lists(), "6.8.0-1-generic")
+        self.assertIn(f"the state {STATE} has no linux-modules-extra-6.8.0-1-generic, the modules of the kernel of the Ubuntu image", problem)
+        self.assertEqual(out, [], "nothing to hold is said beside a problem")
+        gone = Lists(package(snapshot.MODULES + kernel, None))  # apt still knows the name, and no list has it
+        self.assertIn("has no linux-modules-extra-", said(self.lists(), have=gone)[0])
+        # No list, one of today's archives, one of another state.
+        self.assertIn("snapshot.ubuntu.com did not answer for " + STATE, said([f for f in self.lists() if f.origin != "Ubuntu"])[0])
+        live = types.SimpleNamespace(filename="/var/lib/apt/lists/security.ubuntu.com_ubuntu_dists_noble-security_main_binary-amd64_Packages",
+                                     origin="Ubuntu", archive="noble-security")
+        self.assertEqual(said(self.lists(STATE, live))[0], f"apt has lists that are not of the state {STATE} but from security.ubuntu.com_ubuntu")
+        self.assertIn("but from snapshot.ubuntu.com_ubuntu_20261225T000000Z", said(self.lists("20261225T000000Z"))[0])
+
+    def test_after_the_upgrade(self):
+        def compare(one, other):
+            return (one > other) - (one < other)
+
+        def said(*packages, files=None):
+            return snapshot.after(Lists(*packages), files or self.lists(), STATE, compare)
+        kernel = package("linux-virtual", "6.8.0-155.155", "6.8.0-163.163", source="linux-meta")
+        fine = [package("bash", "5.2-2", "5.2-2"), kernel, package("hello", None, "2.10"),
+                package("linux-image-6.8.0-155-generic", "6.8.0-155.155"),  # no list has it any more: Ubuntu takes a replaced kernel away
+                package("docker-ce", "5:28.1", "5:28.1")]
+        self.assertIsNone(said(*fine))
+        self.assertIsNone(said(*fine, package("apport", "2.28-1", "2.28-2", phased=30)), "Ubuntu is still handing it out")
+        self.assertIn("left packages behind that are not the kernel's: apport", said(*fine, package("apport", "2.28-1", "2.28-2", phased=100)))
+        self.assertIn("left packages behind that are not the kernel's: openssl", said(*fine, package("openssl", "3.0-1", "3.0-2")))
+        self.assertIn("these packages are newer than the state 20261224T000000Z, so they are from somewhere else: openssl",
+                      said(*fine, package("openssl", "3.0-3", "3.0-2", "3.0-1", upgradable=False)))
+        many = [package(f"p{n}", "1", "2") for n in range(10)]
+        self.assertTrue(said(*many).endswith("p0, p1, p2, p3, p4, p5, p6, p7 and 2 more"))
+        self.assertIn("20261225T000000Z", said(*fine, files=self.lists("20261225T000000Z")))
 
 
 def settings(**over):

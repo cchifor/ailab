@@ -59,6 +59,7 @@ DIGEST = hashlib.sha256(b"manifest").hexdigest()
 IMAGE_SHA256 = hashlib.sha256(b"cloud image").hexdigest()
 UBUNTU = "https://cloud-images.ubuntu.com/releases/noble/release-{}/ubuntu-24.04-server-cloudimg-amd64.img"
 SEED_VERSION = "seed-1"
+STATE = "20261224T000000Z"  # a state of Ubuntu's archives that the site may ask for
 # What kubernetes/infra/relay-agent-template writes: sha256(jsonencode({image_sha256, seed_version, source_commit})).
 MARKER = "relay-image-inputs=" + hashlib.sha256(
     ('{"image_sha256":"%s","seed_version":"%s","source_commit":"%s"}' % (IMAGE_SHA256, SEED_VERSION, COMMIT)).encode()
@@ -96,7 +97,7 @@ GOOD_RESULT = {
     "inputs_sha256": hashlib.sha256(b"inputs").hexdigest(), "manifest_sha256": DIGEST, "role_rc": 0,
     "image_check_rc": 0, "image_check_summary": "relay-agent-vm-image-check: 41 checks, 0 failed",
     "tools_parity_rc": 0, "tools_parity_summary": "tools-parity: 23 tools, 0 failed", "cache_disk": "absent",
-    "started_at": "2026-12-25T10:00:00Z", "finished_at": "2026-12-25T10:40:00Z",
+    "started_at": "2026-12-25T10:00:00Z", "finished_at": "2026-12-25T10:40:00Z", "apt_snapshot": "none",
 }
 SEALED_RESULT = {**GOOD_RESULT, "step": "sealed"}
 NETWORK_SETTINGS = {"workspace": "/workspace", "network": {"allow": ["sample.invalid:443"], "deny": ["other.invalid:22"]}}
@@ -859,7 +860,8 @@ class JobCase(unittest.TestCase):
             "notice": {"guard_query": "sample_guard_ready", "guard_hosts_expected": 3},
             "build": {"template_name_prefix": "relay-agent-vm", "token_file": str(self.token_file),
                       "result_file": RESULT_FILE, "ack_file": ACK_FILE, "deadline_seconds": 5,
-                      "poll_seconds": 0.01, "wait_vm_seconds": 0.05, "max_age_days": 30, "configmap": IMAGE_MAP},
+                      "poll_seconds": 0.01, "wait_vm_seconds": 0.05, "max_age_days": 30, "max_packages_age_days": 30,
+                      "configmap": IMAGE_MAP},
             "probe": {**probe, "configmap": R0_MAP, "max_attempts": 2, "host_release": 5,
                       "image_relay_commit_file": str(self.work / "image_relay_commit"), "tools_seconds": 5,
                       "network": {"probe_config_file": str(self.work / "network.json"), "mode": "agent",
@@ -883,7 +885,7 @@ class JobCase(unittest.TestCase):
             "template": {"pve_endpoint": f"https://127.0.0.1:{self.server.server_address[1]}/", "node_name": NODE,
                          "build_pool_id": POOL, "template_vmid": str(BUILD_VMID),
                          "image_url": UBUNTU.format("20261213"), "image_sha256": IMAGE_SHA256,
-                         "source_commit": COMMIT, "seed_version": SEED_VERSION, "protection": "true"},
+                         "source_commit": COMMIT, "seed_version": SEED_VERSION, "apt_snapshot": "none", "protection": "true"},
             "pool": {"test_vm_id": str(TEST_VMID)},
         }
         for path, value in changes.items():
@@ -943,17 +945,17 @@ class JobCase(unittest.TestCase):
         labels = json.loads((self.state / f"configmap-{IMAGE_MAP}.json").read_text())["metadata"].get("labels") or {}
         return labels.get(job.IMAGE_STATE), labels.get(job.IMAGE_RELEASE)
 
-    def image_age(self):
-        """And what they say of its age: (the day of the Ubuntu image in it, the word that the alerts read)."""
+    def image_age(self, of=job.IMAGE_UBUNTU):
+        """And what they say of its age: (the day of the Ubuntu image in it, the word that the alerts read). The same of its packages."""
         labels = json.loads((self.state / f"configmap-{IMAGE_MAP}.json").read_text())["metadata"].get("labels") or {}
-        return labels.get(job.IMAGE_UBUNTU), labels.get(job.IMAGE_AGE)
+        return labels.get(of), labels.get(job.IMAGE_AGES[of][0])
 
-    def of_ubuntu(self, day, word="fresh"):
+    def of_ubuntu(self, day, word="fresh", of=job.IMAGE_UBUNTU):
         """The image that is there has an Ubuntu image of that day, and the last run said this word. None: nobody said it yet."""
         path = self.state / f"configmap-{IMAGE_MAP}.json"
         document = json.loads(path.read_text())
         labels = document["metadata"]["labels"]
-        for label, value in ((job.IMAGE_UBUNTU, day), (job.IMAGE_AGE, word)):
+        for label, value in ((of, day), (job.IMAGE_AGES[of][0], word)):
             labels.pop(label, None)
             if value is not None:
                 labels[label] = value
@@ -1090,7 +1092,7 @@ class Build(JobCase):
             "metadata": {
                 "name": IMAGE_MAP, "namespace": "relay-agent-vm",
                 "labels": {"app.kubernetes.io/part-of": "relay-agent-jobs", job.IMAGE_STATE: "template",
-                           job.IMAGE_RELEASE: SEED_VERSION, job.IMAGE_UBUNTU: "2026-12-13"},
+                           job.IMAGE_RELEASE: SEED_VERSION, job.IMAGE_UBUNTU: "2026-12-13", job.IMAGE_PACKAGES: "none"},
                 "annotations": {"kustomize.toolkit.fluxcd.io/ssa": "IfNotPresent"},
             },
             "data": {
@@ -1164,7 +1166,7 @@ class Build(JobCase):
     def test_a_build_for_another_release_makes_the_ubuntu_image_no_younger(self):
         def build(url, sha256, release):
             self.fresh_vm()
-            marker = job.image_inputs_marker(sha256, COMMIT, release)
+            marker = job.image_inputs_marker(sha256, COMMIT, release, "none")
             self.fake.vms[BUILD_VMID]["config"]["description"] = BUILD_DESCRIPTION.replace(MARKER, marker)
             self.fake.results, self.fake.after_ack = [dict(GOOD_RESULT)], [dict(SEALED_RESULT)]
             code, _ = self.run_job("build", self.config(site__template__image_url=url, site__template__image_sha256=sha256,
@@ -1216,7 +1218,112 @@ class Build(JobCase):
                          ("https://images.example.com/releases/noble/release-20261213/ubuntu.img", "unknown"),
                          ("https://images.example.com/?" + UBUNTU.format("20261213"), "unknown"),
                          (UBUNTU.format("20261213") + "?release-20270101", "unknown"), ("20261213", "unknown"), ("", "unknown")):
-            self.assertEqual(job.image_day({"image_url": url}), day, url)
+            self.assertEqual(job.image_days({"image_url": url, "apt_snapshot": "none"}), {job.IMAGE_UBUNTU: day, job.IMAGE_PACKAGES: "none"}, url)
+        for snapshot, day in ((STATE, "2026-12-24"), ("20261224T235959Z", "2026-12-24"), ("20260230T000000Z", "unknown"), ("20261224", "unknown")):
+            self.assertEqual(job.image_days({"image_url": UBUNTU.format("20261213"), "apt_snapshot": snapshot}),
+                             {job.IMAGE_UBUNTU: "2026-12-13", job.IMAGE_PACKAGES: day}, snapshot)
+
+    def of_state(self, state):
+        """The build VM that the applier made for this state of Ubuntu's archives, and the settings of the run."""
+        self.fresh_vm()
+        marker = job.image_inputs_marker(IMAGE_SHA256, COMMIT, SEED_VERSION, state)
+        self.fake.vms[BUILD_VMID]["config"]["description"] = BUILD_DESCRIPTION.replace(MARKER, marker)
+        return self.config(site__template__apt_snapshot=state)
+
+    def test_the_marker_names_the_state_of_ubuntus_archives_and_without_one_it_is_the_old_marker(self):
+        """As the template workspace computes it: jsonencode sorts the keys and puts no blank between them."""
+        self.assertEqual(job.image_inputs_marker(IMAGE_SHA256, COMMIT, SEED_VERSION, "none"), MARKER)
+        text = '{"apt_snapshot":"%s","image_sha256":"%s","seed_version":"%s","source_commit":"%s"}' % (STATE, IMAGE_SHA256, SEED_VERSION, COMMIT)
+        self.assertEqual(job.image_inputs_marker(IMAGE_SHA256, COMMIT, SEED_VERSION, STATE),
+                         "relay-image-inputs=" + hashlib.sha256(text.encode()).hexdigest())
+
+    def test_an_image_with_the_packages_of_a_state_of_ubuntus_archives(self):
+        config = self.of_state(STATE)
+        self.fake.results, self.fake.after_ack = [{**GOOD_RESULT, "apt_snapshot": STATE}], [{**SEALED_RESULT, "apt_snapshot": STATE}]
+        self.assertEqual(self.run_job("build", config)[0], 0, self.stdout + self.stderr)
+        self.assertEqual(json.loads(self.data(IMAGE_MAP)["build_result"])["apt_snapshot"], STATE)
+        self.assertEqual((self.image_age()[0], self.image_age(job.IMAGE_PACKAGES)[0]), ("2026-12-13", "2026-12-24"))
+        self.assertIn(self.image_age(job.IMAGE_PACKAGES)[1], ("fresh", "old"))
+        # A lost record gets both days again, from the values that the template's marker has the hash of.
+        self.make_configmap(IMAGE_MAP)
+        self.assertEqual(self.run_job("build", config)[0], 0, self.stdout)
+        self.assertEqual((self.image_age()[0], self.image_age(job.IMAGE_PACKAGES)[0]), ("2026-12-13", "2026-12-24"))
+        # Main asks for a later state, which nobody has built: the template is not that one, and its day stays.
+        code, events = self.run_job("build", self.config(site__template__apt_snapshot="20261225T000000Z", build__scheduled=True))
+        self.assertEqual((code, events[-1]), (0, {"event": "build_waiting", "reason": "marker_missing"}))
+        self.assertEqual(self.image_age(job.IMAGE_PACKAGES)[0], "2026-12-24")
+
+    def test_the_two_ages_go_by_two_days_and_two_limits(self):
+        self.assertEqual(self.run_job("build", self.config())[0], 0)
+        self.assertEqual(self.image_age(job.IMAGE_PACKAGES), ("none", "none"), "the packages are those of the Ubuntu image")
+        for ubuntu, packages, words in ((45, 45, ("fresh", "old")), (45, 3, ("fresh", "fresh")), (75, 3, ("old", "fresh")), (75, 45, ("old", "old"))):
+            with self.subTest(ubuntu=ubuntu, packages=packages):
+                self.of_ubuntu(self.day(ubuntu))
+                self.of_ubuntu(self.day(packages), of=job.IMAGE_PACKAGES)
+                config = self.config(build__max_age_days=60, build__max_packages_age_days=30, build__scheduled=True)
+                self.assertEqual(self.run_job("build", config)[0], 0, self.stdout)
+                self.assertEqual((self.image_age()[1], self.image_age(job.IMAGE_PACKAGES)[1]), words)
+
+    def test_a_template_from_before_there_was_a_state_is_no_other_image(self):
+        """The Terraform object has no such variable until its unit of Flux was applied, and the template's record no such labels."""
+        self.assertEqual(self.run_job("build", self.config())[0], 0)
+        self.of_ubuntu(None, None, of=job.IMAGE_PACKAGES)
+        config = self.config(build__scheduled=True)
+        path = self.state / "terraform-relay-agent-template.json"
+        document = json.loads(path.read_text())
+        document["spec"]["vars"] = [row for row in document["spec"]["vars"] if row["name"] != "apt_snapshot"]
+        path.write_text(json.dumps(document))
+        code, events = self.run_job("build", config)
+        self.assertEqual((code, events[-1]["event"], events[-1]["already_template"]), (0, "build_done", True), self.stdout)
+        self.assertEqual((self.image_age()[0], self.image_age(job.IMAGE_PACKAGES)), ("2026-12-13", ("none", "none")))
+
+    def test_a_state_of_another_form_starts_nothing(self):
+        for value in ("20261224", "2026-12-24T00:00:00Z", STATE.lower(), "None", "latest"):
+            code, events = self.run_job("build", self.config(site__template__apt_snapshot=value))
+            self.assertEqual((code, events[-1]["code"], events[-1]["variable"]), (2, "site_invalid", "apt_snapshot"), value)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_an_image_of_another_state_than_the_site_asks_for_is_none(self):
+        """The guest says what it used. It is not what was asked for: this closes the build, also when nothing was asked for."""
+        for asked, used, said in ((STATE, "20261225T000000Z", "20261225T000000Z"), (STATE, "none", "none"), ("none", STATE, STATE),
+                                  (STATE, None, "none"), (STATE, "latest", "invalid"), (STATE, 7, "invalid")):
+            with self.subTest(asked=asked, used=used):
+                config = self.of_state(asked)
+                self.fake.results = [{key: value for key, value in {**GOOD_RESULT, "apt_snapshot": used}.items() if value is not None}]
+                code, events = self.run_job("build", config)
+                self.assert_refused_build(code, events, "apt_snapshot_differs")
+                self.assertEqual((events[-1]["wanted"], events[-1]["used"]), (asked, said))
+                self.assertFalse(self.fake.writes, "it is not acknowledged")
+                self.assertEqual((self.fake.vms[BUILD_VMID]["status"], self.word()), ("stopped", "failed:apt_snapshot_differs"))
+        # A build program from before there was such a word says nothing, and nothing was asked for.
+        self.of_state("none")
+        self.fake.results, self.fake.after_ack = ([{key: value for key, value in result.items() if key != "apt_snapshot"}]
+                                                  for result in (GOOD_RESULT, SEALED_RESULT))
+        self.assertEqual(self.run_job("build", self.config())[0], 0, self.stdout)
+
+    def test_an_archive_that_does_not_answer_has_a_code_of_its_own(self):
+        """Told by the build program, and when there is no guest agent to tell it, because the agent comes from that archive too."""
+        for moment, expected in (("the build program", "apt_snapshot_failed"), ("cloud-init", "no_guest_agent")):
+            with self.subTest(moment):
+                config = self.of_state(STATE)
+                self.fake.results = [{"version": 1, "state": "failed", "step": "apt-snapshot", "apt_snapshot": STATE}]
+                self.fake.ping_failures = 1
+                if moment == "cloud-init":  # the VM goes off after a while, and its agent never answered
+                    self.fake.ping_failures = 10 ** 6
+                    child = self.spawn("build", {**config, "build": {**config["build"], "deadline_seconds": 60}})
+                    self.until(lambda: self.fake.ping_failures < 10 ** 6 - 2, "the agent was not asked for")
+                    self.fake.vms[BUILD_VMID]["status"] = "stopped"
+                    self.stdout, _ = child.communicate(timeout=30)
+                    code, events = child.returncode, [json.loads(line) for line in self.stdout.splitlines()]
+                else:
+                    code, events = self.run_job("build", config)
+                self.assertEqual((code, events[-1]), (1, {"event": "failed", "code": expected, "apt_snapshot": STATE}))
+                self.assertEqual(json.loads(self.data(IMAGE_MAP)["build_failure"]),
+                                 {"release": SEED_VERSION, "code": expected, "apt_snapshot": STATE})
+                self.assertEqual((self.fake.vms[BUILD_VMID]["status"], self.word()), ("stopped", "failed:" + expected))
+                self.assert_no_image()
+                self.assertEqual(self.run_job("build", {**config, "build": {**config["build"], "scheduled": True}})[1][-1],
+                                 {"event": "build_closed", "why": expected})
 
     def test_a_run_that_cannot_say_the_age_does_not_end_well(self):
         """Another alert counts the runs that ended well. Without this the last word would stand, and it can be `fresh`."""
@@ -1242,9 +1349,10 @@ class Build(JobCase):
         self.assertEqual((self.image_state(), self.image_age()[0]), (("template", SEED_VERSION), "2026-12-13"))
 
     def test_a_limit_that_is_no_number_of_days_starts_nothing(self):
-        for value in (0, -30, "30", None, True):
-            code, events = self.run_job("build", self.config(build__max_age_days=value))
-            self.assertEqual((code, events[-1]["code"]), (2, "config_incomplete" if value is None else "config_invalid"), value)
+        for limit in ("max_age_days", "max_packages_age_days"):
+            for value in (0, -30, "30", None, True):
+                code, events = self.run_job("build", self.config(**{f"build__{limit}": value}))
+                self.assertEqual((code, events[-1]["code"]), (2, "config_incomplete" if value is None else "config_invalid"), (limit, value))
         self.assertEqual(self.fake.calls, [])
 
     def test_the_image_says_what_it_is_from_the_start_of_its_build(self):
@@ -1451,7 +1559,7 @@ class Build(JobCase):
 
     def test_every_unset_site_value_refuses_before_any_request(self):
         for variable in ("pve_endpoint", "node_name", "build_pool_id", "template_vmid", "image_url", "image_sha256",
-                         "source_commit", "seed_version", "protection"):
+                         "source_commit", "seed_version", "apt_snapshot", "protection"):
             for placeholder in ("", "UNSET"):
                 with self.subTest(variable=variable, placeholder=placeholder):
                     code, events = self.run_job("build", self.config(**{f"site__template__{variable}": placeholder}))
@@ -4260,22 +4368,25 @@ class Notice(unittest.TestCase):
         """From Prometheus: this Job may not read the image's ConfigMap, and reaches no host."""
         def said():
             job.notice(self.config)
-            return tuple(self.reported["image"][key] for key in ("state", "release", "ubuntu", "applied_sequence"))
+            return tuple(self.reported["image"][key] for key in ("state", "release", "ubuntu", "packages", "applied_sequence"))
 
-        self.assertEqual(said(), ("none", None, None, None))
+        self.assertEqual(said(), ("none", None, None, None, None))
         exported = {"label_relay_agent_jobs_image_state": "failed", "label_relay_agent_jobs_image_release": "sample-host-3"}
         self.image[0]["metric"].update(exported)
         self.applied = [{"metric": {}, "value": [0, "4"]}]
-        self.assertEqual(said(), ("failed", "sample-host-3", None, 4))
+        self.assertEqual(said(), ("failed", "sample-host-3", None, None, 4))
         self.image[0]["metric"][job.exported(job.IMAGE_UBUNTU)] = "2026-12-13"
-        self.assertEqual(said(), ("failed", "sample-host-3", "2026-12-13", 4))
+        self.assertEqual(said(), ("failed", "sample-host-3", "2026-12-13", None, 4))
+        self.image[0]["metric"][job.exported(job.IMAGE_PACKAGES)] = "none"
+        self.assertEqual(said(), ("failed", "sample-host-3", "2026-12-13", "none", 4))
         # What cannot be read is said to be unknown, never taken for "nothing is there".
         for image, applied in (([], []), (self.image * 2, self.applied * 2), ([{}], [{"value": [0, "NaN"]}]),
                                (None, [{"value": [0, "0"]}])):
             self.image, self.applied = image, applied
-            self.assertEqual(said(), (None, None, None, None), (image, applied))
-        self.assertEqual((job.IMAGE_STATE, job.IMAGE_RELEASE, job.IMAGE_UBUNTU),
-                         ("relay-agent-jobs/image-state", "relay-agent-jobs/image-release", "relay-agent-jobs/image-ubuntu"))
+            self.assertEqual(said(), (None, None, None, None, None), (image, applied))
+        self.assertEqual((job.IMAGE_STATE, job.IMAGE_RELEASE, job.IMAGE_UBUNTU, job.IMAGE_PACKAGES),
+                         ("relay-agent-jobs/image-state", "relay-agent-jobs/image-release", "relay-agent-jobs/image-ubuntu",
+                          "relay-agent-jobs/image-packages"))
 
     def test_an_object_that_is_not_there_has_no_plan_yet(self):
         """The VM objects are made only after the SDN is applied, and the SDN is applied only after its notice. At a
