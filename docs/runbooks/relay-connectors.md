@@ -444,8 +444,12 @@ pinned release in the forge. A connected host shares the tmux sessions of the ac
    `curl -sS https://relay.chifor.me/health` answers `{"status":"ok"}` and not the edge's 403 page, and
    `ls ~/.local/state/relay ~/.config/relay-connector` finds neither directory (an identity that is there is adopted,
    not replaced).
-3. **What Relay needs:** Settings > Connect > "Anonymous host requests" is "Allow". With "Require a connect code" this
-   connector cannot ask: `service install` still ends well, and its journal says only "Access check unavailable".
+3. **What Relay needs:** Settings > Connect > "Anonymous host requests" is "Allow". With "Require a connect code", an
+   operator or administrator gets a code first (Connect host > Linux host > "Get connect code"; it is good for 15
+   minutes). As the execution user, `/opt/relay/connector/<sha>/relay-connector claim save --url https://relay.chifor.me`
+   asks for it without showing it and prints the path of its file. Step 4 then gets `--claim-file <that path>` too.
+   Without a code `service install` still ends well, and the journal says "This Relay takes new hosts only with a connect
+   code from the console"; the connector asks again every 5 minutes.
 4. **Ask**, as the execution user:
 
    ```sh
@@ -454,10 +458,11 @@ pinned release in the forge. A connected host shares the tmux sessions of the ac
 
    It prints the unit `relay-connector-<UUID>.service`, the state file and "Boot persistence verified". The UUID is the
    installation id. The credential stays in the state file (0600) and is never printed.
-5. **Approve** within 24 hours, as a Relay administrator, at `https://relay.chifor.me/#/fleet?selected=host:<UUID>` (the
-   `#/agents` address that the connector prints is an older one). Compare the installation id, the account and the
-   sockets with step 4, then "Approve host…" and "Approve host". After 24 hours the request has expired; a restart of
-   the unit (`systemctl --user restart relay-connector-<UUID>.service`) asks again.
+5. **Approve**, as a Relay administrator, at `https://relay.chifor.me/#/fleet?selected=host:<UUID>` (the connector prints
+   the same page without the host). Compare the installation id, the account and the sockets with step 4, then "Approve
+   host…" and "Approve host". A request expires after 24 hours; the connector then asks again by itself, for 7 days,
+   with the same installation id. When its journal says "No approval in 7 days", a restart of the unit
+   (`systemctl --user restart relay-connector-<UUID>.service`) asks again.
 6. **Check:** `relay-connector --state <state file> status --json` says `"state": "fresh"` and `"connected": true`, and
    `jq -c '{id, phase, service}' <state file>` says `approved` with the name, the sockets and the account.
 7. **Pin:** the UUID goes into `ansible/host_vars/<host>.yml` and the table above. Once that is merged, converge as below.
