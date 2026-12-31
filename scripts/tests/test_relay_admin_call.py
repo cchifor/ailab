@@ -2185,6 +2185,14 @@ class ApproveHost(unittest.TestCase):
                         self.assertIsNotNone(said, err)
                         self.named(said[1], words)
         c = mock.Mock()
+        c.api.side_effect = rac.Fail("the tool's own words")  # the client raises none today: the hint does not depend on that
+        self.assertEqual(run_main(["enrollment-token", INST], c), (2, "", f"relay-admin-call: the tool's own words{hint}\n"
+                                                                          "relay-admin-call: ok\n"))
+        c = mock.Mock()
+        c.api.return_value = 409, {"error": "x"}  # the answer is there, and main's own Fail says what it was
+        rc, out, err = run_main(["enrollment-token", INST], c)
+        self.assertEqual((rc, out, "HTTP 409, no fresh token" in err, "the answer is lost" in err), (2, "", True, False))
+        c = mock.Mock()
         c.api.return_value = 200, object()  # the answer is there, and json cannot write it: the tool's line, not json's
         rc, out, err = run_main(["enrollment-token", INST], c)
         self.assertEqual((rc, out, "the answer is lost" in err), (1, "", False))
@@ -2212,7 +2220,7 @@ class ApproveHost(unittest.TestCase):
     def test_no_other_place_names_an_exception(self):
         """`_failure` is the one way. Only main prints a Fail as it is, whose words are this tool's own."""
         self.assertEqual(self.other_uses(_MOD_PATH.read_text(encoding="utf-8")),
-                         ['print(f"relay-admin-call: {e}", file=sys.stderr)'])
+                         ['print(f"relay-admin-call: {e}{lost}", file=sys.stderr)'])
         for use in ('print(f"{exc}")', "print(str(exc))", 'print(f"{exc!r}")', "print(type(exc).__name__)", "print(exc.args)",
                     "print(exc.code)", "print(getattr(exc, 'reason'))", "again = exc"):
             self.assertEqual(self.other_uses(f"try:\n    pass\nexcept Exception as exc:\n    {use}\n"), [use])

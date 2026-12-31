@@ -1633,7 +1633,7 @@ def main() -> int:
             print(json.dumps({"status": st, "body": redact(out)}, indent=1))
             rc = 0 if st == 200 else 1
     except Fail as e:
-        print(f"relay-admin-call: {e}", file=sys.stderr)
+        print(f"relay-admin-call: {e}{lost}", file=sys.stderr)
         rc = e.rc
     except Exception as e:  # noqa: BLE001
         print(f"relay-admin-call: {a.op}: {_failure(e)}{lost}", file=sys.stderr)
