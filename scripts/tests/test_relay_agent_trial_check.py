@@ -191,6 +191,10 @@ class Reading(unittest.TestCase):
         for code, said, ends in (
                 (4, gave + back + sso, False), (4, gave + back + no_sso, True), (4, gave + back, True), (4, gave + sso, True),
                 (4, gave + back.replace("0 memberships", "1 memberships") + sso, True), (4, gave, True), (5, gave + back + no_sso, True),
+                # Whole lines, and after the one that gave the admin: the words inside a line that the admin tool printed, or before, are none.
+                (4, gave + f"relay-admin-call: the hub said: {back.strip()}; {sso}", True), (4, gave + back + "the hub said: " + sso, True),
+                (4, gave + "the hub said: " + back + sso, True), (4, back + sso + gave, True), (4, back + gave + sso, True), (4, back + sso, True),
+                (4, (gave + "relay-admin-call: logout failed: TimeoutError\n" + back + sso).replace("\n", "\r\n"), False),
                 (0, "", False), (1, "", False), (3, "", True), (4, "", True), (5, "", True), (0, gave + back, False), (1, gave + back, False),
                 (7, "relay-operator: the Lease is held by 'call-1'; refusing (a session or reaper holds the identity)", False),
                 (7, gave + back + "relay-operator: Lease release NOT confirmed", False), (3, gave + back, True), (5, gave + back, True),

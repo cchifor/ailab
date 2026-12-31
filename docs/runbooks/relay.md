@@ -1120,11 +1120,12 @@ look at its approver again.
 
 **Approving a host an owner decision names (2026-12-31).** This is Fleet's Approve of a waiting host
 (`POST /api/connectors/:id/authorize` with the request's `revision`, admin only, `decideHost` in Relay's
-`server/host-decisions.ts`). `KEY` is an `APPROVE_DECISIONS` entry in `relay-admin-call.py`, and it lists the exact
-names it covers and the account their connectors run as. The one entry, `2026-12-31-dev-workers-5-6`, holds the owner's
-words and lists `dev-worker-5` and `dev-worker-6`. Any other name or account is refused before a request is sent, and so
-is every name of an entry whose text begins with `PENDING`. The entry is taken out of the file once both hosts are
-approved.
+`server/host-decisions.ts`). `KEY` is an `APPROVE_DECISIONS` entry in `relay-admin-call.py`. The one entry,
+`2026-12-31-dev-workers-5-6`, holds the owner's words and the two names `dev-worker-5` and `dev-worker-6`. The account
+beside them is not in the owner's words: it is the user of the group `dev_workers` in `inventory/hosts.yml`, which these
+connectors run as. Any other name or account is refused before a request is sent. So is every name when `granted` of the
+entry is not `True`, from its `notAfter` on (2027-01-08T00:00Z), and when that time is missing or cannot be read. The
+entry is taken out of the file once both hosts are approved.
 
 ```bash
 # 1. On the machine: the connector's own line "Waiting for ... approval at ... (installation ID)" names the ID.
@@ -1136,8 +1137,8 @@ python scripts/relay-operator.py call approve-host <host-uuid> --expect-name dev
 ```
 
 - **Before.** It reads the hosts once and refuses, sending nothing, unless exactly one host has the ID and it carries
-  the exact name and revision, `access_state: pending`, an `expires_at` that is still to come (a request waits 24 hours),
-  `revoked: true` (the hub stores every waiting host that way, and the approval sets it to false),
+  the exact name and revision, `access_state: pending`, an `expires_at` that is at least a minute to come (a request waits
+  24 hours), `revoked: true` (the hub stores every waiting host that way, and the approval sets it to false),
   `lifecycle_owner: external`, `owner_id: null`, `connect_origin` `anonymous` (no connect code is bound to this request),
   and `metadata` with the exact account, scope `account` and `sockets` `[""]` (the default socket). A missing field
   refuses, and so does a malformed row of any host. A refusal prints what the hub showed of the host, or which row is

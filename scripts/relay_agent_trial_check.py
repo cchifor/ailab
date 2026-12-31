@@ -47,8 +47,9 @@ SETTLED = ("; refusing (a session or reaper holds the identity)", "relay-operato
 # Neither did a call that says this and none of those words, whatever its code is: it was killed.
 GRANTED = "relay-operator: granted admin ("
 # Its 4: the hub's logout was not confirmed. The confirmed revoke ends that session as well, so with both of these lines nothing is left.
-# Both, because it keeps the 4 also when the end of its SSO sessions was not confirmed.
-LOGOUT_SETTLED = (SETTLED[1], "relay-operator: Keycloak SSO sessions ended")
+# Both, because it keeps the 4 also when the end of its SSO sessions was not confirmed. Whole lines, after the one that gave the admin:
+# what the admin tool printed stands there too.
+LOGOUT_SETTLED = {SETTLED[1], "relay-operator: Keycloak SSO sessions ended"}
 READY_SECONDS = 480  # from minute 2 (the approval) to minute 10
 SETTLE_SECONDS = 150  # Proxmox's exporter is read every minute, and Proxmox's own list is behind by some seconds
 STEP = 30
@@ -69,7 +70,9 @@ SEEN = {"refused-cluster-not-ready": "pause", "approval-names-site-image-no-limi
 def authority_left(code, said):
     """Whether the identity may still be admin after a call that ended with `code` and printed `said`."""
     if code == 4:
-        return not all(text in said for text in LOGOUT_SETTLED)
+        lines = [line.rstrip("\r") for line in said.split("\n")]
+        gave = [n for n, line in enumerate(lines) if line.startswith(GRANTED)]
+        return not gave or not LOGOUT_SETTLED <= set(lines[gave[-1] + 1:])
     return code in AUTHORITY_LEFT or (code == 7 or GRANTED in said) and not any(text in said for text in SETTLED)
 
 

@@ -507,6 +507,25 @@ class CallLifecycle(unittest.TestCase):
         self.assertEqual(self.events[-2:], ["revoke", "sso"])
         self.assertEqual(self.w.lease["spec"]["holderIdentity"], "")
 
+    def test_approve_host_is_handed_on_and_its_6_comes_back(self):
+        """`call` has no list of operations of its own and maps no code: the runbook's "6: do not send it again" hangs on that."""
+        op = ["approve-host", "5b5b5b5b-0000-4000-8000-000000000007", "--expect-name", "dev-worker-5", "--expect-revision", "1",
+              "--expect-account", "c4", "--expect-sockets", "default", "--owner-decision", "2026-12-31-dev-workers-5-6"]
+        ran, sink = [], io.BytesIO()
+
+        def not_confirmed(args, **kw):
+            ran.append(args)
+            return mock.Mock(returncode=6, stdout=b'{"sent": true}\n', stderr=b"relay-admin-call: approve-host: not confirmed\n")
+        self.fake_docker(not_confirmed)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.m.call(op, sink=sink), 6)
+        (args,) = ran
+        self.assertEqual((args[-len(op):], args[-len(op) - 3:-len(op) - 1]), (op, ["/tool/relay-admin-call.py", "--username"]))
+        self.assertEqual(sink.getvalue(), b'{"sent": true}\n')
+        self.assertEqual(self.events, ["revoke", "grant", "docker-run", "docker rm -f", "revoke", "sso"])
+        for line in ("relay-admin-call: approve-host: not confirmed", "relay-operator: revoked (0 memberships, 0 sessions)"):
+            self.assertIn(line, err.getvalue().splitlines())
+
     def test_successor_during_the_call_is_never_revoked(self):
         def steal(args, **kw):
             self.w.lease = {"metadata": {"name": ros.LEASE, "resourceVersion": "99",

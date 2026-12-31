@@ -1748,7 +1748,7 @@ class FakeApprovals:
             if self.then:
                 self.then(self.hosts)
             if self.raises:
-                raise TimeoutError("timed out")
+                raise self.raises if isinstance(self.raises, Exception) else TimeoutError("timed out")
             return self.status, answer
         raise AssertionError(f"unexpected call {method} {path}")
 
@@ -1759,16 +1759,43 @@ class FakeApprovals:
         return [(p, body) for m, p, body in self.calls if m == "POST" and p != "/api/auth/logout"]
 
 
+class ApproveDecisions(unittest.TestCase):
+    """The entry as it is committed, without a patch: a change of what may be approved is a change of these tests."""
+
+    def test_the_committed_entry(self):
+        entries = {key: {**entry, "text": None} for key, entry in rac.APPROVE_DECISIONS.items()}
+        self.assertEqual(entries, {"2026-12-31-dev-workers-5-6": {
+            "text": None, "granted": True, "notAfter": "2027-01-08T00:00:00Z",
+            "hosts": ("dev-worker-5", "dev-worker-6"), "account": "c4"}})
+        self.assertIn('"yes on the approve step for dw5 and dw6"', rac.APPROVE_DECISIONS[AP_DECISION]["text"])
+
+    def test_it_approves_until_its_end_and_nothing_after(self):
+        end = datetime(2027, 1, 8, tzinfo=timezone.utc).timestamp()
+        with mock.patch.object(rac.time, "time", return_value=end - 1):
+            f = FakeApprovals()
+            self.assertEqual((run_main(ApproveHost.ARGV, f)[0], f.posts()), (0, [(AP_PATH, {"revision": 1})]))
+        for now in (end, end + 1, end + 1e8):
+            with mock.patch.object(rac.time, "time", return_value=now):
+                f = FakeApprovals()
+                with self.assertRaisesRegex(rac.Fail, "nothing sent: the owner decision ended at 2027-01-08T00:00:00Z$"):
+                    rac.approve_host(f, AP_HOST, AP_NAME, 1, AP_ACCOUNT, [""], AP_DECISION)
+                self.assertEqual(f.calls, [])
+                rc, err = Arguments().run_main("--username", "u@x", *ApproveHost.ARGV)  # fails if it reaches the login
+                self.assertEqual((rc, "the owner decision ended at" in err), (2, True))
+
+
 class ApproveHost(unittest.TestCase):
     ARGV = ["approve-host", AP_HOST, "--expect-name", AP_NAME, "--expect-revision", "1", "--expect-account", AP_ACCOUNT,
             "--expect-sockets", "default", "--owner-decision", AP_DECISION]
 
     def setUp(self):
-        self.decide("the owner's words")  # the tests do not hang on whether the committed text is still PENDING
+        self.decide()
 
-    def decide(self, text):
-        p = mock.patch.dict(rac.APPROVE_DECISIONS,
-                            {AP_DECISION: {**rac.APPROVE_DECISIONS[AP_DECISION], "text": text}})
+    def decide(self, leave_out=None, **over):
+        """The entry, granted and far from its end whatever is committed, with OVER and without the field LEAVE_OUT."""
+        entry = {**rac.APPROVE_DECISIONS[AP_DECISION], "granted": True, "notAfter": "2999-01-01T00:00:00Z", **over}
+        entry.pop(leave_out, None)
+        p = mock.patch.dict(rac.APPROVE_DECISIONS, {AP_DECISION: entry})
         p.start()
         self.addCleanup(p.stop)
 
@@ -1802,20 +1829,28 @@ class ApproveHost(unittest.TestCase):
     def test_the_account_is_the_decisions(self):
         for account in ("root", "C4", "c4 ", "", "relayuser"):
             f = FakeApprovals(hosts=[waiting({"account": account})])  # the host has the account that is expected
-            self.assertIn("names the account 'c4', not", self.refused(f, account=account), account)
+            self.assertIn("the account of these hosts is 'c4', not", self.refused(f, account=account), account)
             self.assertEqual(f.calls, [], account)
             argv = [account if a == AP_ACCOUNT else a for a in self.ARGV]
             rc, err = Arguments().run_main("--username", "u@x", *argv)
-            self.assertEqual((rc, "names the account 'c4', not" in err), (2, True), account)
+            self.assertEqual((rc, "the account of these hosts is 'c4', not" in err), (2, True), account)
 
-    def test_a_pending_decision_approves_nothing_until_the_owners_words_replace_it(self):
-        self.decide("PENDING: the owner's words")
-        f = FakeApprovals()
-        self.assertIn("recorded as PENDING", self.refused(f))
-        self.assertEqual(f.calls, [])
-        rc, err = Arguments().run_main("--username", "u@x", *self.ARGV)
-        self.assertEqual((rc, "recorded as PENDING" in err), (2, True))
-        self.decide("the owner's words")  # the text is all that changes
+    def test_only_an_entry_that_is_granted_and_has_not_ended_approves(self):
+        no = "the owner decision is not recorded as granted"
+        end = "the owner decision has no notAfter that can be read"
+        for leave_out, over, why in (
+                ("granted", {}, no), *((None, {"granted": v}, no) for v in (False, None, "true", "True", 1, "yes", [True])),
+                ("notAfter", {}, end), *((None, {"notAfter": v}, end) for v in (
+                    None, "", "never", "2999-01-01", "2999-01-01T00:00:00", 32472144000, True)),
+                (None, {"notAfter": "2026-12-30T00:00:00Z"}, "the owner decision ended at 2026-12-30T00:00:00Z")):
+            with self.subTest(over or leave_out):
+                self.decide(leave_out, **over)
+                f = FakeApprovals()
+                self.assertIn(why, self.refused(f))
+                self.assertEqual(f.calls, [])
+                rc, err = Arguments().run_main("--username", "u@x", *self.ARGV)
+                self.assertEqual((rc, why in err), (2, True))
+        self.decide()  # and the entry as it should be is taken
         self.assertEqual((run_main(self.ARGV, f)[0], len(f.posts())), (0, 1))
 
     def test_other_hosts_with_the_name_are_shown_and_only_an_approved_one_refuses(self):
@@ -1884,21 +1919,25 @@ class ApproveHost(unittest.TestCase):
 
     def test_the_request_has_to_wait_still(self):
         no = "approve-host: refused, nothing sent: expires_at is "
+        late = ", not a time at least 60 s from now"
+        soon = in_seconds(30)
         for h, why in ((without(waiting(), "expires_at"), "missing"),
-                       (waiting(expires_at=None), "None, not a time to come"),
-                       (waiting(expires_at="2026-12-31T09:00:00.000Z"), "'2026-12-31T09:00:00.000Z', not a time to come"),
-                       (waiting(expires_at="2999-01-01T00:00:00"), "'2999-01-01T00:00:00', not a time to come"),  # no zone
-                       (waiting(expires_at="tomorrow"), "'tomorrow', not a time to come"),
-                       (waiting(expires_at=32472144000000), "32472144000000, not a time to come"),
-                       (waiting(expires_at={"at": "x"}), "'<non-scalar>', not a time to come")):
+                       (waiting(expires_at=None), "None" + late),
+                       (waiting(expires_at="2026-12-31T09:00:00.000Z"), "'2026-12-31T09:00:00.000Z'" + late),
+                       (waiting(expires_at=soon), f"'{soon}'{late}"),
+                       (waiting(expires_at="2999-01-01T00:00:00"), "'2999-01-01T00:00:00'" + late),  # no zone
+                       (waiting(expires_at="tomorrow"), "'tomorrow'" + late),
+                       (waiting(expires_at=32472144000000), "32472144000000" + late),
+                       (waiting(expires_at={"at": "x"}), "'<non-scalar>'" + late)):
             with self.subTest(why):
                 f = FakeApprovals(hosts=[h])
                 self.assertEqual(self.refused(f), no + why)
                 rc, out, _ = run_main(self.ARGV, f)
                 self.assertEqual((rc, json.loads(out)["sent"], f.posts()), (2, False, []))
         end = "2027-01-01T09:00:00.000Z"
-        self.assertIn("not a time to come", self.refused(FakeApprovals(hosts=[waiting(expires_at=end)]), now=rac.iso_epoch(end)))
-        self.assertTrue(self.approve(FakeApprovals(hosts=[waiting(expires_at=end)]), now=rac.iso_epoch(end) - 1)["approved"])
+        for left in (0, 1, 59.5):  # a minute less than the hub gives it, for a clock that runs behind the hub's
+            self.assertIn(late, self.refused(FakeApprovals(hosts=[waiting(expires_at=end)]), now=rac.iso_epoch(end) - left))
+        self.assertTrue(self.approve(FakeApprovals(hosts=[waiting(expires_at=end)]), now=rac.iso_epoch(end) - 60)["approved"])
 
     def test_another_row_without_the_hubs_form_refuses_before_and_is_unknown_after(self):
         def other():
@@ -1920,6 +1959,24 @@ class ApproveHost(unittest.TestCase):
                 self.assertEqual((rc, out["sent"], out["approved"], len(f.posts())), (6, True, None, 1))
                 self.assertIn(words, out["readBackError"])
                 self.assertIn("state UNKNOWN", err)
+
+    def test_a_field_that_is_not_there_is_a_mismatch_and_no_exception(self):
+        """list_hosts_raw refuses such a row before these functions see it, and they do not count on that."""
+        want = {"name": AP_NAME, "lifecycle_owner": "external", "metadata.account": AP_ACCOUNT}
+        for field, missing in (("metadata", "metadata.account"), ("lifecycle_owner", "lifecycle_owner"), ("name", "name")):
+            row = without(waiting(), field)
+            view = rac.approval_view(row)
+            self.assertEqual(rac.approval_mismatch(row, want), [f"{missing} is missing"])
+            self.assertIsNone(view["meta"]["account"] if field == "metadata" else view[field])
+        for field in ("id", "name", "access_state", "lifecycle_owner", "metadata"):
+            rows = [waiting(), without(beside(host(id=OTHER_HOST)), field)]
+            with self.subTest(field), mock.patch.object(rac, "list_hosts_raw", return_value=rows):
+                f = FakeApprovals()
+                self.assertRegex(self.refused(f), f"lacks the hub's form of {field}$")
+                self.assertEqual(f.calls, [], "nothing was sent")
+        for field in ("name", "access_state", "revoked", "owner_id", "lifecycle_owner", "revision"):
+            null = {**beside(host()), field: None}
+            self.assertNotEqual(rac._standing(without(beside(host()), field)), rac._standing(null), field)
 
     def test_a_request_filed_anew_after_the_read_is_not_approved(self):
         """The hub approves the revision that was read. The connector filed again before the POST came: the hub answers 409, and the
@@ -2033,9 +2090,19 @@ class ApproveHost(unittest.TestCase):
             with self.subTest(label):
                 rc, out, err = run_main(self.ARGV, f, logout=rac.logout)  # the real one
                 self.assertEqual((rc, words in err, len(f.posts())), (code, True, sent))
-                self.assertIn("logout failed: TimeoutError", err)
+                self.assertIn("logout failed: TimeoutError: timed out\n", err)
                 self.assertEqual(json.loads(out)["sent"], bool(sent))
                 self.assertEqual(f.calls[-1][:2], ("POST", "/api/auth/logout"))
+
+    def test_only_a_network_failure_is_printed_with_its_words(self):
+        """Of any other exception the type alone."""
+        other = ValueError("OTHER-WORDS")
+        reset = rac.urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer"))
+        for e, words in ((other, "ValueError"), (reset, "URLError: <urlopen error [Errno 104] Connection reset by peer>")):
+            rc, out, err = run_main(self.ARGV, FakeApprovals(raises=e), logout=mock.Mock(side_effect=e))
+            self.assertEqual((rc, json.loads(out)["error"], json.loads(out)["approved"]), (4, words, True))
+            self.assertIn(f"relay-admin-call: logout failed: {words}\n", err)
+            self.assertNotIn("OTHER-WORDS", out + err)
 
     def test_arguments(self):
         def ends(argv):

@@ -105,10 +105,11 @@ OPs (the allowlist; nothing else is reachable):
                  --owner-decision KEY
                                         Fleet's Approve of ONE waiting host. This is the ONLY approval the tool can
                                         make, and only for the two names the APPROVE_DECISIONS entry KEY lists,
-                                        dev-worker-5 and dev-worker-6, with the account it names: anything else is
-                                        refused before a request is sent. GET /api/connectors: exactly one host has
-                                        ID, with exactly NAME, revision N, access_state `pending`, an expires_at
-                                        that is still to come, revoked true (as every waiting host has it),
+                                        dev-worker-5 and dev-worker-6, with the account of these hosts, while the
+                                        entry is `granted` and before its `notAfter`: anything else is refused
+                                        before a request is sent. GET /api/connectors: exactly one host has ID, with
+                                        exactly NAME, revision N, access_state `pending`, an expires_at that is at
+                                        least a minute to come, revoked true (as every waiting host has it),
                                         lifecycle_owner `external`, owner_id null, connect_origin `anonymous` (no
                                         connect code is bound to this request), and metadata with ACCOUNT, scope
                                         `account` and the expected sockets (`default` is [""], the default socket). A
@@ -411,6 +412,12 @@ def _call(c: Client, method: str, path: str, payload: dict | None = None) -> dic
         return {"status": None, "error": f"{type(e).__name__}: {e}"[:200]}
 
 
+def _failure(e: Exception) -> str:
+    """The type of the exception, and for a network failure (OSError: a timeout, a reset, a URLError) its words; of any
+    other exception the type alone."""
+    return f"{type(e).__name__}: {e}"[:200] if isinstance(e, OSError) else type(e).__name__
+
+
 def _read_back(fn):
     """(value, None) or (None, error text): a read-back failure is reported, never raised, once something was sent."""
     try:
@@ -692,17 +699,20 @@ REMOVE_NS = uuid.UUID("0b6f3c1e-5d0a-4c0e-9a51-1003c1a5a9e1")
 CLUSTER_AGENT_FIELDS = ("workerId", "name", "state", "removed", "holdsStorage", "pendingOperationIds", "deletedAt",
                         "leaseExpiresAt", "slot")
 # Owner decisions approve-host --owner-decision accepts, each with the exact names of the hosts it lets this tool
-# approve and the account their connectors run as (inventory/hosts.yml); nothing else is approvable. They are apart from
-# OWNER_DECISIONS on purpose: delete-host and batch-delete-hosts accept every key of that one. A decision whose text
-# still begins with PENDING approves nothing. An entry is taken out once all its hosts are approved.
+# approve; nothing else is approvable. They are apart from OWNER_DECISIONS on purpose: delete-host and
+# batch-delete-hosts accept every key of that one. An entry approves only while `granted` is true, and only until
+# `notAfter`: without either it approves nothing. It is taken out once all its hosts are approved.
 APPROVE_DECISIONS = {
     "2026-12-31-dev-workers-5-6": {
         "text": "the owner, 2026-12-31 about 18:06Z: \"yes on the approve step for dw5 and dw6\", asked whether "
                 "this tool may approve the hosts dev-worker-5 and dev-worker-6",
+        "granted": True,
+        "notAfter": "2027-01-08T00:00:00Z",
         "hosts": ("dev-worker-5", "dev-worker-6"),
-        "account": "c4",
+        "account": "c4",  # not in the owner's words: the user of the group dev_workers in inventory/hosts.yml
     },
 }
+APPROVE_MARGIN_S = 60  # approve-host refuses a request that ends sooner: this clock may be behind the hub's
 APPROVE_SOCKETS = {"default": [""]}  # --expect-sockets: metadata.sockets of a request for the default socket only
 APPROVE_FIELDS = ("id", "name", "access_state", "revoked", "revision", "lifecycle_owner", "owner_id", "requested_at",
                   "expires_at", "decided_at", "last_seen", "online")
@@ -1082,8 +1092,8 @@ def delete_host(c: Client, hid: str, name: str, revision: int, last_seen: str | 
     return report
 
 
-def approval_decision_refusal(decision: str, name: str, account: str) -> str | None:
-    """Why the owner decision does not let this tool approve a host of this name and account, or None. Needs no
+def approval_decision_refusal(decision: str, name: str, account: str, now: float | None = None) -> str | None:
+    """Why the owner decision does not let this tool approve a host of this name and account now, or None. Needs no
     request."""
     entry = APPROVE_DECISIONS.get(decision)
     if entry is None:
@@ -1091,9 +1101,14 @@ def approval_decision_refusal(decision: str, name: str, account: str) -> str | N
     if name not in entry["hosts"]:
         return f"the owner decision names {' and '.join(entry['hosts'])}, not {name!r}"
     if account != entry["account"]:
-        return f"the owner decision names the account {entry['account']!r}, not {account!r}"
-    if entry["text"].startswith("PENDING"):
-        return "the owner decision is recorded as PENDING: nothing is approved under it yet"
+        return f"the account of these hosts is {entry['account']!r}, not {account!r}"
+    if entry.get("granted") is not True:
+        return "the owner decision is not recorded as granted: nothing is approved under it"
+    ends = iso_epoch(entry.get("notAfter"))
+    if ends is None:
+        return "the owner decision has no notAfter that can be read: nothing is approved under it"
+    if (time.time() if now is None else now) >= ends:
+        return f"the owner decision ended at {entry['notAfter']}"
     return None
 
 
@@ -1102,7 +1117,7 @@ def approval_view(h: dict | None) -> dict | None:
     the few metadata fields it checks or reports."""
     if h is None:
         return None
-    meta = h["metadata"] if isinstance(h["metadata"], dict) else {}
+    meta = h.get("metadata") if isinstance(h.get("metadata"), dict) else {}
     origin, sockets = h.get("connect_origin"), meta.get("sockets")
     text = isinstance(sockets, list) and all(isinstance(s, str) for s in sockets)
     return {**{f: _scalar(h.get(f)) for f in APPROVE_FIELDS},
@@ -1116,7 +1131,7 @@ def approval_mismatch(h: dict | None, want: dict) -> list[str]:
     does not have differs from everything, null included."""
     if h is None:
         return ["the hub lists no host with this ID"]
-    meta = h["metadata"] if isinstance(h["metadata"], dict) else {}
+    meta = h.get("metadata") if isinstance(h.get("metadata"), dict) else {}
     found = []
     for field, value in want.items():
         row, key = (meta, field[len("metadata."):]) if field.startswith("metadata.") else (h, field)
@@ -1130,43 +1145,50 @@ def approval_mismatch(h: dict | None, want: dict) -> list[str]:
 
 def approval_expiry(h: dict | None, now: float) -> list[str]:
     """Why the request is not one that still waits. The hub approves an unexpired request only (`authorizable` in
-    server/host-decisions.ts), and one without an expiry counts as expired there too."""
+    server/host-decisions.ts), and one without an expiry counts as expired there too. It judges by its own clock: what
+    ends within APPROVE_MARGIN_S is refused here, where nothing is sent yet."""
     if h is None:
         return []  # approval_mismatch has said it
     if "expires_at" not in h:
         return ["expires_at is missing"]
     ends = iso_epoch(h["expires_at"])
-    return [] if ends is not None and ends > now else [f"expires_at is {_show(h['expires_at'])}, not a time to come"]
+    return [] if ends is not None and ends - now >= APPROVE_MARGIN_S else [
+        f"expires_at is {_show(h['expires_at'])}, not a time at least {APPROVE_MARGIN_S} s from now"]
 
 
 def approval_hosts(c: Client, hid: str) -> dict[str, dict]:
-    """The hosts by ID. list_hosts_raw does not look at every field that the hub sends of a host (hostColumns,
-    lifecycle_owner, connect_origin): here they must have the hub's form too, for every host but HID, which approve_host
-    compares value by value. Not in list_hosts_raw: the other OPs do not read these fields, and take a row without them."""
-    hosts = {h["id"]: h for h in list_hosts_raw(c)}
-    for i, h in hosts.items():
-        owner, ends, origin = h.get("owner_id", ""), h.get("expires_at", ""), h.get("connect_origin")
+    """The hosts by ID. list_hosts_raw has refused a list with a row that lacks its id, name, access_state, revision,
+    lifecycle_owner or metadata (_host_row_ok), and it does not look at the form of every field that the hub sends of a
+    host (hostColumns, lifecycle_owner, connect_origin): here they must have it too, for every host but HID, which
+    approve_host compares value by value. Not in list_hosts_raw: the other OPs do not read these fields, and take a row
+    without them."""
+    hosts = {}
+    for h in list_hosts_raw(c):
+        i, owner, ends, origin = h.get("id"), h.get("owner_id", ""), h.get("expires_at", ""), h.get("connect_origin")
         right = {
-            "access_state": h["access_state"] in ("pending", "approved", "blocked", "expired"),
+            "id": isinstance(i, str),
+            "name": isinstance(h.get("name"), str),
+            "access_state": h.get("access_state") in ("pending", "approved", "blocked", "expired"),
             "revoked": isinstance(h.get("revoked"), bool),
-            "lifecycle_owner": h["lifecycle_owner"] in ("external", "relay-environment"),
+            "lifecycle_owner": h.get("lifecycle_owner") in ("external", "relay-environment"),
             "owner_id": owner is None or isinstance(owner, str) and UUID_RE.fullmatch(owner) is not None,
             "expires_at": ends is None or iso_epoch(ends) is not None,
             "connect_origin": isinstance(origin, dict) and isinstance(origin.get("kind"), str),
-            "metadata": isinstance(h["metadata"], dict),
+            "metadata": isinstance(h.get("metadata"), dict),
         }
         if i != hid and not all(right.values()):
             raise Fail(f"GET /api/connectors: the row of host {i} lacks the hub's form of "
                        + ", ".join(f for f, ok in right.items() if not ok))
+        hosts[i] = h
     return hosts
 
 
 def _standing(h: dict) -> dict:
     """What must not change of a host nobody approved here. Not last_seen, online, health or metadata, which a running
     connector writes all the time, and not the revision of a Relay environment's host, which every lease renewal
-    raises."""
+    raises. A field that is not there is not null (approval_hosts has refused such a row)."""
     fields = ("name", "access_state", "revoked", "owner_id", "lifecycle_owner")
-    return {f: h.get(f) for f in (*fields, *(("revision",) if h["lifecycle_owner"] == "external" else ()))}
+    return {f: h.get(f, "missing") for f in (*fields, *(("revision",) if h.get("lifecycle_owner") == "external" else ()))}
 
 
 def approve_host(c: Client, hid: str, name: str, revision: int, account: str, sockets: list[str],
@@ -1175,7 +1197,7 @@ def approve_host(c: Client, hid: str, name: str, revision: int, account: str, so
     `approved` is True, False, or None when the read-back failed. The read-back decides whatever the hub answered, with
     one exception: after a 4xx the hub did not take this approval, so another one is not reported as this one. It never
     raises once the POST is sent, and never sends it twice."""
-    why = approval_decision_refusal(decision, name, account)
+    why = approval_decision_refusal(decision, name, account, now)
     if why:
         raise Fail(f"approve-host: refused, nothing sent: {why}")
     # Every change of a request's name, account, scope, sockets, owner or connect code raises its revision, and the hub
@@ -1185,7 +1207,7 @@ def approve_host(c: Client, hid: str, name: str, revision: int, account: str, so
     hosts = approval_hosts(c, hid)
     # The decision covers one host for each name, so an approved one refuses, also offline: the old entry of a machine
     # that was set up anew reads approved until an administrator blocks it. Waiting, expired and blocked ones do not.
-    twins = [h for h in hosts.values() if h["name"] == name and h["id"] != hid]
+    twins = [h for i, h in hosts.items() if h.get("name") == name and i != hid]
     report: dict = {"op": "approve-host", "ownerDecision": decision, "sent": False,
                     "before": approval_view(hosts.get(hid)),
                     "sameName": [{f: _scalar(h.get(f)) for f in ("id", "access_state", "online", "last_seen")}
@@ -1193,7 +1215,7 @@ def approve_host(c: Client, hid: str, name: str, revision: int, account: str, so
     # `revoked` is true on every waiting host: the hub stores a request that way (server/access.ts), an approval ends it
     wrong = approval_mismatch(hosts.get(hid), {"access_state": "pending", "revoked": True, "revision": revision, **same})
     wrong += approval_expiry(hosts.get(hid), time.time() if now is None else now)
-    wrong += [f"another host with this name, {h['id']}, is approved" for h in twins if h["access_state"] == "approved"]
+    wrong += [f"another host with this name, {h.get('id')}, is approved" for h in twins if h.get("access_state") == "approved"]
     if wrong:
         e = Fail("approve-host: refused, nothing sent: " + "; ".join(wrong))
         e.report = report  # main prints what the hub showed, so the operator can look
@@ -1204,7 +1226,7 @@ def approve_host(c: Client, hid: str, name: str, revision: int, account: str, so
         report.update(status=st, body={k: _scalar(out[k]) for k in APPROVE_BODY_FIELDS if k in out}
                       if isinstance(out, dict) else type(out).__name__)
     except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the approval may have committed
-        report.update(status=None, error=f"{type(e).__name__}: {e}"[:200])
+        report.update(status=None, error=_failure(e))
     after, err = _read_back(lambda: approval_hosts(c, hid))
     if err:
         report.update(approved=None, readBackError=err)
@@ -1606,7 +1628,7 @@ def main() -> int:
         try:
             msg, closed = logout(c)
         except Exception as e:  # noqa: BLE001 - no answer to the logout must not hide what the OP ended with
-            msg, closed = f"logout failed: {type(e).__name__}", False
+            msg, closed = f"logout failed: {_failure(e)}", False
         print(f"relay-admin-call: {msg}", file=sys.stderr)
         if not closed:
             rc = rc or 4  # the operator's DB revoke still deletes the session; the caller must know
