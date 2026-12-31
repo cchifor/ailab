@@ -872,6 +872,24 @@ reality, and runs every test and every generator of this work after each one. A 
 off fails there, and not on `main`. It takes minutes, so `.gitea/workflows/relay-agent-path-of-merges.yaml` runs it, in
 parts, when a file of this work changes. `--list` shows the merges, `--only <pattern>` runs one test along the path.
 
+A pull request can also change only files that this work shares with the rest of the repository: `inventory/hosts.yml`,
+`ansible/site.yml`, the `justfile`, a Proxmox host's `ansible/host_vars/`, the reviewers' defaults. Every merge is still made then,
+and the tests run after the last one alone, when it touches no line there
+
+- that has the name `relay_agent` or `relay-agent`,
+- that stands under a key, a list entry or a recipe with it, or
+- that is itself a key, a list entry or a recipe with such a line under it, before the change or after it.
+
+The log of each part begins with `SHORT` or `whole`, and why. A green part that says `SHORT` has tested nothing after the merges
+before the last. On the tree as it is, the offline check and `script-tests` run the same tests for the same pull request. A commit
+of `main` is always tested whole, and so are a change that the program cannot read and one of a `.gitattributes` file.
+
+**A line beside one with the name counts as one of others**, and that is meant: the `tags` of a play whose `roles` name one of this
+work, for example. The merges of the path change only the lines of this work, so such a change is the same after each of them, and
+the tests after the last one judge it. And it is the name that counts, not whose line it is. The reviewers' owner-only list has
+entries for this work without it, such as `inventory/`: a change of one is tested the short way. The tests that ask whether that list
+is complete run after the last merge too, and in the offline check.
+
 ## The pages behind this one
 
 | Page | Holds |
