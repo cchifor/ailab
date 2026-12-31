@@ -4,6 +4,9 @@
 **end-to-end browser SSO pending the user's Cloudflare DNS/Access step (below).**
 **Relates to:** ADR 0007 (exposure: Cloudflare Access + Tailscale).
 
+> **Amendment 2026-12-30:** Tailscale is removed (ADR 0007, amendment of that day). Where the text below names it as the private
+> path, the LAN is the one that is left. Nothing of this decision changes with it: the issuer is the same on every path.
+
 ## Context
 Grafana and Open WebUI each had their own login; "log in once" was the goal. The lab already has two
 partial SSO layers — Cloudflare Access (public edge) and Tailscale (private mesh) — but neither gives a

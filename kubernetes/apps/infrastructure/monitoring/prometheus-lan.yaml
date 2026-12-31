@@ -13,7 +13,7 @@
 # exposes the full Prometheus HTTP API — read access to all cluster metrics
 # plus remote-write ingestion — to the LAN. Accepted because (a) the mgmt
 # LAN is single-operator/private and node IPs have no WAN route (public
-# ingress stays cloudflared/tailscale-only, see apps/edge); (b) the
+# ingress stays cloudflared-only, see apps/edge); (b) the
 # mutating endpoints (delete_series/snapshot) stay off — they require
 # prometheusSpec.enableAdminAPI, which kube-prometheus-stack.yaml does NOT
 # set; (c) every path-scoped alternative adds a moving part this cluster

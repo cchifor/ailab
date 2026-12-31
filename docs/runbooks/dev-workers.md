@@ -68,9 +68,9 @@ rollbacks live there). No dev-worker runs on ai-node3 any more.
 ## The operator VM (`dev-operator`)
 
 The VM the operator session runs on instead of the owner's workstation (2026-12-27, owner decision):
-`dev-operator` (created as `operator-1`, renamed 2026-12-28), vmid 4210 on ai-node2, `192.168.0.13` (user `c4`). The same tofu module and base image
-as the dev workers (`role = "operator"` in `dev_worker_nodes`, tag `operator`), but **not a dev-worker
-slot**:
+`dev-operator` (created as `operator-1`, renamed 2026-12-28), vmid 4210 on ai-node2, `192.168.2.13` on the
+Infra VLAN 2 since C2 (user `c4`). The same tofu module and base image as the dev workers
+(`role = "operator"` in `dev_worker_nodes`, tag `operator`), but **not a dev-worker slot**:
 
 - `scripts/check-slot-enumerations.py` counts only `dev-worker-N` keys, so it is outside the slot
   lists (OpenBao dev-worker roles, platform access, helmtest, per-slot Gitea logins).
@@ -78,6 +78,19 @@ slot**:
   not `dev-worker-N`, and none of the fleet features belong on this VM: no shared LAN web-terminal
   password, no public `dwN.chifor.me` tunnel, no platform observer, no helmtest namespace, no
   dev-worker OpenBao policy. SSH only, with keys.
+- On `Infra` by a hand retag (`infra_vlan_guests`, `kubernetes/infra/dev-workers/infra-vlan.tf`). The
+  undo is by hand too, in the move's order:
+  1. On the guest, still running: the netplan back to Home, not applied:
+     `sudo sed -i -e 's#"192\.168\.2\.13/24"#"192.168.0.13/24"#' -e 's#via: "192\.168\.2\.1"#via: "192.168.0.1"#' /etc/netplan/50-cloud-init.yaml && sudo netplan generate`.
+     Then `sudo grep -rn '192\.168\.' /etc/netplan/` shows only `"192.168.0.13/24"` and `via: "192.168.0.1"`.
+  2. On ai-node2: `qm set 4210 --ipconfig0 ip=192.168.0.13/24,gw=192.168.0.1 --name dev-operator`, then
+     `qm cloudinit update 4210`.
+  3. A graceful stop: `qm shutdown 4210 --timeout 180`, until `qm status 4210` says `stopped`.
+  4. While it is stopped: `qm set 4210 --net0 virtio=BC:24:11:A9:3E:2E,bridge=vmbr0,firewall=0` (no tag),
+     then `qm start 4210`.
+
+  The same change takes `dev-operator` out of `infra_vlan_guests`: otherwise a full apply of the module
+  retags the NIC to VLAN 2.
 - Its guest configuration is `ansible/dev-operator.yml` (role `dev_operator`, `just dev-operator`), never
   `just dev-workers`. The role imports `dev_worker`'s task files one by one for the same tool set as a dev
   worker (packages, Docker, tmux, Node, Claude Code, Codex, the toolchains, kubectl/helm/k9s, gh), and
@@ -292,10 +305,6 @@ below).
   `kubernetes/apps/infrastructure/monitoring/*-node.yaml`; silence the guest's TargetDown during its move), Gatus,
   the `dw1`–`dw4` edge backends and cloudflared rules, `scripts/check-ci-runners.py`, and `edge_lan_resolver_server`
   (`192.168.0.1`; `192.168.3.1` for the moved groups).
-- **An owner decision, not in these commits: the tailnet route.** `kubernetes/apps/edge-connector/connector.yaml`
-  advertises only `192.168.0.0/24` (and `10.55.0.0/24`) to the tailnet, so tailnet access to a guest ends when it
-  moves. Adding `192.168.3.0/24` changes a live file and needs a route approval outside the repo (the Tailscale admin
-  console, or an autoApprovers rule): the owner decides, and `connector.yaml` stays as it is for C1 until then.
 
 ### Per guest
 
@@ -4455,7 +4464,7 @@ networks are drawn from the pool.
 - docker: `docker run --rm hello-world`
 - tmux: `tmux ls` shows `main`; the dashboard is the `sessions` session (`claude-dashboard`)
 - ttyd: `https://dwN.chifor.me` (CF Access login) from anywhere, or `https://192.168.0.N/` on
-  LAN/Tailscale (trust the Caddy local-CA cert, then the `c4` web login) — see § "Remote access"
+  the LAN (trust the Caddy local-CA cert, then the `c4` web login) — see § "Remote access"
 - metrics: `curl -s localhost:9100/metrics | head`
 - agents (both `c4` + `claude-agent`): `which claude codex` resolve under `~/.npm-global/bin`;
   `claude --version`, `codex --version`; `getfacl ~/.claude ~/.codex` shows c4 `rx`
@@ -4479,7 +4488,7 @@ checked the WebSocket's Origin (plans/2026-09-28-dw-web-terminal-auth-and-file-p
 | Path | URL | Authentication |
 |---|---|---|
 | Public (anywhere) | `https://dwN.chifor.me` (Homepage **Dev Workers** tile) | Cloudflare Access login; the worker then validates Access's JWT itself |
-| LAN / Tailscale | `https://192.168.0.N/` (`https://dev-worker-N/`) | web login `c4` + the fleet LAN password, once per browser session |
+| LAN | `https://192.168.0.N/` (`https://dev-worker-N/`) | web login `c4` + the fleet LAN password, once per browser session |
 | SSH | `ssh c4@192.168.0.N` | unchanged (keys) |
 
 **How the gate works** (`ansible/roles/dev_worker/tasks/web_gate.yml`, `templates/Caddyfile.j2`).

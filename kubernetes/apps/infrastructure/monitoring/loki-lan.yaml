@@ -14,7 +14,7 @@
 # EXPOSURE TRADE-OFF (deliberate, and wider than prometheus-lan's): a NodePort cannot
 # path-scope, so this exposes Loki's whole HTTP API to the mgmt LAN — push AND query. Accepted
 # on the same grounds prometheus-lan documents: the mgmt LAN is single-operator/private and node
-# IPs have no WAN route (public ingress stays cloudflared/tailscale-only, see apps/edge), and
+# IPs have no WAN route (public ingress stays cloudflared-only, see apps/edge), and
 # every path-scoped alternative needs a moving part this cluster does not run (no LAN ingress
 # controller or LoadBalancer exists). Two differences worth stating plainly:
 #   * Loki here is single-binary with auth_enabled=false, so anything on the LAN can WRITE logs
