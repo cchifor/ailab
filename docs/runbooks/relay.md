@@ -1136,24 +1136,26 @@ python scripts/relay-operator.py call approve-host <host-uuid> --expect-name dev
 ```
 
 - **Before.** It reads the hosts once and refuses, sending nothing, unless exactly one host has the ID and it carries
-  the exact name and revision, `access_state: pending`, `revoked: true` (the hub stores every waiting host that way, and
-  the approval sets it to false), `lifecycle_owner: external`, `owner_id: null`, `connect_origin` `anonymous` (no
-  connect code is bound to this request), and `metadata` with the exact account, scope `account` and `sockets` `[""]`
-  (the default socket). A missing field refuses, and so does a malformed row of any host. A refusal prints what the hub
-  showed. Any change of a request raises its revision, and the hub approves only the revision that was sent.
+  the exact name and revision, `access_state: pending`, an `expires_at` that is still to come (a request waits 24 hours),
+  `revoked: true` (the hub stores every waiting host that way, and the approval sets it to false),
+  `lifecycle_owner: external`, `owner_id: null`, `connect_origin` `anonymous` (no connect code is bound to this request),
+  and `metadata` with the exact account, scope `account` and `sockets` `[""]` (the default socket). A missing field
+  refuses, and so does a malformed row of any host. A refusal prints what the hub showed of the host, or which row is
+  malformed. Any change of a request raises its revision, and the hub approves only the revision that was sent.
 - **One host for each name.** It also refuses when another host with this name is approved already, and says its ID. The
   old entry of a machine that was set up anew still reads `approved`, also offline, until an administrator uses Block on
   it in Fleet; then run the call again. Waiting, expired and blocked hosts with the name are listed under `sameName`
   with their state and refuse nothing.
 - **One approval, read back.** It sends one `POST` and never repeats it, also not without an answer. Then it lists the
-  hosts again. Exit 0 only when the host reads `approved`, not revoked, at revision N+1, with everything else above as
-  before, and every other host is still listed with its name, state, owner and (outside Relay environments) revision.
-  The connector may connect within a second, so the host's `last_seen`, `online`, health and version are not judged; the
-  report prints version and platform.
+  hosts again. Exit 0 only when the host reads `approved`, not revoked, at revision N+1, with everything else above but
+  the expiry as before, and every other host is still listed with its name, state, owner and (outside Relay environments)
+  revision. The connector may connect within a second, so the host's `last_seen`, `online`, health and version are not
+  judged; the report prints version and platform.
 - **Exit 6: it was sent, and that is not what is known afterwards.** The hub refused it (a 409: another revision, no
   longer a live request, or a full host quota; the report prints the hub's own words), the read-back shows something
-  else, or the read-back failed. Do not send it again: read the host with `list-hosts --match ID` first. When the host
-  reads `approved` and only another host changed, look at that one before the next approval.
+  else, or the read-back failed (no answer, or a malformed row). Do not send it again: read the host with
+  `list-hosts --match ID` first. When the host reads `approved` and only another host changed, look at that one before the
+  next approval.
 - **Exit 1, 3 or 7 of `call`** can stand in the place of the 6 (it was cut off, the revoke was not confirmed, or the
   Lease was not surely its own). Then `sent` in the report says whether the approval went out; without a report, read the
   host with `list-hosts --match ID` before anything else.

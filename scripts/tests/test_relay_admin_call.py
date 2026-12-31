@@ -5,7 +5,9 @@ import io
 import json
 import pathlib
 import sys
+import time
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 _MOD_PATH = pathlib.Path(__file__).resolve().parents[1] / "relay-admin-call.py"
@@ -1684,18 +1686,29 @@ AP_PATH = f"/api/connectors/{AP_HOST}/authorize"
 AP_CODE = {"kind": "code", "mintedBy": AP_PERSON, "minterName": "SECRET-MINTER", "confirmed": True}
 
 
+def in_seconds(n):
+    """A time as the hub writes one, N seconds from now."""
+    at = datetime.fromtimestamp(time.time() + n, timezone.utc)
+    return at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def waiting(meta=None, **over):
     """A host whose access request waits, as GET /api/connectors shows it (hostColumns, hostOrigins, online, health). The
     state, revoked, revision, owner of the lifecycle, times that are null, version, platform and scope are those of the
-    first real one (2026-12-31)."""
+    first real one (2026-12-31). The hub gives a request 24 hours."""
     h = host(id=AP_HOST, name=AP_NAME, access_state="pending", revoked=True, revision=1, last_seen=None,
-             requested_at="2026-12-31T09:00:00.000Z", expires_at="2027-01-01T09:00:00.000Z", decided_at=None,
+             requested_at=in_seconds(-3600), expires_at=in_seconds(23 * 3600), decided_at=None,
              owner_id=None, self_approved_by=None, owner_can_delete=False, owner_name=None,
              connect_origin={"kind": "anonymous"}, capabilities=[], health=None,
              metadata={"platform": "linux/x86_64", "version": "0.31.3", "panes": [], "scope": "account",
                        "sockets": [""], "account": AP_ACCOUNT, "linger": True, **(meta or {})})
     h.update(over)
     return h
+
+
+def beside(h):
+    """A host() or env_host() with what the hub sends of every host and the other OPs do not read."""
+    return {"owner_id": None, "expires_at": None, "connect_origin": {"kind": "anonymous"}, **h}
 
 
 def without(h, field):
@@ -1713,8 +1726,8 @@ class FakeApprovals:
     def __init__(self, hosts=None, status=200, body=None, commits=None, raises=False, read_back=None, then=None,
                  breaks=None):
         self.breaks = breaks
-        self.hosts = [waiting(), host(id=OTHER_HOST, name="dev-worker-9", online=True, owner_id=None),
-                      env_host(id=AP_ENV_HOST, access_state="approved", revoked=False)] if hosts is None else hosts
+        self.hosts = [waiting(), beside(host(id=OTHER_HOST, name="dev-worker-9", online=True)),
+                      beside(env_host(id=AP_ENV_HOST, access_state="approved", revoked=False))] if hosts is None else hosts
         self.status, self.body, self.raises, self.read_back, self.then = status, body, raises, read_back, then
         self.commits = (status == 200) if commits is None else commits
         self.calls = []
@@ -1759,8 +1772,8 @@ class ApproveHost(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def approve(self, f, name=AP_NAME, revision=1, account=AP_ACCOUNT, decision=AP_DECISION):
-        return rac.approve_host(f, AP_HOST, name, revision, account, [""], decision)
+    def approve(self, f, name=AP_NAME, revision=1, account=AP_ACCOUNT, decision=AP_DECISION, now=None):
+        return rac.approve_host(f, AP_HOST, name, revision, account, [""], decision, now)
 
     def refused(self, f, **kw):
         with self.assertRaises(rac.Fail) as cm:
@@ -1807,13 +1820,14 @@ class ApproveHost(unittest.TestCase):
 
     def test_other_hosts_with_the_name_are_shown_and_only_an_approved_one_refuses(self):
         for state in ("blocked", "expired", "pending"):
-            f = FakeApprovals(hosts=[waiting(), host(name=AP_NAME, access_state=state), host(id=OTHER_HOST, name="x")])
+            f = FakeApprovals(hosts=[waiting(), beside(host(name=AP_NAME, access_state=state)),
+                                     beside(host(id=OTHER_HOST, name="x"))])
             out = self.approve(f)
             self.assertEqual((out["approved"], out["sameName"]), (True, [
                 {"id": HOST, "access_state": state, "online": False, "last_seen": SEEN_LONG_AGO}]))
         self.assertEqual(self.approve(FakeApprovals())["sameName"], [])
         for over in ({}, {"online": True}, {"revoked": True}, {"lifecycle_owner": "relay-environment"}):
-            f = FakeApprovals(hosts=[waiting(), host(name=AP_NAME, **over)])  # approved, under another ID
+            f = FakeApprovals(hosts=[waiting(), beside(host(name=AP_NAME, **over))])  # approved, under another ID
             self.assertEqual(self.refused(f), "approve-host: refused, nothing sent: another host with this name, "
                                               f"{HOST}, is approved")
         rc, out, _ = run_main(self.ARGV, f)
@@ -1866,7 +1880,59 @@ class ApproveHost(unittest.TestCase):
                                          "metadata.sockets is missing")):
             with self.subTest(why):
                 self.assertEqual(self.refused(FakeApprovals(hosts=[h])), no + why)
-        self.assertEqual(self.refused(FakeApprovals(hosts=[host()])), no + "the hub lists no host with this ID")
+        self.assertEqual(self.refused(FakeApprovals(hosts=[beside(host())])), no + "the hub lists no host with this ID")
+
+    def test_the_request_has_to_wait_still(self):
+        no = "approve-host: refused, nothing sent: expires_at is "
+        for h, why in ((without(waiting(), "expires_at"), "missing"),
+                       (waiting(expires_at=None), "None, not a time to come"),
+                       (waiting(expires_at="2026-12-31T09:00:00.000Z"), "'2026-12-31T09:00:00.000Z', not a time to come"),
+                       (waiting(expires_at="2999-01-01T00:00:00"), "'2999-01-01T00:00:00', not a time to come"),  # no zone
+                       (waiting(expires_at="tomorrow"), "'tomorrow', not a time to come"),
+                       (waiting(expires_at=32472144000000), "32472144000000, not a time to come"),
+                       (waiting(expires_at={"at": "x"}), "'<non-scalar>', not a time to come")):
+            with self.subTest(why):
+                f = FakeApprovals(hosts=[h])
+                self.assertEqual(self.refused(f), no + why)
+                rc, out, _ = run_main(self.ARGV, f)
+                self.assertEqual((rc, json.loads(out)["sent"], f.posts()), (2, False, []))
+        end = "2027-01-01T09:00:00.000Z"
+        self.assertIn("not a time to come", self.refused(FakeApprovals(hosts=[waiting(expires_at=end)]), now=rac.iso_epoch(end)))
+        self.assertTrue(self.approve(FakeApprovals(hosts=[waiting(expires_at=end)]), now=rac.iso_epoch(end) - 1)["approved"])
+
+    def test_another_row_without_the_hubs_form_refuses_before_and_is_unknown_after(self):
+        def other():
+            return beside(host(id=OTHER_HOST, name="dev-worker-9"))
+        rows = [(field, without(other(), field)) for field in ("revoked", "owner_id", "expires_at", "connect_origin")]
+        rows += [(field, {**other(), field: value}) for field, value in (
+            ("access_state", "waiting"), ("revoked", None), ("revoked", 0), ("lifecycle_owner", None), ("lifecycle_owner", "x"),
+            ("lifecycle_owner", ["external"]), ("owner_id", 5), ("owner_id", "x"), ("expires_at", "x"), ("expires_at", 5),
+            ("connect_origin", None), ("connect_origin", {}), ("connect_origin", "anonymous"), ("metadata", None), ("metadata", []))]
+        why = f"the row of host {OTHER_HOST} lacks the hub's form of "
+        rows = [(why + field, row) for field, row in rows]
+        rows += [("lacks the hub's host shape", without(other(), field)) for field in ("lifecycle_owner", "metadata", "name")]
+        for words, row in rows:
+            with self.subTest(words, row=row):
+                self.assertRegex(self.refused(FakeApprovals(hosts=[waiting(), row])), words + r"( \(.*\))?$")
+                f = FakeApprovals(hosts=[waiting(), other()], then=lambda hosts, row=row: hosts.__setitem__(1, row))
+                rc, out, err = run_main(self.ARGV, f)  # never an exception, and never a 2: it was sent
+                out = json.loads(out)
+                self.assertEqual((rc, out["sent"], out["approved"], len(f.posts())), (6, True, None, 1))
+                self.assertIn(words, out["readBackError"])
+                self.assertIn("state UNKNOWN", err)
+
+    def test_a_request_filed_anew_after_the_read_is_not_approved(self):
+        """The hub approves the revision that was read. The connector filed again before the POST came: the hub answers 409, and the
+        new request waits, whatever its revision is. Nothing is sent for it."""
+        for revision, more in ((2, []), (3, ["revision is 3, not 2"])):  # filed anew at once, or after it had expired
+            f = FakeApprovals(status=409, body={"error": "Host changed; review its current access state"}, then=lambda hosts,
+                              revision=revision: hosts[0].update(waiting({"version": "0.31.4"}), revision=revision))
+            rc, out, err = run_main(self.ARGV, f)
+            out = json.loads(out)
+            self.assertEqual((rc, out["status"], out["approved"], f.posts()), (6, 409, False, [(AP_PATH, {"revision": 1})]))
+            self.assertEqual(out["notAsWanted"], ["the hub refused the approval", "access_state is 'pending', not 'approved'",
+                                                  "revoked is True, not False", *more])
+            self.assertEqual((out["after"]["revision"], "Do not send it again" in err), (revision, True))
 
     def test_two_rows_or_a_malformed_list_refuse(self):
         lists = [[waiting(), waiting()], [waiting(), waiting(name="dev-worker-6")], [waiting(), None],
@@ -1936,7 +2002,7 @@ class ApproveHost(unittest.TestCase):
             self.assertEqual(out["otherHosts"]["changed"], {OTHER_HOST: list(over)})
         out = self.approve(FakeApprovals(then=lambda rows: rows.pop(1)))
         self.assertEqual((out["otherHosts"]["missing"], out["otherHostsUnchanged"]), ([OTHER_HOST], False))
-        out = self.approve(FakeApprovals(then=lambda rows: rows.append(host())))
+        out = self.approve(FakeApprovals(then=lambda rows: rows.append(beside(host()))))
         self.assertEqual((out["otherHosts"]["added"], out["otherHostsUnchanged"]), ([HOST], False))
 
     def test_main_exit_codes_and_what_it_prints(self):

@@ -558,6 +558,30 @@ class CallLifecycle(unittest.TestCase):
                 if revokes:  # killed after the grant, the same call ends with another code and with no more than its first line
                     self.assertTrue(trial.authority_left(-9, said.splitlines()[0]), said)
 
+    def test_the_trial_check_reads_from_a_4_whether_anything_is_left(self):
+        """A 4 is the admin tool's: the hub did not confirm its logout. The revoke of this call ends that session as well. The 4 stays
+        when the end of the SSO sessions fails too, and only the words say it."""
+        import relay_agent_trial_check as trial
+
+        def ends(uid):
+            return None
+
+        def fails(uid):
+            raise SystemExit("kcadm: no answer")
+        for what, revoked, sso, code, left in (
+                ("everything was taken back", ros.REVOKED, ends, 4, False),
+                ("the end of the SSO sessions failed", ros.REVOKED, fails, 4, True),
+                ("the revoke was not confirmed", "1 memberships, 0 sessions", ends, 3, True)):
+            with self.subTest(what):
+                self.setUp()
+                answers = iter([ros.REVOKED, revoked])  # the clearing before the grant, and the revoke
+                self.m.revoke, self.m.end_sso = lambda subject: next(answers), sso
+                with mock.patch.object(self.m.subprocess, "run", return_value=mock.Mock(
+                        returncode=4, stdout=b"ok", stderr=b"relay-admin-call: logout failed: TimeoutError\n")), \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    got = self.m.call(["list-fleets"])
+                self.assertEqual((got, trial.authority_left(got, err.getvalue())), (code, left), err.getvalue())
+
     def test_timed_out_container_is_removed_before_the_revoke(self):
         import subprocess as sp
 

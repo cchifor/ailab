@@ -107,20 +107,21 @@ OPs (the allowlist; nothing else is reachable):
                                         make, and only for the two names the APPROVE_DECISIONS entry KEY lists,
                                         dev-worker-5 and dev-worker-6, with the account it names: anything else is
                                         refused before a request is sent. GET /api/connectors: exactly one host has
-                                        ID, with exactly NAME, revision N, access_state `pending`, revoked true (as
-                                        every waiting host has it), lifecycle_owner `external`, owner_id null,
-                                        connect_origin `anonymous` (no connect code is bound to this request), and
-                                        metadata with ACCOUNT, scope `account` and the expected sockets (`default`
-                                        is [""], the default socket). A missing field refuses, and so does another
-                                        host with this name that is approved already. Then ONE POST
+                                        ID, with exactly NAME, revision N, access_state `pending`, an expires_at
+                                        that is still to come, revoked true (as every waiting host has it),
+                                        lifecycle_owner `external`, owner_id null, connect_origin `anonymous` (no
+                                        connect code is bound to this request), and metadata with ACCOUNT, scope
+                                        `account` and the expected sockets (`default` is [""], the default socket). A
+                                        missing field refuses, and so does a malformed row of any other host, or
+                                        another host with this name that is approved already. Then ONE POST
                                         /api/connectors/ID/authorize {revision}, never repeated, and GET again
                                         whatever the answer was: done only when the host reads approved, not
-                                        revoked, at revision N+1, everything else above the same, and every other
-                                        host is unchanged. The host may connect at once, so its last_seen, online,
-                                        health and version are not judged. Exit 6 when it was sent and this is not
-                                        what is known afterwards (the hub refused it, the read-back shows something
-                                        else, or it failed): read, do not send again. The report also lists the
-                                        other hosts with this name and their state.
+                                        revoked, at revision N+1, everything else above but the expiry the same, and
+                                        every other host is unchanged. The host may connect at once, so its
+                                        last_seen, online, health and version are not judged. Exit 6 when it was
+                                        sent and this is not what is known afterwards (the hub refused it, the
+                                        read-back shows something else, or it failed): read, do not send again. The
+                                        report also lists the other hosts with this name and their state.
                                         A host's approval stays valid when the approver's membership is gone. A
                                         grant, a creation policy and a delegation do not: Relay checks their approver
                                         again at every use (`approver_invalid`), so they stay out of this tool
@@ -1127,6 +1128,39 @@ def approval_mismatch(h: dict | None, want: dict) -> list[str]:
     return found
 
 
+def approval_expiry(h: dict | None, now: float) -> list[str]:
+    """Why the request is not one that still waits. The hub approves an unexpired request only (`authorizable` in
+    server/host-decisions.ts), and one without an expiry counts as expired there too."""
+    if h is None:
+        return []  # approval_mismatch has said it
+    if "expires_at" not in h:
+        return ["expires_at is missing"]
+    ends = iso_epoch(h["expires_at"])
+    return [] if ends is not None and ends > now else [f"expires_at is {_show(h['expires_at'])}, not a time to come"]
+
+
+def approval_hosts(c: Client, hid: str) -> dict[str, dict]:
+    """The hosts by ID. list_hosts_raw does not look at every field that the hub sends of a host (hostColumns,
+    lifecycle_owner, connect_origin): here they must have the hub's form too, for every host but HID, which approve_host
+    compares value by value. Not in list_hosts_raw: the other OPs do not read these fields, and take a row without them."""
+    hosts = {h["id"]: h for h in list_hosts_raw(c)}
+    for i, h in hosts.items():
+        owner, ends, origin = h.get("owner_id", ""), h.get("expires_at", ""), h.get("connect_origin")
+        right = {
+            "access_state": h["access_state"] in ("pending", "approved", "blocked", "expired"),
+            "revoked": isinstance(h.get("revoked"), bool),
+            "lifecycle_owner": h["lifecycle_owner"] in ("external", "relay-environment"),
+            "owner_id": owner is None or isinstance(owner, str) and UUID_RE.fullmatch(owner) is not None,
+            "expires_at": ends is None or iso_epoch(ends) is not None,
+            "connect_origin": isinstance(origin, dict) and isinstance(origin.get("kind"), str),
+            "metadata": isinstance(h["metadata"], dict),
+        }
+        if i != hid and not all(right.values()):
+            raise Fail(f"GET /api/connectors: the row of host {i} lacks the hub's form of "
+                       + ", ".join(f for f, ok in right.items() if not ok))
+    return hosts
+
+
 def _standing(h: dict) -> dict:
     """What must not change of a host nobody approved here. Not last_seen, online, health or metadata, which a running
     connector writes all the time, and not the revision of a Relay environment's host, which every lease renewal
@@ -1136,7 +1170,7 @@ def _standing(h: dict) -> dict:
 
 
 def approve_host(c: Client, hid: str, name: str, revision: int, account: str, sockets: list[str],
-                 decision: str) -> dict:
+                 decision: str, now: float | None = None) -> dict:
     """Refuses before sending (Fail), or sends ONE POST pinned to the reviewed revision and returns a report whose
     `approved` is True, False, or None when the read-back failed. The read-back decides whatever the hub answered, with
     one exception: after a 4xx the hub did not take this approval, so another one is not reported as this one. It never
@@ -1148,7 +1182,7 @@ def approve_host(c: Client, hid: str, name: str, revision: int, account: str, so
     # takes the POST for exactly this revision only, so one read right before it is enough.
     same = {"name": name, "lifecycle_owner": "external", "owner_id": None, "connect_origin": {"kind": "anonymous"},
             "metadata.account": account, "metadata.scope": "account", "metadata.sockets": sockets}
-    hosts = {h["id"]: h for h in list_hosts_raw(c)}
+    hosts = approval_hosts(c, hid)
     # The decision covers one host for each name, so an approved one refuses, also offline: the old entry of a machine
     # that was set up anew reads approved until an administrator blocks it. Waiting, expired and blocked ones do not.
     twins = [h for h in hosts.values() if h["name"] == name and h["id"] != hid]
@@ -1158,6 +1192,7 @@ def approve_host(c: Client, hid: str, name: str, revision: int, account: str, so
                                  for h in twins]}
     # `revoked` is true on every waiting host: the hub stores a request that way (server/access.ts), an approval ends it
     wrong = approval_mismatch(hosts.get(hid), {"access_state": "pending", "revoked": True, "revision": revision, **same})
+    wrong += approval_expiry(hosts.get(hid), time.time() if now is None else now)
     wrong += [f"another host with this name, {h['id']}, is approved" for h in twins if h["access_state"] == "approved"]
     if wrong:
         e = Fail("approve-host: refused, nothing sent: " + "; ".join(wrong))
@@ -1170,7 +1205,7 @@ def approve_host(c: Client, hid: str, name: str, revision: int, account: str, so
                       if isinstance(out, dict) else type(out).__name__)
     except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the approval may have committed
         report.update(status=None, error=f"{type(e).__name__}: {e}"[:200])
-    after, err = _read_back(lambda: {h["id"]: h for h in list_hosts_raw(c)})
+    after, err = _read_back(lambda: approval_hosts(c, hid))
     if err:
         report.update(approved=None, readBackError=err)
         return report
