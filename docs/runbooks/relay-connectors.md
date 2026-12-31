@@ -7,6 +7,11 @@ rewrite its identity/token/service settings, approve access, enable ACP launches
 or start an agent. Relay's R0 rollout remains incomplete until the actual worker
 inventory, logout/reboot and fresh hub heartbeat checks pass.
 
+On a host the program is `/opt/relay/connector/<sha>/relay-connector`. `<sha>` is the whole SHA-256 of that file, all 64
+characters as `sha256sum` prints them, and the role names the directory in the same way. (The 16 characters in a state
+path, `f765a05a957da5b4`, are something else: the start of the SHA-256 of the hub's address.) Nothing puts the program on
+`PATH`: where this page writes `relay-connector` alone, it means that file.
+
 ## Release and inventory
 
 **Relay v0.31.3** (release workflow run 221360, 2026-12-31, source
@@ -81,10 +86,11 @@ tmux clients in the old way, also when the role restarts it, so nobody may watch
    old connector by the new unit's `KillMode` (checked with systemd 252), but that connector ends its tmux clients
    itself then, in the old way. A host that `service install` set up restarts once too, although its `--check` run says
    that nothing changes.
-3. **Look at it.** `relay-connector --state <state file> status --json` says `"state": "fresh"`, `"connected": true` and
-   version 0.31.3, `systemctl --user show relay-connector-<UUID>.service -p KillMode` says `KillMode=mixed`, its log has
-   no line about `KillMode=control-group`, and the tmux server is the one noted. Open a pane in Relay and leave it: it
-   is still the same tmux server.
+3. **Look at it.** `/opt/relay/connector/<sha>/relay-connector --state <state file> status --json`, with the amd64 hash
+   above as `<sha>`, says `"state": "fresh"` at the top level, and inside `"status"` it says `"connected": true` and
+   `"version": "0.31.3"`. `systemctl --user show relay-connector-<UUID>.service -p KillMode` says `KillMode=mixed`, its
+   log has no line about `KillMode=control-group`, and the tmux server is the one noted. Open a pane in Relay and leave
+   it: it is still the same tmux server.
 
 **Roll back** to v0.10.11 with one change on main: `relay_connector_release` in
 `ansible/roles/relay_connector/defaults/main.yml` gets that version and the three values below. Nothing else changes,
@@ -381,13 +387,15 @@ unsupported by this role; establish approval through the existing connector/hub
 workflow before adoption rather than inferring it from a missing field. Do not copy a worker token
 into Ansible variables, logs or operator handoff files.
 
-## Current inventory (2026-10-14)
+## Current inventory
 
 Each dev-worker has its pin in `ansible/host_vars/dev-worker-N.yml`. The pins record each
-identity's `service` block as read back on the host. The owner approved all four account-scope
-identities in Relay on 2026-10-14 at 13:33 UTC, before the pins merged. Each identity's local
-`phase` was `approved` when the pin was written, so the role's phase check passes. The installed
-version is whatever the role last applied (`/opt/relay/connector/applied-<UUID>.json`), not this table.
+identity's `service` block as read back on the host. The owner approved the account-scope
+identities of dev-worker-1 to -4 in Relay on 2026-10-14 at 13:33 UTC, before the pins merged. Those of
+dev-worker-5 and -6 were approved on 2026-12-31 at 20:11 and 20:12 UTC. Each identity's local `phase` was
+`approved` before its pin merged, so the role's phase check passes. The installed version is whatever the
+role last applied (`/opt/relay/connector/applied-<UUID>.json`), not this table.
+`scripts/tests/test_relay_connector_hosts.py` holds the pins and this table together.
 
 | Worker | Installation UUID | State file | Sockets | Origin of the installation |
 |---|---|---|---|---|
@@ -395,6 +403,8 @@ version is whatever the role last applied (`/opt/relay/connector/applied-<UUID>.
 | dev-worker-2 | `14123362-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['']` (default) | new 2026-10-14 |
 | dev-worker-3 | `47405392-…` | `~/.local/state/relay/relay.chifor.me/connector.json` | `['']` (default) | migrated from the v0.2.2 `join` runner in tmux session `relay-chifor` (removed) |
 | dev-worker-4 | `a7366b7a-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['/tmp/tmux-1000/default']` | service mode since 2026-10-04. Its install recorded the default socket's explicit path |
+| dev-worker-5 | `95347d33-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['']` (default) | new 2026-12-31 |
+| dev-worker-6 | `2dcb4728-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['']` (default) | new 2026-12-31 |
 
 dev-worker-1 and dev-worker-3 kept their original state paths: `service install --state` on the
 existing identity keeps the UUID and credential, and only the scope change needed a fresh approval.
@@ -418,6 +428,72 @@ The controller binary lives in the WSL converge clone's sibling directory,
 `~/.ailab-converge/artifacts/relay-connector/v<version>/relay-connector-linux-amd64`, fetched on
 Windows (WSL has no internet) and checked against the pinned SHA-256. Pass it with
 `-e relay_connector_source=…`; it is not committed.
+
+## Enrol a new host
+
+The role adopts an identity and never makes one. A new host gets its identity once, with the pinned connector's own
+`service install`, and a Relay administrator approves it. Do one host at a time, and use the pinned binary from the
+start: the hub's `/downloads/connector/` holds only the connector of the hub's own release, so the file comes from the
+pinned release in the forge. A connected host shares the tmux sessions of the account on the configured sockets.
+
+1. **The binary.** On the controller, `sha256sum` of the file named above must print the pinned amd64 hash: `<sha>`
+   below, with all its 64 characters. Put it where the role puts it, from `ansible/`:
+
+   ```sh
+   ansible <host> -b -m ansible.builtin.file -a "path=/opt/relay/connector/<sha> state=directory owner=root group=root mode=0755"
+   ansible <host> -b -m ansible.builtin.copy -a "src=<file> dest=/opt/relay/connector/<sha>/relay-connector owner=root group=root mode=0755"
+   ```
+
+   On the host, `sha256sum /opt/relay/connector/<sha>/relay-connector` prints `<sha>` again. Do not start it otherwise.
+2. **What the host needs**, read as the execution user: `tmux -V` says 3.2 or later, `loginctl show-user "$USER"
+   --property=Linger --value` says `yes`, `systemctl --user is-system-running` answers `running` or `degraded`,
+   `curl -sS https://relay.chifor.me/health` answers `{"status":"ok"}` and not the edge's 403 page, and
+   `ls ~/.local/state/relay ~/.config/relay-connector` finds neither directory (an identity that is there is adopted,
+   not replaced).
+3. **What Relay needs:** Settings > Connect > "Anonymous host requests" is "Allow". With "Require a connect code", an
+   operator or administrator gets a code first (Connect host > Linux host > "Get connect code"; it is good for 15
+   minutes). As the execution user, `/opt/relay/connector/<sha>/relay-connector claim save --url https://relay.chifor.me`
+   asks for it without showing it and prints the path of its file, which step 4 needs. Without a code `service install`
+   still ends well, and the journal says "This Relay takes new hosts only with a connect code from the console"; the
+   connector asks again every 5 minutes.
+4. **Ask**, as the execution user, with one of the two:
+
+   ```sh
+   # "Allow":
+   /opt/relay/connector/<sha>/relay-connector service install --url https://relay.chifor.me --name <host>
+   # "Require a connect code":
+   /opt/relay/connector/<sha>/relay-connector service install --url https://relay.chifor.me --name <host> --claim-file <path that claim save printed>
+   ```
+
+   It prints the unit `relay-connector-<UUID>.service`, the state file and "Boot persistence verified". The UUID is the
+   installation id. The credential stays in the state file (0600) and is never printed.
+5. **Approve**, as a Relay administrator, at `https://relay.chifor.me/#/fleet?selected=host:<UUID>` (the connector prints
+   the same page without the host). Compare the installation id, the account and the sockets with step 4, then "Approve
+   host…" and "Approve host". A request expires after 24 hours; the connector then asks again by itself, for 7 days,
+   with the same installation id. When its journal says "No approval in 7 days", a restart of the unit
+   (`systemctl --user restart relay-connector-<UUID>.service`) asks again. The requests of dev-worker-5 and -6 were approved
+   without the browser, with `approve-host` ([relay.md](relay.md#operator-automation-identity-just-in-time-admin-2026-11-16),
+   "Approving a host an owner decision names"), under a decision for these two names alone.
+6. **Check**, as the execution user:
+
+   ```sh
+   /opt/relay/connector/<sha>/relay-connector --state <state file> status --json | jq -c '{state, connected: .status.connected, version: .status.version}'
+   jq -c '{id, phase, service}' <state file>
+   ```
+
+   The first says `fresh`, `true` and the pinned version, the second `approved` with the name, the sockets and the
+   account. Never print the whole state file: it holds the credential.
+7. **Pin:** the UUID goes into `ansible/host_vars/<host>.yml` and the table above. Once that is merged, converge as below.
+   The first converge finds the unit as the role writes it, and changes at most its mode or its directory's. It restarts
+   the connector once all the same, because the role has no receipt of this host yet. The state file stays as it is, and
+   a second converge reports `changed=0`. If `--check --diff` shows a line of the unit, stop there: `service install`
+   writes a proxy from its environment or its options into the unit, and a CA bundle, and the role's unit has neither.
+
+**Back out** at any step: `/opt/relay/connector/<sha>/relay-connector --state <state file> service uninstall`, as the
+execution user, stops and removes the unit and keeps the identity. After step 7, first take the block out of
+`ansible/host_vars/<host>.yml` and the row out of the table, in one request, and uninstall when it is merged; a converge
+would install the unit again. In Relay, "Block…" refuses a request that waits, and "Revoke…" cuts an approved host off;
+"Unblock host" there makes a new request of the same identity. A new identity starts with the state directory removed.
 
 ## Converge one worker
 
