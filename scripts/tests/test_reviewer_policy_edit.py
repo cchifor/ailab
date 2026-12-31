@@ -729,6 +729,8 @@ class ReviewerPolicyEditTest(unittest.TestCase):
                 ("the entry of cchifor/ailab is not a list of paths", compact(paths(NEW[0]))),
                 ("the entry of cchifor/ailab is not a list of paths", compact(paths([".gitea/workflows/", 7]))),
                 ("does not name repositories", compact(policy(owner_approval_paths_by_repo=["cchifor/ailab"]))),
+                ("does not name repositories", compact(policy(owner_approval_paths_by_repo={}))),
+                ("the file has no 'cchifor/ailab'", compact(policy(owner_approval_paths_by_repo={"cchifor/other": ["mise.toml"]}))),
                 ("the file has no 'cchifor/ailab'", compact(policy(owner_approval_paths_by_repo={"cchifor/Ailab": []}))),
                 ("the file has no 'owner_approval_paths_by_repo'",
                  compact({k: v for k, v in policy().items() if k != "owner_approval_paths_by_repo"})),
@@ -768,7 +770,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
                 with self.assertRaisesRegex(tool.Refused, why):
                     tool.changed(self.before)
         # No lists any more, or something else in their place: a refusal like the others, and no error of the program.
-        for value in ("gone", None, [], 7):
+        for value in ("gone", None, [], {}, 7):
             with self.subTest(value=value):
                 tool.paths_join = lambda p, value=value: (decided(p), p.pop("owner_approval_paths_by_repo"), value == "gone" or p.update(
                     owner_approval_paths_by_repo=value))
@@ -778,12 +780,14 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         self.assertEqual(json.loads(tool.changed(self.before)), AFTER)
 
     def test_the_paths_are_entries_of_the_roles_list(self):
-        # The role's list is the reviewed one: the entries stand there in the same spelling, wherever in the list they are.
+        # The role's list is the reviewed one: the entries stand there in the same spelling, wherever in the list they are. And each
+        # is a file of this checkout, so this test is red too when one of the scripts goes or gets another name.
         with open(ROLE, encoding="utf-8") as f:
             role = yaml.safe_load(f)["pr_reviewer_owner_approval_paths_by_repo"]
         tool = self.module()
         self.assertEqual((tool.PATHS_OF, tool.NEW_PATHS), ("cchifor/ailab", NEW))
-        self.assertEqual([path for path in NEW if path not in role["cchifor/ailab"] or not os.path.isfile(os.path.join(REPO, path))], [])
+        self.assertEqual([path for path in NEW if path not in role["cchifor/ailab"]], [], "not in the role's list")
+        self.assertEqual([path for path in NEW if not os.path.isfile(os.path.join(REPO, path))], [], "not a file of this checkout")
 
     def test_the_difference_shows_nested_values_removals_and_empty_containers(self):
         # The printer as a change needs it that removes, empties or nests (the dsh change did all three).

@@ -42,8 +42,8 @@ import tempfile
 from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# `before`, as the operator read it on 2026-12-31: `git rev-parse main`, then `git rev-parse main:policy.json`. The first is the
-# id of the COMMIT, the second that of the FILE. They look the same, and neither is accepted in the other's place.
+# `before`, as the operator read it: `git rev-parse main`, then `git rev-parse main:policy.json`. The first is the id of the
+# COMMIT, the second that of the FILE. They look the same, and neither is accepted in the other's place.
 BEFORE_COMMIT = "181d80b8abdaa85abce0fdf7e485baa9cdfdcb31"
 BEFORE_BLOB = "e5796ed696cdbdfd38673e7721ca5a62a245dccc"
 BEFORE_SHA256 = "2d7f620f80ccdf61d7ce96ca54e2df600a1bcacb4d7a1d43d391b6543b603a71"
@@ -73,7 +73,7 @@ def plain(path):
 
 def paths_join(policy):
     lists = policy[LISTS]
-    need(isinstance(lists, dict), f"{LISTS} does not name repositories")
+    need(isinstance(lists, dict) and lists, f"{LISTS} does not name repositories")
     paths = lists[PATHS_OF]
     need(isinstance(paths, list) and all(isinstance(p, str) for p in paths), f"the entry of {PATHS_OF} is not a list of paths")
     # Only an exact entry counts as there. Another spelling is refused, neither taken as done nor added beside: such a file is
@@ -106,7 +106,7 @@ def changed(raw):
     other = {key for key in old.keys() | new.keys() if old.get(key) != new.get(key)} - allowed
     need(not other, f"the change would also touch {', '.join(sorted(other))}")
     # The one key that may change holds the lists of all repositories: one of them gets the new entries, at its end.
-    need(isinstance(new.get(LISTS), dict), f"{LISTS} would not name repositories any more")
+    need(isinstance(new.get(LISTS), dict) and new[LISTS], f"{LISTS} would not name repositories any more")
     was, now = dict(old[LISTS]), dict(new[LISTS])
     wanted, got = [*was.pop(PATHS_OF), *NEW_PATHS], now.pop(PATHS_OF, None)
     need(now == was, "the change would also touch the list of another repository")
