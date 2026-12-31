@@ -151,7 +151,7 @@ git ls-remote https://github.com/cchifor/ailab.git refs/heads/main
 The forge runs on as before the merge. What waits: the Flux layer `apps` waits for HelmRelease `gitea`, and says so after 15 minutes.
 Until the key is there
 
-- `edge-proxy`, `edge-certificates`, `edge-connector` and `relay-budget-authority` take no change, because they depend on `apps`. What
+- `edge-proxy`, `edge-certificates` and `relay-budget-authority` take no change, because they depend on `apps`. What
   they have brought up keeps running;
 - a change of another app in `apps` is applied, but late, because every run waits 15 minutes for the forge;
 - no change of the forge's own release goes out, not even an urgent image.
