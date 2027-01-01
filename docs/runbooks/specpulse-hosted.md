@@ -3033,6 +3033,49 @@ With no Job listed it runs nothing but the site's own Recreate. Both builds have
 changes how a statement is made, not what it stores, so `c44c86b9` reads everything that
 `679ecf76` wrote.
 
+2027-01-01: moves from `679ecf76` (specpulse `7982e610`, publish run 219477) to `81900531` (specpulse `bb7d0e9c`,
+publish run 222605). In between are #293, #294 and #295. The standalone takes the same build in a pull request of its
+own, which was merged and checked first. This one is not merged while a run is in progress on this site. The merge
+restarts the site (Recreate): visitors see 503 until the new pod is Ready.
+
+- **The list of the validation page answers for a window with a negative size** (#295). SQLite reads a negative
+  `LIMIT` as "no limit" and PostgreSQL refuses one, so the list failed on a workspace on PostgreSQL for such a
+  window. It now sends the same ordered statement without a limit and takes the window from its rows; a size of 0
+  or more sends what it sent before.
+- **`specpulse history clear` runs on PostgreSQL** (#294). That is a command of the standalone's command line: the
+  hosted site's processes (`web`, `provision`) and its commands do not call it, and nobody runs it here as part of
+  the roll.
+- **#293 changes records and comments alone.**
+- **No migration**, for a workspace or for the identity database, and no change of the schema. No new dependency
+  (the release of SQLAlchemy is the same pin, `2.1.10`), setting, environment variable or Secret.
+- **No restore point is taken for this roll, and no Job runs.** A release without a migration does not wait for a
+  dump, and `kubernetes/apps/specpulse-hosted-move` lists no Job.
+- **The nightly copy of the registry runs in this image too**, as before: `copy.py` imports the standard library
+  alone, and the image's Python and SQLite are the base image's, unchanged.
+- **Pins:** the four image lines of `app/deployment.yaml` (`prepare`, `migrate`, `web` and `provision`), the digest
+  in `kubernetes/apps/specpulse-hosted-move/kustomization.yaml`, which a test keeps equal to them, `IMAGE` in
+  `scripts/tests/test_specpulse_hosted_phase2.py`, and the digest in `registry-copy/kustomization.yaml`, which the
+  nightly copy of the registry runs in and a test keeps equal to the site's. Never the install Job.
+
+**After the merge** the steps are those of the entry above ("2026-12-30: moves from `c44c86b9`"), with its five
+commands unchanged and these values in its steps: the digest that the first and the third command print is
+`sha256:81900531e1cd7015aa6fad87e55895d69e262be72ab26ad166e6e0567686b78b`
+(while the first still prints `679ecf76...`, Flux has not applied the merge yet); in step 4 the member also opens
+the validation page of one feature set; step 6, the comparison of the times, is not repeated for this release,
+which changes no statement of a page that is opened there apart from that list; step 7, the first copy of the
+registry on the new image, is done as written. When `rollout status` ends with
+`error: deployment "specpulse-hosted" exceeded its progress deadline` and not with its own timeout, the Deployment
+keeps that condition and the command answers at once, so it is not run again as a wait: the pod is watched in its
+place (`K get pod -l app.kubernetes.io/name=specpulse-hosted -w`), for at most 10 minutes more and only while it is
+still starting with 0 restarts, and `K get deploy specpulse-hosted -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'`
+prints `Available=True` and `Progressing=True NewReplicaSetAvailable` once the pod is Ready.
+
+**Going back to `679ecf76` is the revert of this pin's pull request**, which puts
+`sha256:679ecf765c9cbd48750177225745f4009a23ea8ceda19a432e102c5a904530c7` back in the places that "Pins" names,
+the comment over `IMAGE` included. With no Job listed it runs nothing but the site's own Recreate. Both builds have
+the same schema and store the same rows, so `679ecf76` reads everything that `81900531` wrote. Under `679ecf76` the
+list of the validation page fails again for a window with a negative size.
+
 ## Delete the old restore points
 
 **All but the newest two are deleted**, by the owner's decision of 2026-12-26. That replaces the earlier decision that the
