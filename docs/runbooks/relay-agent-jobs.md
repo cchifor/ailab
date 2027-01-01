@@ -693,19 +693,20 @@ says.** What is such a reason stands in the relay repository, `docs/plans/2026-1
 is the order, and not the end.** The command ends with 0 when the hub has taken it. With another end it says what to do, and the same id is used
 again. From then on Relay makes no new machine. The guest of a start that is under way gets no key, but its VM can run on without one until
 about six minutes after the approval, and the page goes on saying "Starting", also when it is gone. An agent that is "Ready" loses its key for
-Relay at once. The one for the model is withdrawn at the Router, which can take longer, and its VM is removed. All of that is done when
-`call list-fleets` says `stopped` or `failed` for the agent, and not before. Until then it says `held`, for up to five minutes after the VM is
-gone, and after a pause that is no fault. So the operator looks at the host, and changes nothing there. The VM of a start is still there at
-minute 15, or another one five minutes after the pause: ask the authors of this list. A last resort on the host is the operator's own decision
-and stands in their own list.
+Relay at once. The one for the model is withdrawn at the Router, which can take longer, and the site's agent removes its VM. All of that is
+done when `call list-fleets` says `stopped` or `failed` for the agent, and not before. Until then it says `held`, for up to five minutes after
+the VM is gone, and after a pause that is no fault. So the operator looks at the host, and changes nothing there. The VM of a start is still
+there at minute 15, or another one five minutes after the pause: ask the authors of this list. **While the pod of the site's agent does not run
+(A), nothing stops or deletes a paused VM**: the operator looks at that pod first. If it cannot be brought back at once, a last resort on the
+host is the operator's own decision.
 
-**Stop the run** means: the approver clicks "Stop agent" and approves it (as in 14), or the operator pauses the site (C, the third act), which
-removes an agent that runs. For an ordinary reason neither is done before the page says "Ready" or minute 8 has come (9). It is the same
-where this list says stop in 9 and 12: only the clicks of 14 count there. What 14 waits for, the looks of 11 and 13, `following` and the
-lines of the watch, belongs to a good run, and nobody waits for it here. Then read the host. A machine that nobody can account for is left
-standing for the operator. Both ways ask the site's agent for the same delete, and neither needs the Job of 1. An agent that says "Failed"
-has no "Stop agent": for it there is 9. After the third act the site stays paused. To end that is an act of its own, with a new id: the one
-of 7 was carried out, and it ends no later pause.
+**Stop the run** means: the approver clicks "Stop agent" and approves it (as in 14), or the operator pauses the site (C, the third act), and
+the site's agent then removes an agent that runs. For an ordinary reason neither is done before the page says "Ready" or minute 8 has come
+(9). It is the same where this list says stop in 9 and 12: only the clicks of 14 count there. What 14 waits for, the looks of 11 and 13,
+`following` and the lines of the watch, belongs to a good run, and nobody waits for it here. Then read the host. A machine that nobody can
+account for is left standing for the operator. Both ways ask the site's agent for the same delete, and neither needs the Job of 1. An agent
+that says "Failed" has no "Stop agent": for it there is 9. After the third act the site stays paused. To end that is an act of its own, with a
+new id: the one of 7 was carried out, and it ends no later pause.
 
 **After a stopped run** the approver removes the agent (17) and deletes the fleet (22), after the operator's word on the host (16): an empty
 fleet holds the one place of the site. The Job of 1 acts once, so before the next run both pull requests of 1 are needed again: one takes the
@@ -717,7 +718,7 @@ and removed all the same (14 to 17); its card says what the watch would have sai
 ```sh
 # A  the Job that deletes the pod of the site's agent
 kubectl --context admin@ai -n relay-vm-agent logs job/relay-vm-agent-recovery
-# the pod of the site's agent itself and its log, only when a stop does not end (14, 15)
+# the pod of the site's agent itself and its log, when a stop does not end (14, 15), and after a pause for a reason of safety
 kubectl --context admin@ai -n relay-vm-agent get pods
 kubectl --context admin@ai -n relay-vm-agent logs deployment/relay-vm-agent -c agent
 # B
