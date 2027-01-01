@@ -1191,6 +1191,8 @@ class Image(Case):
         artifact = f"sha256:{letter * 64}" if letter else None
         text, count = re.subn(r"(?m)^  (relay_artifact|artifact): .*$", rf"  \1: {artifact or 'null'}", text)
         self.assertEqual(count, 2, "the pin, and what CI writes for it")
+        text, count = re.subn(r"(?m)^  version: \S+$", "  version: v0.29.0", text)  # a release line without a VM agent, so CI has no value of it
+        self.assertEqual(count, 1)
         (self.root / self.INPUTS).write_bytes(text.encode())
         released = self.root / runtime.GUEST_RELEASE  # CI writes this one too
         released.write_bytes(runtime.pretty({**json.loads(released.read_bytes()), "artifact": artifact}).encode())
