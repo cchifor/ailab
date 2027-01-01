@@ -1674,6 +1674,78 @@ class ScheduledRuns(Base):
         self.scan(now=NOW + 660)
         self.assertEqual(self.verdict("ci.yml"), (0, 300))
 
+    def test_a_rerun_below_a_skipped_or_queued_run_keeps_it_red(self):
+        """Review of #3079: the shown run need not be the newest run."""
+        self.runs().extend([mk_sched(300, "failure"), mk_sched(299, "success")])
+        self.scan()
+        self.runs()[0].update(status="in_progress", conclusion="")
+        self.runs().insert(0, mk_sched(301, "skipped"))
+        self.runs().insert(0, mk_sched(302, status="queued", conclusion=""))
+        self.scan(now=NOW + 60)
+        self.assertEqual(self.verdict("ci.yml"), (1, 300))
+
+    def test_two_live_runs_keep_it_red_until_one_of_them_has_a_verdict(self):
+        """Review of #3079: run 300 is rerun while the next night's 301 is live."""
+        self.runs().extend([mk_sched(300, "failure"), mk_sched(299, "success")])
+        self.scan()
+        self.runs()[0].update(status="in_progress", conclusion="")
+        self.runs().insert(0, mk_sched(301, status="in_progress", conclusion=""))
+        self.scan(now=NOW + 60)
+        self.assertEqual(self.verdict("ci.yml"), (1, 300))
+        self.runs()[0].update(status="completed", conclusion="success", completed_at=ts(NOW + 600))
+        self.scan(now=NOW + 660)
+        self.assertEqual(self.verdict("ci.yml"), (0, 301))  # a newer run with a verdict wins
+
+    def test_a_restart_during_a_rerun_keeps_it_red(self):
+        """The shown run id is in the state ConfigMap, so a new pod keeps the verdict too."""
+        self.runs().extend([mk_sched(300, "failure"), mk_sched(299, "success")])
+        self.scan()
+        saved = json.loads(self.store.data[app.SCHEDULED_SHOWN_KEY])
+        self.assertEqual(saved, {"cchifor/platform:ci.yml": {"id": 300, "failed": 1, "completed": NOW - 3600}})
+        app._SCHEDULED_SHOWN.clear()
+        self.metrics = app.Metrics()  # a new pod
+        self.runs()[0].update(status="in_progress", conclusion="")
+        self.scan(now=NOW + 60)
+        self.assertEqual(self.verdict("ci.yml"), (1, 300))
+        self.assertEqual(self.metrics.get("scheduled_run_completed_timestamp_seconds", self.w("ci.yml")), NOW - 3600)
+
+    def test_the_shown_ids_are_written_on_their_own_and_only_when_they_change(self):
+        self.store.seed(runner_seen=seen_lost(), disabled="false")
+        self.runs().append(mk_sched(300, "failure"))
+        self.scan()
+        first = len(self.store.writes)
+        self.assertEqual(self.store.data["disabled"], "false")  # an operator's key is kept
+        self.assertEqual(json.loads(self.store.data[app.SCHEDULED_SHOWN_KEY])["cchifor/platform:ci.yml"]["id"], 300)
+        # The scan's own saves come first and carry no shown ids; the last write adds them.
+        self.assertTrue(all(app.SCHEDULED_SHOWN_KEY not in d for _, d in self.store.writes[:-1]))
+        self.scan(now=NOW + 60)
+        # Unchanged: the second scan makes only its own saves, one write fewer than the first.
+        self.assertEqual(len(self.store.writes) - first, first - 1)
+        self.assertEqual(json.loads(self.store.data[app.SCHEDULED_SHOWN_KEY])["cchifor/platform:ci.yml"]["id"], 300)
+
+    def test_an_unreadable_shown_record_reads_as_absent(self):
+        rec = {"id": 300, "failed": 1, "completed": 5.0}
+        raw = json.dumps({"a:x.yml": rec, "b:y.yml": {"id": "300", "failed": 1}, "c:z.yml": {"id": 1, "failed": 2},
+                          "d:w.yml": 300})
+        self.assertEqual(app._persisted_shown({app.SCHEDULED_SHOWN_KEY: raw}), {"a:x.yml": rec})
+        self.assertEqual(app._persisted_shown({app.SCHEDULED_SHOWN_KEY: "{not json"}), {})
+        self.assertEqual(app._persisted_shown({app.SCHEDULED_SHOWN_KEY: "[1]"}), {})
+        self.assertEqual(app._persisted_shown(None), {})
+
+    def test_a_failed_save_of_the_shown_ids_is_counted_and_the_scan_goes_on(self):
+        store = self.store
+        real = store.write
+
+        def write(data, rv):
+            if app.SCHEDULED_SHOWN_KEY in data:
+                raise app.StateError("injected write failure")
+            return real(data, rv)
+        store.write = write
+        self.runs().append(mk_sched(300, "failure"))
+        self.assertTrue(self.scan()["ok"])
+        self.assertEqual(self.verdict("ci.yml"), (1, 300))
+        self.assertEqual(self.metrics.get("scheduled_state_errors_total"), 1)
+
     def test_a_workflow_with_no_finished_run_has_no_verdict(self):
         self.runs().append(mk_sched(300, status="queued", conclusion=""))
         self.scan()

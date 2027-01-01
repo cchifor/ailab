@@ -66,6 +66,7 @@ ntfy      alertname=CIRunnerPausedPastDeadline severity=critical runner=ci-runne
 ntfy      alertname=CIScheduledRunFailed severity=warning repo=cchifor/platform workflow=ci.yml
 ntfy-low  alertname=CIRunnerPauseRecordUnused severity=warning runner=ci-runner-9 reason=ai-node3
 ntfy-low  alertname=CIScheduledRunOverdue severity=warning repo=cchifor/platform workflow=contract.yml
+ntfy-low  alertname=CIScheduledRunNeverFinished severity=warning repo=cchifor/platform workflow=ci.yml
 ntfy-low  alertname=CIScheduledRunStatusStale severity=warning repo=cchifor/platform workflow=contract.yml
 
 # RelayAgentSourceNotChecked is a max by (name), RelayAgentControllerStopped a min by (namespace). They go to both: the

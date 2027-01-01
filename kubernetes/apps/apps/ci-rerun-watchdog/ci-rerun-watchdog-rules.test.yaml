@@ -261,9 +261,41 @@ tests:
               description: "The scheduled runs of ci.yml in cchifor/platform have not been read completely for more than 30 minutes, so CIScheduledRunFailed cannot fire for it. ci_rerun_watchdog_scheduled_observe_errors_total counts the failed reads; `kubectl --context admin@ai -n ci-rerun-watchdog logs deploy/ci-rerun-watchdog | grep 'scheduled runs'` names the call (a 404 is a listed workflow file that does not exist)."
 
   - interval: 1m
-    name: ScheduledRunOverdue fires when the newest finished run is over 27h old, not on a fresh one
+    name: a red read by the old pod that the new pod reads green during a roll never pages
     input_series:
-      # ci.yml last finished at t=0; contract.yml at 1600m.
+      # The old pod read run 299 red until 3m and is gone after; the new pod reads run 310 green from 2m,
+      # each read newer than the old pod's.
+      - series: 'ci_rerun_watchdog_scheduled_run_failed{job="ci-rerun-watchdog", instance="10.244.0.10:8128", repo="cchifor/platform", workflow="ci.yml"}'
+        values: "1+0x3"
+      - series: 'ci_rerun_watchdog_scheduled_run_id{job="ci-rerun-watchdog", instance="10.244.0.10:8128", repo="cchifor/platform", workflow="ci.yml"}'
+        values: "299+0x3"
+      - series: 'ci_rerun_watchdog_scheduled_run_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8128", repo="cchifor/platform", workflow="ci.yml"}'
+        values: "0+60x3"
+      - series: 'ci_rerun_watchdog_scheduled_workflow_listed{job="ci-rerun-watchdog", instance="10.244.0.10:8128", repo="cchifor/platform", workflow="ci.yml"}'
+        values: "1+0x3"
+      - series: 'ci_rerun_watchdog_scheduled_run_failed{job="ci-rerun-watchdog", instance="10.244.0.11:8128", repo="cchifor/platform", workflow="ci.yml"}'
+        values: "_x2 0+0x20"
+      - series: 'ci_rerun_watchdog_scheduled_run_id{job="ci-rerun-watchdog", instance="10.244.0.11:8128", repo="cchifor/platform", workflow="ci.yml"}'
+        values: "_x2 310+0x20"
+      - series: 'ci_rerun_watchdog_scheduled_run_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.11:8128", repo="cchifor/platform", workflow="ci.yml"}'
+        values: "_x2 150+60x20"
+      - series: 'ci_rerun_watchdog_scheduled_workflow_listed{job="ci-rerun-watchdog", instance="10.244.0.11:8128", repo="cchifor/platform", workflow="ci.yml"}'
+        values: "_x2 1+0x20"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CIScheduledRunFailed
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: CIScheduledRunFailed
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: CIScheduledRunStatusStale
+        exp_alerts: []
+
+  - interval: 1m
+    name: ScheduledRunOverdue fires when the newest finished run is over 27h old, not on a fresh one; NeverFinished when none has finished for 27h
+    input_series:
+      # ci.yml last finished at t=0; contract.yml at 1600m; airlock-e2e.yml is read but has never finished.
       - series: 'ci_rerun_watchdog_scheduled_run_completed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8128", repo="cchifor/platform", workflow="ci.yml"}'
         values: "0+0x1700"
       - series: 'ci_rerun_watchdog_scheduled_run_completed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8128", repo="cchifor/platform", workflow="contract.yml"}'
@@ -272,7 +304,28 @@ tests:
         values: "0+60x1700"
       - series: 'ci_rerun_watchdog_scheduled_run_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8128", repo="cchifor/platform", workflow="contract.yml"}'
         values: "0+60x1700"
+      - series: 'ci_rerun_watchdog_scheduled_run_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8128", repo="cchifor/platform", workflow="airlock-e2e.yml"}'
+        values: "0+60x1700"
+      - series: 'ci_rerun_watchdog_scheduled_workflow_listed{job="ci-rerun-watchdog", instance="10.244.0.10:8128", repo="cchifor/platform", workflow="ci.yml"}'
+        values: "1+0x1700"
+      - series: 'ci_rerun_watchdog_scheduled_workflow_listed{job="ci-rerun-watchdog", instance="10.244.0.10:8128", repo="cchifor/platform", workflow="contract.yml"}'
+        values: "1+0x1700"
+      - series: 'ci_rerun_watchdog_scheduled_workflow_listed{job="ci-rerun-watchdog", instance="10.244.0.10:8128", repo="cchifor/platform", workflow="airlock-e2e.yml"}'
+        values: "1+0x1700"
     alert_rule_test:
+      - eval_time: 1600m
+        alertname: CIScheduledRunNeverFinished
+        exp_alerts: []
+      - eval_time: 1630m
+        alertname: CIScheduledRunNeverFinished
+        exp_alerts:
+          - exp_labels: { severity: warning, repo: cchifor/platform, workflow: airlock-e2e.yml }
+            exp_annotations:
+              summary: "ci-rerun-watchdog has found no finished scheduled airlock-e2e.yml run of cchifor/platform's default branch for 27 hours"
+              description: "The watchdog reads the scheduled runs of airlock-e2e.yml in cchifor/platform (SCHEDULED_WORKFLOWS in kubernetes/apps/apps/ci-rerun-watchdog/deployment.yaml), but none on the default branch has finished in more than 27 hours, so CIScheduledRunFailed cannot fire for it. Check that the workflow has a `schedule:` trigger on the default branch and that its scheduled runs start and finish: https://git.chifor.me/cchifor/platform/actions?workflow=airlock-e2e.yml"
+      - eval_time: 1660m
+        alertname: CIScheduledRunStatusStale
+        exp_alerts: []
       - eval_time: 1640m        # 27h20m old, under for: 30m
         alertname: CIScheduledRunOverdue
         exp_alerts: []

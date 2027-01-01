@@ -806,11 +806,18 @@ def observe_runner_status(api, cfg, metrics, runners, now, seen=None):
 # What a finished run's conclusion says. `skipped` is neither (a run whose every job was skipped), so it
 # is passed over, and the run before it stands.
 SCHEDULED_VERDICT = {"success": 0, "failure": 1, "cancelled": 1}
-# (repo, workflow) -> id of the run whose verdict this process published last. A live re-attempt of that
-# run (a rerun keeps the run's id) leaves its verdict standing until the rerun ends, instead of falling
-# back to the run before. In memory only: after a pod restart during a rerun, the run before stands
-# until the rerun ends.
+# "repo:workflow" -> {"id", "failed", "completed"}: the run whose verdict is published, and that verdict.
+# While that run is live again (a rerun keeps the run's id) and no newer run has a verdict, its verdict
+# stands, instead of falling back to the run before; a read that finds no verdict publishes it too. Kept
+# in memory and in the state ConfigMap under SCHEDULED_SHOWN_KEY, so a new pod publishes it during a
+# rerun as well. The key is written on its own (persist_scheduled_shown): a fresh read of the ConfigMap
+# plus this key, never the scan's in-memory ledgers.
+SCHEDULED_SHOWN_KEY = "scheduled_shown"
 _SCHEDULED_SHOWN = {}
+
+
+def _shown_key(repo, workflow):
+    return "%s:%s" % (repo, workflow)
 
 
 def _scheduled_on(runs, branch):
@@ -832,34 +839,81 @@ def newest_scheduled_verdict(runs, branch):
 
 def scheduled_verdict_run(runs, branch, shown_id=None):
     """The run whose verdict to publish now, or None to leave the published one as it is: None when
-    the newest scheduled run is a live re-attempt of the run already shown, or when no run has a
-    verdict at all."""
+    the run already shown is live again (a rerun) and no newer run has a verdict, whatever newer runs
+    are queued, live or skipped; None too when no run has a verdict at all. A newer run with a verdict
+    always wins."""
     ours = _scheduled_on(runs, branch)
-    newest = max(ours, key=lambda r: r["id"]) if ours else None
-    if newest is not None and newest.get("status") != STATUS_DONE and newest["id"] == shown_id:
+    best = newest_scheduled_verdict(ours, branch)
+    shown = next((r for r in ours if r["id"] == shown_id), None) if shown_id is not None else None
+    if shown is not None and shown.get("status") != STATUS_DONE and (best is None or best["id"] < shown["id"]):
         return None
-    return newest_scheduled_verdict(ours, branch)
+    return best
 
 
 def observe_scheduled_workflow(api, metrics, repo, workflow, branch, now):
     """Read one workflow and publish its verdict. Raises ApiError; the caller counts it."""
-    key = (repo, workflow)
+    key = _shown_key(repo, workflow)
     runs = api.scheduled_runs(repo, workflow, branch,
                               stop=lambda chunk: newest_scheduled_verdict(chunk, branch) is not None)
-    run = scheduled_verdict_run(runs, branch, _SCHEDULED_SHOWN.get(key))
-    labels = {"repo": repo, "workflow": workflow}
+    rec = _SCHEDULED_SHOWN.get(key)
+    run = scheduled_verdict_run(runs, branch, rec["id"] if rec else None)
     if run is not None:
-        metrics.set("scheduled_run_failed", SCHEDULED_VERDICT[run["conclusion"]], labels)
-        metrics.set("scheduled_run_id", run["id"], labels)
-        completed = parse_ts(run.get("completed_at"))
-        if completed is not None:
-            metrics.set("scheduled_run_completed_timestamp_seconds", completed, labels)
-        _SCHEDULED_SHOWN[key] = run["id"]
+        rec = {"id": run["id"], "failed": SCHEDULED_VERDICT[run["conclusion"]],
+               "completed": parse_ts(run.get("completed_at"))}
+        _SCHEDULED_SHOWN[key] = rec
+    labels = {"repo": repo, "workflow": workflow}
+    if rec is not None:
+        metrics.set("scheduled_run_failed", rec["failed"], labels)
+        metrics.set("scheduled_run_id", rec["id"], labels)
+        if rec["completed"] is not None:
+            metrics.set("scheduled_run_completed_timestamp_seconds", rec["completed"], labels)
     metrics.set("scheduled_run_observed_timestamp_seconds", now, labels)
 
 
-def observe_scheduled_runs(api, cfg, metrics, now):
-    """Observe every listed workflow, each on its own. Never raises."""
+def _persisted_shown(data):
+    """The shown records in the state ConfigMap; an unreadable key or entry reads as absent."""
+    raw = (data or {}).get(SCHEDULED_SHOWN_KEY)
+    try:
+        v = json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+    out = {}
+    for k, rec in (v.items() if isinstance(v, dict) else ()):
+        if (isinstance(k, str) and isinstance(rec, dict) and isinstance(rec.get("id"), int)
+                and rec.get("failed") in (0, 1)
+                and (rec.get("completed") is None or isinstance(rec.get("completed"), (int, float)))):
+            out[k] = {"id": rec["id"], "failed": rec["failed"], "completed": rec.get("completed")}
+    return out
+
+
+def persist_scheduled_shown(store, metrics, shown):
+    """Write `shown` under SCHEDULED_SHOWN_KEY when the ConfigMap holds something else: a fresh read and
+    a write of that read plus this one key, so nothing else the scan holds is written, and an operator's
+    keys are kept. A missing ConfigMap (the scan's own save creates it) or a conflict waits for the next
+    scan; a failure is counted. Never raises."""
+    try:
+        data, rv = store.read()
+        if data is None or _persisted_shown(data) == shown:
+            return
+        data = dict(data)
+        data[SCHEDULED_SHOWN_KEY] = json.dumps(shown, sort_keys=True)
+        store.write(data, rv)
+    except Exception as e:  # noqa: BLE001 - StateError, or anything else: the scan goes on
+        metrics.inc("scheduled_state_errors_total")
+        log.warning("scheduled runs: the shown run ids were not saved: %s: %s", type(e).__name__, e)
+
+
+def observe_scheduled_runs(api, cfg, metrics, now, store=None, state_data=None):
+    """Observe every listed workflow, each on its own, then save the shown run ids. Never raises.
+    `state_data` is the state ConfigMap as this scan loaded it: after a restart, the shown ids come
+    from it."""
+    if not cfg.scheduled_workflows:
+        return
+    listed = [_shown_key(repo, workflow) for repo, workflow in cfg.scheduled_workflows]
+    persisted = _persisted_shown(state_data)
+    for key in listed:
+        if key not in _SCHEDULED_SHOWN and key in persisted:
+            _SCHEDULED_SHOWN[key] = persisted[key]
     branches = {}
     for repo, workflow in cfg.scheduled_workflows:
         labels = {"repo": repo, "workflow": workflow}
@@ -874,6 +928,10 @@ def observe_scheduled_runs(api, cfg, metrics, now):
             metrics.inc("scheduled_observe_errors_total", labels)
             log.warning("scheduled runs not observed repo=%s workflow=%s: %s: %s",
                         repo, workflow, type(e).__name__, e)
+    if store is not None:
+        shown = {k: _SCHEDULED_SHOWN[k] for k in listed if k in _SCHEDULED_SHOWN}
+        if shown != persisted:
+            persist_scheduled_shown(store, metrics, shown)
 
 
 # --- metrics --------------------------------------------------------------------------------
@@ -909,6 +967,7 @@ METRIC_HELP = {
     "scheduled_run_completed_timestamp_seconds": ("gauge", "Unix time that run completed, by repo and workflow."),
     "scheduled_run_observed_timestamp_seconds": ("gauge", "Unix time of the last complete read of the workflow's scheduled runs, by repo and workflow."),
     "scheduled_observe_errors_total": ("counter", "Reads of a workflow's scheduled runs that failed, by repo and workflow. The scan itself goes on."),
+    "scheduled_state_errors_total": ("counter", "Saves of the shown scheduled run ids to the state ConfigMap that failed; the next scan tries again."),
 }
 PREFIX = "ci_rerun_watchdog_"
 
@@ -998,6 +1057,8 @@ def init_metrics(metrics, cfg):
     for repo, workflow in cfg.scheduled_workflows:
         metrics.touch("scheduled_observe_errors_total", {"repo": repo, "workflow": workflow})
         metrics.set("scheduled_workflow_listed", 1, {"repo": repo, "workflow": workflow})
+    if cfg.scheduled_workflows:
+        metrics.touch("scheduled_state_errors_total")
     for repo in cfg.repos:
         for mode in ("live", "dry_run"):
             metrics.touch("reruns_total", {"repo": repo, "mode": mode})
@@ -1518,8 +1579,9 @@ def scan(api, store, cfg, now=None, metrics=None):
         # runner_seen carries the pause starts that observe_runners stamped this scan.
         if sc.runners is not None:
             observe_runner_status(api, cfg, metrics, sc.runners, now, seen=state.runner_seen)
-        # The scheduled runs need no runner list; they are read last, and never raise either.
-        observe_scheduled_runs(api, cfg, metrics, now)
+        # The scheduled runs need no runner list; they are read last, and never raise either. Their shown
+        # run ids are saved on their own, after the scan's state save (persist_scheduled_shown).
+        observe_scheduled_runs(api, cfg, metrics, now, store=store, state_data=state.data)
     summary["ok"] = True
     metrics.set("last_scan_timestamp_seconds", now)
     return summary
