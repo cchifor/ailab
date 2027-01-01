@@ -109,6 +109,9 @@ AILAB_MERGE_RULE = {
         "manifests / kustomize build + kubeconform (pull_request)",
         "rules-lint / promtool check rules (pull_request)",
         "script-tests / script unit tests (pull_request)",
+        "s2s-phase4 / S2S Phase 4 probe logic (offline) (pull_request)",
+        "edge-runtime / Edge registry, Caddyfile and proxy runtime (pull_request)",
+        "workbricks-c1-provision / Workbricks c1 OpenBao provision (pull_request)",
         "* (pull_request)",
     ],
     "enable_push": True,
@@ -1006,7 +1009,8 @@ class GiteaOwnerOpTest(unittest.TestCase):
         # wait: Gitea 28.4.0 posts `skipped`, which counts as passed. That the three have no filter is
         # test_promrule_spec.py's WorkflowTriggers.
         built = []
-        for name in ("manifests.yaml", "rules-lint.yaml", "script-tests.yaml"):
+        for name in ("manifests.yaml", "rules-lint.yaml", "script-tests.yaml", "s2s-phase4.yaml", "edge-runtime.yaml",
+                     "workbricks-c1-provision.yaml"):
             with open(os.path.join(REPO, ".gitea", "workflows", name), encoding="utf-8") as f:
                 text = f.read()
             jobs = text[text.index("\njobs:\n"):]

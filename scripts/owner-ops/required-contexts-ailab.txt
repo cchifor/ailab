@@ -3,10 +3,15 @@
 # The list scripts/owner-ops/ailab-main-merge-rule.ops makes the live rule require (owner decision 2026-12-26). It is
 # listed here before the act, so the gate never meets a required context it does not know. Whether the act has run:
 # GET /repos/cchifor/ailab/branches/main (readable by the non-admin workstation-bot), enable_status_check.
-# The first three reported on each of the last 225 merged pull requests (2026-12-18 to 2026-12-26). The last line is a
-# pattern: every other pull-request check that reported must have passed too.
+# The first three reported on each of the last 225 merged pull requests (2026-12-18 to 2026-12-26). The next three were
+# steps of manifests until #3071 split them out (2027-01-01); each reports on every pull request (no `paths:` filter), and
+# they joined the rule on 2027-01-02. The last line is a pattern: every other pull-request check that reported must have
+# passed too.
 # The gate also refuses if the live protection starts requiring a context that is not listed here.
 manifests / kustomize build + kubeconform (pull_request)
 rules-lint / promtool check rules (pull_request)
 script-tests / script unit tests (pull_request)
+s2s-phase4 / S2S Phase 4 probe logic (offline) (pull_request)
+edge-runtime / Edge registry, Caddyfile and proxy runtime (pull_request)
+workbricks-c1-provision / Workbricks c1 OpenBao provision (pull_request)
 * (pull_request)

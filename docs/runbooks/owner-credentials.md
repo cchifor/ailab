@@ -132,7 +132,7 @@ git grep -q '^start_checks() {' origin/main -- scripts/gitea-owner-merge.sh && e
 
 **Why these checks.** Gitea waits without end for a required check that nothing reports.
 
-- The three named workflows have no path filter. They reported on each of the last 225 pull requests merged into `main`
+- The three named workflows have no path filter (six since 2027-01-02, below). They reported on each of the last 225 pull requests merged into `main`
   (2026-12-18 to 2026-12-26). A pull request with a skip mark in its title or in its last commit message (`[skip ci]`,
   `[ci skip]`, `[no ci]`, `[skip actions]` or `[actions skip]`) gets none of them (`services/actions/notifier_helper.go`,
   line 280): take the mark away and push a commit without it. One that a job token opened gets none either (below).
@@ -277,7 +277,8 @@ scripts/gitea-api.sh GET /repos/cchifor/ailab/branches/main
   (`reviewer-codex`) and 3 (`chifor`), and `whitelist_user_i_ds` only 3. Gitea drops a user without the access from a list
   without an error. If 3 is missing in one of them, roll back at once. If 47 or 48 is missing, that bot has lost its access and
   can no longer merge, or its approval no longer counts: give the access back and run the act again, or roll back.
-- The second command runs as `workstation-bot`. It must show `enable_status_check` `true`, the four contexts,
+- The second command runs as `workstation-bot`. It must show `enable_status_check` `true`, the contexts of
+  `ailab-main-merge-rule.json` (four on 2026-12-26, seven since 2027-01-02),
   `required_approvals` still 1, `user_can_push` `false` and `user_can_merge` **`false`** (`true` before). Do not test a refusal
   with a real merge or push: if the rule were wrong, it would go through.
 - Then watch the next bot merge and the next Renovate pull request go through.
@@ -298,6 +299,16 @@ the override, then run steps 1 to 4 from `main`. Step 1 then shows the lists of 
 change must merge `main` in to report the new name. In that run step 4 shows two lines only, `status_check_contexts` and
 `updated_unix`. To go back, do not use the rollback file, which takes the whole rule away: revert the pull request that renamed
 the job, let the owner merge that with the override too (the live rule still wants the new name), and run the act again.
+
+**Adding a named check** takes the same three files and the same run of steps 1 to 4 from `main`, and the new workflow
+goes on the reviewer's owner-only list (`pr_reviewer_owner_approval_paths_by_repo`; `test_relay_agent_iac_manifests.py`
+holds each required check's workflow to it). The check must already report on every pull request: no `paths:` filter,
+and on `main` long enough that open pull requests have it. The bots can then merge the pull request under the old rule.
+Merge it just before the act: `gitea-owner-merge.sh` already wants the new check from the moment the file lists it.
+Step 4 shows two lines only, `status_check_contexts` and `updated_unix`. To go back, revert that pull request and run the
+act again; a pull request that lacks the new check waits until it merges `main` in.
+On 2027-01-02 this added `s2s-phase4`, `edge-runtime` and `workbricks-c1-provision`, three suites that were steps of
+`manifests` until #3071 split them out on 2027-01-01.
 
 **What the rule does not do.** It stops mistakes. It replaces neither the review nor care about who gets write access.
 

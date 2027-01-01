@@ -51,11 +51,14 @@ GATE = "CI / ci-gate (pull_request)"
 RELAY_CTX = "Verify / verify (pull_request)"  # scripts/owner-ops/required-contexts-relay.txt
 PUBLISH = "Publish Relay release / release (pull_request)"  # scripts/owner-ops/release-contexts-relay.txt
 RELEASE = "release/v0.26"
-# scripts/owner-ops/required-contexts-ailab.txt: three named checks, and a pattern over every pull-request check
+# scripts/owner-ops/required-contexts-ailab.txt: six named checks, and a pattern over every pull-request check
 REQUIRED_AILAB = [
     "manifests / kustomize build + kubeconform (pull_request)",
     "rules-lint / promtool check rules (pull_request)",
     "script-tests / script unit tests (pull_request)",
+    "s2s-phase4 / S2S Phase 4 probe logic (offline) (pull_request)",
+    "edge-runtime / Edge registry, Caddyfile and proxy runtime (pull_request)",
+    "workbricks-c1-provision / Workbricks c1 OpenBao provision (pull_request)",
     "* (pull_request)",
 ]
 RUN_URL = "/cchifor/platform/actions/runs/71276/jobs/471671"
@@ -1166,15 +1169,15 @@ class GiteaOwnerMergeTest(unittest.TestCase):
 
     @staticmethod
     def ailab_statuses(**overrides):
-        """A green cchifor/ailab head: the three checks every pull request runs. OVERRIDES: workflow name -> state, or
-        None for a check that never reported."""
-        states = {c: "success" for c in REQUIRED_AILAB[:3]}
+        """A green cchifor/ailab head: the named checks every pull request runs. OVERRIDES: workflow name (with _ for
+        -) -> state, or None for a check that never reported."""
+        states = {c: "success" for c in REQUIRED_AILAB if not c.startswith("*")}
         for c in states:
             states[c] = overrides.pop(c.split(" / ")[0].replace("-", "_"), states[c])
         states.update({f"{w.replace('_', '-')} / {w.replace('_', '-')} (pull_request)": s for w, s in overrides.items()})
         return [status(c, s, 100 + i) for i, (c, s) in enumerate(states.items()) if s is not None]
 
-    def test_ailab_needs_its_three_checks_and_every_other_pull_request_check_green(self):
+    def test_ailab_needs_its_named_checks_and_every_other_pull_request_check_green(self):
         rule = {"name": "main", "protected": True, "enable_status_check": True,
                 "status_check_contexts": list(REQUIRED_AILAB)}
         for label, statuses, code in (
@@ -1185,6 +1188,9 @@ class GiteaOwnerMergeTest(unittest.TestCase):
                 ("a path-filtered check that failed", self.ailab_statuses(runner_scripts="failure"), 3),
                 ("a named check that never reported", self.ailab_statuses(script_tests=None), 6),
                 ("a named check that failed", self.ailab_statuses(manifests="failure"), 3),
+                # one of the three suites split out of manifests (#3071), named since 2027-01-02
+                ("a split-out check that never reported", self.ailab_statuses(s2s_phase4=None), 6),
+                ("a split-out check that failed", self.ailab_statuses(workbricks_c1_provision="failure"), 3),
                 # a pull request that a job opened: Gitea starts no workflow for it, and the job's own status is no substitute
                 ("only the status a job posted about itself",
                  [status("relay-agent-automation / checks run before this commit was proposed", "success", 100)], 6)):
@@ -1193,7 +1199,8 @@ class GiteaOwnerMergeTest(unittest.TestCase):
                 self.scenario(repo="ailab", branch=rule, statuses=[statuses])
                 r = self.run_script("ailab", "7", HEAD, execute=False)
                 self.assertEqual(r.returncode, code, r.stdout + r.stderr)
-                self.assertIn("protection: main requires 4 context(s), all in the contexts file", r.stdout)
+                self.assertIn(f"protection: main requires {len(REQUIRED_AILAB)} context(s), all in the contexts file",
+                              r.stdout)
                 self.assert_nothing_but_reads()
 
     def test_hold_is_not_read_for_other_repositories(self):

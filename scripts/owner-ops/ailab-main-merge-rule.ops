@@ -9,8 +9,9 @@
 # main", has a command for the second (four lines, or do not run) and what the live rule must show first.
 # Run it only from a checkout of `main` that has these files: gitea-owner-merge.sh refuses a live rule that requires a
 # context required-contexts-ailab.txt lacks.
-# The three named contexts report on every pull request (no `paths:` filter; scripts/tests/test_promrule_spec.py holds
-# them to that, test_gitea_owner_op.py holds the names to the workflow files). Gitea waits without end for a named
+# The six named contexts report on every pull request (no `paths:` filter; scripts/tests/test_promrule_spec.py holds
+# them to that, test_gitea_owner_op.py holds the names to the workflow files). The last three joined on 2027-01-02:
+# that run of this file changed status_check_contexts and nothing else. Gitea waits without end for a named
 # context that nothing reports: its workflow or job was renamed, removed or never started. It does not wait for one
 # that a path filter left out: it posts `skipped`, which counts as passed, so a filter on one of the three would drop
 # that check without a sign. `* (pull_request)` is a pattern: every OTHER pull-request check that did report at the

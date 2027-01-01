@@ -202,10 +202,9 @@ class WorkflowTriggers(unittest.TestCase):
 class SuitesBesideManifests(unittest.TestCase):
     """Three suites that were steps of manifests.yaml run beside it since 2027-01-01, each a workflow of one job.
 
-    The merge rule names manifests, rules-lint and script-tests; the pattern `* (pull_request)` holds every other check
-    only when it reports, and waits for none that never does. So this test, which runs inside the named check
-    script-tests, is what turns red when one of the three is removed, renamed, filtered, unparseable, or no longer runs
-    its suite, or when manifests.yaml runs it a second time."""
+    Since 2027-01-02 the merge rule names all three too, so Gitea waits without end for one that is removed or renamed.
+    This test, which runs inside the named check script-tests, is what turns red first: when one of the three is removed,
+    renamed, filtered, unparseable, or no longer runs its suite, or when manifests.yaml runs it a second time."""
 
     SUITES = {  # file: (workflow name, job name, every command the job runs, one line each)
         "s2s-phase4.yaml": ("s2s-phase4", "S2S Phase 4 probe logic (offline)", (

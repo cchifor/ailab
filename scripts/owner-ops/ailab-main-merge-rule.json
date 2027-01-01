@@ -10,6 +10,9 @@
     "manifests / kustomize build + kubeconform (pull_request)",
     "rules-lint / promtool check rules (pull_request)",
     "script-tests / script unit tests (pull_request)",
+    "s2s-phase4 / S2S Phase 4 probe logic (offline) (pull_request)",
+    "edge-runtime / Edge registry, Caddyfile and proxy runtime (pull_request)",
+    "workbricks-c1-provision / Workbricks c1 OpenBao provision (pull_request)",
     "* (pull_request)"
   ],
   "enable_push": true,
