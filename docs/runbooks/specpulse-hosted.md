@@ -2996,12 +2996,14 @@ K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[
 2. The third command prints `prepare`, `migrate`, `web` and `provision`, each with
    `registry.chifor.me/specpulse/specpulse@sha256:679ecf765c9cbd48750177225745f4009a23ea8ceda19a432e102c5a904530c7`,
    and one pod alone.
-3. The fourth asks every 5 seconds for two minutes and ends with `STEADY:` and the pod's name with `web=true/0`
-   and `provision=true/0`: at every one of those reads both containers were Ready (Ready is the answer of
-   `/healthz`) and neither had restarted since the roll. It ends at once with `NOT STEADY:` and what it read when a
-   container is not Ready or has restarted: that is read as the timeout of step 1 is. Between
-   two reads 5 seconds pass, so a lapse shorter than that can go unseen here; the restart counts and the log of
-   step 5 would still show a container that fell.
+3. The fourth samples the pod every 5 seconds for two minutes and ends with `STEADY:` and the pod's name with
+   `web=true/0` and `provision=true/0`: at every one of those reads both containers were Ready (Ready is the answer
+   of `/healthz`) and neither had restarted since the roll. It ends at once with `NOT STEADY:` and what it read
+   when a container is not Ready or has restarted: that is read as the timeout of step 1 is. When it prints
+   neither line, kubectl itself failed (its error is on the screen): that is no result, and the command is run
+   again. It is a sample, not a proof of two unbroken minutes: between two reads 5 seconds pass, so a lapse
+   shorter than that can go unseen here; the restart counts and the log of step 5 would still show a container
+   that fell.
 4. A member of a workspace signs in and opens the dashboard, **Iterations**, and one feature set with its **History**
    and **Code** tabs, so that the log holds requests of this start.
 5. Only then the fifth command: it prints `web=0` and `provision=0`, then
