@@ -54,7 +54,7 @@ secret has a default.
 | `kubernetes/infra/relay-agent-identity/site.yaml` | What is recorded nowhere else: that the Proxmox API's certificate is verified, the signing key's name, whether a state passphrase may still be generated, the cloud image, the VM profile, the test VM, the name of each gate run | `scripts/relay_agent_site.py` |
 | `ansible/relay-agent-vm-image-inputs.yml` | What the image is built from: the digest of the guest artifact of one relay release. The release, its commit and the root filesystem's hash and size are generated from it | `scripts/relay_agent_guest_units.py` |
 | `ansible/host_vars/ai-node3.yml`, `ansible/host_vars/ai-node1.yml`, `ansible/host_vars/ai-node2.yml` | Each host's switches (`off`, `present`, `absent`), the minutes of notice before a network change, the storage paths of its health check | `scripts/tests/test_relay_agent_host_pull.py`, `scripts/tests/test_relay_agent_sdn_guard.py` |
-| `kubernetes/apps/relay-agent-pairing/approver.yaml` | R2: who approves a VM site by merging, the `sub` of the owner at the hub's sign-in service. Null in the draft | `scripts/relay_agent_pairing.py` |
+| `kubernetes/components/relay-vm-site-approvals/kustomization.yaml`, `resources` | R2: who approves a VM site by merging. The list names the encrypted file `approver.sops.yaml` beside it, with the `sub` of the owner at the hub's sign-in service. It ships empty, and the file is not there | `scripts/relay_agent_pairing.py` |
 | `kubernetes/components/relay-vm-site-approvals/approvals.json` | R2: the VM sites the hub accepts. Empty in the draft; each entry is a proposal of the automation that the owner merged | `scripts/relay_agent_pairing.py` |
 | `inventory/hosts.yml` | The Proxmox hosts and their addresses, which exist already | the readers above |
 
@@ -496,7 +496,7 @@ nobody types a code or copies a key.
 | 2 | `kubernetes/apps/relay-agent-pairing/collector-cronjob.yaml` (`scripts/relay_agent_pairing_collector.py`) | May get that one ConfigMap and nothing else there. Publishes its six public members, each in its form, in the read-only report as `/v1/site-approval-request.json`. Anything else is refused and not repeated |
 | 3 | `.gitea/workflows/relay-agent-pairing-review.yaml` (`scripts/relay_agent_pairing.py` `review`) | Has the hub's own program, from the hub image that `kubernetes/apps/apps/relay/relay.yaml` pins and without a network, write the entry into the approvals file. Proves that the file gained that entry and nothing else. Opens the pull request `relay-agent/site-approval`, with the label `no-automerge` |
 | 4 | `.gitea/workflows/relay-agent-pairing-check.yaml` | Checks the file. Once pairing by a commit is on, it also builds `kubernetes/apps/apps`, the tree that Flux builds the hub from, and refuses when the hub would get anything but this file, and asks the hub's own reader. A later component of the hub's overlay or a patch above it could change that, so it runs for a change of any component and of anything in that tree. That no other unit brings a second ConfigMap of that name is a question of the required check `manifests` |
-| 5 | The owner merges | That is the approval, in the name that `approver.yaml` gives |
+| 5 | The owner merges | That is the approval, in the name of the [approver](#the-approver) |
 | 6 | `kubernetes/components/relay-vm-site-approvals` | Gives the file to the hub, which pairs the site only when every member is as approved and the approver is an administrator of its tenant at that moment |
 
 A site that asks for nothing any more, an entry that is in the file already, and a report that is old or cannot be
@@ -513,6 +513,27 @@ component in the hub's overlay `kubernetes/apps/apps/relay/kustomization.yaml`. 
   same namespace as `kubernetes/apps/relay-agent-pairing/rbac.yaml`;
 - a runner that can pull the hub's image. Its Docker may need a login for that
   (`docs/runbooks/registry-cache.md`, "Pulling with Docker").
+
+### The approver
+
+An entry must name who approved it, as the hub's sign-in service does: `<issuer>|<subject>`. This repository is mirrored in
+public, and the owner's subject is nobody's business. So an entry has the words `{{.approver_subject}}` in its place, and
+External Secrets puts the subject in, inside the cluster, from a Secret that is encrypted in Git. The hub mounts the result.
+
+The operator runs one command, once, and the owner only merges what it wrote. The subject is that of the owner's account at the hub,
+which the hub knows since the owner's first sign-in: the operator reads it there (table `users`, column `subject`, what stands after the `|`).
+The command asks for it and never takes it as an argument:
+
+```bash
+python3 scripts/relay_agent_pairing.py approver
+```
+
+It needs `sops`, encrypts for the cluster's key (`.sops.yaml`), writes `approver.sops.yaml` and lists it in the component. The
+two changed files go into the pull request of the switch. An entry with a subject written out is refused. A wrong subject opens
+nothing: the hub approves a site only when the subject is an administrator of its tenant at that moment.
+
+The hub's log names the digest of the approvals file. It is that of the file the hub mounts, with the subject in it, and not
+that of the file in Git.
 
 ### The site input of relay's VM agent
 
@@ -584,7 +605,7 @@ password and deleting the owner's own data stay the owner's.
 | 27 | Switch the Flux units on. One pull request may hold several: they wait for each other by `dependsOn`, and none has a source before `relay-agent-source` brings it | Owner merges; operator proposes | A pull request that sets `suspend: false`, once the conditions of `docs/runbooks/relay-agent-applier.md` are met and recorded there. With `relay-agent-release` go the two lines of the schedule of `.gitea/workflows/relay-agent-plan-review.yaml`, which are a comment until then; a test refuses one without the other | field: `kubernetes/apps/clusters/ai/relay-agent-iac.yaml` `suspend` | A decision to let the applier hold a credential |
 | 28 | Give the word to go on after a stop for heat | Owner merges; operator proposes | A pull request that adds the stop's name to `acknowledged` of the Jobs' settings | field: `kubernetes/apps/relay-agent-jobs/probe-config.yaml` `acknowledged` | The operator's order of 2026-12-25: work never resumes by itself after a stop |
 | 29 | Report the public facts again, after the CA certificate or a link network changed | Owner, as `root@pam` | `bash scripts/relay-agent-owner-bootstrap.sh host-facts` on `ai-node3`, while the logins of act 11 are open. **It waits** as act 22 does: `scripts/relay_agent_host_run.py` does not know `host-facts` yet | script: `scripts/relay-agent-owner-bootstrap.sh` `host-facts` | The hosts hold no login to OpenBao, by design |
-| 30 | Turn pairing by a commit on (R2), naming who approves a site by merging | Owner merges and supplies the value; operator proposes | One pull request with the three parts of [Pairing a site by a commit](#pairing-a-site-by-a-commit) | field: `kubernetes/apps/relay-agent-pairing/approver.yaml` `approver_subject` | A decision about whose name an approval carries. Nobody else may guess the owner's identity |
+| 30 | Turn pairing by a commit on (R2), naming who approves a site by merging | Owner merges; operator proposes | The operator runs `python3 scripts/relay_agent_pairing.py approver` with the subject that the hub has for the owner ([The approver](#the-approver)); its two files and the switch are part of [merge C](relay-agent-runtime.md#merge-c-r2-on) | script: `scripts/relay_agent_pairing.py` `approver` | A decision about whose name an approval carries |
 | 31 | Approve a VM site, or a change of its key, slots or size | Owner | Read the entry in the pull request `relay-agent/site-approval`; merge it | workflow: `.gitea/workflows/relay-agent-pairing-review.yaml` | A decision to let a site run agents of the owner's tenant. A machine that could merge this could approve a site of its own |
 | 32 | Put the owner-only paths of this work into the reviewers' policy, before anything is unsuspended | Owner | [The owner's act that fills the list](#the-owners-act-that-fills-the-list): a pull request to `chifor/reviewer-coord` with the lines that the role variable has for `cchifor/ailab` in `policy.json`, the `epoch` unchanged, and the manifest of the final cut beside it. Before it `python3 scripts/relay_agent_final_cut.py compare --manifest <file>` and `live`, after it `compare` | field: `ansible/roles/pr_reviewer/defaults/main.yml` `pr_reviewer_owner_approval_paths_by_repo` | It says who may approve. A machine that could change it could approve everything else |
 | 33 | Switch the applier of ADR 0052 on, with its no-op proof | Owner merges; operator runs the steps | `docs/runbooks/tofu-controller.md`, steps 1 to 4. What had to come first is there: the owner has allowed act 43 (2026-12-26). Which of them is typed, and why: [the applier's own installation](relay-agent-applier.md#the-appliers-own-installation) | field: `kubernetes/apps/clusters/ai/tofu-controller.yaml` `suspend` | The registry restarts, which is an outage, and from then on a controller runs that can apply |
@@ -675,7 +696,7 @@ step 7 waits until the operator has looked at the new hub: the pod, the digest o
 | 23 | The bootstrap's objects go | 25 | The tokens, before OpenBao forgets who may read them |
 | 24 | `teardown: the OpenBao side absent`, `teardown: the namespaces may go`, and last the files | 24 | The provision Job; the garbage collection of Flux |
 | any time | When its cause happens | 20, 21, 22, 23, 28, 29, 43, 46 | A create that never settled, an orphan, a rotation, a lost passphrase, a stop for heat, new facts of the hosts, an approval that stands too long, a signature tag that is not the release workflow's |
-| R2 | Pairing by a commit | 30, 31 | The unit `relay-agent-pairing` |
+| R2 | Pairing by a commit | 30, 31 | The units `relay-agent-runtime` and `relay-agent-pairing` |
 
 ## The sittings
 

@@ -22,6 +22,7 @@ enrollment-token ID [--ttl S], list-agent-keys [--match TEXT], revoke-agent-key 
 revoke-router-binding ID --expect-name --expect-route --expect-revision [--expect-host] [--operation-id],
 list-hosts [--match TEXT], delete-host ID --expect-name NAME --expect-revision N --expect-last-seen TEXT|null
 [--owner-decision KEY], remove-cluster-agent WORKER --expect-name NAME --installation ID --owner-decision KEY,
+pause-vm-site ID --expect-name NAME --operation-id ID, resume-vm-site ID --expect-name NAME --operation-id ID,
 approve-host ID --expect-name NAME --expect-revision N --expect-account ACCOUNT --expect-sockets default
 --owner-decision KEY);
 its stdout passes through unchanged (enrollment-token: the raw token only, for piping straight into a

@@ -1,0 +1,75 @@
+# What the installer of the site (kubernetes/apps/relay-agent-runtime) may do in the hub's namespace: make the hub's ConfigMap
+# of ONE site and change it by name, and wait until the hub's certificate of that site is issued. `create` cannot be bound to a
+# name in RBAC, so every ConfigMap the hub reads has to exist before this Role does; all of them come with the same rollout and
+# are not optional. The guard relay-agent-guard-hub (kubernetes/apps/relay-agent-guards/vm-agent.yaml) refuses another name.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-vm-agent-install
+  namespace: relay
+  labels:
+    app.kubernetes.io/name: relay-vm-agent-install
+    app.kubernetes.io/part-of: relay
+rules:
+- apiGroups: [""]
+  resources: [configmaps]
+  resourceNames: [relay-vm-site-binding]
+  verbs: [get, patch]
+- apiGroups: [""]
+  resources: [configmaps]
+  verbs: [create]
+- apiGroups: [cert-manager.io]
+  resources: [certificates]
+  resourceNames: [relay-vm-site-binding-client]
+  verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-vm-agent-install
+  namespace: relay
+  labels:
+    app.kubernetes.io/name: relay-vm-agent-install
+    app.kubernetes.io/part-of: relay
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-vm-agent-install
+subjects:
+- kind: ServiceAccount
+  name: relay-vm-agent-install
+  namespace: relay-vm-agent
+---
+# NOT FROM THE CHART. The site's pin holds the hub's recovery generation, and that value is never in Git
+# (docs/runbooks/relay-researcher-hub-upgrade.md, "Operator-filled values"). So the installer's pod reads it from the hub's
+# own ConfigMap when it runs, and nobody copies it (relay_agent_runtime_input.py). It is no secret.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-vm-agent-recovery-generation
+  namespace: relay
+  labels:
+    app.kubernetes.io/name: relay-vm-agent-install
+    app.kubernetes.io/part-of: relay
+rules:
+- apiGroups: [""]
+  resources: [configmaps]
+  resourceNames: [relay-recovery-generation]
+  verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-vm-agent-recovery-generation
+  namespace: relay
+  labels:
+    app.kubernetes.io/name: relay-vm-agent-install
+    app.kubernetes.io/part-of: relay
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-vm-agent-recovery-generation
+subjects:
+- kind: ServiceAccount
+  name: relay-vm-agent-install
+  namespace: relay-vm-agent

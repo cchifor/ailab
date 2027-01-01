@@ -1,7 +1,7 @@
 # Who may connect to the nibe pods: the edge proxy, and the kubelet's probes. Nothing else in the cluster.
 #
 # WHY. DEFENCE IN DEPTH, not the authentication boundary. The app authenticates every user itself (Keycloak OIDC, realm
-# nibe on id.chifor.me, roles admin and viewer; HttpOnly sessions), and Cloudflare Access stands in front of it. This
+# nibe on id.chifor.me, roles admin and viewer; HttpOnly sessions), and the edge serves only the app's paths. This
 # policy keeps the rest of the cluster off the pod: no other workload may talk to an app that can write to the heat
 # pump, and the only way in is the edge proxy, which cloudflared sends nibe.chifor.me to (cloudflared.yaml) and which
 # holds the host's edge controls (kubernetes/edge/hostnames.yaml).

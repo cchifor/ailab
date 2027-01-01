@@ -1,4 +1,5 @@
-# The admission guards of the Relay agent VM applier (relay#1051; docs/runbooks/relay-agent-applier.md, "The guards").
+# The admission guards of the Relay agent VM applier and of the VM agent (relay#1051; docs/runbooks/relay-agent-applier.md,
+# "The guards").
 #
 # FIRST OF ALL, after the source they are all read from (relay-agent-source.yaml). relay-agent-release and relay-agent-iac depend on this unit, and every other unit depends on one of the
 # two. They make the namespaces, the credential stores and the OpenBao provision Job, and that Job makes the login
@@ -7,12 +8,15 @@
 # source that it is at the same commit. A changed image digest is therefore admitted before the workload with it comes.
 # scripts/tests/test_relay_agent_guards.py holds the order.
 #
+# IT WAITS FOR NO UNIT, `infrastructure` neither: a rule that is wrong could refuse what that unit writes, and then the commit that
+# corrects the rule would wait for the unit that the rule holds up. Its objects are of kinds that every API server has.
+#
 # SWITCHED ON in one change with the first units it guards: none of them can be Ready before it, so none can be started without it.
-# It creates admission rules and nothing else. Those of guards.yaml match the namespaces of this work, which come after it, the
-# two objects of the verified source, and two cluster-wide kinds: a ClusterSecretStore that names one of those namespaces or reads
-# OpenBao, and a Flux Kustomization that forges an owner label or takes the name of one of these units. THOSE OF estate.yaml ACT
-# ON LIVE PARTS from the first minute, and the file says on which. Nothing that these parts do today is refused (measured, see
-# there).
+# It creates admission rules and nothing else. Those of guards.yaml and vm-agent.yaml match the namespaces of this work, the two
+# objects of the verified source, and in the whole cluster: a ClusterSecretStore that names one of those namespaces or reads
+# OpenBao, a Flux Kustomization that forges an owner label or takes the name of one of these units, and what the installer of the
+# VM agent writes (namespaces, roles, bindings, and two kinds in `relay`). THOSE OF estate.yaml ACT ON LIVE PARTS from the first
+# minute, and the file says on which. Nothing that these parts do today is refused (measured, see there).
 #
 # TEARDOWN: after relay-agent-iac; only relay-agent-source goes later. Its objects say `prune: disabled`, so removing this file
 # before stage 4 of the teardown (runbook) removes no guard.
@@ -25,8 +29,6 @@ spec:
   interval: 10m
   retryInterval: 2m
   timeout: 5m
-  dependsOn:
-    - name: infrastructure
   sourceRef:
     kind: GitRepository
     name: relay-agent-verified # signed by the forge: relay-agent-source.yaml
