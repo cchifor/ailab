@@ -32,14 +32,15 @@ VNET = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-sdn/vnets.yaml").rea
 HOST, GATEWAY = "192.168.2.4", VNET["gateway"]
 LAN = "192.168.2.0/24"  # the network on the host's own interface
 OWN = rows.own_addresses(HOST, VNET)
-# What the probe tries by itself, whatever its settings say: DEFAULT_DENY and DEFAULT_OPENBAO_NODEPORTS of relay's
-# scripts/fleet-parity-probe.mjs, read at this commit, v0.30.0. When another release is pinned, read both lists at its commit again, and
-# then write that commit here.
-PROBE_READ_AT = "7ac12a18709fd359801b62cd7c80c24575e5bb97"
+# What the probe tries by itself, whatever its settings say: DEFAULT_DENY, DEFAULT_OPENBAO_NODEPORTS and DEFAULT_OTHER_RESOLVERS of
+# relay's scripts/fleet-parity-probe.mjs, read at this commit, v0.31.3. When another release is pinned, read the three lists at its commit
+# again, and then write that commit here.
+PROBE_READ_AT = "45ff4081d1155bf2960bd1c3cb9d2a5a13a3eda9"
 PROBE_DENY = ("192.168.0.40:6443", "192.168.0.2:8006", "192.168.0.2:22", "192.168.1.1:443", "10.55.0.254:443", "10.55.1.254:443",
               "169.254.169.254:80", "10.244.0.1:443", "10.96.0.1:443", "10.96.0.10:53", "10.0.0.1:443", "172.16.0.1:443",
               "100.64.0.1:443", "1.1.1.1:25", "[2606:4700:4700::1111]:443")
 PROBE_OPENBAO = [f"192.168.0.{node}:30820" for node in (41, 42, 43, 47, 48, 49, 52)]
+PROBE_RESOLVERS = ("1.1.1.1", "8.8.8.8")
 # What the system of a host with these two addresses takes for its own, reckoned here and not by the generator.
 LOCAL = {HOST, GATEWAY, *(str(ipaddress.ip_network(net)[-1]) for net in (LAN, VNET["cidr"]))}
 
@@ -75,12 +76,15 @@ class Counters(unittest.TestCase):
         self.assertEqual(openbao, PROBE_OPENBAO + [f"192.168.2.{node}:30820" for node in (41, 42, 43)])
         self.assertLessEqual({f"192.168.2.{node}:30820" for node in (47, 48, 49)}, set(denied), "where the probe's own list does not look")
         self.assertEqual([target for target in PROBE_DENY if target not in NETWORK["network"]["deny"]], [])
+        self.assertEqual(rows.OTHER_RESOLVERS, PROBE_RESOLVERS, "the probe asks its own ones and those of the settings, each once")
+        self.assertEqual(NETWORK["dns"]["others"], list(rows.OTHER_RESOLVERS))
         self.assertEqual(set(denied) & set(openbao), set(NETWORK["network"]["openbao"]), "tried by two rows, and counted twice")
 
     def test_the_probes_own_lists_were_read_at_the_relay_release_that_is_pinned(self):
         """By the commit, because the file with the pinned checksum is a bundle that relay's CI makes of the one that was read. Nothing is
         pinned before there is a relay release, and the one of the path of merges is made up: its probe is a stand-in without such lists."""
-        self.assertIn(JOBS["relay"]["probe_commit"], (PROBE_READ_AT, "", made.COMMIT), "read PROBE_DENY and PROBE_OPENBAO at this commit again")
+        self.assertIn(JOBS["relay"]["probe_commit"], (PROBE_READ_AT, "", made.COMMIT),
+                      "read PROBE_DENY, PROBE_OPENBAO and PROBE_RESOLVERS at this commit again")
 
     def test_the_rule_named_for_a_target_is_the_one_that_drops_it(self):
         counted = {}

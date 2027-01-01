@@ -465,7 +465,7 @@ merge. `relay_agent_vm_segment_cidr` (empty) is for one more range the role itse
 `registry.chifor.me/relay/vm-guest@sha256:...`. The release's receipt names it
 (`deployment-images-<run>.json`, `vmGuest.image`). It is never a tag: relay's tag `v<X.Y.Z>-<run>` is there from the
 push on, also for a run that failed afterwards. CI does the rest, but for two things, which go into the same pull request. A
-person reads the two lists of targets of that release's parity probe again: `docs/runbooks/relay-agent-jobs.md`, "The network rows". And a
+person reads the three lists of targets of that release's parity probe again: `docs/runbooks/relay-agent-jobs.md`, "The network rows". And a
 release that names a version of Codex, Pi or Claude Code without a lock in the role needs that lock:
 `scripts/relay-agent-vm-npm-lock.sh`.
 
@@ -642,8 +642,7 @@ repository variable `RELAY_AGENT_VM_UBUNTU_IMAGE` holds that image by digest, an
 2. Operator: the repository variable of [CI](#ci), set on 2026-12-31. The first run there, the plan's success measure for S17a and
    S17b, passed on 2026-12-30.
 3. Operator: a pull request that sets `relay_artifact` to the digest of the relay release the image is built for
-   ([The relay release](#the-relay-release)). A release that names a version of Codex, Pi or Claude Code without a
-   lock in the role needs that lock in the same pull request: `scripts/relay-agent-vm-npm-lock.sh`. CI prints everything else
+   ([The relay release](#the-relay-release)), with the two things that a person does for it. CI prints everything else
    that follows from it as one patch.
 4. Nothing for the hub's address or a site id: the image has neither. The hub's CA is `hub.ca_file` of `site.yaml`.
 5. Nothing for the cache disk: the first version has none. For a template with one, see
@@ -745,8 +744,8 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
 - **A session of the npm tools.** The converge check of 2026-12-26 installed `claude`, `codex` and `pi` from their locks
   with Node 22, and each printed its version. The tree of the first two is file for file what `npm install -g` of the same
   versions makes, but for the role's mark, and the registry's own signatures of the packages verified. No session was started.
-- **An image with another relay release.** v0.30.0 is the first release with a guest artifact, and the only one an image was
-  built from.
+- **An image with another relay release than v0.30.0.** That was the first release with a guest artifact, and it is the only one that an
+  image was built from so far. v0.31.3 is pinned after it, and its image comes with a later host release.
 - **A guest boot.** The boot test has no kernel, workspace disk, network or hub, and its redemption, connector,
   holder and turn driver are stand-ins; the units, their order and their sandboxes are the image's. The VMs of R0 and of the gate
   had a kernel, a workspace disk and the network. None was enrolled, so none has been connected to a hub.

@@ -44,7 +44,7 @@ data:
   # inventory/hosts.yml: the same value as the applier's.
   pve_api_cidr: "192.168.2.4/32"
   # site.yaml runs.probe: the R0 run. A new value runs the probe again.
-  probe_run: "r0-3"
+  probe_run: "r0-4"
   # site.yaml runs.gate: the R1 run. `unset` = no run, and the gate Job is then committed suspended.
   gate_run: "r1-3"
   # site.yaml runs.gate_image, by digest. The `.invalid` name of the unset state never resolves (RFC 2606).
@@ -97,9 +97,9 @@ data:
         "etcd_members_expected": 3
       },
       "relay": {
-        "probe_commit": "7ac12a18709fd359801b62cd7c80c24575e5bb97",
+        "probe_commit": "45ff4081d1155bf2960bd1c3cb9d2a5a13a3eda9",
         "probe_path": "/opt/relay/guest/fleet-parity-probe.mjs",
-        "probe_sha256": "ab40f76b43ac315117f167b6825d1d9c8213293296e0993649bd6eb935f906b4"
+        "probe_sha256": "12253d07baf9938b39549b26f4c7e4b4d9d3f54c2f622aea8d823cf84c3a4fcc"
       },
       "build": {
         "token_file": "/run/relay-agent-token/pve-vm",
@@ -131,7 +131,7 @@ data:
         },
         "request_dir": "/run/relay-agent-vm-probe/request",
         "result_dir": "/run/relay-agent-vm-probe/result",
-        "host_release": 6,
+        "host_release": 7,
         "max_attempts": 3,
         "wait_vm_seconds": 10,
         "deadline_seconds": 600,

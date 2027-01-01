@@ -6,7 +6,11 @@ depends on how far Flux came:
 - **The build or a dry run failed, or the unit waits for a dependency:** the change is not applied, and the cluster stays as it was.
   Only when a dry run failed in a later stage, the stages before it are applied.
 - **A health check, an install or an upgrade did not end well:** the change is applied already, wholly or in part, and may be what is
-  broken.
+  broken. An install or an upgrade can also fail before Helm applies anything, for example while the chart or the values are loaded, the
+  values are checked, or the chart is rendered. Then at most the CRDs of the chart's `crds/` directory have changed. Flux writes them
+  before Helm begins, as `spec.install.crds` and `spec.upgrade.crds` of the release say. Where the field is not set, helm-controller
+  v1.5.5 creates the CRDs that are missing and leaves the others as they are. It does so at an upgrade too, although the field's own
+  description gives `Skip` as the default there.
 
 | Alert | Says | Rule |
 | --- | --- | --- |
@@ -45,7 +49,8 @@ Changes go through the repository. The unit takes the corrected commit by itself
 
 ## What does not count
 
-- **A suspended unit** (`spec.suspend: true`), whatever its last state was.
+- **A suspended unit** (`spec.suspend: true`), whatever its last state was. One that was suspended before its first run has no Ready and
+  no revision at all, and that is right so.
 - **A unit excluded by name,** because by design it can be not Ready for longer than 30 minutes at any time, in its normal work. It is
   left out at any time, whatever its state is. The rule's first lines list each one with its reason, and say what to do in the same
   pull request that brings such a unit in, starts it or takes it away.
@@ -67,7 +72,8 @@ Ready during that stop, and `RelayAgentControllerStopped` is the alert that remi
 
 ## FluxUnitStateMissing
 
-Until it is over, ask Flux itself with the two commands above. Then look for the reason:
+It speaks of a whole kind and never of a single unit: Prometheus has a series for every unit, also for one without a state. Until it is
+over, ask Flux itself with the two commands above. Then look for the reason:
 
 1. Does kube-state-metrics run? `kubectl --context admin@ai -n monitoring get pods -l app.kubernetes.io/name=kube-state-metrics`
 2. Does Prometheus read it? `up{job="kube-state-metrics"}` is 1.
