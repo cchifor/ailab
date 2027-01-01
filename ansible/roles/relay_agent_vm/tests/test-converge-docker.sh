@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Converge the relay_agent_vm role in a plain Ubuntu 24.04 container (the cases are in converge/converge.sh), then
-# boot what came out of it (test-boot-docker.sh).
+# boot what came out of it (test-boot-docker.sh). Before that, in a container of its own, the upgrade to one state of Ubuntu's
+# archives (converge/apt-snapshot.sh; APT_SNAPSHOT names the state, otherwise it is that of two hours ago).
 #
 #   bash ansible/roles/relay_agent_vm/tests/test-converge-docker.sh
 #   RELAY_GUEST_RELEASE=<what `relay_agent_guest_units.py unpack` made> bash ansible/roles/relay_agent_vm/tests/test-converge-docker.sh
@@ -27,7 +28,8 @@ fi
 
 name="${CONTAINER_PREFIX:-relay-agent-vm}-converge-$$"
 export MSYS_NO_PATHCONV=1
-trap 'docker rm -f "$name" > /dev/null 2>&1 || true; docker rmi -f "$name" > /dev/null 2>&1 || true' EXIT
+trap 'docker rm -f "$name" "$name-apt" > /dev/null 2>&1 || true; docker rmi -f "$name" > /dev/null 2>&1 || true' EXIT
+docker run --rm --name "$name-apt" "${mounts[@]}" -e "APT_SNAPSHOT=${APT_SNAPSHOT:-}" "$UBUNTU_IMAGE" bash /t/apt-snapshot.sh
 docker run --name "$name" "${mounts[@]}" \
   -e "PLAYWRIGHT_VERSION=${PLAYWRIGHT_VERSION:-}" -e "ANSIBLE_CORE=${ANSIBLE_CORE:-}" \
   "$UBUNTU_IMAGE" bash /t/converge.sh

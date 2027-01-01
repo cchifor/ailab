@@ -1685,6 +1685,7 @@ AP_HOST = "5b5b5b5b-0000-4000-8000-000000000007"
 AP_ENV_HOST = "e4e4e4e4-0000-4000-8000-000000000008"
 AP_PERSON = "c0c0c0c0-0000-4000-8000-000000000009"
 AP_NAME, AP_ACCOUNT, AP_DECISION = "dev-worker-5", "c4", "a-decision-of-these-tests"
+AP_ENDED = ("2026-12-31-dev-workers-5-6", "2027-01-01-dev-operator")  # entries that were there, and were taken out
 # Made up here, and only here: the program has no entry (ApproveDecisions).
 AP_ENTRY = {"text": "made up", "granted": True, "notAfter": "2999-01-01T00:00:00Z",
             "hosts": ("dev-worker-5", "dev-worker-6"), "account": AP_ACCOUNT}
@@ -1774,11 +1775,11 @@ class ApproveDecisions(unittest.TestCase):
         self.assertFalse(set(rac.APPROVE_DECISIONS) & {*rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS})
 
     def test_without_a_decision_nothing_is_sent_for_any_host(self):
-        """Every way in: the entry that was there last, with its two hosts, the one of these tests, a decision for another
+        """Every way in: the entries that were there, with their hosts, the one of these tests, a decision for another
         operation, and none. The host waits as it should, so that the decision alone is what is missing."""
         why = "no owner decision names a host now, so this tool approves none; an administrator does it in Fleet"
-        for name in ("dev-worker-5", "dev-worker-6", HOST_NAME, ""):
-            for key in ("2026-12-31-dev-workers-5-6", AP_DECISION, *rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS, "", None):
+        for name in ("dev-worker-5", "dev-worker-6", "dev-operator", HOST_NAME, ""):
+            for key in (*AP_ENDED, AP_DECISION, *rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS, "", None):
                 with self.subTest(name=name, key=key):
                     f = FakeApprovals(hosts=[waiting(name=name)])
                     with self.assertRaises(rac.Fail) as cm:
@@ -1839,8 +1840,8 @@ class ApproveHost(unittest.TestCase):
             argv = [name if a == AP_NAME else a for a in self.ARGV]
             rc, err = Arguments().run_main("--username", "u@x", *argv)  # fails if it reaches the login
             self.assertEqual((rc, "refused, nothing sent" in err), (2, True), name)
-        # A decision for another operation, and the entry that was there last: neither approves beside an entry.
-        for key in (*rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS, "2026-12-31-dev-workers-5-6"):
+        # A decision for another operation, and the entries that were there: neither approves beside an entry.
+        for key in (*rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS, *AP_ENDED):
             f = FakeApprovals()
             self.assertIn("unknown owner decision", self.refused(f, decision=key))
             self.assertEqual(f.calls, [])

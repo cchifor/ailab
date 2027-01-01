@@ -179,12 +179,13 @@ ConfigMap `relay-agent-vm-image`.
 2. The Job looks for that VM, checks the VMID, the pool and the marker, writes `relay-build-state=started:<time>` into
    its description and starts it. When no VM of these inputs is there yet, the run says `build_waiting`, ends 0 and has
    changed nothing. A VMID outside the set, or a VM without the marker of these inputs, is never started.
-3. In the VM the wrapper checks out ailab at the pinned commit, takes the pinned relay release from its disk
-   (`docs/runbooks/relay-agent-vm-image.md`, "How the release reaches the build VM"), formats the cache disk, runs
-   the image role, runs `image-check` and `tools-parity`, writes the image manifest, starts the guest agent and writes
+3. In the VM the wrapper asks Ubuntu's snapshot archive for the time that the site names, if it names one
+   (`docs/runbooks/relay-agent-vm-image.md`, "One state of Ubuntu's archives"), checks out ailab at the pinned commit, takes the pinned
+   relay release from its disk (the same page, "How the release reaches the build VM"), formats the cache disk, runs the image role, runs
+   `image-check` and `tools-parity`, writes the image manifest, starts the guest agent and writes
    `/run/relay-agent-vm-build/result.json`.
-4. The Job reads the result through the guest agent. It requires state `done`, the expected source commit, role
-   exit code 0 and both check lines ending in `, 0 failed`.
+4. The Job reads the result through the guest agent. It requires state `done`, the expected source commit, the time of Ubuntu's
+   archives that `site.yaml` names (`none` when it names none), role exit code 0 and both check lines ending in `, 0 failed`.
 5. The Job writes the ack. The wrapper seals the image only after an ack that names the same commit and manifest
    hash, checks the sealed state, writes the step `sealed` into the result and powers off three minutes later.
 6. The Job reads `sealed` while the VM is up, writes `relay-build-state=sealed:<digest>:<relay commit>` into the
@@ -203,8 +204,10 @@ ConfigMap `relay-agent-vm-image`.
    `relay_commit` and `build_result`.
 
 **Off is not finished.** A build VM becomes a template only with the word `sealed` in its description, which the Job
-writes when the guest itself said so. One that is off with the word `started` was switched off by a hand, by the host or
-by the heat: it is closed (`vm_powered_off`), and it is not started again, because its build cannot be repeated in it.
+writes when the guest itself said so. One that is off with the word `started` was switched off by a hand, by the host, or
+by its own build program while no run was there to see why: it is closed (`vm_powered_off`), and it is not started
+again, because its build cannot be repeated in it. After a stop for heat the code is `build_was_stopped_for_heat`, once
+that stop is acknowledged ([After a heat stop](#after-a-heat-stop)).
 
 The pool object reads `template_vmid` and `image_digest` from that ConfigMap, so no VM can be cloned before a
 verified build.
@@ -213,18 +216,21 @@ verified build.
 `template`; no label, no build was started) and `relay-agent-jobs/image-release`, the host release it is said of.
 kube-state-metrics exports them, and the change notice puts them into its report.
 
-**How old it is** stands in two more, for the alerts: `relay-agent-jobs/image-ubuntu`, the day of the Ubuntu image in the template, and
-`relay-agent-jobs/image-age`, which each run that ends well sets from that day and `build.max_age_days` of `jobs.json`
-([How old an image gets](relay-agent-vm-image.md#how-old-an-image-gets)). A run that finds the day and cannot write the word ends with
-`image_age_not_written`, also after a build that went well. While no run has written the day there is no word, and no run is red for
-that. The day stays as it is through a new build, until that is an image. It is in the report of the change notice too: while it is
-another day than that of the Ubuntu image that `main` names, the automation does not offer the template's protection. For an image that is
+**How old it is** stands in four more, for the alerts: `relay-agent-jobs/image-ubuntu`, the day of the Ubuntu image in the template,
+`relay-agent-jobs/image-packages`, the day of the state that its packages were brought to, or `none`, and the word on each,
+`relay-agent-jobs/image-age` and `relay-agent-jobs/image-packages-age`. Each run that ends well sets the words from the days and from
+`build.max_age_days` and `build.max_packages_age_days` of `jobs.json`
+([How old an image gets](relay-agent-vm-image.md#how-old-an-image-gets)). A run that finds a day and cannot write the word on it ends with
+`image_age_not_written`, also after a build that went well. While no run has written the days there are no words, and no run is red for
+that. The days stay as they are through a new build, until that is an image. They are in the report of the change notice too: the automation
+offers to put the template's protection back only when both are there and are those of the image that `main` asks for. For an image that is
 only old a person asks for the next one:
 [A new image of the same relay release](relay-agent-vm-image.md#a-new-image-of-the-same-relay-release).
 
 New image: a pull request pins another relay release in `ansible/relay-agent-vm-image-inputs.yml`, and the owner tags a
 host release that contains it. Everything else is proposed, as for a failed build. A later host release alone builds
-nothing again. [The rights on the template](#the-rights-on-the-template) are there for the new one as well.
+nothing again. Another Ubuntu image or another `apt_snapshot` in `site.yaml` does.
+[The rights on the template](#the-rights-on-the-template) are there for the new one as well.
 
 ### The rights on the template
 
@@ -304,9 +310,21 @@ What to do, by what they say:
    name says which file it was.
 3. `step` alone: `checkout`, `inputs` and `relay` are the pins and the disk with the release; `wait-ack` is the way through the guest
    agent; `vm_powered_off` and `timeout` have no step of the guest.
-4. Repair it on `main`, and try the commit before the next release tag: `.gitea/workflows/relay-agent-vm-build-trial.yaml` runs the same
+4. A `code` about Ubuntu's archives. The image is not to blame, and nothing was taken from another place instead:
+   - `apt_snapshot_failed`: the archive did not answer for the time in `apt_snapshot`, or the VM was given something that is no such time;
+   - `no_guest_agent`: the VM went off before its guest agent ever answered. cloud-init installs that agent from Ubuntu's archives before
+     anything else, so with a time in `apt_snapshot` look at the archive first. With `none` it is the archives of the day. Only the run that
+     started the VM says this. One that took over a running VM, or found it off already, does not know whether the agent had answered
+     before, and says `vm_powered_off`: its log has no `guest_agent_up`, and the archive may be the cause there too;
+   - `apt_snapshot_differs`: the build used `used` and the site asks for `wanted`. The host release it is built from is from before there
+     was such a time, or the disk that brings it had another one.
+
+   For the first two no host release is needed once the archive answers again: another time in `apt_snapshot`, by a request like
+   [the one for a new image](relay-agent-vm-image.md#a-new-image-of-the-same-relay-release), makes a new build VM. The protection is still
+   off then.
+5. Repair it on `main`, and try the commit before the next release tag: `.gitea/workflows/relay-agent-vm-build-trial.yaml` runs the same
    build in a virtual machine that is thrown away (`docs/runbooks/relay-agent-vm-image.md`).
-5. Then the owner tags a new host release, and the rest is proposed as below.
+6. Then the owner tags a new host release, and the rest is proposed as below.
 
 What the Job does with it:
 

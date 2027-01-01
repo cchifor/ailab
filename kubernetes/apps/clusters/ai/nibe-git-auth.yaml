@@ -1,0 +1,34 @@
+# Decrypts + applies nibe's two SOPS Secrets (kubernetes/apps/nibe-bootstrap):
+#   - the read-only SSH deploy key (nibe-deploy-key in flux-system) that the `nibe` GitRepository (nibe.yaml) clones
+#     the PRIVATE cchifor/nibe repo with, over in-cluster Gitea SSH;
+#   - the app's auth Secret (nibe-auth in nibe): its Keycloak client secret, byte-identical to NIBE_OIDC_CLIENT_SECRET
+#     in apps/keycloak/keycloak-secrets.sops.yaml (the llm-router-oidc pattern), and its session and settings keys.
+# The root clusters/ai reconciliation has no SOPS decryption, so they live in their own decrypting Kustomization, as
+# muse-stream-git-auth.yaml and cloudlab-git-auth.yaml do for their deploy keys.
+# The key will be a Gitea DEPLOY key on cchifor/nibe, read-only; rotating it = a new deploy key there + re-encrypt the
+# Secret here + delete the old key there. A deploy key belongs to ONE repository: recreating the repository drops it.
+#
+# SUSPENDED until kubernetes/apps/nibe-bootstrap lists the encrypted Secrets (its kustomization.yaml says how).
+# Resuming = drop `suspend: true` in the change that adds them.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: nibe-git-auth
+  namespace: flux-system
+spec:
+  suspend: true # resume with the encrypted Secrets (see the header)
+  interval: 10m
+  retryInterval: 1m
+  timeout: 5m
+  dependsOn:
+    - name: nibe-operator # the nibe namespace, for nibe-auth
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/nibe-bootstrap
+  prune: true
+  wait: true
+  decryption:
+    provider: sops
+    secretRef:
+      name: sops-age

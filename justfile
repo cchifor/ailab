@@ -102,9 +102,10 @@ relay-agent-firewall-check:
     python -m unittest scripts.tests.test_relay_agent_firewall
     tofu -chdir=kubernetes/infra/relay-agent-firewall fmt -check -diff
 
-# Ansible: start onboot LXCs whose NFS bind-mount source was late at boot (power-cut race with the QNAP)
-autostart:
-    cd {{ansible_dir}} && ansible-playbook site.yml --tags autostart
+# Ansible: start onboot guests whose NFS storage was late at boot (power-cut race with the QNAP). It takes effect at
+# the next boot. ONE host at a time, `--check --diff` first: `just autostart --limit ai-node1 --check --diff`.
+autostart *args:
+    cd {{ansible_dir}} && ansible-playbook site.yml --tags autostart {{args}}
 
 # Ansible: connectivity check
 ping:

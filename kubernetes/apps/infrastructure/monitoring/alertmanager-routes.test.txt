@@ -71,6 +71,7 @@ ntfy-low       alertname=RelayAgentSourceNotReady severity=warning customresourc
 ntfy-low       alertname=RelayAgentHostPullNotCurrent severity=warning job=proxmox-node instance=192.168.0.4:9100
 # The image of the agent VMs is old, or nobody knows how old: the same stream. It has waited for weeks and is no reason to ring.
 ntfy-low       alertname=RelayAgentVmImageOld severity=warning namespace=relay-agent-vm configmap=relay-agent-vm-image
+ntfy-low       alertname=RelayAgentVmImagePackagesOld severity=warning namespace=relay-agent-vm configmap=relay-agent-vm-image
 ntfy-low       alertname=RelayAgentVmImageAgeUnknown severity=warning namespace=relay-agent-vm cronjob=relay-agent-vm-image-build
 
 # A paging name is not enough: the named routes also require severity=warning.
@@ -88,6 +89,9 @@ ntfy-low  alertname=ReviewbotMergeBlocked severity=warning namespace=monitoring
 ntfy-low  alertname=McpParamsConsentVisibilityUnconfirmed severity=warning namespace=strive-ailab
 # MCP scrape health: warning only, never the phone
 ntfy-low  alertname=McpParamsConsentScrapeMissing severity=warning namespace=strive-ailab
+# A Flux unit that is not Ready, and the state of all units of a kind missing: warnings, with the labels they really carry.
+ntfy-low  alertname=FluxUnitNotReady severity=warning customresource_kind=Kustomization exported_namespace=flux-system name=apps
+ntfy-low  alertname=FluxUnitStateMissing severity=warning customresource_kind=HelmRelease
 ntfy-low  alertname=SomethingWithoutSeverity
 
 # The one info alert that is delivered: the notice of a host network change (relay#1051), with the labels it

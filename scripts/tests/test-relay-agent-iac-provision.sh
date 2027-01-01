@@ -23,6 +23,9 @@
 #   3. second run: everything re-asserted; the key and the passphrase unchanged.
 #   4. role drift (a second ServiceAccount, a namespace selector, a second policy) is cleared by the next run.
 #   5. a policy changed by hand: REFUSED before anything is rewritten; the bootstrap is closed all the same.
+#   5b. the form of the bootstrap's policy that the next change writes, after that change was reverted: known, set back, and
+#      said in the log. A form that differs from it in one line, one capability or one name is REFUSED. Only present mode is
+#      asked: absent mode ends before the guard and compares no policy.
 #   6. an exportable key: REFUSED before a policy or a role is written.
 #   7. a key rename: refused without the previous name, accepted with it.
 #   8. absent mode: refused without the confirm value, with the two logins of the bootstrap closed and nothing else
@@ -557,6 +560,49 @@ if present RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL="$(in_hours 3)"; then fail "a drifte
 expect "REFUSING: policy af-app-relay-agent-iac-sdn"
 unchanged_since "$before" 5
 echo "5: drifted policy -> refused, nothing rewritten, and the bootstrap is closed although its time is open"
+
+# ---- 5b. the change that comes next was merged, and one revert took it back ------------------------------
+later() { # <policy> <the role that it may read as well> <capabilities> [<one more line>] ; the bootstrap's policy with that right, as <policy>
+  "$PY" - "$STUB_BAO_STATE" "$@" <<'PY'
+import json, sys
+p, name, role, may = sys.argv[1:5]
+s = json.load(open(p, encoding="utf-8"))
+mark = 'path "auth/kubernetes/role/relay-agent-host-signer" '
+before, after = s["policies"]["relay-agent-iac-bootstrap"].split(mark)
+s["policies"][name] = f'{before}path "auth/kubernetes/role/{role}" {{ capabilities = {may} }}\n{mark}{after}{"".join(sys.argv[5:])}'
+json.dump(s, open(p, "w", encoding="utf-8", newline="\n"), indent=1, sort_keys=True)
+PY
+}
+says="LATER FORM: policy" # of any policy
+fresh_vault
+present || { cat "$work/run.$N" >&2; fail "run before the later form"; }
+before="$(snapshot)"
+later relay-agent-iac-bootstrap af-app-relay-vm-agent '["read"]'
+[ "$(snapshot)" != "$before" ] || fail "5b: the later form is not another one"
+present || { cat "$work/run.$N" >&2; fail "5b: the later form must be known"; }
+[ "$(grep -c "$says" "$work/run.$N")" = 1 ] || fail "5b: the log must say it, of one policy"
+expect "^$says relay-agent-iac-bootstrap has the form that this Job names as a later one; this run writes the form of this commit\$"
+check_policies "$KEYNAME"
+[ "$(snapshot)" = "$before" ] || fail "5b: the run must leave the vault as it was before that change"
+present || fail "5b: the run after it"
+if grep -q "$says" "$work/run.$N"; then fail "5b: said again although the policy has this commit's form"; fi
+refused_form() { # <what> <policy> <arguments of later>
+  local what="$1" policy="$2"
+  shift
+  later "$@"
+  before="$(snapshot)"
+  if present; then fail "5b: $what must be refused"; fi
+  expect "REFUSING: policy $policy does not match"
+  unchanged_since "$before" "5b, $what"
+  fresh_vault
+  present || fail "5b: a fresh run after $what"
+}
+refused_form "one more line" relay-agent-iac-bootstrap af-app-relay-vm-agent '["read"]' 'path "af/data/*" { capabilities = ["read"] }
+'
+refused_form "one more capability" relay-agent-iac-bootstrap af-app-relay-vm-agent '["read", "update"]'
+refused_form "another login" relay-agent-iac-bootstrap af-app-relay-vm-agent-2 '["read"]'
+refused_form "the form under another policy's name" af-app-relay-agent-vm-gate af-app-relay-vm-agent '["read"]'
+echo "5b: the later form of the bootstrap's policy -> known, set back to this commit's and said; every form beside it -> refused, nothing written"
 
 # ---- 6. an exportable key --------------------------------------------------------------------------------
 fresh_vault

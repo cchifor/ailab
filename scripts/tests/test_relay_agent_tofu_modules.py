@@ -190,7 +190,7 @@ class Variables(unittest.TestCase):
         self.assertEqual(required(TEMPLATE), [
             "pve_endpoint", "pve_api_token", "pve_insecure",
             "node_name", "build_pool_id", "template_vmid", "vm_datastore_id", "image_datastore_id",
-            "image_url", "image_sha256", "image_file_name", "source_commit", "seed_file_name", "seed_version",
+            "image_url", "image_sha256", "image_file_name", "apt_snapshot", "source_commit", "seed_file_name", "seed_version",
             "cores", "memory_mib", "root_disk_gb", "protection",
         ])
         self.assertEqual(required(POOL), [
@@ -228,6 +228,7 @@ class Variables(unittest.TestCase):
         self.assertIn('\\\\.qcow2$"', declared["image_file_name"])
         self.assertIn('"^https://', declared["image_url"])
         self.assertIn('"^[0-9a-f]{40}$"', declared["source_commit"])
+        self.assertIn('"^(none|[0-9]{8}T[0-9]{6}Z)$"', declared["apt_snapshot"])
         self.assertIn('"^[0-9a-f]{64}$"', variables(POOL)["image_digest"])
 
     def test_no_site_value_is_written_into_a_module(self):
@@ -515,6 +516,9 @@ class TemplateModule(unittest.TestCase):
         for line in ("for_each = proxmox_download_file.relay_release", "import_from  = disk.value.id", 'interface    = "scsi3"',
                      "datastore_id = var.vm_datastore_id"):
             self.assertIn(line, release)
+        # The time of the snapshot archive goes in with it, as its serial, and with no other disk. Without a time there is no serial.
+        self.assertIn('serial       = var.apt_snapshot == "none" ? null : var.apt_snapshot', release)
+        self.assertEqual(self.vm.count("serial "), 1)
 
     def test_the_relay_release_is_downloaded_by_the_node_by_its_digest_and_needs_no_other_right(self):
         release = block(self.main, 'resource "proxmox_download_file" "relay_release"')
@@ -599,10 +603,32 @@ class TemplateModule(unittest.TestCase):
             self.assertIn(line, sizes)
         trigger = block(self.main, 'resource "terraform_data" "image_inputs"')
         self.assertIn("triggers_replace = local.image_inputs", trigger)
-        inputs = re.search(r"image_inputs = sha256\(jsonencode\(\{\n(.*?)\n\s*\}\)\)", self.main, re.S).group(1)
-        self.assertEqual([line.split("=")[0].strip() for line in inputs.splitlines()],
-                         ["image_sha256", "source_commit", "seed_version"])
+        inputs = re.search(r"image_inputs = sha256\(jsonencode\(\{\n    for name, value in \{\n(.*?)\n    \} : name => value (.*?)\n  \}\)\)",
+                           self.main, re.S)
+        self.assertEqual([line.split("=")[0].strip() for line in inputs[1].splitlines()],
+                         ["image_sha256", "source_commit", "seed_version", "apt_snapshot"])
+        self.assertEqual(inputs[2], 'if name != "apt_snapshot" || value != "none"')
         self.assertIn("relay-image-inputs=${local.image_inputs}", self.vm)
+
+    def test_opentofu_and_the_job_make_the_same_number_of_the_inputs(self):
+        """The module's own expression, with no provider and no state, against image_inputs_marker of the Job's program."""
+        tofu = shutil.which("tofu") or shutil.which("tofu", path=str(pathlib.Path.home() / ".tofubin"))
+        if tofu is None:
+            self.skipTest("tofu is not installed")
+        sys.path.insert(0, str(ROOT / "kubernetes/apps/relay-agent-jobs"))
+        import relay_agent_vm_job as job
+        expression = re.search(r"  image_inputs = sha256\(jsonencode\(\{\n.*?\n  \}\)\)\n", self.main, re.S)[0]
+        given = {"image_sha256": "a" * 64, "source_commit": "b2" * 20, "seed_version": "sample-1"}
+        for snapshot in ("none", "20261224T000000Z"):
+            with self.subTest(snapshot), tempfile.TemporaryDirectory() as tmp:
+                values = {**given, "apt_snapshot": snapshot}
+                text = "".join(f'variable "{name}" {{\n  default = {json.dumps(value)}\n}}\n' for name, value in values.items())
+                (pathlib.Path(tmp) / "main.tf").write_text(f"{text}locals {{\n{expression}}}\n", encoding="utf-8")
+                said = subprocess.run([tofu, f"-chdir={tmp}", "console"], input="local.image_inputs\n", capture_output=True, text=True,
+                                      timeout=120)
+                self.assertEqual((said.returncode, f"relay-image-inputs={json.loads(said.stdout or 'null')}"),
+                                 (0, job.image_inputs_marker(*(given[key] for key in ("image_sha256", "source_commit", "seed_version")),
+                                                             snapshot)), said.stderr)
 
     def test_the_variables_are_held_to_the_identity_data(self):
         self.assertIn('yamldecode(file("${path.module}/../relay-agent-identity/identity.yaml"))', self.main)

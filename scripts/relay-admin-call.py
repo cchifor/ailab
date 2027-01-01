@@ -710,9 +710,10 @@ CLUSTER_AGENT_FIELDS = ("workerId", "name", "state", "removed", "holdsStorage", 
 # Owner decisions approve-host --owner-decision accepts, each with the exact names of the hosts it lets this tool
 # approve; nothing else is approvable, so while there is none this tool approves no host. They are apart from
 # OWNER_DECISIONS on purpose: delete-host and batch-delete-hosts accept every key of that one. An entry has `text` (the
-# owner's words, and when), `hosts` (the exact names), `account` (the one their connectors run as), `granted` and
-# `notAfter`. It approves only while `granted` is true, and only until `notAfter`: without either it approves nothing.
-# It is taken out once all its hosts are approved; docs/runbooks/relay.md says what was approved this way.
+# owner's words, or the act of theirs that it rests on, and when), `hosts` (the exact names), `account` (the one their
+# connectors run as), `granted` and `notAfter`. It approves only while `granted` is true, and only until `notAfter`:
+# without either it approves nothing. It is taken out once all its hosts are approved; docs/runbooks/relay.md says what
+# was approved this way.
 APPROVE_DECISIONS: dict[str, dict] = {}
 APPROVE_MARGIN_S = 60  # approve-host refuses a request that ends sooner: this clock may be behind the hub's
 APPROVE_SOCKETS = {"default": [""]}  # --expect-sockets: metadata.sockets of a request for the default socket only

@@ -82,6 +82,12 @@ relay_agent_vm_cache_mount_options: "noatime,discard"
 # tests/base-image-kernel.py compares this list with the package list of the pinned image.
 relay_agent_vm_kernel_extra_packages: ["linux-modules-extra-{{ ansible_facts['kernel'] }}"]
 
+# ---- the state of Ubuntu's archives ----
+# The UTC time of snapshot.ubuntu.com that the packages of Ubuntu's image are brought to, 20261224T000000Z, or `none`: nothing is
+# upgraded (tasks/apt_snapshot.yml). The build hands over what the build VM was given, and apt has been told of it before the role runs:
+# the role checks that the two agree. The site decides it: `image.apt_snapshot` of kubernetes/infra/relay-agent-identity/site.yaml.
+relay_agent_vm_apt_snapshot: none
+
 # ---- the hub's CA (plan A4, "Non-secret data": site-wide values are baked into the site's template) ----
 # Controller-local file with the public CA certificates that verify the hub and the Router for an agent VM. The role
 # puts it where a relay release looks for it (vars/main.yml, relay_agent_vm_guest_site_content). Empty stops the

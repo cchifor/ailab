@@ -554,7 +554,7 @@ tests:
               severity: warning
             exp_annotations:
               summary: CI runner job is scraping cloud3 (192.168.0.16:9100), which is not a CI runner
-              description: '192.168.0.16:9100 is in the ci-runner-node scrape set but reports nodename "cloud3" (kernel 6.14.11-9-pve), which does not match ci-runner-*. Every job="ci-runner-node" alert is therefore being evaluated against the wrong machine, and whichever runner should hold that slot is unmonitored. Check the Endpoints list in ci-runners-node.yaml against docs/network-plan.md — the IPAM registry — remembering the LAN is shared with the cloudlab cluster on .20-.22 and .26-.28.'
+              description: '192.168.0.16:9100 is in the ci-runner-node scrape set but reports nodename "cloud3" (kernel 6.14.11-9-pve), which does not match ci-runner-*. Every job="ci-runner-node" alert is therefore being evaluated against the wrong machine, and whichever runner should hold that slot is unmonitored. Check the Endpoints list in ci-runners-node.yaml against docs/network-plan.md — the IPAM registry — remembering that host numbers .20-.22 and .26-.28 belong to cloudlab (its hosts and CTs, on Infra 192.168.2.x since 2026-12-31: the CTs in C2, the hosts in C3; on Home before), so a runner target with one of those host numbers deserves a second look on any subnet.'
           - exp_labels:
               job: ci-runner-node
               instance: 192.168.0.21:9100
@@ -563,7 +563,7 @@ tests:
               severity: warning
             exp_annotations:
               summary: CI runner job is scraping cloud2 (192.168.0.21:9100), which is not a CI runner
-              description: '192.168.0.21:9100 is in the ci-runner-node scrape set but reports nodename "cloud2" (kernel 6.14.11-9-pve), which does not match ci-runner-*. Every job="ci-runner-node" alert is therefore being evaluated against the wrong machine, and whichever runner should hold that slot is unmonitored. Check the Endpoints list in ci-runners-node.yaml against docs/network-plan.md — the IPAM registry — remembering the LAN is shared with the cloudlab cluster on .20-.22 and .26-.28.'
+              description: '192.168.0.21:9100 is in the ci-runner-node scrape set but reports nodename "cloud2" (kernel 6.14.11-9-pve), which does not match ci-runner-*. Every job="ci-runner-node" alert is therefore being evaluated against the wrong machine, and whichever runner should hold that slot is unmonitored. Check the Endpoints list in ci-runners-node.yaml against docs/network-plan.md — the IPAM registry — remembering that host numbers .20-.22 and .26-.28 belong to cloudlab (its hosts and CTs, on Infra 192.168.2.x since 2026-12-31: the CTs in C2, the hosts in C3; on Home before), so a runner target with one of those host numbers deserves a second look on any subnet.'
       - eval_time: 20m
         alertname: CIRunnerTargetNameMismatch
         exp_alerts:
