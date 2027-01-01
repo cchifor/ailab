@@ -688,15 +688,16 @@ metadata:
     app.kubernetes.io/part-of: relay-agent-iac
 spec:
   backoffLimit: 6
-  # Reaped after a day, which is also how this re-runs: Flux re-applies the reaped Job, so a change in
-  # git (of the script, for one) converges within a day without anyone running `bao` by hand. A change of
-  # the key name or of the mode runs AT ONCE: kustomization.yaml copies the five inputs into the
-  # annotations below, so the Job itself changes, and with force enabled Flux replaces it. Nothing is
-  # bumped by hand.
+  # A change of the script or of an input runs AT ONCE: both are in the annotations below, so the Job itself
+  # changes, and with force enabled Flux replaces it. kustomization.yaml copies the five inputs. The script's
+  # hash is written here, and a test holds it to the script (scripts/tests/test_relay_agent_iac_manifests.py):
+  #   yq -r 'select(.data."provision.sh") | .data."provision.sh"' openbao-provision-job.yaml | sha256sum | cut -c1-12
+  # Reaped after a day, and Flux applies it again: so what changed in the vault meanwhile converges too.
   ttlSecondsAfterFinished: 86400
   template:
     metadata:
       annotations:
+        checksum/provision-script: "000000000000"
         relay-agent-iac/provision-key: ""
         relay-agent-iac/provision-mode: ""
         relay-agent-iac/provision-confirm: ""

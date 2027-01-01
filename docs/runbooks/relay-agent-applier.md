@@ -711,6 +711,12 @@ one, also not when the file of the unit goes.
 
 Removing `openbao-provision-job.yaml` from Git does not undo its writes; step 6 does.
 
+**A revert of the merge that brought the VM agent's login**, while R2 is not on, is one revert. The provision Job of before then writes
+its own form of the bootstrap's policy again and says so in its log. The policy and the Kubernetes-auth role `af-app-relay-vm-agent` stay
+in OpenBao: that Job does not know them, also not in step 6. When the merge comes again, the Job writes both whole, and there is nothing to
+do. When it does not, the operator removes them: `bao delete auth/kubernetes/role/af-app-relay-vm-agent`, then
+`bao policy delete af-app-relay-vm-agent`.
+
 **What this teardown leaves, on purpose or because nothing removes it:**
 
 - the CRD `terraforms.infra.contrib.fluxcd.io`, which is ADR 0052's;

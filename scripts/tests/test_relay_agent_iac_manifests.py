@@ -19,6 +19,7 @@ Run: python -m unittest scripts.tests.test_relay_agent_iac_manifests
 """
 
 import ast
+import hashlib
 import importlib.util
 import io
 import ipaddress
@@ -1301,6 +1302,15 @@ class OpenBaoProvision(unittest.TestCase):
             self.assertEqual([notes[f"relay-agent-iac/provision-{part}"] for part in ("key", "mode", "confirm")],
                              [values["signing_key_name"], data["RELAY_AGENT_IAC_PROVISION_MODE"],
                               data["RELAY_AGENT_IAC_ABSENT_CONFIRM"]])
+
+    def test_a_changed_script_replaces_the_job(self):
+        """The recipe is in the Job's comment; `yq -r` writes a newline after the value."""
+        want = hashlib.sha256((self.script + "\n").encode("utf-8")).hexdigest()[:12]
+        self.assertEqual(self.job["spec"]["template"]["metadata"]["annotations"]["checksum/provision-script"], want)
+        # Nothing else of that ConfigMap is mounted, and the Job's own annotations are not in its template.
+        (script,) = [d for d in docs_of(IAC / "openbao-provision-job.yaml") if "provision.sh" in d.get("data", {})]
+        self.assertEqual((set(script["data"]), "binaryData" in script), ({"provision.sh"}, False))
+        self.assertNotIn("checksum/provision-script", self.job["metadata"]["annotations"])
 
     def test_the_job_follows_the_sibling_provision_jobs(self):
         self.assertEqual(self.job["metadata"]["namespace"], "openbao")
