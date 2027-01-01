@@ -52,4 +52,4 @@ proxmox_ca_certificate: |
   -----END CERTIFICATE-----
 corosync_link_networks: ["192.168.0.0/24"]
 migration_networks: ["192.168.0.0/24"]
-image_release_tag: "relay-agent-host-4"
+image_release_tag: "relay-agent-host-7"
