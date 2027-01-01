@@ -3,7 +3,12 @@
 
 VM-per-agent provider (relay issue 1051), run 2. docs/runbooks/relay-agent-runtime.md, "Run 2". The run has to show that a new VM
 agent finishes a delete that the one before it has sent, and sends no second one. The moment is too short for a person: it begins
-when Proxmox has accepted the delete, which the agent logs as `destroy_sent`, and ends with its `operation_result`.
+when Proxmox has accepted the delete, which the agent logs as `destroy_sent`, and ends with its evidence.
+
+THE EVIDENCE is the line `operation_result` of this operation with the `outcome` `succeeded`, and nothing else: the VM is gone. The same
+operation can have other ends before and after `destroy_sent`. The agent gets a delete for thirty seconds at a time, and when they are over
+it writes `unknown` with the code `offer-expired`, and goes on with the next offer. `failed` and `refused` do not say that the VM is gone
+either (relay, packages/vm-agent/README.md). So none of these keeps the pod, and none makes a miss of a hit.
 
 WHAT IT DOES, ONCE. It follows the log of the agent's pod from its own start on. At the first `destroy_sent` it asks for that pod's
 deletion, by name AND uid, with a grace of one second, and never for another one. The Deployment starts the replacement. The line
@@ -82,18 +87,18 @@ def running(api):
 
 
 def said(response):
-    """(event, operation id) for each line of the agent's log, or (None, None) for one that has not both."""
+    """(event, operation id, outcome or None) for each line of the agent's log, or three times None for one without the first two."""
     while line := response.readline(MAX_LINE):
         try:
             found = json.loads(line)
-            event, operation = found["event"], found["operationId"]
+            event, operation, outcome = found["event"], found["operationId"], found.get("outcome")
         except (ValueError, KeyError, TypeError):
-            event = operation = None
-        yield (event, operation) if isinstance(operation, str) and OPERATION.fullmatch(operation) else (None, None)
+            event = operation = outcome = None
+        yield (event, operation, outcome) if isinstance(operation, str) and OPERATION.fullmatch(operation) else (None, None, None)
 
 
 def ended(lines, operation):
-    return any(line == ("operation_result", operation) for line in lines)
+    return any(line == ("operation_result", operation, "succeeded") for line in lines)
 
 
 def too_late(api, log, operation, sleep):
@@ -156,7 +161,7 @@ def watch(api, limit=LIMIT, clock=time.monotonic, sleep=time.sleep, now=None):
                         emit("following", pod=name, uid=uid)
                         followed = uid
                     lines = said(response)
-                    for event, operation in lines:
+                    for event, operation, _ in lines:
                         if over():
                             break
                         if event == "destroy_sent":
