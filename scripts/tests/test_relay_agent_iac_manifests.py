@@ -808,9 +808,9 @@ class SiteValues(unittest.TestCase):
         # The endpoint and the certificate check are the two values both workspace units need.
         self.assertEqual(sorted(sources.pop("relay-agent-iac-site")),
                          sorted([f"data.{k}" for k in self.site["data"]] + ["data.pve_endpoint", "data.pve_insecure"]))
-        # The provision Job's other two inputs, into its own pod template (OpenBaoProvision).
-        self.assertEqual(sources, {"openbao-relay-agent-iac-provision-config":
-                                   ["data.RELAY_AGENT_IAC_PROVISION_MODE", "data.RELAY_AGENT_IAC_ABSENT_CONFIRM"]})
+        # The provision Job's other three inputs, into its own pod template (OpenBaoProvision).
+        self.assertEqual(sources, {"openbao-relay-agent-iac-provision-config": [
+            "data.RELAY_AGENT_HOST_SIGNING_KEY_PREVIOUS", "data.RELAY_AGENT_IAC_PROVISION_MODE", "data.RELAY_AGENT_IAC_ABSENT_CONFIRM"]})
         self.assertIn(UNSET, yaml.safe_dump(base_docs()))
         rendered = built(SAMPLE_SITE)
         self.assertNotIn(UNSET, yaml.safe_dump(rendered), "a placeholder has no replacement")
@@ -1277,7 +1277,9 @@ class OpenBaoProvision(unittest.TestCase):
         self.assertLess(refuse, self.script.index("bao token lookup"), "refused before the vault is touched")
 
     def test_a_changed_input_replaces_the_job_without_a_hand_bumped_annotation(self):
+        """And the container has each from the Job's own annotations: a new pod can be given the ConfigMap as it was before the merge."""
         for values, config in ((SAMPLE_SITE, {}), (dict(SAMPLE_SITE, signing_key_name="another-key"), {}),
+                               (dict(SAMPLE_SITE, signing_key_name="another-key"), {"RELAY_AGENT_HOST_SIGNING_KEY_PREVIOUS": "the-key-before"}),
                                (dict(SAMPLE_SITE, bootstrap_open_until="closed"), {}),
                                (SAMPLE_SITE, {"RELAY_AGENT_IAC_PROVISION_MODE": "absent",
                                               "RELAY_AGENT_IAC_ABSENT_CONFIRM": "workspaces-destroyed"})):
@@ -1296,12 +1298,39 @@ class OpenBaoProvision(unittest.TestCase):
             notes = job["spec"]["template"]["metadata"]["annotations"]
             self.assertEqual(data["RELAY_AGENT_HOST_SIGNING_KEY"], values["signing_key_name"])
             self.assertEqual(data["RELAY_AGENT_IAC_STATE_MAY_GENERATE"], values["state_may_generate"])
-            self.assertEqual(notes["relay-agent-iac/provision-generate"], values["state_may_generate"])
             self.assertEqual(data["RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL"], values["bootstrap_open_until"])
-            self.assertEqual(notes["relay-agent-iac/provision-open-until"], values["bootstrap_open_until"])
-            self.assertEqual([notes[f"relay-agent-iac/provision-{part}"] for part in ("key", "mode", "confirm")],
-                             [values["signing_key_name"], data["RELAY_AGENT_IAC_PROVISION_MODE"],
-                              data["RELAY_AGENT_IAC_ABSENT_CONFIRM"]])
+            self.assertEqual({key: data[key] for key in config}, config)
+            # Every setting of the ConfigMap has its row, the next one that somebody adds too, and an annotation of its own.
+            (container,) = job["spec"]["template"]["spec"]["containers"]
+            rows = {e["name"]: re.fullmatch(r"metadata\.annotations\['(.+)'\]", e["valueFrom"]["fieldRef"]["fieldPath"])[1]
+                    for e in container["env"] if "fieldRef" in e.get("valueFrom", {})}
+            self.assertEqual(rows.pop("SCRIPT_HASH"), "checksum/provision-script")
+            self.assertEqual({name: notes.get(key) for name, key in rows.items()}, data)
+            self.assertEqual(sorted(rows.values()), sorted(key for key in notes if key.startswith("relay-agent-iac/provision-")))
+            self.assertNotIn("envFrom", container)
+        # And what the script asks for is what the ConfigMap has.
+        self.assertEqual(set(re.findall(r'(?m)^[A-Z_]+="\$\{(RELAY_\w+):-\}"$', self.script)), set(self.config["data"]))
+
+    def test_the_job_runs_the_script_of_its_annotation_or_none(self):
+        """Its own command, with another directory for the mount: a new pod can be given the ConfigMap as it was before the merge."""
+        (container,) = self.job["spec"]["template"]["spec"]["containers"]
+        (given,) = [e for e in container["env"] if e["name"] == "SCRIPT_HASH"]
+        self.assertEqual(given["valueFrom"], {"fieldRef": {"fieldPath": "metadata.annotations['checksum/provision-script']"}})
+        self.assertEqual((container["command"][:2], "args" in container), (["/bin/sh", "-c"], False))
+        ran = "the script ran"
+        with tempfile.TemporaryDirectory() as tmp:
+            text = self.script.replace("set -eu\n", f"echo '{ran}'; exit 0\n", 1)
+            self.assertNotEqual(text, self.script)
+            Path(tmp, "provision.sh").write_bytes(text.encode("utf-8"))
+            right = hashlib.sha256((text + "\n").encode("utf-8")).hexdigest()[:12]  # by the recipe, as in the test above
+            command = [part.replace("/scripts/", f"{Path(tmp).as_posix()}/") for part in container["command"]]
+            for wanted, code in ((right, 0), (hashlib.sha256(text.encode("utf-8")).hexdigest()[:12], 1), ("0" * 12, 1), ("", 1)):
+                done = subprocess.run(["sh", *command[1:]], env={"PATH": os.environ["PATH"], "SCRIPT_HASH": wanted}, text=True, timeout=60,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                with self.subTest(wanted=wanted):
+                    self.assertEqual((done.returncode, done.stdout), (code, f"{ran}\n" if code == 0 else ""), done.stderr)
+                    self.assertEqual(done.stderr, "" if code == 0 else
+                                     f"REFUSING: this pod was given the script {right}, and its Job is for {wanted}\n")
 
     def test_a_changed_script_replaces_the_job(self):
         """The recipe is in the Job's comment; `yq -r` writes a newline after the value."""
@@ -1327,7 +1356,7 @@ class OpenBaoProvision(unittest.TestCase):
             env["BAO_TOKEN"]["valueFrom"]["secretKeyRef"],
             {"name": "openbao-breakglass-token", "key": "root_token", "optional": False},
         )
-        self.assertEqual(container["envFrom"], [{"configMapRef": {"name": self.config["metadata"]["name"], "optional": False}}])
+        self.assertNotIn("envFrom", container, "its settings are rows of their own, out of its annotations")
         self.assertIs(container["securityContext"]["readOnlyRootFilesystem"], True)
 
 

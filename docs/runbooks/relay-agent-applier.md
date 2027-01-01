@@ -360,9 +360,11 @@ needs both, such as `vnets.yaml` with `apply_nodes`, lands in one commit, and th
 request (`relay-agent/site-values`) moves `plan_commit` to it. Between the two, the module of the old pin
 refuses the plan, because its preconditions compare the two.
 
-A commit that changes the signing key's name, the provision mode or its confirm value changes the
+A commit that changes one of the six inputs of the provision Job changes the
 annotations `relay-agent-iac/provision-*` of the Job's pod template (kustomize replacements), so Flux
-replaces the Job and it runs at once.
+replaces the Job and it runs at once. So does a commit that changes its script: the annotation
+`checksum/provision-script` is the script's hash, and the pod runs no other script than that one.
+The pod takes the six inputs from the same annotations, so script and inputs are always of one commit.
 
 ## First install, in order
 

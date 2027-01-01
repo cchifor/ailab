@@ -367,12 +367,13 @@ def stands(root, report):
 
 def runs_wanted(root, report):
     """What agents in VMs should run from -> ({branch: action}, [why the finished image is not proposed]). None for the first
-    while the image's state cannot be read: what is open then stays open."""
+    while the image's state cannot be read: what is open then stays open. That comes first: a report of a record that could not be read
+    names no image either, like one from before there was an image."""
     image = image_of(report)
-    if image is None:
-        return {}, []
     if (report.get("image") or {}).get("state") is None:
         return None, []
+    if image is None:
+        return {}, []
     why = stands(root, report)
     if why:
         return {}, [f"the VM image {image['template_name']} is not proposed: {why}"]

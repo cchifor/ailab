@@ -1080,6 +1080,36 @@ class PlanReview(Case):
             with self.subTest(error=error), mock.patch.object(review, "runs_wanted", side_effect=error):
                 stays(said, self.built(self.row(POOL)))
 
+    def test_what_the_change_notice_reports_of_a_record_that_it_cannot_read_closes_nothing(self):
+        """The report that the notice itself writes then, and not one that was typed here. Its own run is red."""
+        from scripts.tests import test_relay_agent_vm_job as producer
+        job = producer.job
+        self.pin_release()
+        self.run_main(self.built())
+        head = self.git("ls-remote", "origin", f"refs/heads/{review.RUNS_BRANCH}")
+        notice = producer.Notice()
+        notice.setUp()
+        self.addCleanup(notice.doCleanups)
+        notice.terraform, days = {}, review.days_wanted(self.root)  # no plan waits
+        notice.image = {job.IMAGE_STATE: "template", job.IMAGE_RELEASE: HOST_RELEASE, job.IMAGE_UBUNTU: days["ubuntu"],
+                        job.IMAGE_PACKAGES: days["packages"]}
+        for record, code in ((dict(IMAGE), None), ({**IMAGE, "image_digest": "sha256:" + IMAGE["image_digest"]}, "image_record_invalid"),
+                             ({"template_name": IMAGE["template_name"]}, "image_record_invalid"), (None, "configmap_read_failed")):
+            notice.published, said = record, None
+            try:
+                job.notice(notice.config)
+            except job.Failure as failure:
+                said = failure.code
+            with self.subTest(record=record):
+                self.assertEqual(said, code)
+                ended, out = self.run_main({**notice.reported, "updated_at": self.report()["updated_at"]})
+                self.assertEqual((ended, self.forge.open_branches()), (0, [review.RUNS_BRANCH]), out)
+                self.assertEqual(self.git("ls-remote", "origin", f"refs/heads/{review.RUNS_BRANCH}"), head)
+        # A cluster that says what its image build does, and names no image, has none. So has one whose report is from before that member.
+        before = self.built()
+        del before["built_image"]
+        self.assertEqual((self.run_main(before)[0], self.forge.open_branches()), (0, []))
+
     def test_an_image_of_a_release_that_the_hub_does_not_run_is_held_back_and_a_plan_is_not(self):
         self.pin_release()
         self.run_main(self.built())

@@ -3360,7 +3360,8 @@ def notice(config):
         labels = record["metadata"].get("labels") or {}
         image = built_image(image_configmap, record["data"])
     except Failure as failure:
-        broken = failure  # the plans are reported all the same
+        # The plans are reported all the same. Of the image nothing is: a state beside no name would say that there is none.
+        labels, broken = None, failure
     # `guard_refusal` is NOW's reading, also for a plan that was announced earlier: a host that stopped
     # reporting since then holds the approval back.
     report = {"version": 1, "updated_at": utcnow(), "plans": rows, "guard_refusal": refusal,

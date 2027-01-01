@@ -4221,6 +4221,7 @@ class Notice(unittest.TestCase):
         self.assertEqual(self.reported["built_image"], {"template_name": "relay-agent-vm-0123456789ab", "image_digest": "c" * 64,
                                                   "relay_commit": "b" * 40})
         good = dict(self.published)
+        self.image = {job.IMAGE_STATE: "template", job.IMAGE_RELEASE: "sample-host-3"}
         for bad, code in (({**good, "image_digest": "sha256:" + "c" * 64}, "image_record_invalid"),
                           ({**good, "template_name": "a b"}, "image_record_invalid"),
                           ({k: v for k, v in good.items() if k != "relay_commit"}, "image_record_invalid"), (None, "configmap_read_failed")):
@@ -4230,6 +4231,7 @@ class Notice(unittest.TestCase):
                     job.notice(self.config)
                 self.assertEqual(caught.exception.code, code)
                 self.assertEqual((self.reported["built_image"], len(self.reported["plans"])), (None, 2))
+                self.assertEqual(set(self.reported["image"].values()), {None}, "no state without a name: that is a cluster without an image")
 
     def test_a_build_that_ends_while_the_notice_runs_does_not_mix_two_templates(self):
         """The name of the template that is gone, with the state and the days of the next one, would pass for one that stands."""

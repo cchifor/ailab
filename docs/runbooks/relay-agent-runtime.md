@@ -236,9 +236,9 @@ here but in switch 3.
 
 ### Switch 2: the agent's side
 
-**Before it**, the log of Job `openbao-relay-agent-iac-provision` in namespace `openbao` has the line
-`auth/kubernetes/role/af-app-relay-vm-agent written`. That Job runs again about once a day, and a change of its script does not start it. Without
-the login the ExternalSecret below is not Ready and tries again; nothing else breaks.
+**Before it**, Job `openbao-relay-agent-iac-provision` in namespace `openbao` is Complete, and its log has the line
+`auth/kubernetes/role/af-app-relay-vm-agent written`. A change of its script or of one of its inputs starts that Job at once, and without one
+it runs about once a day. Without the login the ExternalSecret below is not Ready and tries again; nothing else breaks.
 
 **It is right when** ExternalSecret `relay-vm-agent-proxmox-token` is Ready, the Job's pod has ended with exit 3 after the
 line `pairing_pending`, and ConfigMap `relay-vm-site-approval-request` is there. If the init container says `refused`, it says why: a missing Role means

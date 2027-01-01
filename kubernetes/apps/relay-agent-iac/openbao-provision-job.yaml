@@ -689,16 +689,18 @@ metadata:
 spec:
   backoffLimit: 6
   # A change of the script or of an input runs AT ONCE: both are in the annotations below, so the Job itself
-  # changes, and with force enabled Flux replaces it. kustomization.yaml copies the five inputs. The script's
-  # hash is written here, and a test holds it to the script (scripts/tests/test_relay_agent_iac_manifests.py):
+  # changes, and with force enabled Flux replaces it. kustomization.yaml copies the six inputs, and the
+  # container has them from the annotations. The script's hash is written here, and a test holds it to the script
+  # (scripts/tests/test_relay_agent_iac_manifests.py):
   #   yq -r 'select(.data."provision.sh") | .data."provision.sh"' openbao-provision-job.yaml | sha256sum | cut -c1-12
   # Reaped after a day, and Flux applies it again: so what changed in the vault meanwhile converges too.
   ttlSecondsAfterFinished: 86400
   template:
     metadata:
       annotations:
-        checksum/provision-script: "000000000000"
+        checksum/provision-script: "6741ef9ade17"
         relay-agent-iac/provision-key: ""
+        relay-agent-iac/provision-key-previous: ""
         relay-agent-iac/provision-mode: ""
         relay-agent-iac/provision-confirm: ""
         relay-agent-iac/provision-generate: ""
@@ -724,12 +726,25 @@ spec:
           # (renovate.json holds the CLI to 2.6.x). With its digest, as every image of this applier, and the same one as the
           # Job of ../tofu-controller-proof.
           image: quay.io/openbao/openbao:2.6.6@sha256:91f37e006ca5a1ea274b146c5406e2abfb67e5338267ce56c0874285879d9e2d
-          command: ["/bin/sh", "/scripts/provision.sh"]
-          envFrom:
-            - configMapRef:
-                name: openbao-relay-agent-iac-provision-config
-                optional: false
+          # A new pod can be given the ConfigMap as it was before the merge. So it runs the script of the annotation or none: the
+          # kubelet brings the new one within about a minute, and the Job's own tries (backoffLimit) go on for longer than that.
+          command:
+            - /bin/sh
+            - -c
+            - |
+              have="$({ cat /scripts/provision.sh; echo; } | sha256sum | cut -c1-12)"
+              [ "$have" = "$SCRIPT_HASH" ] || { echo "REFUSING: this pod was given the script $have, and its Job is for $SCRIPT_HASH" >&2; exit 1; }
+              exec /bin/sh /scripts/provision.sh
           env:
+            - { name: SCRIPT_HASH, valueFrom: { fieldRef: { fieldPath: "metadata.annotations['checksum/provision-script']" } } }
+            # The six inputs, a row for each setting of the ConfigMap. They come from this Job's own annotations and never from that
+            # ConfigMap: a pod that was given the one of before the merge would run with the settings of before.
+            - { name: RELAY_AGENT_IAC_PROVISION_MODE, valueFrom: { fieldRef: { fieldPath: "metadata.annotations['relay-agent-iac/provision-mode']" } } }
+            - { name: RELAY_AGENT_IAC_ABSENT_CONFIRM, valueFrom: { fieldRef: { fieldPath: "metadata.annotations['relay-agent-iac/provision-confirm']" } } }
+            - { name: RELAY_AGENT_IAC_STATE_MAY_GENERATE, valueFrom: { fieldRef: { fieldPath: "metadata.annotations['relay-agent-iac/provision-generate']" } } }
+            - { name: RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL, valueFrom: { fieldRef: { fieldPath: "metadata.annotations['relay-agent-iac/provision-open-until']" } } }
+            - { name: RELAY_AGENT_HOST_SIGNING_KEY, valueFrom: { fieldRef: { fieldPath: "metadata.annotations['relay-agent-iac/provision-key']" } } }
+            - { name: RELAY_AGENT_HOST_SIGNING_KEY_PREVIOUS, valueFrom: { fieldRef: { fieldPath: "metadata.annotations['relay-agent-iac/provision-key-previous']" } } }
             # The headless per-pod name, not the `openbao` Service: a pod that is up but sealed
             # fails with a real error rather than a DNS miss.
             - { name: BAO_ADDR, value: "https://openbao-0.openbao-internal.openbao.svc.cluster.local:8200" }

@@ -39,8 +39,8 @@ replacements:
       - select: { kind: ConfigMap, name: relay-agent-iac-pve-ca }
         fieldPaths:
           - data.pve-ca
-  # The signing key's name, into the OpenBao provision Job's settings, and with the Job's two other inputs into
-  # its pod template: a changed input is a changed Job, which Flux replaces at once.
+  # The signing key's name, into the OpenBao provision Job's settings, and with the Job's five other inputs into
+  # its pod template: a changed input is a changed Job, which Flux replaces at once, and its container has them from there.
   - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.signing_key_name }
     targets:
       - select: { kind: ConfigMap, name: openbao-relay-agent-iac-provision-config }
@@ -67,6 +67,12 @@ replacements:
       - select: { kind: Job, name: openbao-relay-agent-iac-provision }
         fieldPaths:
           - spec.template.metadata.annotations.relay-agent-iac/provision-open-until
+  # The three that are typed in the Job's own settings.
+  - source: { kind: ConfigMap, name: openbao-relay-agent-iac-provision-config, fieldPath: data.RELAY_AGENT_HOST_SIGNING_KEY_PREVIOUS }
+    targets:
+      - select: { kind: Job, name: openbao-relay-agent-iac-provision }
+        fieldPaths:
+          - spec.template.metadata.annotations.relay-agent-iac/provision-key-previous
   - source: { kind: ConfigMap, name: openbao-relay-agent-iac-provision-config, fieldPath: data.RELAY_AGENT_IAC_PROVISION_MODE }
     targets:
       - select: { kind: Job, name: openbao-relay-agent-iac-provision }
