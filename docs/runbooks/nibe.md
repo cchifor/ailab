@@ -42,47 +42,76 @@ object, in this order:
 
 1. annotate it `kustomize.toolkit.fluxcd.io/reconcile=disabled`: its parent then leaves it alone;
 2. suspend it;
-3. run the parent, then `held`: the object reads `true disabled`;
+3. run the parent, then `held`: the object reads `true disabled`. The parent's run can fail for a reason of its own (a
+   failing health check of the app being restored, for example); `held` reads what the run left, so that failure
+   alone is no STOP;
 4. `idle`: request a run of the object itself (`reconcile.fluxcd.io/requestedAt`, a new value to the nanosecond), and
    wait until its `status.lastHandledReconcileAt` reads that value. The controller never runs one object twice at the
    same time, and it records the request as the run ends, a run of a suspended object included, which returns at
    once. So from that value on, no run that started before the suspend is still going, and none starts after it. The
    Ready condition is left as it was on a suspended object, so its `observedGeneration` is not the marker. The wait
-   lasts at most the object's `spec.timeout` (`nibe-operator` 5m, `nibe` 10m, the HelmRelease 10m). It stops when the
-   time is up, or when `lastHandledReconcileAt` changes to another value (another request was handled);
-5. only then, and only if neither `held` nor `idle` said STOP, do what needed the suspend (delete a binding, restore).
+   lasts at most the object's `spec.timeout` (`nibe-operator` 5m, `nibe` 10m, the HelmRelease 10m). It stops at the
+   deadline, even if the read at that moment matches, when a read fails, or when `lastHandledReconcileAt` changes to
+   another value (another request was handled);
+5. only then, and only if no step said STOP, do what needed the suspend (delete a binding, restore).
 
-On a STOP, nothing is deleted: check the controller the message names (its pod and its log), then reverse what is
-held, as each procedure's last steps do, and start again. To resume, reverse the order: resume, then remove the
-annotation.
+On a STOP, nothing is deleted: check what the message names (for a wait, the controller's pod and its log). Each
+procedure still releases what it holds, in the reverse order (resume, then remove the annotation). Start again once
+the cause is fixed.
 
-Each procedure below runs in one shell in which these are defined:
+Paste each block into bash or dash (zsh does not split `$K`), on a system with GNU coreutils (`date +%N`, `timeout`),
+with `set -e` or without it: no line of a block ends the shell. A failed step of a hold sets `STOP`, and nothing is
+deleted or restored after it. A failed step of a release sets `LEFT`; the release goes on, then says to run it again.
+Each `kubectl` call is bounded by `--request-timeout=20s`, each `flux` call by its own `--timeout` (5m unless given).
+Each procedure first checks that the helpers below are defined, and is a STOP if they are not.
 
 <!-- procedure: helpers -->
 ```sh
-K="kubectl --context admin@ai"
-# held KIND NAME NS: after the parent's run, the suspend and the annotation are both in place.
+K="kubectl --context admin@ai --request-timeout=20s"
+# held KIND NAME NS: after the parent's run, the suspend and the annotation are both in place. Fails otherwise.
 held() {
   got=$($K -n "$3" get "$1" "$2" \
-    -o jsonpath='{.spec.suspend} {.metadata.annotations.kustomize\.toolkit\.fluxcd\.io/reconcile}')
-  [ "$got" = "true disabled" ] || { echo "STOP: $1 $2 reads '$got', not 'true disabled'"; STOP=1; }
+    -o jsonpath='{.spec.suspend} {.metadata.annotations.kustomize\.toolkit\.fluxcd\.io/reconcile}') || got="(no read)"
+  [ "$got" = "true disabled" ] || { echo "STOP: $1 $2 reads '$got', not 'true disabled'"; return 1; }
 }
-# idle KIND NAME NS SECONDS CONTROLLER: a new reconcile request, and the wait until the controller has handled it.
+# idle KIND NAME NS SECONDS CONTROLLER: a new reconcile request, and the wait, at most SECONDS, until the controller
+# has handled it. Fails when the time is up, when a read fails, or when another request was handled.
 idle() {
-  was=$($K -n "$3" get "$1" "$2" -o jsonpath='{.status.lastHandledReconcileAt}')
+  was=$($K -n "$3" get "$1" "$2" -o jsonpath='{.status.lastHandledReconcileAt}') \
+    || { echo "STOP: $1 $2 could not be read"; return 1; }
   T=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
-  $K -n "$3" annotate --overwrite "$1" "$2" reconcile.fluxcd.io/requestedAt="$T" >/dev/null || { STOP=1; return 1; }
   end=$(( $(date +%s) + $4 ))
-  while now=$($K -n "$3" get "$1" "$2" -o jsonpath='{.status.lastHandledReconcileAt}'); [ "$now" != "$T" ]; do
-    if [ "$now" != "$was" ]; then
-      echo "STOP: $1 $2 handled another request ($now), not $T"; STOP=1; return 1
-    fi
+  $K -n "$3" annotate --overwrite "$1" "$2" reconcile.fluxcd.io/requestedAt="$T" >/dev/null \
+    || { echo "STOP: $1 $2 could not be annotated"; return 1; }
+  while :; do
+    now=$($K -n "$3" get "$1" "$2" -o jsonpath='{.status.lastHandledReconcileAt}') \
+      || { echo "STOP: $1 $2 could not be read"; return 1; }
     if [ "$(date +%s)" -ge "$end" ]; then
       echo "STOP: $1 $2 has not handled $T in $4 s. Check the $5 pod and its log:"
       echo "  $K -n flux-system get pods -l app=$5; $K -n flux-system logs deploy/$5 --since=20m | grep $2"
-      STOP=1; return 1
+      return 1
     fi
+    [ "$now" != "$T" ] || return 0
+    [ "$now" = "$was" ] || { echo "STOP: $1 $2 handled another request ($now), not $T"; return 1; }
     sleep 5
+  done
+}
+# ended RESTORE SECONDS: the wait, at most SECONDS, until the Velero restore RESTORE has ended (one that does not exist
+# has nothing to wait for). Fails if it has not ended in time. An end other than Completed is a CHECK.
+ended() {
+  end=$(( $(date +%s) + $2 ))
+  while :; do
+    got=$($K -n velero get restores.velero.io "$1" --ignore-not-found \
+      -o jsonpath='{.metadata.name} {.status.phase}') || got="(no read)"
+    case "$got" in
+      "") echo "CHECK: there is no restore $1"; return 0 ;;
+      "$1 Completed") return 0 ;;
+      "$1 PartiallyFailed" | "$1 Failed" | "$1 FailedValidation")
+        echo "CHECK: restore $1 ended ${got#* }: velero --kubecontext admin@ai restore describe $1 --details"
+        return 0 ;;
+    esac
+    [ "$(date +%s)" -lt "$end" ] || { echo "WAIT: restore $1 reads '$got' after $2 s"; return 1; }
+    sleep 10
   done
 }
 ```
@@ -97,68 +126,105 @@ idle() {
 whose volume it restores. So a restore lifts those three bindings for its duration. Held first, in this order:
 
 1. the HelmRelease `nibe/nibe`, when it exists, so that helm-controller neither installs nor upgrades the release
-   mid-restore. It goes first because a run of its parent, the unit `nibe`, depends on `nibe-operator`;
+   mid-restore. It goes first because a run of its parent, the unit `nibe`, depends on `nibe-operator`. Only a read
+   that succeeds and finds nothing (`--ignore-not-found`) counts as absent; a failed read is a STOP;
 2. the unit `nibe`, whether the HelmRelease exists or not, so that no run of `nibe` creates or changes it
    mid-restore (it can be absent while `nibe` is active, after a namespace recovery, for example);
-3. a check that the HelmRelease is as step 1 left it: held, or still absent;
+3. a check that the HelmRelease is as step 1 left it: held, or still absent (a failed read is a STOP);
 4. the unit `nibe-operator`, which applies the bindings.
 
 The restore leaves HelmReleases out: a live one stays as it is (suspended here), and with none live, a backup's copy
-would come back without the suspend. The reverse resumes `nibe-operator`, then `nibe` (removing its annotation lets
-`flux-system`'s next apply take the hand-set field back, so `nibe` reads what `nibe.yaml` declares: `true` before
-activation, empty after), then the HelmRelease, if step 1 held it.
+would come back without the suspend. It is named `nibe-restore-` and the time, and the procedure waits until it has
+ended, at most Velero's `fsBackupTimeout` (150m, `kubernetes/apps/backup/velero/helmrelease.yaml`), the time Velero
+gives a filesystem restore. Only then does the release start (`release_restore`): `nibe-operator`, which applies the
+three bindings again; then `nibe` (removing its annotation lets `flux-system`'s next apply take the hand-set field
+back, so `nibe` reads what `nibe.yaml` declares: `true` before activation, empty after); then the HelmRelease, if
+step 1 held it. A restore that ends other than `Completed` writes nothing more: it is a CHECK, and the release goes
+on. One that has not ended in that time is a WAIT, and nothing is released: run `release_restore` again once it has
+ended.
+
+First set `BACKUP` in the same shell to the name of a `Completed` backup (`velero --kubecontext admin@ai backup get`);
+step 0 is a STOP for any other. Then:
 
 <!-- procedure: restore -->
 ```sh
-STOP=
+STOP=; R=; type held idle ended >/dev/null 2>&1 || STOP=1
+# 0. The backup: Completed.
+got=$($K -n velero get backups.velero.io "$BACKUP" -o jsonpath='{.status.phase}') || got="(no read)"
+[ "$got" = Completed ] || { echo "STOP: backup '$BACKUP' reads '$got', not Completed"; STOP=1; }
 # 1. The HelmRelease, if it exists, through its parent, the unit nibe.
-HR=$($K -n nibe get helmrelease nibe --ignore-not-found -o name)
+HR=$($K -n nibe get helmrelease nibe --ignore-not-found -o name) \
+  || { echo "STOP: the HelmRelease could not be read"; STOP=1; HR=; }
 if [ -n "$HR" ]; then
-  $K -n nibe annotate helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile=disabled
-  flux --context admin@ai suspend helmrelease nibe -n nibe
-  flux --context admin@ai reconcile kustomization nibe -n flux-system
-  held helmrelease nibe nibe
-  idle helmrelease nibe nibe 600 helm-controller
+  $K -n nibe annotate --overwrite helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile=disabled || STOP=1
+  flux --context admin@ai suspend helmrelease nibe -n nibe || STOP=1
+  flux --context admin@ai reconcile kustomization nibe -n flux-system || true
+  held helmrelease nibe nibe || STOP=1
+  idle helmrelease nibe nibe 600 helm-controller || STOP=1
 fi
 # 2. The unit nibe, through its parent, flux-system.
-$K -n flux-system annotate kustomization nibe kustomize.toolkit.fluxcd.io/reconcile=disabled
-flux --context admin@ai suspend kustomization nibe
-flux --context admin@ai reconcile kustomization flux-system -n flux-system
-held kustomization nibe flux-system
-idle kustomization nibe flux-system 600 kustomize-controller
+$K -n flux-system annotate --overwrite kustomization nibe kustomize.toolkit.fluxcd.io/reconcile=disabled || STOP=1
+flux --context admin@ai suspend kustomization nibe || STOP=1
+flux --context admin@ai reconcile kustomization flux-system -n flux-system || true
+held kustomization nibe flux-system || STOP=1
+idle kustomization nibe flux-system 600 kustomize-controller || STOP=1
 # 3. The HelmRelease as step 1 left it: held, or still absent.
-now=$($K -n nibe get helmrelease nibe --ignore-not-found -o jsonpath='{.metadata.name} {.spec.suspend}')
+now=$($K -n nibe get helmrelease nibe --ignore-not-found -o jsonpath='{.metadata.name} {.spec.suspend}') \
+  || now="(no read)"
 [ "$now" = "${HR:+nibe true}" ] || { echo "STOP: the HelmRelease reads '$now' after step 1"; STOP=1; }
 # 4. The unit nibe-operator, through flux-system.
-$K -n flux-system annotate kustomization nibe-operator kustomize.toolkit.fluxcd.io/reconcile=disabled
-flux --context admin@ai suspend kustomization nibe-operator
-flux --context admin@ai reconcile kustomization flux-system -n flux-system
-held kustomization nibe-operator flux-system
-idle kustomization nibe-operator flux-system 300 kustomize-controller
-# 5. With no STOP above: lift the three bindings, and restore without HelmReleases.
+$K -n flux-system annotate --overwrite kustomization nibe-operator kustomize.toolkit.fluxcd.io/reconcile=disabled \
+  || STOP=1
+flux --context admin@ai suspend kustomization nibe-operator || STOP=1
+flux --context admin@ai reconcile kustomization flux-system -n flux-system || true
+held kustomization nibe-operator flux-system || STOP=1
+idle kustomization nibe-operator flux-system 300 kustomize-controller || STOP=1
+# 5. With no STOP above: lift the three bindings, restore without HelmReleases, and wait until the restore has ended.
 if [ -z "$STOP" ]; then
-  $K delete validatingadmissionpolicybinding nibe-helmrelease-scope nibe-fence-workloads nibe-fence-objects
-  velero --kubecontext admin@ai restore create --from-backup <backup> --include-namespaces nibe \
-    --exclude-resources helmreleases.helm.toolkit.fluxcd.io
-  velero --kubecontext admin@ai restore describe <restore>       # wait for Completed
-else echo "STOPPED: no binding deleted, nothing restored; step 6 resumes what is held"; fi
-# 6. The reverse order: nibe-operator, which applies the three bindings again; nibe; the HelmRelease.
-flux --context admin@ai resume kustomization nibe-operator
-$K get validatingadmissionpolicybinding -l app.kubernetes.io/part-of=nibe   # 10 bindings
-$K -n flux-system annotate kustomization nibe-operator kustomize.toolkit.fluxcd.io/reconcile-
-$K -n flux-system annotate kustomization nibe kustomize.toolkit.fluxcd.io/reconcile-
-flux --context admin@ai reconcile kustomization flux-system -n flux-system
-$K -n flux-system get kustomization nibe -o jsonpath='{.spec.suspend}{"\n"}'   # as nibe.yaml declares it
-if [ -n "$HR" ]; then
-  $K -n nibe annotate helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile-
-  flux --context admin@ai reconcile kustomization nibe -n flux-system
-  $K -n nibe get helmrelease nibe -o jsonpath='{.spec.suspend}{"\n"}'   # empty or false
+  $K delete validatingadmissionpolicybinding nibe-helmrelease-scope nibe-fence-workloads nibe-fence-objects || STOP=1
 fi
+if [ -z "$STOP" ]; then
+  R=nibe-restore-$(date -u +%Y%m%d-%H%M%S)
+  timeout 60 velero --kubecontext admin@ai restore create "$R" --from-backup "$BACKUP" --include-namespaces nibe \
+    --exclude-resources helmreleases.helm.toolkit.fluxcd.io || STOP=1
+  ended "$R" 9000 || STOP=1
+else echo "STOPPED: nothing restored; step 6 releases what is held"; fi
+# 6. Once the restore has ended (at once if none was created), whatever stopped above: the reverse order.
+release_restore() {
+  LEFT=
+  if [ -z "$R" ] || ended "$R" 0; then
+    flux --context admin@ai resume kustomization nibe-operator || LEFT=1
+    $K -n flux-system annotate kustomization nibe-operator kustomize.toolkit.fluxcd.io/reconcile- || LEFT=1
+    n=$($K get validatingadmissionpolicybinding -l app.kubernetes.io/part-of=nibe -o name | wc -l)
+    [ "$n" -eq 10 ] || { echo "CHECK: $n bindings of nibe, not 10"; LEFT=1; }
+    $K -n flux-system annotate kustomization nibe kustomize.toolkit.fluxcd.io/reconcile- || LEFT=1
+    flux --context admin@ai reconcile kustomization flux-system -n flux-system || LEFT=1
+    $K -n flux-system get kustomization nibe -o jsonpath='{.spec.suspend}{"\n"}' || LEFT=1   # as nibe.yaml declares it
+    if [ -n "$HR" ]; then
+      $K -n nibe annotate helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile- || LEFT=1
+      flux --context admin@ai reconcile kustomization nibe -n flux-system || LEFT=1
+      $K -n nibe get helmrelease nibe -o jsonpath='{.spec.suspend}{"\n"}' || LEFT=1   # empty or false
+    fi
+    [ -z "$LEFT" ] || echo "CHECK: a step of the release failed (above); once its cause is fixed, run it again"
+  else echo "WAIT: restore $R has not ended; run release_restore again once it has"; fi
+}
+release_restore
 ```
 
-If `nibe` still reads `true` after activation (`nibe.yaml` without `suspend`), resume it with
-`flux --context admin@ai resume kustomization nibe`. The other bindings stay throughout, among them
-`nibe-heat-pump-probe-hosts`, which holds every namespace.
+If `nibe` reads `true` there after activation (`nibe.yaml` without `suspend`), the release's run of `nibe` fails
+(`LEFT`). Resume `nibe`, then run the HelmRelease's part of the release again:
+
+```sh
+LEFT=
+flux --context admin@ai resume kustomization nibe || LEFT=1
+if [ -n "$HR" ]; then
+  flux --context admin@ai reconcile kustomization nibe -n flux-system || LEFT=1
+  $K -n nibe get helmrelease nibe -o jsonpath='{.spec.suspend}{"\n"}' || LEFT=1   # empty or false
+fi
+[ -z "$LEFT" ] || echo "CHECK: a step of the release failed (above); once its cause is fixed, run it again"
+```
+
+The other bindings stay throughout, among them `nibe-heat-pump-probe-hosts`, which holds every namespace.
 
 ## Lifting nibe-heat-pump-probe-hosts (its rollback)
 
@@ -167,24 +233,31 @@ deleting the binding alone does not last, and neither does a suspend that `flux-
 
 <!-- procedure: rollback -->
 ```sh
-STOP=
-$K -n flux-system annotate kustomization nibe-operator kustomize.toolkit.fluxcd.io/reconcile=disabled
-flux --context admin@ai suspend kustomization nibe-operator
-flux --context admin@ai reconcile kustomization flux-system -n flux-system
-held kustomization nibe-operator flux-system
-idle kustomization nibe-operator flux-system 300 kustomize-controller
+STOP=; type held idle >/dev/null 2>&1 || STOP=1
+$K -n flux-system annotate --overwrite kustomization nibe-operator kustomize.toolkit.fluxcd.io/reconcile=disabled \
+  || STOP=1
+flux --context admin@ai suspend kustomization nibe-operator || STOP=1
+flux --context admin@ai reconcile kustomization flux-system -n flux-system || true
+held kustomization nibe-operator flux-system || STOP=1
+idle kustomization nibe-operator flux-system 300 kustomize-controller || STOP=1
 if [ -z "$STOP" ]; then
-  $K delete validatingadmissionpolicybinding nibe-heat-pump-probe-hosts  # the policy stops refusing at once
-else echo "STOPPED: the binding stays; resume the unit and remove its annotation (the last two lines)"; fi
-# Merge the PR that reverts the policy and its binding in admission-guards.yaml. Then wait until the unit's source
-# holds the revert:
-flux --context admin@ai get sources git flux-system                      # revision: the revert's commit, or later
-flux --context admin@ai resume kustomization nibe-operator               # applies the revert; its prune removes the policy
-$K get validatingadmissionpolicy nibe-heat-pump-probe-hosts              # NotFound
-$K -n flux-system annotate kustomization nibe-operator kustomize.toolkit.fluxcd.io/reconcile-
+  $K delete validatingadmissionpolicybinding nibe-heat-pump-probe-hosts || STOP=1   # the policy stops refusing at once
+fi
+[ -z "$STOP" ] || echo "STOPPED: the binding stays; release the unit now with the block below, without a revert"
 ```
 
-Resume only after the revert is in the source: resumed earlier, the unit applies the binding again.
+Then merge the PR that reverts the policy and its binding in `admission-guards.yaml`, and wait until the unit's
+source holds the revert: `flux --context admin@ai get sources git flux-system` shows its commit, or a later one.
+Resume only then (at once after a STOP): resumed earlier, the unit applies the binding again.
+
+```sh
+LEFT=
+flux --context admin@ai resume kustomization nibe-operator || LEFT=1   # applies the revert, which prunes the policy
+$K -n flux-system annotate kustomization nibe-operator kustomize.toolkit.fluxcd.io/reconcile- || LEFT=1
+gone=$($K get validatingadmissionpolicy nibe-heat-pump-probe-hosts --ignore-not-found -o name) || gone="(no read)"
+[ -z "$gone" ] || echo "CHECK: the policy reads '$gone', not NotFound (as expected only after a STOP)"
+[ -z "$LEFT" ] || echo "CHECK: a step of the release failed (above); once its cause is fixed, run it again"
+```
 
 ## A HelmRelease suspended by hand
 
@@ -194,21 +267,24 @@ anybody but the unit. The unit's next apply takes a hand-set `spec.suspend` back
 
 <!-- procedure: helmrelease-by-hand -->
 ```sh
-STOP=
-$K -n nibe annotate helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile=disabled
-flux --context admin@ai suspend helmrelease nibe -n nibe
-flux --context admin@ai reconcile kustomization nibe -n flux-system        # a run of the unit, now
-held helmrelease nibe nibe
-idle helmrelease nibe nibe 600 helm-controller
+STOP=; type held idle >/dev/null 2>&1 || STOP=1
+$K -n nibe annotate --overwrite helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile=disabled || STOP=1
+flux --context admin@ai suspend helmrelease nibe -n nibe || STOP=1
+flux --context admin@ai reconcile kustomization nibe -n flux-system || true   # a run of the unit, now
+held helmrelease nibe nibe || STOP=1
+idle helmrelease nibe nibe 600 helm-controller || STOP=1
+[ -z "$STOP" ] || echo "STOPPED: the HelmRelease may not be held; release it with the block below"
 ```
 
 To resume it, remove the annotation (a metadata change, admitted from anybody); the unit's next apply then takes the
 hand-set field back, and admission admits that from the unit:
 
 ```sh
-$K -n nibe annotate helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile-
-flux --context admin@ai reconcile kustomization nibe -n flux-system
-$K -n nibe get helmrelease nibe -o jsonpath='{.spec.suspend}{"\n"}'         # empty or false
+LEFT=
+$K -n nibe annotate helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile- || LEFT=1
+flux --context admin@ai reconcile kustomization nibe -n flux-system || LEFT=1
+$K -n nibe get helmrelease nibe -o jsonpath='{.spec.suspend}{"\n"}' || LEFT=1   # empty or false
+[ -z "$LEFT" ] || echo "CHECK: a step of the release failed (above); once its cause is fixed, run it again"
 ```
 
 If it still reads `true`, merge a PR that sets `spec.suspend: false` in `kubernetes/apps/nibe/helmrelease.yaml`; the

@@ -68,18 +68,21 @@
 # the order is: annotate the Kustomization nibe-operator kustomize.toolkit.fluxcd.io/reconcile=disabled (flux-system
 # then leaves it alone); suspend it; read the suspend back after a flux-system run, and wait, at most the unit's
 # spec.timeout, until kustomize-controller has handled a new reconcile request of it (status.lastHandledReconcileAt),
-# so no run started before the suspend is still going; only if neither step stopped, delete the binding
-# nibe-heat-pump-probe-hosts; merge the revert of the policy and its binding here; resume the unit only after the
-# revert is in its source (GitRepository flux-system at the revert's commit or later), so that resuming applies the
-# revert; remove the annotation last. docs/runbooks/nibe.md has the commands.
+# so no run started before the suspend is still going; only if no step stopped (a failed step, a failed read or the
+# wait's deadline is a stop), delete the binding nibe-heat-pump-probe-hosts; merge the revert of the policy and its
+# binding here; resume the unit only after the revert is in its source (GitRepository flux-system at the revert's
+# commit or later), so that resuming applies the revert, or at once after a stop; remove the annotation last.
+# docs/runbooks/nibe.md has the commands.
 #
 # A VELERO RESTORE INTO nibe is refused by nibe-helmrelease-scope, nibe-fence-workloads and nibe-fence-objects: the
 # writers above do not include velero-server, and the images do not include the helper container Velero adds to a pod
 # whose volume it restores. The restore is a break-glass (docs/runbooks/nibe.md): annotate, suspend, read back and wait
-# idle as above, first the HelmRelease nibe (when it exists), then Flux's unit nibe (whether the HelmRelease exists or
-# not), then a check that the HelmRelease is held or still absent, then Flux's unit nibe-operator; only if nothing
-# stopped, delete those three bindings and restore without HelmReleases; then resume nibe-operator, which applies them
-# again, nibe and the HelmRelease, removing each annotation. Admitting velero-server instead would still leave its
+# idle as above, first the HelmRelease nibe (when a read that succeeds finds it; a failed read is a stop), then Flux's
+# unit nibe (whether the HelmRelease exists or not), then a check that the HelmRelease is held or still absent, then
+# Flux's unit nibe-operator; only if nothing stopped, delete those three bindings, restore from a Completed backup
+# without HelmReleases under a name of its own, and wait until that restore has ended; then, whatever stopped, resume
+# nibe-operator, which applies them again, nibe and the HelmRelease, removing each annotation (a restore that has not
+# ended by Velero's fsBackupTimeout is released only once it has). Admitting velero-server instead would still leave its
 # helper container refused, and would add a writer to every list here for a rare, supervised act.
 # nibe-auth is not in the backups at all (velero.io/exclude-from-backup, which nibe-fence-objects holds on every write);
 # Flux's unit nibe-git-auth applies it again.

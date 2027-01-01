@@ -381,28 +381,39 @@ def _strings(node):
 REALM_NIBE = re.compile(r'realm-nibe\.json|\$\{NIBE_OIDC_CLIENT_SECRET\}|"realm"\s*:\s*"nibe"')
 
 
+def _realm_nibe_mapping(node):
+    """Whether a parsed YAML or JSON document holds a mapping with `realm: nibe`, at any depth."""
+    if isinstance(node, dict):
+        return node.get("realm") == "nibe" or any(_realm_nibe_mapping(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_realm_nibe_mapping(v) for v in node)
+    return False
+
+
 def realm_nibe_elsewhere(root=KEYCLOAK):
     """The files under `root` (apps/keycloak) that name realm-nibe.json, hold realm nibe's client-secret placeholder or
     declare realm nibe, other than realm-nibe.json itself and the keycloak-realms generator of kustomization.yaml:
-    another generator, a ConfigMap, a patch, a copy. A YAML file is read parsed, so its comments do not count."""
+    another generator, a ConfigMap, a patch, a copy. A YAML or JSON file is also read parsed: its comments do not
+    count, and a mapping `realm: nibe` at any depth does, whatever the file's name or form."""
     found = []
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
         if path == root / "realm-nibe.json":
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
-        if path.suffix in (".yaml", ".yml"):
+        documents = None
+        if path.suffix in (".yaml", ".yml", ".json"):
             try:
-                documents = list(yaml.safe_load_all(text))
+                documents = list(yaml.safe_load_all(text))  # JSON is YAML
             except yaml.YAMLError:
                 documents = None
-            if documents is not None:
-                if path == root / "kustomization.yaml":
-                    for d in documents:  # the generator's `files` alone, which realm_nibe_imported reads
-                        for g in (d.get("configMapGenerator") or []) if isinstance(d, dict) else []:
-                            if isinstance(g, dict) and g.get("name") == "keycloak-realms":
-                                g.pop("files", None)
-                text = "\n".join(_strings(documents))
-        if REALM_NIBE.search(text):
+        if documents is not None and path.suffix != ".json":
+            if path == root / "kustomization.yaml":
+                for d in documents:  # the generator's `files` alone, which realm_nibe_imported reads
+                    for g in (d.get("configMapGenerator") or []) if isinstance(d, dict) else []:
+                        if isinstance(g, dict) and g.get("name") == "keycloak-realms":
+                            g.pop("files", None)
+            text = "\n".join(_strings(documents))
+        if REALM_NIBE.search(text) or _realm_nibe_mapping(documents):
             found.append(path.relative_to(root).as_posix())
     return found
 
@@ -530,6 +541,9 @@ class KeycloakRealm(unittest.TestCase):
 
         configmap = yaml.safe_dump({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "x"},
                                     "data": {"realm.json": realm}})
+        escaped = realm.replace('"realm": "nibe"', '"realm": "ni\\u0062e"').replace(PLACEHOLDER, "x")
+        self.assertNotIn('"realm": "nibe"', escaped)
+        self.assertEqual(json.loads(escaped)["realm"], "nibe")
         cases = {
             "another configMapGenerator": (generator("configMapGenerator", "realm-nibe.json"), ["kustomization.yaml"]),
             "another, under another key": (generator("configMapGenerator", "x.json=realm-nibe.json"),
@@ -538,6 +552,11 @@ class KeycloakRealm(unittest.TestCase):
             "a plain ConfigMap": (write("realms.yaml", configmap), ["realms.yaml"]),
             "a copy of the file": (write("copy.json", realm), ["copy.json"]),
             "a copy without the placeholder": (write("copy.json", realm.replace(PLACEHOLDER, "x")), ["copy.json"]),
+            # parsed mappings: the realm in a file named .yaml, or with its name escaped, or as YAML
+            "a copy named .yaml, without the placeholder": (write("copy.yaml", realm.replace(PLACEHOLDER, "x")),
+                                                            ["copy.yaml"]),
+            "a copy with the realm's name escaped": (write("copy.json", escaped), ["copy.json"]),
+            "a YAML mapping realm: nibe": (write("x.yaml", yaml.safe_dump({"spec": {"realm": "nibe"}})), ["x.yaml"]),
             "the placeholder alone": (write("x.yaml", yaml.safe_dump({"data": {"s": PLACEHOLDER}})), ["x.yaml"]),
             "in a subdirectory": (write("sub/realm.json", realm), ["sub/realm.json"]),
             # keycloak-realms itself: only its `files` are the tripwire's; its literals are read here
@@ -713,8 +732,10 @@ class FluxUnit(unittest.TestCase):
         for field in ("nodeSelector", "affinity", "tolerations"):  # the inline values reach the render
             self.assertEqual(CHART_POD[field], values[field], field)
         self.assertEqual(values["networkPolicy"], {"allowDns": False})  # and so the render has no DNS egress
-        self.assertEqual(CHART_NETPOL["egress"], [{"to": [{"ipBlock": {"cidr": "192.168.30.250/32"}}],
-                                                   "ports": [{"protocol": "TCP", "port": 8443}]}])
+        # as the API server defaults it (server_defaults, as verdicts() reads it): a port without a protocol is TCP
+        egress = server_defaults(thing("NetworkPolicy", "nibe", spec=CHART_NETPOL))["spec"]["egress"]
+        self.assertEqual(egress, [{"to": [{"ipBlock": {"cidr": "192.168.30.250/32"}}],
+                                   "ports": [{"protocol": "TCP", "port": 8443}]}])
 
     def test_the_pods_run_only_where_the_firewall_admits(self):
         # Networking's rule to the heat pump admits only the three agent nodes (heat-pump-egress.yaml), so the app's
@@ -2133,32 +2154,62 @@ class Backups(unittest.TestCase):
 
 
 RUNBOOK = ROOT / "docs/runbooks/nibe.md"
-# In text order: a fenced code block (``` or ~~~, with any info string or none: sh, bash, ...), a procedure marker
-# (<!-- procedure: ID -->), or a heading, which ends the marker's reach.
-RUNBOOK_TOKEN = re.compile(r"^(?P<fence>```|~~~)[^\n]*\n(?P<body>.*?)^(?P=fence)[ \t]*$"
-                           r"|<!--\s*procedure:\s*(?P<id>[\w-]+)\s*-->|^(?P<heading>#{1,6}\s)", re.M | re.S)
+FENCE_OPEN = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+PROCEDURE_MARKER = re.compile(r"<!--\s*procedure:\s*([\w-]+)\s*-->")
+HEADING = re.compile(r"^[ \t]{0,3}#{1,6}(?:[ \t]|$)")
+INDENTED = re.compile(r"^(?: {4}|\t)\s*\S")
+
+
+def runbook_tokens(text):
+    """The runbook `text` in text order, as (kind, value, first line, last line), lines counted from 0:
+    - ("block", its body lines) for a fenced code block: three or more backticks or tildes, indented or not, any info
+      string or none (a backtick fence's has no backtick), up to a fence of the same character at least as long, or
+      to the end of the text;
+    - ("marker", its id) for <!-- procedure: ID --> outside a block;
+    - ("heading", None) for an ATX heading outside a block, which ends a marker's reach;
+    - ("indented", the line) for any other line indented four spaces or a tab: an indented code block's, or a list
+      item's continuation."""
+    lines, tokens, i = text.split("\n"), [], 0
+    while i < len(lines):
+        m = FENCE_OPEN.match(lines[i])
+        if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+            close = re.compile(r"^[ \t]*%s{%d,}[ \t]*$" % (re.escape(m.group(1)[0]), len(m.group(1))))
+            j = next((j for j in range(i + 1, len(lines)) if close.match(lines[j])), len(lines))
+            tokens.append(("block", lines[i + 1:j], i, min(j, len(lines) - 1)))
+            i = j + 1
+            continue
+        tokens += [("marker", marker.group(1), i, i) for marker in PROCEDURE_MARKER.finditer(lines[i])]
+        if HEADING.match(lines[i]):
+            tokens.append(("heading", None, i, i))
+        elif INDENTED.match(lines[i]):
+            tokens.append(("indented", lines[i], i, i))
+        i += 1
+    return tokens
 
 
 def runbook_procedures(text):
-    """({procedure id, or None outside every procedure: the command lines of its code blocks}, [the markers' ids in
-    text order]) of the runbook `text`. A marker holds the blocks after it up to the next marker or heading. In each
-    line, continuations are joined, comments dropped and each run of whitespace is one space."""
+    """({procedure id, None outside every procedure, or "(indented)": the command lines}, [the markers' ids in text
+    order]) of the runbook `text`. A marker holds the blocks after it up to the next marker or heading. In each line of
+    a block, continuations are joined, comments dropped and each run of whitespace is one space. Indented lines
+    outside the blocks are never a procedure's."""
     blocks, markers, current = {}, [], None
-    for m in RUNBOOK_TOKEN.finditer(text):
-        if m.group("id"):
-            current = m.group("id")
+    for kind, value, _, _ in runbook_tokens(text):
+        if kind == "marker":
+            current = value
             markers.append(current)
-        elif m.group("heading"):
+        elif kind == "heading":
             current = None
+        elif kind == "indented":
+            blocks.setdefault("(indented)", []).append(" ".join(value.split()))
         else:
-            body = m.group("body").replace("\\\n", " ")
+            body = "\n".join(value).replace("\\\n", " ")
             blocks.setdefault(current, []).extend(
                 y for y in (" ".join(re.sub(r"(^|\s)#.*", "", x).split()) for x in body.splitlines()) if y)
     return blocks, markers
 
 
 def go_seconds(duration):
-    """A Flux duration of hours, minutes and seconds (spec.timeout), in seconds."""
+    """A Flux or Velero duration of hours, minutes and seconds (spec.timeout, fsBackupTimeout), in seconds."""
     m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", duration)
     if not duration or not m:
         raise ValueError(duration)
@@ -2169,6 +2220,7 @@ def go_seconds(duration):
 FLUX_CLI = "flux --context admin@ai"
 DISABLED = "kustomize.toolkit.fluxcd.io/reconcile"
 CONTROLLER = {"kustomization": "kustomize-controller", "helmrelease": "helm-controller"}
+VELERO = ROOT / "kubernetes/apps/backup/velero/helmrelease.yaml"
 
 
 def wait_seconds(kind, name):
@@ -2179,86 +2231,152 @@ def wait_seconds(kind, name):
                           name)["spec"]["timeout"])
 
 
+def restore_seconds():
+    """How long the runbook waits for a restore to end: Velero's fsBackupTimeout, the time it gives a filesystem
+    restore."""
+    return go_seconds(one(VELERO, "HelmRelease", "velero")["spec"]["values"]["configuration"]["fsBackupTimeout"])
+
+
+def nibe_bindings():
+    """How many bindings nibe-operator applies with app.kubernetes.io/part-of: nibe (the restore counts them back)."""
+    return len([d for d in docs(OPS / "admission-guards.yaml") if d.get("kind") == "ValidatingAdmissionPolicyBinding"
+                and (d["metadata"].get("labels") or {}).get("app.kubernetes.io/part-of") == "nibe"])
+
+
 def hold(ns, kind, name, parent):
     """The runbook's recipe for one object ("Suspending a Flux object so that it stays suspended, and its controller is
-    idle"): annotate it, suspend it, a run of its parent, `held` (the readback), `idle` (a new reconcile request, and
-    the wait, at most the object's spec.timeout, until its controller has handled it)."""
-    return [f"$K -n {ns} annotate {kind} {name} {DISABLED}=disabled",
-            f"{FLUX_CLI} suspend {kind} {name}" + ("" if ns == "flux-system" else f" -n {ns}"),
-            f"{FLUX_CLI} reconcile kustomization {parent} -n flux-system",
-            f"held {kind} {name} {ns}",
-            f"idle {kind} {name} {ns} {wait_seconds(kind, name)} {CONTROLLER[kind]}"]
+    idle"): annotate it, suspend it, a run of its parent (whose failure alone is no STOP), `held` (the readback),
+    `idle` (a new reconcile request, and the wait, at most the object's spec.timeout, until its controller has handled
+    it). Every other step's failure is a STOP."""
+    return [f"$K -n {ns} annotate --overwrite {kind} {name} {DISABLED}=disabled || STOP=1",
+            f"{FLUX_CLI} suspend {kind} {name}" + ("" if ns == "flux-system" else f" -n {ns}") + " || STOP=1",
+            f"{FLUX_CLI} reconcile kustomization {parent} -n flux-system || true",
+            f"held {kind} {name} {ns} || STOP=1",
+            f"idle {kind} {name} {ns} {wait_seconds(kind, name)} {CONTROLLER[kind]} || STOP=1"]
 
 
 HELPERS = [
-    'K="kubectl --context admin@ai"',
+    'K="kubectl --context admin@ai --request-timeout=20s"',
     "held() {",
     "got=$($K -n \"$3\" get \"$1\" \"$2\" -o jsonpath='{.spec.suspend} "
-    "{.metadata.annotations.kustomize\\.toolkit\\.fluxcd\\.io/reconcile}')",
-    "[ \"$got\" = \"true disabled\" ] || { echo \"STOP: $1 $2 reads '$got', not 'true disabled'\"; STOP=1; }",
+    "{.metadata.annotations.kustomize\\.toolkit\\.fluxcd\\.io/reconcile}') || got=\"(no read)\"",
+    "[ \"$got\" = \"true disabled\" ] || { echo \"STOP: $1 $2 reads '$got', not 'true disabled'\"; return 1; }",
     "}",
     "idle() {",
-    "was=$($K -n \"$3\" get \"$1\" \"$2\" -o jsonpath='{.status.lastHandledReconcileAt}')",
+    "was=$($K -n \"$3\" get \"$1\" \"$2\" -o jsonpath='{.status.lastHandledReconcileAt}') "
+    "|| { echo \"STOP: $1 $2 could not be read\"; return 1; }",
     "T=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)",
-    "$K -n \"$3\" annotate --overwrite \"$1\" \"$2\" reconcile.fluxcd.io/requestedAt=\"$T\" >/dev/null || "
-    "{ STOP=1; return 1; }",
     "end=$(( $(date +%s) + $4 ))",
-    "while now=$($K -n \"$3\" get \"$1\" \"$2\" -o jsonpath='{.status.lastHandledReconcileAt}'); "
-    "[ \"$now\" != \"$T\" ]; do",
-    "if [ \"$now\" != \"$was\" ]; then",
-    "echo \"STOP: $1 $2 handled another request ($now), not $T\"; STOP=1; return 1",
-    "fi",
+    "$K -n \"$3\" annotate --overwrite \"$1\" \"$2\" reconcile.fluxcd.io/requestedAt=\"$T\" >/dev/null "
+    "|| { echo \"STOP: $1 $2 could not be annotated\"; return 1; }",
+    "while :; do",
+    "now=$($K -n \"$3\" get \"$1\" \"$2\" -o jsonpath='{.status.lastHandledReconcileAt}') "
+    "|| { echo \"STOP: $1 $2 could not be read\"; return 1; }",
     "if [ \"$(date +%s)\" -ge \"$end\" ]; then",
     "echo \"STOP: $1 $2 has not handled $T in $4 s. Check the $5 pod and its log:\"",
     "echo \" $K -n flux-system get pods -l app=$5; $K -n flux-system logs deploy/$5 --since=20m | grep $2\"",
-    "STOP=1; return 1",
+    "return 1",
     "fi",
+    "[ \"$now\" != \"$T\" ] || return 0",
+    "[ \"$now\" = \"$was\" ] || { echo \"STOP: $1 $2 handled another request ($now), not $T\"; return 1; }",
     "sleep 5",
     "done",
     "}",
+    "ended() {",
+    "end=$(( $(date +%s) + $2 ))",
+    "while :; do",
+    "got=$($K -n velero get restores.velero.io \"$1\" --ignore-not-found "
+    "-o jsonpath='{.metadata.name} {.status.phase}') || got=\"(no read)\"",
+    "case \"$got\" in",
+    "\"\") echo \"CHECK: there is no restore $1\"; return 0 ;;",
+    "\"$1 Completed\") return 0 ;;",
+    "\"$1 PartiallyFailed\" | \"$1 Failed\" | \"$1 FailedValidation\")",
+    "echo \"CHECK: restore $1 ended ${got#* }: velero --kubecontext admin@ai restore describe $1 --details\"",
+    "return 0 ;;",
+    "esac",
+    "[ \"$(date +%s)\" -lt \"$end\" ] || { echo \"WAIT: restore $1 reads '$got' after $2 s\"; return 1; }",
+    "sleep 10",
+    "done",
+    "}",
 ]
-HR_RESUMED = [f"$K -n nibe annotate helmrelease nibe {DISABLED}-",
-              f"{FLUX_CLI} reconcile kustomization nibe -n flux-system",
-              "$K -n nibe get helmrelease nibe -o jsonpath='{.spec.suspend}{\"\\n\"}'"]
+# Each procedure's first line: the helpers it calls are defined, or it is a STOP.
+HELPERS_DEFINED = "type held idle >/dev/null 2>&1 || STOP=1"
+# A release's last line.
+LEFT_CHECK = ('[ -z "$LEFT" ] || echo "CHECK: a step of the release failed (above); once its cause is fixed, run it'
+              ' again"')
+HR_RESUMED = [f"$K -n nibe annotate helmrelease nibe {DISABLED}- || LEFT=1",
+              f"{FLUX_CLI} reconcile kustomization nibe -n flux-system || LEFT=1",
+              "$K -n nibe get helmrelease nibe -o jsonpath='{.spec.suspend}{\"\\n\"}' || LEFT=1"]
 
 
 @functools.lru_cache(maxsize=None)
 def sequences():
     """Each procedure of the runbook, by its marker's id, line by line: the order is the procedure. The HelmRelease
-    nibe (when it exists) is held before the unit nibe and the unit nibe before nibe-operator (a run of nibe depends
-    on nibe-operator); the HelmRelease is checked again once nibe is idle; a binding is deleted only inside
-    `if [ -z "$STOP" ]`, after every object of its procedure is held and idle."""
+    nibe (when a read finds it; a failed read is a STOP) is held before the unit nibe and the unit nibe before
+    nibe-operator (a run of nibe depends on nibe-operator); the HelmRelease is checked again once nibe is idle; a
+    binding is deleted only inside `if [ -z "$STOP" ]`, after every object of its procedure is held and idle; the
+    release runs whatever stopped, once the restore (if one was created) has ended; a release step's failure sets
+    LEFT, not STOP."""
     hr = hold("nibe", "helmrelease", "nibe", "nibe")
     operator = hold("flux-system", "kustomization", "nibe-operator", "flux-system")
+    bindings = nibe_bindings()
     return {
         "helpers": HELPERS,
-        "restore": ["STOP=", "HR=$($K -n nibe get helmrelease nibe --ignore-not-found -o name)",
-                    'if [ -n "$HR" ]; then'] + hr + ["fi"] + hold("flux-system", "kustomization", "nibe", "flux-system") + [
-            "now=$($K -n nibe get helmrelease nibe --ignore-not-found -o jsonpath='{.metadata.name} {.spec.suspend}')",
+        "restore": [
+            "STOP=; R=; " + HELPERS_DEFINED.replace("idle", "idle ended"),
+            "got=$($K -n velero get backups.velero.io \"$BACKUP\" -o jsonpath='{.status.phase}') || got=\"(no read)\"",
+            "[ \"$got\" = Completed ] || { echo \"STOP: backup '$BACKUP' reads '$got', not Completed\"; STOP=1; }",
+            "HR=$($K -n nibe get helmrelease nibe --ignore-not-found -o name) "
+            "|| { echo \"STOP: the HelmRelease could not be read\"; STOP=1; HR=; }",
+            'if [ -n "$HR" ]; then'] + hr + ["fi"] + hold("flux-system", "kustomization", "nibe", "flux-system") + [
+            "now=$($K -n nibe get helmrelease nibe --ignore-not-found -o jsonpath='{.metadata.name} {.spec.suspend}') "
+            "|| now=\"(no read)\"",
             "[ \"$now\" = \"${HR:+nibe true}\" ] || { echo \"STOP: the HelmRelease reads '$now' after step 1\"; STOP=1; }",
         ] + operator + [
             'if [ -z "$STOP" ]; then',
-            "$K delete validatingadmissionpolicybinding nibe-helmrelease-scope nibe-fence-workloads nibe-fence-objects",
-            "velero --kubecontext admin@ai restore create --from-backup <backup> --include-namespaces nibe"
-            " --exclude-resources helmreleases.helm.toolkit.fluxcd.io",
-            "velero --kubecontext admin@ai restore describe <restore>",
-            'else echo "STOPPED: no binding deleted, nothing restored; step 6 resumes what is held"; fi',
-            f"{FLUX_CLI} resume kustomization nibe-operator",
-            "$K get validatingadmissionpolicybinding -l app.kubernetes.io/part-of=nibe",
-            f"$K -n flux-system annotate kustomization nibe-operator {DISABLED}-",
-            f"$K -n flux-system annotate kustomization nibe {DISABLED}-",
-            f"{FLUX_CLI} reconcile kustomization flux-system -n flux-system",
-            "$K -n flux-system get kustomization nibe -o jsonpath='{.spec.suspend}{\"\\n\"}'",
-            'if [ -n "$HR" ]; then'] + HR_RESUMED + ["fi"],
-        "rollback": ["STOP="] + operator + [
+            "$K delete validatingadmissionpolicybinding nibe-helmrelease-scope nibe-fence-workloads nibe-fence-objects"
+            " || STOP=1",
+            "fi",
             'if [ -z "$STOP" ]; then',
-            "$K delete validatingadmissionpolicybinding nibe-heat-pump-probe-hosts",
-            'else echo "STOPPED: the binding stays; resume the unit and remove its annotation (the last two lines)"; fi',
-            f"{FLUX_CLI} get sources git flux-system",
-            f"{FLUX_CLI} resume kustomization nibe-operator",
-            "$K get validatingadmissionpolicy nibe-heat-pump-probe-hosts",
-            f"$K -n flux-system annotate kustomization nibe-operator {DISABLED}-"],
-        "helmrelease-by-hand": ["STOP="] + hr + HR_RESUMED,
+            "R=nibe-restore-$(date -u +%Y%m%d-%H%M%S)",
+            "timeout 60 velero --kubecontext admin@ai restore create \"$R\" --from-backup \"$BACKUP\""
+            " --include-namespaces nibe --exclude-resources helmreleases.helm.toolkit.fluxcd.io || STOP=1",
+            f'ended "$R" {restore_seconds()} || STOP=1',
+            'else echo "STOPPED: nothing restored; step 6 releases what is held"; fi',
+            "release_restore() {",
+            "LEFT=",
+            'if [ -z "$R" ] || ended "$R" 0; then',
+            f"{FLUX_CLI} resume kustomization nibe-operator || LEFT=1",
+            f"$K -n flux-system annotate kustomization nibe-operator {DISABLED}- || LEFT=1",
+            "n=$($K get validatingadmissionpolicybinding -l app.kubernetes.io/part-of=nibe -o name | wc -l)",
+            f'[ "$n" -eq {bindings} ] || {{ echo "CHECK: $n bindings of nibe, not {bindings}"; LEFT=1; }}',
+            f"$K -n flux-system annotate kustomization nibe {DISABLED}- || LEFT=1",
+            f"{FLUX_CLI} reconcile kustomization flux-system -n flux-system || LEFT=1",
+            "$K -n flux-system get kustomization nibe -o jsonpath='{.spec.suspend}{\"\\n\"}' || LEFT=1",
+            'if [ -n "$HR" ]; then'] + HR_RESUMED + ["fi", LEFT_CHECK,
+            'else echo "WAIT: restore $R has not ended; run release_restore again once it has"; fi',
+            "}",
+            "release_restore",
+            # after activation, if nibe still reads true: resume it, and the HelmRelease's run and readback again
+            "LEFT=", f"{FLUX_CLI} resume kustomization nibe || LEFT=1", 'if [ -n "$HR" ]; then'] + HR_RESUMED[1:] + [
+            "fi", LEFT_CHECK],
+        "rollback": ["STOP=; " + HELPERS_DEFINED] + operator + [
+            'if [ -z "$STOP" ]; then',
+            "$K delete validatingadmissionpolicybinding nibe-heat-pump-probe-hosts || STOP=1",
+            "fi",
+            '[ -z "$STOP" ] || echo "STOPPED: the binding stays; release the unit now with the block below, without a'
+            ' revert"',
+            "LEFT=",
+            f"{FLUX_CLI} resume kustomization nibe-operator || LEFT=1",
+            f"$K -n flux-system annotate kustomization nibe-operator {DISABLED}- || LEFT=1",
+            "gone=$($K get validatingadmissionpolicy nibe-heat-pump-probe-hosts --ignore-not-found -o name) "
+            "|| gone=\"(no read)\"",
+            "[ -z \"$gone\" ] || echo \"CHECK: the policy reads '$gone', not NotFound (as expected only after a"
+            " STOP)\"",
+            LEFT_CHECK],
+        "helmrelease-by-hand": ["STOP=; " + HELPERS_DEFINED] + hr + [
+            '[ -z "$STOP" ] || echo "STOPPED: the HelmRelease may not be held; release it with the block below"',
+            "LEFT="] + HR_RESUMED + [LEFT_CHECK],
     }
 
 
@@ -2288,6 +2406,25 @@ def sequence_problems(blocks, markers):
     return problems
 
 
+def procedure_blocks(text, pid):
+    """The blocks of procedure `pid` in `text` (runbook_tokens' "block" tokens), in text order."""
+    out, current = [], None
+    for token in runbook_tokens(text):
+        if token[0] == "marker":
+            current = token[1]
+        elif token[0] == "heading":
+            current = None
+        elif token[0] == "block" and current == pid:
+            out.append(token)
+    return out
+
+
+def insert_lines(text, at, new):
+    """`text` with the lines `new` inserted before line `at` (counted from 0)."""
+    lines = text.split("\n")
+    return "\n".join(lines[:at] + new + lines[at:])
+
+
 class Runbook(unittest.TestCase):
     """docs/runbooks/nibe.md. What this proves: each procedure there (by its `procedure` marker) equals sequences(),
     line by line, and no other code block of the runbook, in any fence, suspends, resumes, removes the annotation,
@@ -2315,46 +2452,68 @@ class Runbook(unittest.TestCase):
                         self.assertNotEqual(sequence_problems({**blocks, pid: new}, markers), [])
 
     def test_the_parser_sees_every_fence_and_marker(self):
-        # The cases name no heading, so that renaming one never fails this test.
+        # Every case is built from the parsed runbook (runbook_tokens), or appended to it: none names a heading or
+        # copies a line of it, so that rewording the prose never fails this test.
         text = RUNBOOK.read_text(encoding="utf-8")
         suspend = f"{FLUX_CLI} suspend kustomization nibe-operator"
-        restore = text.index("<!-- procedure: restore -->")
-        restore_end = text.index("\n```\n", restore) + len("\n```\n")  # the end of the restore's block
+        restore_last = procedure_blocks(text, "restore")[-1]
+        by_hand_last = procedure_blocks(text, "helmrelease-by-hand")[-1]
         cases = {
             "a ```bash block": text + f"\n```bash\n{suspend}\n```\n",
             "a ```shell block": text + f"\n```shell\n{suspend}\n```\n",
             "a bare ``` block": text + f"\n```\n{suspend}\n```\n",
             "a ~~~ block": text + f"\n~~~sh\n{suspend}\n~~~\n",
+            "a ~~~~ block": text + f"\n~~~~\n{suspend}\n~~~~\n",
+            "a ```` block, its suspend after a ``` line": text + f"\n````sh\necho\n```\n{suspend}\n````\n",
+            "a fence indented in a list item": text + f"\n1. a step:\n\n   ```sh\n   {suspend}\n   ```\n",
+            "a fence indented four spaces": text + f"\n- a step:\n\n    ```sh\n    {suspend}\n    ```\n",
+            "a block never closed": text + f"\n```sh\n{suspend}\n",
+            "an indented code block": text + f"\n    {suspend}\n",
             "a deletion in a second block": text + "\n```sh\n$K delete validatingadmissionpolicybinding nibe-fence-objects\n```\n",
-            "a restore under a heading after a procedure": text[:restore_end] + "\n### More\n\n```bash\nvelero "
-            "--kubecontext admin@ai restore create --from-backup x\n```\n" + text[restore_end:],
+            "a restore under a heading after a procedure": insert_lines(
+                text, restore_last[3] + 1, ["", "### More", "", "```bash",
+                                            "velero --kubecontext admin@ai restore create --from-backup x", "```"]),
             "an unknown procedure": text + f"\n<!-- procedure: other -->\n```sh\n{suspend}\n```\n",
             "a procedure marked twice": text + "\n<!-- procedure: rollback -->\n",
-            "a procedure unmarked": text.replace("<!-- procedure: rollback -->\n", ""),
-            "a suspend in the resume block of the HelmRelease by hand": text.replace(
-                "```sh\n$K -n nibe annotate helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile-\n",
-                f"```sh\n{FLUX_CLI} suspend helmrelease nibe -n nibe\n"
-                "$K -n nibe annotate helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile-\n"),
+            "a procedure unmarked": re.sub(r"<!--\s*procedure:\s*rollback\s*-->", "", text),
+            "a suspend in the last block of the HelmRelease by hand": insert_lines(
+                text, by_hand_last[2] + 1, [f"{FLUX_CLI} suspend helmrelease nibe -n nibe"]),
         }
         for what, new in cases.items():
             self.assertNotEqual(new, text, what)
             with self.subTest(what):
                 self.assertNotEqual(sequence_problems(*runbook_procedures(new)), [])
-        # every heading renamed: the markers, not the headings, name the procedures
+        # controls: every heading renamed (the markers, not the headings, name the procedures); every fence of the
+        # runbook's blocks made four backticks with the info string bash; every block indented as in a list item
         renamed = re.sub(r"^(#{1,6}) ", r"\1 Renamed: ", text, flags=re.M)
-        self.assertNotEqual(renamed, text)
-        self.assertEqual(sequence_problems(*runbook_procedures(renamed)), [])
+        lines = text.split("\n")
+        fenced, indented = list(lines), list(lines)
+        for _, _, first, last in [t for t in runbook_tokens(text) if t[0] == "block"]:
+            fenced[first], fenced[last] = "````bash", "````"
+            for i in range(first, last + 1):
+                indented[i] = "   " + lines[i] if lines[i] else ""
+        for what, new in (("headings renamed", renamed), ("fences of four backticks", "\n".join(fenced)),
+                          ("blocks indented", "\n".join(indented))):
+            self.assertNotEqual(new, text, what)
+            with self.subTest(control=what):
+                self.assertEqual(sequence_problems(*runbook_procedures(new)), [])
 
     def test_each_wait_is_the_objects_timeout(self):
-        self.assertEqual([go_seconds(x) for x in ("5m", "10m", "1h2m3s", "90s")], [300, 600, 3723, 90])
+        self.assertEqual([go_seconds(x) for x in ("5m", "10m", "1h2m3s", "90s", "150m")], [300, 600, 3723, 90, 9000])
         for bad in ("", "5", "5x", "m"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 go_seconds(bad)
-        # each object the runbook holds declares its spec.timeout (hold() reads it), and the runbook waits that long
+        # each object the runbook holds declares its spec.timeout (hold() reads it), and the runbook waits that long;
+        # the restore's wait is Velero's fsBackupTimeout, and the release counts the bindings nibe-operator applies
+        every = " ".join(" ".join(v) for v in sequences().values())
         for kind, name in (("kustomization", "nibe-operator"), ("kustomization", "nibe"), ("helmrelease", "nibe")):
             with self.subTest(kind=kind, name=name):
                 self.assertGreater(wait_seconds(kind, name), 0)
-                self.assertIn(f"idle {kind} {name} ", " ".join(" ".join(v) for v in sequences().values()))
+                self.assertIn(f"idle {kind} {name} ", every)
+        self.assertGreater(restore_seconds(), 0)
+        self.assertIn(f'ended "$R" {restore_seconds()} ', every)
+        self.assertGreater(nibe_bindings(), 3)
+        self.assertIn(f'[ "$n" -eq {nibe_bindings()} ]', every)
 
 
 if __name__ == "__main__":
