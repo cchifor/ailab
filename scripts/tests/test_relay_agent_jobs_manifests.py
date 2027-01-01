@@ -977,11 +977,12 @@ class Unset(unittest.TestCase):
 
 class ImageAge(unittest.TestCase):
     """How old the image is: a number for its Ubuntu image and one for its packages, the words that the driver writes on the ConfigMap,
-    and the three alerts that read them. The expressions themselves run in promtool (scripts/rules-lint.sh,
+    and the alerts that read them. The expressions themselves run in promtool (scripts/rules-lint.sh,
     relay-agent-image-rules.test.yaml); that kube-state-metrics exports the labels is in test_relay_agent_network_change_alert.py."""
 
     MONITORING = ROOT / "kubernetes/apps/infrastructure/monitoring"
     OLD, PACKAGES, UNKNOWN = "RelayAgentVmImageOld", "RelayAgentVmImagePackagesOld", "RelayAgentVmImageAgeUnknown"
+    NOT_REPLACED = "RelayAgentVmTemplateNotReplaced"  # for one image only; the head of the rules file says when it goes
     # alert -> the day it speaks of, and that day's row of "How old each may get"
     AGES = {OLD: (job.IMAGE_UBUNTU, "How old an image may get", "days from the day of the Ubuntu image in it"),
             PACKAGES: (job.IMAGE_PACKAGES, "How old its packages may get", "days from the day of the state that `apt_snapshot` names")}
@@ -1029,9 +1030,25 @@ class ImageAge(unittest.TestCase):
                        for metric in ("kube_cronjob_created", "kube_cronjob_status_last_successful_time"))):
             self.assertEqual(unknown["expr"].count(part), 1, part)
 
+    def test_a_template_that_is_not_replaced_is_told_from_the_next_one(self):
+        """For one image only. It goes by the label that the driver writes: `none` for the template of before, a day for the next one. A build
+        that runs or has failed leaves the label as it is, because what it writes then names no day."""
+        rule = self.rules[self.NOT_REPLACED]
+        label, where = job.exported(job.IMAGE_PACKAGES), f'namespace="{NAMESPACE}", configmap="{JOBS["build"]["configmap"]}"'
+        self.assertEqual(rule["expr"].split(), f'absent( kube_configmap_labels{{{where}, {label}=~"20.+"}} )'.split())
+        self.assertEqual(rule["for"], "24h")
+        address = "https://cloud-images.ubuntu.com/releases/noble/release-20261213/x.img"
+        before, after = (job.image_days({"image_url": address, "apt_snapshot": time_})[job.IMAGE_PACKAGES] for time_ in ("none", "20261231T235959Z"))
+        self.assertEqual((before, after), ("none", "2026-12-31"))
+        self.assertEqual([bool(re.fullmatch("20.+", word)) for word in (before, after, "unknown")], [False, True, False])
+        for state in ("building", "failed"):
+            self.assertNotIn(job.IMAGE_PACKAGES, job.image_labels(state, "relay-agent-host-7"))
+        for word in ("sets `protection` under `template` of kubernetes/infra/relay-agent-identity/site.yaml back to true", "To do: "):
+            self.assertEqual(rule["annotations"]["description"].count(word), 1)
+
     def test_all_are_warnings_that_flux_applies_and_the_fixtures_fire(self):
         self.assertEqual({name: rule["labels"] for name, rule in self.rules.items()},
-                         dict.fromkeys((self.OLD, self.PACKAGES, self.UNKNOWN), {"severity": "warning"}))
+                         dict.fromkeys((self.OLD, self.PACKAGES, self.UNKNOWN, self.NOT_REPLACED), {"severity": "warning"}))
         resources = yaml.safe_load((self.MONITORING / "kustomization.yaml").read_text(encoding="utf-8"))["resources"]
         self.assertEqual([name for name in resources if name.startswith("relay-agent-image-rules")], ["relay-agent-image-rules.yaml"])
         fixtures = yaml.safe_load((self.MONITORING / "relay-agent-image-rules.test.yaml").read_text(encoding="utf-8"))

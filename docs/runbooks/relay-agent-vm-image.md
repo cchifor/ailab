@@ -194,6 +194,10 @@ What comes from the three added repositories is of the build day in both cases.
   All three speak of the image that new VMs are made from, and they begin with the first one. The last one waits while the build VM is
   building or has failed. A deleted ConfigMap comes back from Flux without the labels, and a run writes them again when it finds the image
   that `main` asks for.
+
+  **For one image only there is a fourth**, `RelayAgentVmTemplateNotReplaced`: `relay-vm/image-7-a-way-free` takes the protection off the
+  template for that image, and 24 hours after the alert was loaded the new one is not there. What to do stands in the alert; the head of
+  the file says what it goes by, and that a request takes it out again after the trial.
 - **What builds a new one**: a pull request that pins another relay release, and a host release that contains it
   (`docs/runbooks/relay-agent-jobs.md`, "The image build"). An old image alone leads to none, because the automation compares the relay
   releases and not the days. Then a person asks for it, as below.
