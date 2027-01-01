@@ -116,7 +116,7 @@ with a stopped pod are not counted.
 ```bash
 kubectl --context admin@ai -n loki-push get externalsecret,certificate,pods
 kubectl --context admin@ai -n loki-push logs -l app.kubernetes.io/name=loki-push-gateway -c caddy --tail=200 | grep '"status":204'   # one per push; user_id is the machine
-ssh c4@192.168.0.24 'sudo journalctl -u alloy -n 20 --no-pager'
+ssh c4@192.168.3.24 'sudo journalctl -u alloy -n 20 --no-pager'
 ```
 
 In Grafana: `count_over_time({host="reviewer-1", job="host-journal"}[5m])`.
@@ -142,7 +142,7 @@ goes on with the rest of the machine; the next converge asks again.
    restart of Alloy. The run must not print "the log shipper is left as it is".
 3. See it arrive: the gateway's log has status 204 with `"user_id":"reviewer-1"` (command under "Check"). If a run failed
    between the two tags, the configuration is new and Alloy was not restarted: run both tags again, then
-   `ssh c4@192.168.0.24 'sudo systemctl restart alloy'`.
+   `ssh c4@192.168.3.24 'sudo systemctl restart alloy'`.
 4. The second machine, the same way. A daily converge after step 1 moves both; steps 3 and 4 are then only the look.
 5. `log_store_check_old_door_lines` goes to 0. It is the number of lines of the last 10 minutes that carry a host and not
    the gateway's `via`; it is absent when the check could not count them. It is 0 also when a machine sends nothing at all,
@@ -157,20 +157,20 @@ max_over_time(log_store_check_old_door_lines[60m]) == 0 and count_over_time(log_
 ### Change a password
 
 ```bash
-ssh c4@192.168.0.24 'sudo systemctl stop alloy'
+ssh c4@192.168.3.24 'sudo systemctl stop alloy'
 openssl rand -hex 24 | tr -d '\n' | bao kv patch -mount=af loki-push/reviewer-1 password=-
 kubectl --context admin@ai -n loki-push annotate externalsecret loki-push-users force-sync="$(date +%s)" --overwrite
-ssh c4@192.168.0.24 'sudo systemctl restart openbao-agent'
+ssh c4@192.168.3.24 'sudo systemctl restart openbao-agent'
 # The kubelet brings the new Secret within about a minute, the reloader loads it within another.
 kubectl --context admin@ai -n loki-push logs -l app.kubernetes.io/name=loki-push-gateway -c reloader --since=5m   # "loaded", twice
-ssh c4@192.168.0.24 'sudo systemctl start alloy'
+ssh c4@192.168.3.24 'sudo systemctl start alloy'
 ```
 
 **The bao agent of the machine renders this password and the reviewer's own credentials.** If the document
 `af/loki-push/<host>` or the grant on it is missing, the agent exits and renders none of them, until a converge
 (`-t logs,openbao`) leaves the password out of its configuration and says so. The next converge after the repair puts it
 back. So change the document with `kv patch`, never delete it, and look at the agent afterwards:
-`ssh c4@192.168.0.24 'systemctl is-active openbao-agent'`.
+`ssh c4@192.168.3.24 'systemctl is-active openbao-agent'`.
 
 ### Add a sender
 
