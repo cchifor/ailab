@@ -5,6 +5,7 @@
 Offline: a clone made here, an object that stands for the forge's API, a stand-in for the hub's program and one for the
 Kubernetes API. Held:
   * everything ships off, with a reviewed file without entries and no approver;
+  * the approver's subject is in no file in plain text: an entry has a stand-in, which the cluster fills;
   * the collector may get ONE ConfigMap of the agent's namespace and patch its own result, and publishes six members of
     their form and nothing else;
   * the switch cannot be on without an approver and without the approvals in the hub's overlay;
@@ -17,6 +18,7 @@ import datetime
 import io
 import json
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -43,6 +45,10 @@ ENTRY = {"name": "sample-site", "publicKey": "k" * 43, "clusterUid": "0f0e0d0c-0
          "substrate": "proxmox", "slots": 2, "sizeProfile": "default"}
 SUBJECT = "6b1d0c1e-0000-4000-8000-000000000001"  # made up
 FILES = pairing.FILES
+BY = "https://id.example.invalid|" + pairing.STAND_IN
+RECORD = f"{pairing.COMPONENT}/approved-input.json"
+ENCRYPTED = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "relay-vm-site-approver", "namespace": "relay"},
+             "stringData": {pairing.SUBJECT_KEY: "ENC[AES256_GCM,data:eA==,iv:eA==,tag:eA==,type:str]"}, "sops": {"mac": "ENC[x]"}}
 
 
 def documents(path):
@@ -54,10 +60,10 @@ def report(request=None, refused=None, updated_at="2026-01-02T11:58:00Z"):
 
 
 class Shipped(unittest.TestCase):
+    @unittest.skipIf(pairing.switched_on(ROOT), "pairing by a commit is on")
     def test_it_is_off_and_approves_nothing(self):
+        # An approver may be named: the command for a hub that is down switches the pairing off and leaves the approver where it is.
         self.assertEqual(json.loads((ROOT / pairing.APPROVALS).read_text(encoding="utf-8")), {"version": 1, "approvals": []})
-        self.assertIsNone(yaml.safe_load((ROOT / pairing.APPROVER).read_text(encoding="utf-8"))["approver_subject"])
-        self.assertFalse(pairing.switched_on(ROOT))
         self.assertEqual(pairing.problems(ROOT), [])
         with mock.patch.object(report_api, "fetch_json", side_effect=AssertionError("it read the report")):
             self.assertIn("is off", pairing.review(ROOT, None))
@@ -107,13 +113,14 @@ class InTheHub(unittest.TestCase):
         self.assertEqual((made["name"], made["namespace"], made["files"], made["options"]["disableNameSuffixHash"]),
                          ("relay-vm-site-approvals", "relay", ["approvals.json"], True))
 
-    def test_the_hub_mounts_the_directory_and_not_optionally(self):
+    def test_the_hub_mounts_the_directory(self):
         spec = self.patch["spec"]["template"]["spec"]
         (container,), (volume,) = spec["containers"], spec["volumes"]
         (mount,) = container["volumeMounts"]
         self.assertNotIn("subPath", mount)
         self.assertIs(mount["readOnly"], True)
-        self.assertEqual({key: volume["configMap"].get(key) for key in ("name", "optional")}, {"name": "relay-vm-site-approvals", "optional": None})
+        # The Secret is not there before an approver is named, and then the hub starts and approves nothing.
+        self.assertEqual({key: volume["secret"].get(key) for key in ("secretName", "optional")}, {"secretName": "relay-vm-site-approvals", "optional": True})
         self.assertEqual(container["env"], [{"name": "RELAY_VM_SITE_APPROVALS_FILE", "value": mount["mountPath"] + "/approvals.json"}])
 
     def test_what_is_built_here_is_what_flux_builds(self):
@@ -123,11 +130,29 @@ class InTheHub(unittest.TestCase):
         self.assertIn(overlay.name, documents(ROOT / pairing.HUB_BUILT / "kustomization.yaml")[0]["resources"])
         self.assertEqual(overlay.parent.as_posix(), pairing.HUB_BUILT)
 
-    def test_no_overlay_includes_it_while_it_is_off(self):
+    def test_the_cluster_puts_the_approver_in(self):
+        """approvals.json of the ConfigMap, with the one subject of the encrypted Secret, becomes the file that the hub mounts."""
+        made = {d["kind"]: d for d in documents(ROOT / pairing.FILLED)}
+        (volume,) = self.patch["spec"]["template"]["spec"]["volumes"]
+        spec, store = made["ExternalSecret"]["spec"], made["SecretStore"]["spec"]["provider"]["kubernetes"]
+        (row,), (source,) = spec["data"], spec["target"]["template"]["templateFrom"]
+        self.assertEqual((spec["target"]["name"], source["configMap"]), (volume["secret"]["secretName"], {
+            "name": self.component["configMapGenerator"][0]["name"], "items": [{"key": "approvals.json", "templateAs": "Values"}]}))
+        self.assertEqual(pairing.STAND_IN, "{{." + row["secretKey"] + "}}")
+        secret = ENCRYPTED["metadata"]["name"]
+        self.assertEqual(row["remoteRef"], {"key": secret, "property": pairing.SUBJECT_KEY})
+        self.assertEqual(made["Role"]["rules"], [{"apiGroups": [""], "resources": ["secrets"], "resourceNames": [secret], "verbs": ["get"]}])
+        account = made["ServiceAccount"]["metadata"]["name"]
+        self.assertEqual((store["remoteNamespace"], store["auth"]["serviceAccount"]["name"], made["RoleBinding"]["subjects"][0]["name"],
+                          made["ServiceAccount"]["automountServiceAccountToken"]), ("relay", account, account, False))
+        self.assertEqual({d["metadata"]["namespace"] for d in made.values()}, {"relay"})
+
+    def test_only_the_hubs_overlay_includes_it_and_the_pairing_needs_that(self):
+        """It goes on with switch 1 and the pairing with switch 3 (relay-agent-runtime.md), so it may be there without the pairing."""
         name = pathlib.PurePosixPath(pairing.COMPONENT).name
         users = [path.relative_to(ROOT).as_posix() for path in (ROOT / "kubernetes").rglob("kustomization.yaml")
                  if any(str(row).endswith("/" + name) for row in (documents(path) or [{}])[0].get("components") or [])]
-        self.assertEqual(users, [pairing.HUB_OVERLAY] if pairing.switched_on(ROOT) else [])
+        self.assertIn(users, ([pairing.HUB_OVERLAY],) if pairing.switched_on(ROOT) else ([], [pairing.HUB_OVERLAY]))
 
     @unittest.skipUnless(KUSTOMIZE, NO_KUSTOMIZE)
     def test_the_hub_with_it_builds(self):
@@ -156,7 +181,7 @@ class CollectorUnit(unittest.TestCase):
         return found
 
     def test_every_file_is_used_and_the_script_is_a_copy(self):
-        self.assertEqual(sorted(self.kustomization["resources"] + ["kustomization.yaml", "approver.yaml"]),
+        self.assertEqual(sorted(self.kustomization["resources"] + ["kustomization.yaml"]),
                          sorted(p.name for p in TREE.glob("*.yaml")))
         self.assertEqual((TREE / "relay_agent_pairing_collector.py").read_bytes(),
                          (ROOT / "scripts/relay_agent_pairing_collector.py").read_bytes(), "cp scripts/relay_agent_pairing_collector.py")
@@ -289,13 +314,14 @@ class Clone(unittest.TestCase):
         self.git("init", "-q", "-b", "main")
         self.git("config", "core.autocrlf", "false")
         self.git("remote", "add", "origin", str(origin))
-        for rel in (*FILES, pairing.KUSTOMIZE):
+        for rel in (*FILES, pairing.KUSTOMIZE, pairing.SITE_FILE):
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.root / rel).write_bytes((ROOT / rel).read_bytes().replace(b"\r\n", b"\n"))
-        self.by = f"{pairing.hub(self.root)[1]}|{SUBJECT}"
+        (self.root / RECORD).write_text("{}\n", encoding="utf-8")
+        self.by = f"{pairing.hub(self.root)[1]}|{pairing.STAND_IN}"
         self.turn_on()
         self.commit()
-        self.fake, self.ran = FakeForge(), []
+        self.fake, self.ran, self.left = FakeForge(), [], []
 
     def git(self, *args, at=None):
         return subprocess.run(["git", "-C", str(at or self.root), *args], check=True, capture_output=True, text=True).stdout.strip()
@@ -313,10 +339,21 @@ class Clone(unittest.TestCase):
         (self.root / rel).write_bytes(text.encode())
 
     def turn_on(self):
-        self.edit(pairing.SWITCH, ("  suspend: true\n", "  suspend: false\n"))
-        self.edit(pairing.APPROVER, ("approver_subject: null", f"approver_subject: {SUBJECT}"))
-        self.edit(pairing.HUB_OVERLAY, ("- ../../../components/relay-cluster-release\n",
-                                        "- ../../../components/relay-cluster-release\n- ../../../components/relay-vm-site-approvals\n"))
+        """On, without an approval, whatever main has by now."""
+        def rewrite(rel, pattern, new):
+            text, count = re.subn(pattern, new, (self.root / rel).read_text(encoding="utf-8"))
+            self.assertEqual(count, 1, rel)
+            (self.root / rel).write_bytes(text.encode())
+        rewrite(pairing.SWITCH, r"(?m)^  suspend: \w+$", "  suspend: false")
+        rewrite(pairing.KUSTOMIZATION, r"(?m)^resources:(?: \[\]\n|\n(?:- .*\n)+)", "resources: [approver.yaml, approver.sops.yaml]\n")
+        self.approver()
+        row = "- ../../../components/relay-vm-site-approvals\n"
+        path = self.root / pairing.HUB_OVERLAY
+        path.write_bytes((path.read_text(encoding="utf-8").replace(row, "") + row).encode())
+        self.approvals()
+
+    def approver(self, **over):
+        (self.root / pairing.APPROVER).write_text(yaml.safe_dump({**ENCRYPTED, **over}), encoding="utf-8")
 
     def approvals(self, *rows):
         (self.root / pairing.APPROVALS).write_text(json.dumps({"version": 1, "approvals": list(rows)}, indent=2) + "\n", encoding="utf-8",
@@ -344,8 +381,8 @@ class Clone(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, '{"event":"proposed"}\n', "")
         return run
 
-    def with_the_overlay(self, run, change=lambda config, hub: None):
-        """RUN for the hub's program, and for kustomize the two objects of Flux's tree that count."""
+    def with_the_overlay(self, run, change=lambda config, hub, filled: None):
+        """RUN for the hub's program, and for kustomize the objects of Flux's tree that count."""
         def either(command, **options):
             if pairing.PROGRAM in command:
                 return run(command, **options)
@@ -359,12 +396,18 @@ class Clone(unittest.TestCase):
             pod["volumes"] += more["volumes"]
             config = {"kind": "ConfigMap", "metadata": {"name": "relay-vm-site-approvals", "namespace": "relay"},
                       "data": {"approvals.json": (self.root / pairing.APPROVALS).read_text(encoding="utf-8")}}
-            change(config, hub)
-            return subprocess.CompletedProcess(command, 0, yaml.safe_dump_all([config, hub]), "")
+            filled = [*documents(self.root / pairing.FILLED), *documents(self.root / pairing.APPROVER)]
+            change(config, hub, filled)
+            return subprocess.CompletedProcess(command, 0, yaml.safe_dump_all([config, hub, *filled]), "")
         return either
 
     def review(self, given=None, run=None, *args):
-        with mock.patch.object(report_api, "fetch_json", side_effect=[given] if isinstance(given, dict) else given), \
+        # What the record says is scripts/relay_agent_runtime.py's (test_relay_agent_runtime.py); that it goes along is this one's.
+        def record(tree):
+            (tree / RECORD).write_text('{"recorded": true}\n', encoding="utf-8", newline="\n")
+            return self.left
+        with mock.patch.object(pairing, "record", record), \
+                mock.patch.object(report_api, "fetch_json", side_effect=[given] if isinstance(given, dict) else given), \
                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
             code = pairing.main(["review", *(args or ("--api", "https://forge.invalid/api/v1", "--repo", "owner/name"))],
                                 stdin=io.StringIO(TOKEN + "\n"), opener=self.fake, root=self.root, now=NOW,
@@ -381,10 +424,11 @@ class Review(Clone):
         self.assertEqual((code, self.fake.open_branches()), (0, [pairing.BRANCH]), said)
         (pull,) = self.fake.pulls.values()
         self.assertEqual([label["name"] for label in pull["labels"]], ["no-automerge"])
-        for value in (*map(str, ENTRY.values()), self.by):
+        for value in (*map(str, ENTRY.values()), self.by, pairing.STAND_IN):
             self.assertIn(f"`{value}`", pull["body"])
+        self.assertIn("A change of a row there without a new key in `approvals.json` is never merged", pull["body"])
         self.git("fetch", "-q", "origin", pairing.BRANCH)
-        self.assertEqual(self.git("diff", "--name-only", "main", "FETCH_HEAD"), pairing.APPROVALS)
+        self.assertEqual(self.git("diff", "--name-only", "main", "FETCH_HEAD").split(), sorted([pairing.APPROVALS, RECORD]))
         self.assertEqual(json.loads(self.git("show", f"FETCH_HEAD:{pairing.APPROVALS}")),
                          {"version": 1, "approvals": [{**ENTRY, "approvedBy": self.by}]})
         # The program is the hub's own, of the pinned image, and reaches nothing.
@@ -397,6 +441,18 @@ class Review(Clone):
         # The next run changes nothing.
         self.assertIn("unchanged", self.review(report(ENTRY))[1])
         self.assertEqual(len(self.fake.pulls), 1)
+
+    def test_the_approval_says_that_the_agents_have_no_token_limit(self):
+        """Whoever merges it is the last one who can ask what is behind the word `local`."""
+        for release, said in (({}, False), ({"localModel": {"statement": "s", "model": "sample-route", "startsPerDay": 7}}, True)):
+            body = pairing.body_of(ENTRY, self.by, [], release.get("localModel"))
+            self.assertEqual("NO TOKEN LIMIT" in body, said)
+        for word in ("`sample-route`", "start 7 agents", "puts `local` on a paid account removes the limit"):
+            self.assertIn(word, body)
+        (self.root / pairing.SITE_FILE).write_text(json.dumps({"release": release}), encoding="utf-8", newline="\n")
+        self.commit()
+        self.assertEqual(self.review(report(ENTRY))[0], 0)
+        self.assertIn("`sample-route`", next(iter(self.fake.pulls.values()))["body"])
 
     def test_an_entry_replaces_the_one_of_the_same_site_and_keeps_the_rest(self):
         other = {**ENTRY, "name": "other-site", "publicKey": "o" * 43, "approvedBy": self.by}
@@ -440,6 +496,12 @@ class Review(Clone):
             self.assertEqual(self.review(report(ENTRY), run)[0], 1)
             self.assertEqual(self.fake.open_branches(), [])
 
+    def test_an_approval_that_does_not_fit_the_rest_is_not_proposed(self):
+        self.left = ["two sites are one too many"]
+        code, said = self.review(report(ENTRY))
+        self.assertEqual((code, self.fake.open_branches()), (1, []))
+        self.assertIn("one too many", said)
+
     def test_off_means_that_nothing_is_read(self):
         self.edit(pairing.SWITCH, ("  suspend: false\n", "  suspend: true\n"))
         self.assertEqual(self.review([AssertionError("it read the report")]), (0, "relay_agent_pairing: pairing by a commit is off: nothing was "
@@ -464,21 +526,36 @@ class Check(Clone):
         def reader(hub):
             return next(c for c in hub["spec"]["template"]["spec"]["containers"] if c["name"] == "relay")
 
-        def another_volume(config, hub):
+        def another_volume(config, hub, filled):
             for volume in hub["spec"]["template"]["spec"]["volumes"]:
                 if volume["name"] == "vm-site-approvals":
-                    volume["configMap"]["name"] = "another"
+                    volume["secret"]["secretName"] = "another"
+
+        def maker(filled):
+            return next(d for d in filled if d["kind"] == "ExternalSecret")
+
+        def second(kind, name, **spec):
+            return {"kind": kind, "metadata": {"name": name, "namespace": "relay"}, **spec}
         for what, change, words in (
-                ("another text", lambda config, hub: config["data"].update({"approvals.json": '{"version": 1, "approvals": [1]}'}), "changes the ConfigMap"),
-                ("a second file", lambda config, hub: config["data"].update(x="y"), "changes the ConfigMap"),
-                ("a binary one", lambda config, hub: config.update(binaryData={"approvals.json": "e30="}), "changes the ConfigMap"),
-                ("no such object", lambda config, hub: config["metadata"].update(name="another"), "makes 0 ConfigMap"),
+                ("another text", lambda config, hub, filled: config["data"].update({"approvals.json": '{"version": 1, "approvals": [1]}'}), "changes the ConfigMap"),
+                ("a second file", lambda config, hub, filled: config["data"].update(x="y"), "changes the ConfigMap"),
+                ("a binary one", lambda config, hub, filled: config.update(binaryData={"approvals.json": "e30="}), "changes the ConfigMap"),
+                ("no such object", lambda config, hub, filled: config["metadata"].update(name="another"), "makes 0 ConfigMap"),
+                ("another ConfigMap filled in", lambda config, hub, filled: maker(filled)["spec"]["target"]["template"]["templateFrom"][0]["configMap"].update(
+                    name="another"), "changes the ExternalSecret"),
+                ("another approver", lambda config, hub, filled: filled[-1]["stringData"].update({pairing.SUBJECT_KEY: "ENC[another]"}), "changes the Secret"),
+                ("another account", lambda config, hub, filled: next(d for d in filled if d["kind"] == "RoleBinding")["subjects"][0].update(
+                    name="another"), "changes the RoleBinding"),
+                ("nobody who fills it", lambda config, hub, filled: filled.remove(maker(filled)), "makes 0 ExternalSecret"),
+                ("the Secret itself", lambda config, hub, filled: filled.append(second("Secret", "relay-vm-site-approvals")), "a second time: Secret relay"),
+                ("a second one who fills it", lambda config, hub, filled: filled.append(second(
+                    "ExternalSecret", "x", spec={"target": {"name": "relay-vm-site-approvals"}})), "a second time: ExternalSecret x"),
                 ("another volume", another_volume, "changes the Deployment"),
-                ("another path", lambda config, hub: reader(hub)["env"].append(
+                ("another path", lambda config, hub, filled: reader(hub)["env"].append(
                     {"name": "RELAY_VM_SITE_APPROVALS_FILE", "value": "/x"}), "changes the Deployment"),
-                ("a mount on top", lambda config, hub: reader(hub)["volumeMounts"].append(
+                ("a mount on top", lambda config, hub, filled: reader(hub)["volumeMounts"].append(
                     {"name": "x", "mountPath": "/etc/relay/vm-site-approvals/approvals.json", "subPath": "x"}), "changes the Deployment"),
-                ("another image", lambda config, hub: reader(hub).update(image="x"), "changes the Deployment")):
+                ("another image", lambda config, hub, filled: reader(hub).update(image="x"), "changes the Deployment")):
             with self.subTest(what):
                 code, said = self.check("--with-the-hub", change=change)
                 self.assertEqual((code, self.ran), (1, []), "the hub's reader is not asked about a file it would not get")
@@ -496,8 +573,7 @@ class Check(Clone):
         """And a patch in the kustomization above the hub's: that one is what Flux builds."""
         for name in ("apps/apps", "components"):
             shutil.copytree(ROOT / "kubernetes" / name, self.root / "kubernetes" / name, dirs_exist_ok=True)
-        self.edit(pairing.HUB_OVERLAY, ("- ../../../components/relay-cluster-release\n",
-                                        "- ../../../components/relay-cluster-release\n- ../../../components/relay-vm-site-approvals\n"))
+        self.turn_on()
 
         def run(command, **options):  # with the image the tool's own command
             return subprocess.run(command if KUSTOMIZE == ["docker"] else [*KUSTOMIZE, str(self.root / command[-1])], **options)
@@ -521,6 +597,16 @@ class Check(Clone):
         with self.assertRaisesRegex(pairing.Problem, "changes the ConfigMap"):
             pairing.check_as_built(self.root, run)
 
+    def test_every_subject_that_is_taken_reads_back_as_itself(self):
+        """External Secrets writes it into the file as it is, so a quote or a backslash would make another text of it, or none."""
+        template = json.dumps({"version": 1, "approvals": [{**ENTRY, "approvedBy": BY}]})
+        self.assertIn(pairing.STAND_IN, template)
+        taken = [chr(code) for code in range(0x20, 0x7f) if pairing.SUBJECT.fullmatch(chr(code))]
+        self.assertEqual([chr(code) for code in range(0x20, 0x7f) if chr(code) not in taken], [" ", '"', "\\", "|"])
+        for subject in (*taken, "".join(taken)):
+            row, = json.loads(template.replace(pairing.STAND_IN, subject))["approvals"]
+            self.assertEqual(row["approvedBy"].rpartition("|")[2], subject)
+
     def test_the_hubs_own_reader_is_asked_when_it_is_on(self):
         self.assertEqual((self.check()[0], self.ran), (0, []), "offline without the option")
         self.assertEqual(self.check("--with-the-hub")[0], 0)
@@ -529,9 +615,8 @@ class Check(Clone):
 
     def test_on_needs_an_approver_and_the_hubs_overlay(self):
         for rel, change, words in (
-                (pairing.APPROVER, (SUBJECT, "null"), "names no approver"),
+                (pairing.KUSTOMIZATION, ("resources: [approver.yaml, approver.sops.yaml]", "resources: [approver.yaml]"), "together, or none"),
                 (pairing.HUB_OVERLAY, ("- ../../../components/relay-vm-site-approvals\n", ""), "does not include"),
-                (pairing.APPROVER, (SUBJECT, f"https://id.example.com|{SUBJECT}"), "the `sub` alone"),
                 (pairing.SWITCH, ("suspend: false", "suspend: maybe"), "neither true nor false")):
             with self.subTest(words=words):
                 before = (self.root / rel).read_bytes()
@@ -547,7 +632,7 @@ class Check(Clone):
         self.approvals(good)
         self.assertEqual(self.check(), (0, "relay_agent_pairing: OK (the hub's own reader was not asked)\n"))
         for what, rows in (("the key twice", (good, {**good, "name": "b"})), ("the name twice", (good, {**good, "publicKey": "b" * 43})),
-                           ("nobody", (ENTRY,)), ("another person", ({**good, "approvedBy": self.by + "x"},)),
+                           ("nobody", (ENTRY,)), ("a subject written out", ({**good, "approvedBy": self.by.replace(pairing.STAND_IN, SUBJECT)},)),
                            ("another issuer", ({**good, "approvedBy": "https://id.example.com|" + SUBJECT},)),
                            ("another member", ({**good, "note": "x"},)), ("no entry", ("x",))):
             with self.subTest(what=what):
@@ -558,9 +643,62 @@ class Check(Clone):
             self.assertEqual(self.check()[0], 1, text)
         # An entry while nobody is named, on or off.
         self.approvals(good)
-        self.edit(pairing.APPROVER, (SUBJECT, "null"))
+        self.no_approver()
         self.edit(pairing.SWITCH, ("suspend: false", "suspend: true"))
-        self.assertIn("names nobody who may", self.check()[1])
+        self.assertIn("nobody is named who may", self.check()[1])
+
+    def no_approver(self):
+        (self.root / pairing.APPROVER).unlink()
+        self.edit(pairing.KUSTOMIZATION, ("\nresources: [approver.yaml, approver.sops.yaml]\n", "\nresources: []\n"))
+
+    def test_the_approver_is_named_encrypted_or_not_at_all(self):
+        for over in ({"stringData": {pairing.SUBJECT_KEY: SUBJECT}}, {"sops": {}}, {"kind": "ConfigMap"}, {"stringData": {}}, {"data": {}, "metadata": {}}):
+            self.approver(**over)
+            code, said = self.check()
+            self.assertEqual(code, 1)
+            self.assertIn("not the encrypted Secret", said)
+            self.assertNotIn(SUBJECT, said)
+        self.no_approver()
+        self.assertIn("there is no approver", self.check()[1])
+
+    def test_the_owners_one_command(self):
+        """It reads the subject from the terminal and never from the command line, and writes it encrypted."""
+        def sops(command, **_):
+            text = pathlib.Path(command[-1]).read_text(encoding="utf-8")
+            self.assertNotIn(SUBJECT, " ".join(command))
+            self.assertEqual(yaml.safe_load(text)["stringData"], {pairing.SUBJECT_KEY: SUBJECT})
+            self.assertEqual(command[command.index("--filename-override") + 1], pairing.APPROVER)
+            return subprocess.CompletedProcess(command, 0, yaml.safe_dump(ENCRYPTED), "")
+        self.no_approver()
+        for asked, run, fine in ((f" {SUBJECT}\n", sops, True), ("https://id.example.com|" + SUBJECT, sops, False), ("", sops, False),
+                                 (SUBJECT, lambda command, **_: subprocess.CompletedProcess(command, 1, "", SUBJECT), False),
+                                 (SUBJECT, lambda command, **_: subprocess.CompletedProcess(command, 0, pathlib.Path(command[-1]).read_text(), ""), False),
+                                 (SUBJECT, mock.Mock(side_effect=FileNotFoundError()), False)):
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                code = pairing.main(["approver"], root=self.root, run=run, ask=lambda _: asked)
+            self.assertEqual(code == 0, fine, err.getvalue())
+            self.assertNotIn(SUBJECT, out.getvalue() + err.getvalue())
+        self.assertEqual(self.check()[0], 0)
+        self.assertEqual(yaml.safe_load((self.root / pairing.KUSTOMIZATION).read_text(encoding="utf-8"))["resources"], ["approver.yaml", "approver.sops.yaml"])
+
+    def test_what_is_not_encrypted_gets_into_no_file_not_even_for_a_moment(self):
+        self.no_approver()
+        plain = {**ENCRYPTED, "stringData": {pairing.SUBJECT_KEY: "in another form"}}
+        for said in ("", "a: [", yaml.safe_dump(plain), yaml.safe_dump({k: v for k, v in ENCRYPTED.items() if k != "sops"}), yaml.safe_dump(ENCRYPTED) + f"# {SUBJECT}\n"):
+            with self.subTest(said=said), mock.patch.object(pathlib.Path, "write_bytes") as wrote:
+                with self.assertRaisesRegex(pairing.Problem, "^sops did not encrypt the subject. Nothing was written$"):
+                    pairing.name_approver(self.root, SUBJECT, lambda command, **_: subprocess.CompletedProcess(command, 0, said, ""))
+                self.assertEqual(wrote.call_count, 0)
+        self.assertFalse((self.root / pairing.APPROVER).exists())
+
+    @unittest.skipUnless(shutil.which("sops"), "sops is not installed")
+    def test_the_real_sops_encrypts_it_for_the_cluster(self):
+        (self.root / ".sops.yaml").write_bytes((ROOT / ".sops.yaml").read_bytes())
+        self.no_approver()
+        pairing.name_approver(self.root, SUBJECT)
+        text = (self.root / pairing.APPROVER).read_text(encoding="utf-8")
+        self.assertNotIn(SUBJECT, text)
+        self.assertEqual(self.check()[0], 0)
 
 
 if __name__ == "__main__":

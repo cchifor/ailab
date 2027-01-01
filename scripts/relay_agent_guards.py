@@ -28,6 +28,19 @@ WORKLOADS = tuple(f"{APPS}/{rel}.yaml" for rel in (
 SITE = f"{APPS}/relay-agent-jobs/probe-config.yaml"  # the gate's run and image
 RUNNER = "tf-runner"
 GATE_JOB = "relay-agent-vm-gate-r1-unset"  # the committed name; kustomize writes the run over its last word
+RELEASE = "kubernetes/infra/relay-agent-identity/vm-agent-release.yaml"  # the Relay release that runs: both images
+INSTALL_JOB = "relay-vm-agent-install"
+UNSET = "registry.invalid/{}:unset"  # `.invalid` never resolves (RFC 2606)
+AGENT = {
+    "namespace": "relay-vm-agent",
+    "name": "relay-vm-agent",
+    "container": "agent",
+    "args": ["/etc/relay-vm-agent/config.json"],
+    "mounts": ["config /etc/relay-vm-agent", "enrollment-token /run/relay/enrollment", "fleet-policy /run/relay/fleet-policy",
+               "fleet-tls /run/relay/fleet-tls", "hub-client-ca /run/relay/hub-client-ca",
+               "installation-key /run/relay/installation", "kubernetes /run/relay/kubernetes", "liveness-key /run/relay/liveness",
+               "proxmox-ca /run/relay/proxmox-ca", "proxmox-token /run/relay/proxmox", "tmp /tmp"],
+}
 BEGIN = "    # BEGIN GENERATED (scripts/relay_agent_site.py render)\n"
 END = "    # END GENERATED\n"
 KEY_BEGIN = "    # BEGIN GENERATED KEY (scripts/relay_agent_site.py render)\n"

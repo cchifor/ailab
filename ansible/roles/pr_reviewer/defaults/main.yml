@@ -514,6 +514,9 @@ pr_reviewer_owner_approval_paths_by_repo:
     - kubernetes/apps/apps/relay/kustomization.yaml
     - kubernetes/components/relay-vm-site-approvals/
     - kubernetes/apps/relay-agent-pairing/
+    #   the VM agent and the hub's side of its site: the switches, the owner's policy, and what the installer may do
+    - kubernetes/components/relay-vm-sites/
+    - kubernetes/components/relay-fleet-policy/
     #   what is planned: the identities and their rights, the site values, the modules
     - kubernetes/infra/relay-agent-identity/
     - kubernetes/infra/relay-agent-sdn/
@@ -624,6 +627,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - .gitea/workflows/relay-agent-vm-image.yaml
     - .gitea/workflows/relay-agent-vnet-dns.yaml
     - scripts/relay-admin-call.py
+    - scripts/relay-agent-chart-contract.json
     - scripts/relay-agent-host-run/
     - scripts/relay-agent-host-sign.py
     - scripts/relay-agent-host-tag-check.py

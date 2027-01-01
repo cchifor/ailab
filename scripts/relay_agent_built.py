@@ -150,10 +150,13 @@ def objects():
 
 def embedded(value, kinds):
     """Every object of KINDS inside another one: in the values of a chart, a list, or a text that is YAML itself. A text that
-    binds somebody and cannot be read, as a chart's template, is an error: nobody could say who."""
+    binds somebody and cannot be read, as a chart's template, is an error: nobody could say who. An admission rule holds
+    expressions, which may ask about a roleRef, and brings no object."""
     if isinstance(value, dict):
         if value.get("kind") in kinds and isinstance(value.get("metadata"), dict):  # a roleRef has a kind too, and is no object
             yield value
+        if (value.get("apiVersion"), value.get("kind")) == ("admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicy"):
+            return
         for inner in value.values():
             yield from embedded(inner, kinds)
     elif isinstance(value, list):
