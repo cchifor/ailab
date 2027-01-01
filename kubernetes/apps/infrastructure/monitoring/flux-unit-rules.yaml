@@ -31,13 +31,15 @@
 # before its first run has no `ready` (tofu-controller, tofu-controller-proof and workbricks-c1 on 2026-12-27), and one that was
 # suspended later keeps its last. A unit whose manifest does not say `suspend` has no label `suspended`, and counts.
 #
-# NOT COUNTED, BY NAME (the last lines of the `unless` below): a Kustomization in flux-system that is not Ready for longer than
-# 30 minutes by design. Nothing of another kind or in another namespace is left out for its name.
+# NOT COUNTED, BY NAME (the last lines of the `unless` below): a Kustomization in flux-system that by design can be not Ready for
+# longer than 30 minutes at any time, in its normal work. Nothing of another kind or in another namespace is left out for its name.
 #   - relay-agent-iac-sdn, Ready only when its Terraform object is (its `healthChecks`), and a plan that waits for its approval is
 #     not: that can take hours. relay-agent-iac-vm waits for it. Who waits for a plan reads these two units, whatever their state
 #     is. `relay-agent-iac`, which the two wait for, counts.
 # Whoever brings in another such unit, or lifts its suspend, does this in the same pull request: the name into the expression,
 # the reason here, a case in the fixtures. Whoever takes the unit away, or ends the reason, takes the name out.
+# A unit that is not Ready for the length of a restore that a person started is no such unit: it counts, and gets no name here, which
+# would leave it out after the restore too. The runbook names the two restores for which that is known.
 #
 # Fixtures: flux-unit-rules.test.yaml.
 apiVersion: monitoring.coreos.com/v1

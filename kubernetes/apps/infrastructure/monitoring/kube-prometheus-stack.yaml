@@ -149,9 +149,9 @@ spec:
               matchers: ['severity = "info"']
             # Not the phone: ONE message for all Flux units that one cause keeps from Ready (flux-unit-rules.yaml). They
             # depend on each other and reach their 30 minutes one after the other (four within ten minutes on
-            # 2026-12-23). With the root's 30s and 5m each of them could have been a message of its own, and each again when
-            # it came back. So the first message waits 15 minutes for the others, and later changes, a unit of another
-            # cause included, go out at most once an hour.
+            # 2026-12-23). The root would put them into one group too (the alert has no `namespace`), but with its 30s and 5m
+            # that group is sent again when units join it, and again when they come back. So the first message waits 15
+            # minutes for the others, and later changes, a unit of another cause included, go out at most once an hour.
             - receiver: ntfy-low
               matchers: ['alertname = "FluxUnitNotReady"']
               group_by: ['alertname']
