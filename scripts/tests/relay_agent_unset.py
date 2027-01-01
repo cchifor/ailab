@@ -3,6 +3,7 @@
     unset.applier(root)      what `root` holds of kubernetes/apps/relay-agent-iac, of its Flux units and of its verified source
     unset.gate(root)         no run of the R1 gate and no image of it
     unset.vm_site(root)      no Relay release pinned, none that runs, no value of a person for the VM site, every switch off
+    unset.agents_rules(root) the three rules over the VM agent refuse, as they do before its switch; or they do what the caller says
 
 THE COMMITTED TREE MOVES: the automation pins a commit, the owner unsuspends a unit, approves a plan, clears it, tears a
 workspace down. Each is a merge, and a test that takes the committed files for "nothing is on yet" turns red with it;
@@ -81,6 +82,11 @@ def gate(root):
     if (root / guards.GUARDS).is_file():
         rules = guards.text(lambda rel: (root / rel).read_text(encoding="utf-8"))
         (root / guards.GUARDS).write_bytes(rules.encode("utf-8"))
+
+
+def agents_rules(root, actions="Deny"):
+    """ROOT is a copy of (part of) the repository: what each of the three does with a write that it is against."""
+    _edit(root / guards.AGENT_GUARDS, (r"(?m)^  validationActions: \[.*\]$", f"  validationActions: [{actions}]", 3))
 
 
 OURS = ("relay-vm-sites", "relay-vm-site-approvals", "relay-fleet-policy")  # the hub's components (relay-agent-runtime.md)

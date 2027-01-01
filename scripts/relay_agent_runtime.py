@@ -930,6 +930,12 @@ def exceptions(root):
                   if rel != EXCEPTION_FILE and named.search((root / rel).read_bytes()))
 
 
+def rules_that_only_warn(root):
+    """The rules over the VM agent that refuse nothing, because their binding has no `Deny`."""
+    return sorted(doc["spec"]["policyName"] for doc in yaml.safe_load_all(text_of(root, guards.AGENT_GUARDS))
+                  if doc and doc["kind"].endswith("Binding") and "Deny" not in doc["spec"]["validationActions"])
+
+
 def problems_of_the_switches(root, rows):
     """Every switch that is on without what it needs. The order is the runbook's; the words say what to do."""
     on, v, missing, found = switches(root), {name: value for name, value, _ in rows}, unset(rows), []
@@ -969,6 +975,8 @@ def problems_of_the_switches(root, rows):
         "with that statement") + ", and an older hub or installer refuses the whole site file")
     need("agent", on["hub"], "the hub's VM sites are off. Going back, the agent is suspended before the hub's side")
     need("agent", is_on(root, APPLIER_UNIT), f"{APPLIER_UNIT} is suspended: its Job makes the login that reads the Proxmox token")
+    warn = rules_that_only_warn(root) if on["agent"] else []
+    need("agent", not warn, f"these rules of {guards.AGENT_GUARDS} only warn: {', '.join(warn)}. They say `Deny` before the agent is there")
     hosts = yaml.safe_load(text_of(root, site_values.VNETS))["hosts"]
     dark = sorted(node for node in (v["half"] or {"proxmox": {"scope": {"nodes": {}}}})["proxmox"]["scope"]["nodes"]
                   if not hosts[node]["apply"])

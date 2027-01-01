@@ -434,10 +434,11 @@ class Tree:
         self.root = pathlib.Path(self.tmp.name)
         hub_ca = yaml.safe_load((ROOT / tool.site_values.INPUTS).read_text(encoding="utf-8"))["hub"]["ca_file"]
         for rel in {*tool.SOURCES, *tool.RENDERED, tool.UNIT, tool.APPLIER_UNIT, pairing.SWITCH, hub_ca, tool.site_values.VNETS,
-                    pairing.KUSTOMIZATION, *tool.LOOKING.values()}:
+                    pairing.KUSTOMIZATION, tool.guards.AGENT_GUARDS, *tool.LOOKING.values()}:
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / rel, self.root / rel)
         self.looking(False)
+        unset.agents_rules(self.root)
         self.reset()
         return self
 
@@ -1055,6 +1056,18 @@ class Switches(unittest.TestCase):
             tree.network(False)
             self.refused(tree, "the hub's VM sites are off", "relay-agent-iac.yaml is suspended", "does not apply the network of")
 
+    def test_the_agent_waits_for_rules_that_refuse(self):
+        with Tree() as tree:
+            tree.everything_on()
+            self.assertEqual(self.problems(tree), [])
+            rules = tree.read(tool.guards.AGENT_GUARDS)
+            tree.write(tool.guards.AGENT_GUARDS, rules.replace("validationActions: [Deny]", "validationActions: [Warn, Audit]", 1))
+            self.refused(tree, "switch `agent` is on", "only warn: relay-agent-guard-agent. They say `Deny`")
+            unset.agents_rules(tree.root, "Warn, Audit")
+            self.refused(tree, "only warn: relay-agent-guard-agent, relay-agent-guard-hub, relay-agent-guard-installer.")
+            tree.suspend(tool.UNIT, True)
+            self.assertNotIn("only warn", "\n".join(self.problems(tree)), "nothing is there that they would hold")
+
     def test_the_pairing_waits_for_the_agent(self):
         with Tree() as tree:
             tree.suspend(pairing.SWITCH, False)
@@ -1485,6 +1498,11 @@ class R2On(unittest.TestCase):
             before = self.files(tree)
             code, said = tree.run("on")
             self.assertEqual((code, "policy_owner_key" in said, self.files(tree)), (1, True, before), said)
+            unset.agents_rules(tree.root, "Warn, Audit")
+            warn = self.files(tree)
+            code, said = tree.run("on", "--policy-key", str(key))
+            self.assertEqual((code, "nothing was written" in said, "only warn" in said, self.files(tree)), (1, True, True, warn), said)
+            unset.agents_rules(tree.root)
             code, said = tree.run("on", "--policy-key", str(key))
             self.assertEqual(code, 0, said)
             after = self.files(tree)
