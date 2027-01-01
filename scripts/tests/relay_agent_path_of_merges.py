@@ -21,9 +21,9 @@ the history. A file that came or went concerns a test that listed the directory,
 file which has the name in it. Where the file system keeps no access times every test runs after every step.
 `--part N/M` takes the Nth of M shares of the tests, along the whole path.
 
-NOR IS A SHELL TEST STARTED TWICE. Where a test of a module starts a test-relay-agent-*.sh, that is its run (`scripts_of`), and the module
-is red when that test did not say ok, because it was skipped for example. Every other one runs by itself. The log and a red module
-name the scripts, and `--only` finds the module by them.
+NOR IS A SHELL TEST STARTED TWICE that a module starts in the one form which is known to ask for its end (`scripts_of`): that is
+its run, and the module is red when that test did not say ok, because it was skipped for example. Every other one runs by itself,
+also when a module starts it in another form. The log and a red module name the scripts, and `--only` finds the module by them.
 
 THE SHORT WAY. Some files this work shares with the rest of the repository (`COMMON`), and the path changes only lines there
 that have its name, relay_agent or relay-agent. So a pull request has no part of the path in it when it changes no other file of
@@ -579,36 +579,75 @@ CREDENTIALS = re.compile(r"(BAO|VAULT|PROXMOX_VE|PVE|TF_VAR)_.*|TF_ENCRYPTION|(G
 TIMEOUT = 1200  # of one test: the longest takes over 7 minutes beside three others, and a busy runner is slower
 
 
+# The options that the call may have: none of them changes what the script does. `cwd` is the repository's root, and the output is kept.
+OPTIONS = {"cwd", "capture_output", "text", "timeout", "check", "encoding", "errors"}
+
+
+def started_by(test, constants):
+    """The path of the script that TEST starts, or None. Behind its docstring it begins with `done = subprocess.run([bash, script], ...)`,
+    and the next statement is `self.assertEqual(done.returncode, 0, ...)`. There the script is a string, a constant of the module, or
+    str() of one, and the constant is a string or Path(__file__).with_name("...")."""
+    def value(node):
+        return ast.unparse(constants.get(node.id, node) if isinstance(node, ast.Name) else node)
+
+    match test.body[1 if ast.get_docstring(test) else 0:]:
+        case [ast.Assign(targets=[ast.Name(id=done)], value=ast.Call(args=[ast.List(elts=[bash, script])], keywords=options) as call),
+              ast.Expr(value=ast.Call(args=[asked, ast.Constant(value=0), *_]) as check), *_]:
+            given = {option.arg: value(option.value) for option in options}
+        case _:
+            return None
+    if (ast.unparse(call.func) != "subprocess.run" or value(bash) not in ("'bash'", "shutil.which('bash')")
+            or ast.unparse(check.func) != "self.assertEqual" or ast.unparse(asked) != f"{done}.returncode"
+            or not given.keys() <= OPTIONS or given.get("capture_output") != "True"
+            or given.get("cwd", "Path(__file__).resolve().parents[2]").removeprefix("pathlib.") != "Path(__file__).resolve().parents[2]"):
+        return None
+    match script:
+        case ast.Constant(value=str(path)):
+            return path
+        case ast.Name(id=name) | ast.Call(func=ast.Name(id="str"), args=[ast.Name(id=name)], keywords=[]):
+            match constants.get(name):
+                case ast.Constant(value=str(path)):
+                    return path
+                case ast.Call(func=func, args=[ast.Constant(value=str(beside))]) if ast.unparse(func) == "Path(__file__).with_name":
+                    return f"scripts/tests/{beside}"
+    return None
+
+
 def scripts_of(root):
-    """{module: {a test-relay-agent-*.sh that it starts: the (class, test) that does}}. Only this form counts: a test that begins with
-    `done = subprocess.run([bash, script], ...)` and has `self.assertEqual(done.returncode, 0`. The script's name is in the call or in a
-    constant of the module. A script that is started in any other way, or by no module, is not in here."""
-    out = {}
+    """{module: {a test-relay-agent-*.sh: the (class, test) that starts it}}. A test that says ok has to have seen the script end with 0,
+    and that is read from the syntax tree: the form of `started_by`, in a class that has nothing in it but tests, with no decorator
+    but a skip, and with names that the module gives once. Any other script is not in here, and the path starts it by itself."""
+    out, scripts = {}, {f"scripts/tests/{path.name}": path.name for path in (root / "scripts/tests").glob("test-relay-agent-*.sh")}
     for path in sorted((root / "scripts/tests").glob("test_relay_agent_*.py")):
         text = path.read_text(encoding="utf-8")
         if "test-relay-agent-" not in text:
             continue
-        module = ast.parse(text).body
-        constants = {node.targets[0].id: ast.unparse(node.value) for node in module
-                     if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)}
-        for case, test in ((case, test) for case in module if isinstance(case, ast.ClassDef) for test in case.body
-                           if isinstance(test, ast.FunctionDef) and test.name.startswith("test")):
-            body = "\n".join(map(ast.unparse, test.body[1 if ast.get_docstring(test) else 0:]))
-            start = re.match(r"(\w+) = subprocess\.run\(\[(?:BASH|'bash'), ([^,\]]+)\]", body)
-            if not start or f"\nself.assertEqual({start[1]}.returncode, 0" not in body:
+        module = ast.parse(text)
+        given = [node.name if isinstance(node, (ast.ClassDef, ast.FunctionDef)) else ast.unparse(node) for node in ast.walk(module)
+                 if isinstance(node, (ast.ClassDef, ast.FunctionDef)) or isinstance(getattr(node, "ctx", None), ast.Store)]
+        constants = {node.targets[0].id: node.value for node in module.body if isinstance(node, ast.Assign)
+                     and isinstance(node.targets[0], ast.Name) and given.count(node.targets[0].id) == 1}
+        for case in module.body if "subprocess.run" not in given else ():
+            if not isinstance(case, ast.ClassDef) or given.count(case.name) > 1 or [*map(ast.unparse, case.bases)] != ["unittest.TestCase"]:
                 continue
-            named = " ".join((start[2], *(constants[name] for name in re.findall(r"\w+", start[2]) if name in constants)))
-            script = re.search(r"test-relay-agent-[\w-]+\.sh", named)
-            if script:
-                out.setdefault(path.stem, {})[script[0]] = (case.name, test.name)
+            tests = case.body[1 if ast.get_docstring(case) else 0:]
+            if not all(isinstance(test, ast.FunctionDef) and test.name.startswith("test") for test in tests):
+                continue
+            for test in tests:
+                script = scripts.get(started_by(test, constants))
+                if script and given.count(test.name) == 1 and all(ast.unparse(one).startswith("unittest.skip")
+                                                                  for one in (*case.decorator_list, *test.decorator_list)):
+                    out.setdefault(path.stem, {})[script] = (case.name, test.name)
     return out
 
 
 def left_out(scripts, output):
-    """Those of the SCRIPTS of a module (`scripts_of`) whose test does not say ok in its OUTPUT. It was skipped, for example. One that lets
-    its script print to the log is in here too: it has to keep that output for its message."""
+    """Those of the SCRIPTS of a module (`scripts_of`) whose test does not say ok in its OUTPUT. It was skipped, for example."""
     return [script for script, (case, test) in scripts.items()
             if not re.search(rf"(?m)^{test} \([\w.]*\b{case}\b[\w.]*\)(?:\n.*)? \.\.\. ok$", output)]
+
+
+TESTS = ("scripts/tests/test_relay_agent_*.py", "scripts/tests/test-relay-agent-*.sh")
 
 
 def suite(root):
@@ -652,7 +691,7 @@ SECONDS = {
     "test_tofu_controller": 126,
     "test_relay_agent_vm_build_vm": 125,
 }
-OTHER = 20  # a test that is not named above: a short one, or a new one. The 33 short ones take 19 seconds each on average
+OTHER = 20  # a test that is not named above: a short one, or a new one. The 34 short ones take 19 seconds each on average
 
 
 def share(names, seconds, part, parts):
@@ -900,9 +939,14 @@ class Tests:
 
     def along(self, commits):
         """Start every test on the first of COMMITS, and each on the others as soon as it is known what it reads.
-        -> [{name: the future of `_unless_seen`} of each commit]."""
+        -> [{name: the future of `_unless_seen`} of each commit]. Stuck when one of them changes a test."""
         rows = [dict(reversed(row.split("\t")) for row in
                      self.estate.git("ls-tree", "-r", "--format=%(objectname)%x09%(path)", commit).split("\n")) for commit in commits]
+        changed = sorted({rel for tree in rows for rel, _ in tree.items() ^ rows[-1].items()
+                          if any(fnmatch.fnmatchcase(rel, one) for one in TESTS)})
+        if changed:
+            raise Stuck(f"a step of the path changes {', '.join(changed)}. Which tests there are, and which of them start a shell test, "
+                        "is read only once, on the last commit")
         found = [{name: concurrent.futures.Future() for name in self.wanted} for _ in commits]
 
         def one(name, number):
@@ -955,7 +999,7 @@ def main(argv=None):
             for number, (title, _) in enumerate(steps):
                 print(f"{number:3} {title}")
             return 0
-        # The path adds and removes no test, so the tests of the last commit are those of every one.
+        # The path changes no test (`Tests.along` asks), so the tests of the last commit are those of every one.
         started = scripts_of(estate.root)
         every = {name: arguments for name, arguments in suite(estate.root).items()
                  if any(re.search(args.only, one) for one in (name, *started.get(name, ())))}
@@ -967,7 +1011,12 @@ def main(argv=None):
         if short:
             print(f"path-of-merges: SHORT: this part runs its {len(mine)} tests on the last commit alone. LEFT OUT: these tests on "
                   f"the {first} commits before it. On the tree as it is, relay-agent-offline-check and script-tests run them", flush=True)
-        for number, futures in enumerate(tests.along([commit for _, commit in steps[first:]]), first):
+        try:
+            along = tests.along([commit for _, commit in steps[first:]])
+        except Stuck as error:
+            print(f"FAIL {error}", flush=True)
+            return 1
+        for number, futures in enumerate(along, first):
             title, ran = steps[number][0], [done for done in (future.result() for future in futures.values()) if done]
             red = [(name, output) for name, status, output, _ in ran if status != 0]
             for name, _, _, seconds in ran:

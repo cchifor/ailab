@@ -260,8 +260,9 @@ class Index(unittest.TestCase):
                   if '"check"' in path.read_text(encoding="utf-8")}
         self.assertTrue(checks)
         self.assertEqual(set(), (wanted | checks) - set(every))
-        # Each shell test once: a module starts it, or the path does.
-        by_themselves = {"test-relay-agent-sdn-deadman.sh"}
+        # Each shell test: a module starts it in the form that counts, or the path does. The second one here is also started by
+        # test_relay_agent_guest_units.py, which puts its path together in the call. It takes half a minute, once along the whole path.
+        by_themselves = {"test-relay-agent-sdn-deadman.sh", "test-relay-agent-vm-build-guest.sh"}
         by_modules = [script for scripts in path_of_merges.scripts_of(ROOT).values() for script in scripts]
         self.assertEqual(sorted(path.name for path in tests.glob("test-relay-agent-*.sh")), sorted([*by_modules, *by_themselves]),
                          "a module starts it, or it is named here")
@@ -438,67 +439,170 @@ class Index(unittest.TestCase):
 class ShellTestsOfThePath(unittest.TestCase):
     """Which test-relay-agent-*.sh the path of merges starts, and that a module which starts one itself runs it there."""
 
+    MODULE = '''import shutil
+import subprocess
+import unittest
+from pathlib import Path
+from unittest import mock
+
+BASH = shutil.which("bash")
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = "scripts/tests/test-relay-agent-new.sh"
+
+
+class New(unittest.TestCase):
+    def test_it(self):
+        done = subprocess.run([BASH, SCRIPT], cwd=ROOT, capture_output=True, text=True, timeout=9)
+        self.assertEqual(done.returncode, 0, done.stdout)
+'''
+    CLASS, TEST, CALL, ASK = "class New", "    def test_it", "        done = subprocess", "        self.assertEqual("
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.root / "scripts/tests").mkdir(parents=True)
 
-    def put(self, name, called, asked="self.assertEqual(done.returncode, 0)", above="", first="", script="echo it ran"):
-        """A shell test and a module with a test that makes the call. @ is the script's path."""
-        path = f"scripts/tests/test-relay-agent-{name}.sh"
-        (self.root / path).write_text(f"{script}\n", encoding="utf-8", newline="\n")
-        (self.root / f"scripts/tests/test_relay_agent_{name}.py").write_text(
-            f"import subprocess\nimport unittest\n\nBASH = 'bash'\nSCRIPT = '{path}'\n\n\nclass New(unittest.TestCase):\n    {above}\n"
-            f"    def test_it(self):\n        {first}\n        done = {called.replace('@', path)}\n        {asked}\n",
-            encoding="utf-8", newline="\n")
+    def put(self, name, *changes, script="echo it ran"):
+        """A shell test and the module that starts it in a form that counts, with CHANGES: what stands there, what instead, and so on."""
+        text = self.MODULE
+        for old, new in zip(changes[::2], changes[1::2], strict=True):
+            self.assertEqual(text.count(old), 1, old)
+            text = text.replace(old, new)
+        for path, content in ((f"test-relay-agent-{name}.sh", f"{script}\n"),
+                              (f"test_relay_agent_{name}.py", text.replace("-new.sh", f"-{name}.sh"))):
+            (self.root / "scripts/tests" / path).write_text(content, encoding="utf-8", newline="\n")
 
-    def test_one_that_no_module_starts_is_started_by_the_path(self):
-        zero = "self.assertEqual(done.returncode, 0)"
-        for called, asked, first, by_the_module in (
-                ("subprocess.run([BASH, '@'], timeout=9)", "self.assertEqual(done.returncode, 0, done)", "", True),
-                ("subprocess.run(['bash', str(SCRIPT)])", zero, "'''What it does.'''", True),
-                ("subprocess.run([BASH, '-n', '@'])", zero, "", False),
-                ("subprocess.run([BASH, '@', '--help'])", zero, "", False),
-                ("subprocess.run([BASH, '@'])", "self.assertTrue(done)", "", False),
-                ("subprocess.run([BASH, '@'])", "self.assertEqual(other.returncode, 0)", "", False),
-                ("subprocess.run([BASH, '@'])", "if not BASH: self.assertEqual(done.returncode, 0)", "", False),
-                ("subprocess.run([BASH, '@'])", zero, "if not BASH: return", False),
-                ("'@'", zero, "", False)):
-            with self.subTest(called, asked=asked, first=first):
-                self.put("new", called, asked, first=first)
-                every = path_of_merges.suite(self.root)
-                self.assertEqual("test-relay-agent-new.sh" not in every, by_the_module)
-                self.assertEqual("-v" in every["test_relay_agent_new"], by_the_module)
-                (self.root / "scripts/tests/test_relay_agent_new.py").unlink()
-                self.assertIn("test-relay-agent-new.sh", path_of_merges.suite(self.root), "its module is gone")
+    def started_by_the_module(self, *changes):
+        self.put("new", *changes)
+        every = path_of_merges.suite(self.root)
+        self.assertEqual("-v" in every["test_relay_agent_new"], "test-relay-agent-new.sh" not in every)
+        return "test-relay-agent-new.sh" not in every
+
+    def test_a_module_starts_it_in_the_forms_that_count(self):
+        for what, *changes in (
+                ("as it is",),
+                ("its path in the call", "BASH, SCRIPT", '"bash", "scripts/tests/test-relay-agent-new.sh"'),
+                ("its name beside the module", "BASH, SCRIPT", "BASH, str(SCRIPT)",
+                 '"scripts/tests/test-relay-agent-new.sh"', 'Path(__file__).with_name("test-relay-agent-new.sh")'),
+                ("no directory, more options", "cwd=ROOT", 'check=True, encoding="utf-8", errors="replace"'),
+                ("a test with a docstring", self.CALL, '        """What it does."""\n' + self.CALL),
+                ("a class with a docstring", self.TEST, '    """Of what."""\n\n' + self.TEST),
+                ("a class that can be skipped", self.CLASS, "@unittest.skipIf(BASH is None, 'no bash')\n" + self.CLASS),
+                ("another test beside it", self.TEST, "    def test_other(self):\n        pass\n\n" + self.TEST)):
+            with self.subTest(what):
+                self.assertTrue(self.started_by_the_module(*changes))
+        (self.root / "scripts/tests/test_relay_agent_new.py").unlink()
+        self.assertIn("test-relay-agent-new.sh", path_of_merges.suite(self.root), "its module is gone")
+
+    def test_in_any_other_form_the_path_starts_it_by_itself(self):
+        for what, *changes in (
+                # What is asked, and when.
+                ("an early return", self.ASK, "        if done.returncode: return\n" + self.ASK),
+                ("the name given again", self.ASK, "        done = subprocess.run([BASH, '-c', ':'])\n" + self.ASK),
+                ("asked on one condition", self.ASK, "        if done.stdout: self.assertEqual("),
+                ("nothing asked", "returncode, 0", "stdout, done.stdout"),
+                ("another question", "assertEqual", "assertNotEqual"),
+                ("another end", "returncode, 0", "returncode, 3"),
+                ("the end of another run", "done.returncode", "other.returncode"),
+                ("a statement before", self.CALL, "        other = None\n" + self.CALL),
+                ("a loop", "done = ", "for _ in (): done = "),
+                ("a part of a test", "done = ", "with self.subTest(): done = "),
+                # Which file, and with what.
+                ("another program", "subprocess.run", "mock.Mock"),
+                ("another shell", 'which("bash")', 'which("true")'),
+                ("a check of the syntax", "BASH, SCRIPT", "BASH, '-n', SCRIPT"),
+                ("an argument", "BASH, SCRIPT", "BASH, SCRIPT, '--help'"),
+                ("a longer name", ".sh", ".sh.fixture"),
+                ("a longer name in the call", "SCRIPT]", '"scripts/tests/test-relay-agent-new.sh.fixture"]'),
+                ("another directory", "tests/", "tests/old/"),
+                ("two parts", "tests/test", 'tests/" + "test'),
+                ("one of two", '.sh"', '.sh" if BASH else "scripts/tests/other.sh"'),
+                ("beside another file", '"scripts/tests/test-relay-agent-new.sh"', "Path('/x').with_name('test-relay-agent-new.sh')"),
+                ("a constant that may be another one", self.CLASS, "if BASH:\n    SCRIPT = 'scripts/tests/other.sh'\n\n\n" + self.CLASS),
+                ("a path under the root", "BASH, SCRIPT", 'BASH, str(ROOT / "scripts/tests/test-relay-agent-new.sh")'),
+                ("a file beside it", "BASH, SCRIPT", "BASH, str(Path(SCRIPT).parent / 'helper.sh')"),
+                ("another name beside it", "BASH, SCRIPT", "BASH, Path(SCRIPT).with_name('helper.sh')"),
+                ("its name beside the module, in the call", "BASH, SCRIPT", "BASH, Path(__file__).with_name('test-relay-agent-new.sh')"),
+                ("a copy", "BASH, SCRIPT", "BASH, str(ROOT / 'copy' / Path(SCRIPT).name)"),
+                ("another call around it", "BASH, SCRIPT", "BASH, repr(SCRIPT)"),
+                ("another place", "cwd=ROOT", "cwd='/'"),
+                ("another root", "parents[2]", "parents[1]"),
+                ("an environment", "text=True", "env={}"),
+                ("an input", "text=True", "input=''"),
+                ("options from elsewhere", "text=True", "**{}"),
+                ("its output in the log", "capture_output=True, ", ""),
+                # What stands around the test.
+                ("no test", "test_it", "it"),
+                ("a failure that is expected", self.TEST, "    @unittest.expectedFailure\n" + self.TEST),
+                ("a decorator of the test", self.TEST, "    @mock.patch('subprocess.run')\n" + self.TEST),
+                ("a decorator of the class", self.CLASS, "@mock.patch('subprocess.run')\n" + self.CLASS),
+                ("a class with more in it", self.TEST, "    def setUp(self):\n        pass\n\n" + self.TEST),
+                ("another base", "unittest.TestCase", "mock.Mock"),
+                ("a second base", "unittest.TestCase", "mock.Mock, unittest.TestCase"),
+                ("a second class of the name", "done.stdout)\n", "done.stdout)\n\n\nclass New(unittest.TestCase):\n    pass\n"),
+                ("a second test of the name", "done.stdout)\n", "done.stdout)\n\n    def test_it(self):\n        pass\n"),
+                ("another subprocess.run", self.CLASS, "subprocess.run = mock.Mock()\n" + self.CLASS)):
+            with self.subTest(what):
+                self.assertFalse(self.started_by_the_module(*changes))
+
+    def git(self, *args):
+        return path_of_merges.command(self.root, "git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args)
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("-c", "commit.gpgsign=false", "commit", "-qm", "all")
+        return self.git("rev-parse", "HEAD")
+
+    def along(self, only, *commits):
+        """-> (the exit status of the program on a path of these COMMITS, what it printed)."""
+        said = io.StringIO()
+        with mock.patch.multiple(path_of_merges, Estate=lambda directory: mock.Mock(root=self.root, git=self.git), NEIGHBOURS={},
+                                 walk=lambda estate: [("a step", commit) for commit in commits]), contextlib.redirect_stdout(said):
+            return path_of_merges.main(["--only", only, "--jobs", "2"]), said.getvalue()
 
     @unittest.skipUnless(os.name == "posix" and BASH, "the path runs where the runners do")
-    def test_a_module_that_does_not_run_its_own_is_red_on_the_path(self):
-        missed = "no test says ok that starts"
-        cases = {"good": ({}, None), "says": ({"first": "'''What it does.'''"}, None),
-                 "skip": ({"above": "@unittest.skipIf(True, 'no tool')"}, missed),
-                 "ends": ({"above": "def setUp(self): self.skipTest('no tool')"}, missed), "fails": ({"script": "exit 3"}, "3 != 0")}
-        for name, (how, _) in cases.items():
-            self.put(name, "subprocess.run([BASH, '@'], capture_output=True)", **how)
-
-        def git(*args):
-            return path_of_merges.command(self.root, "git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args)
-        for args in (("init", "-q", "-b", "main"), ("add", "-A"), ("-c", "commit.gpgsign=false", "commit", "-qm", "all")):
-            git(*args)
-
-        def run(only):
-            said = io.StringIO()
-            with mock.patch.multiple(path_of_merges, Estate=lambda directory: mock.Mock(root=self.root, git=git),
-                                     walk=lambda estate: [("nothing", git("rev-parse", "HEAD"))]), contextlib.redirect_stdout(said):
-                return path_of_merges.main(["--only", only, "--jobs", "2"]), said.getvalue()
-        status, said = run("test-relay-agent-good.sh")
+    def test_a_script_that_did_not_run_or_ended_badly_is_red_on_the_path(self):
+        skip, missed = "@unittest.skipIf(True, 'no tool')\n", "no test says ok that starts"
+        none = "def load_tests(*_):\n    return unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])\n\n\n"
+        cases = {"good": ((), None), "says": ((self.CALL, "        '''What it does.'''\n" + self.CALL), None),
+                 "skip": ((self.TEST, f"    {skip}{self.TEST}"), missed), "class": ((self.CLASS, skip + self.CLASS), missed),
+                 "none": ((self.CLASS, none + self.CLASS), missed), "fails": ((), "3 != 0")}
+        for name, (changes, _) in cases.items():
+            self.put(name, *changes, script="exit 3" if name == "fails" else "echo it ran")
+        # This module says ok although its script ended with 3. So it is none that starts it, and the path does.
+        self.put("early", self.ASK, "        if done.returncode: return\n" + self.ASK, script="echo a fault; exit 3")
+        self.git("init", "-q", "-b", "main")
+        head = self.commit()
+        status, said = self.along("test-relay-agent-good.sh", head)
         self.assertEqual((status, "test_relay_agent_good starts test-relay-agent-good.sh\n" in said), (0, True), said)
         self.assertNotIn("test_relay_agent_says", said)
-        status, said = run("")
+        status, said = self.along("", head)
         self.assertEqual(status, 1, said)
         red = dict(re.findall(r"  RED test_relay_agent_(\w+) \(it starts test-relay-agent-\1\.sh\)\n((?: {6}.*\n)+)", said))
         self.assertEqual({name for name, (_, why) in cases.items() if why}, set(red), said)
         for name, output in red.items():
             self.assertIn(cases[name][1], output)
+        self.assertIn("  RED test-relay-agent-early.sh\n      a fault\n", said)
+        self.assertEqual(said.count("  RED "), len(red) + 1, said)
+
+    @unittest.skipUnless(os.name == "posix" and BASH, "the path runs where the runners do")
+    def test_a_step_that_changes_a_test_stops_the_path(self):
+        self.put("good")
+        self.git("init", "-q", "-b", "main")
+        first = self.commit()
+        (self.root / "scripts/other.sh").write_text("echo\n", encoding="utf-8")
+        last = self.commit()
+        self.assertEqual(self.along("", first, last)[0], 0)
+        for name in ("test_relay_agent_good.py", "test-relay-agent-good.sh", "test_relay_agent_late.py"):
+            # There and back: the first commit and the last one have the same tests.
+            path = f"scripts/tests/{name}"
+            file = self.root / path
+            before = file.read_bytes() if file.exists() else None
+            file.write_bytes((before or b"") + b"# changed\n")
+            first, changed = last, self.commit()
+            file.unlink() if before is None else file.write_bytes(before)
+            last = self.commit()
+            status, said = self.along("", first, changed, last)
+            self.assertEqual((status, f"FAIL a step of the path changes {path}. " in said, " ran, " in said), (1, True, False), said)
 
 
 class RewrittenRunbooks(unittest.TestCase):
