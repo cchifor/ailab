@@ -135,14 +135,18 @@ class ListenerAtRunTime(unittest.TestCase):
                   "--entrypoint", "sh", cls.image, "-c", script)
         cls.port = int(er.docker("port", POD, "3443/tcp").stdout.split()[0].rsplit(":", 1)[1])
         cls.started_at = er.docker("inspect", "--format", "{{.State.StartedAt}}", POD).stdout.strip()
+        # The reloader's first pass always reloads Caddy (it has no hash yet), and a reload can close a connection that
+        # has not yet been answered. So the tests begin after that pass, and after one answer.
         deadline = time.monotonic() + WAIT
         while time.monotonic() < deadline:
-            try:
-                cls.serve()
-                return
-            except (OSError, ssl.SSLError):
-                time.sleep(0.5)
-        raise AssertionError("the listener never served:\n" + cls.logs()[-3000:])
+            if any(e.get("cert_reloader") == "loaded" for e in cls.reloader_events()):
+                try:
+                    cls.serve()
+                    return
+                except (OSError, ssl.SSLError):
+                    pass
+            time.sleep(0.5)
+        raise AssertionError("the listener never served after the reloader's first pass:\n" + cls.logs()[-3000:])
 
     @classmethod
     def logs(cls):
@@ -192,13 +196,20 @@ class ListenerAtRunTime(unittest.TestCase):
                 while chunk := s.recv(65536):
                     data += chunk
         head, _, body = data.partition(b"\r\n\r\n")
-        return served, version, int(head.split()[1]), body.decode(errors="replace")
+        status = head.split()[1:2]
+        if not status or not status[0].isdigit():  # a reload closed the connection before the answer
+            raise ConnectionError(f"no HTTP answer on the connection: {data[:80]!r}")
+        return served, version, int(status[0]), body.decode(errors="replace")
 
     def wait_for(self, what, predicate):
+        """Until `predicate` holds. A connection that a reload closes while the state changes counts as not yet."""
         deadline = time.monotonic() + WAIT
         while time.monotonic() < deadline:
-            if predicate():
-                return
+            try:
+                if predicate():
+                    return
+            except (OSError, ssl.SSLError):
+                pass
             time.sleep(0.5)
         self.fail(f"{what} within {WAIT} s:\n{self.logs()[-3000:]}")
 
