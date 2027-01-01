@@ -44,8 +44,11 @@ object, in this order:
 2. suspend it;
 3. run the parent, then `held`: the object reads `true disabled`. The parent's run can fail for a reason of its own (a
    failing health check of the app being restored, for example); `held` reads what the run left, so that failure
-   alone is no STOP. A run that outlasts the CLI's `--timeout` can still end after `held`: step 5 reads every hold
-   again;
+   alone is no STOP. A run that did not happen at all (the CLI could not reach the API, say) is accepted on the
+   strength of the annotation alone: the parent's apply leaves an object annotated `reconcile=disabled` alone. A run
+   that started before the annotation and outlasts the CLI's `--timeout` can still take the suspend back after
+   `held`: step 5 reads every hold again. A STOP for every failed run would stop each restore of an app whose health
+   check fails, which is when a restore is needed;
 4. `idle`: request a run of the object itself (`reconcile.fluxcd.io/requestedAt`, a new value to the nanosecond), and
    wait until its `status.lastHandledReconcileAt` reads that value. The controller never runs one object twice at the
    same time, and it records the request as the run ends, a run of a suspended object included, which returns at
@@ -58,16 +61,18 @@ object, in this order:
    `held` is a STOP. Only then, and only if no step said STOP, do what needed the suspend (delete a binding, restore).
 
 Before its first hold, each procedure checks everything it needs (its step 0): the helpers below and the tools it
-calls, and whatever it reads before it acts. A STOP there holds nothing and releases nothing. After a hold, on a STOP,
-nothing is deleted: check what the message names (for a wait, the controller's pod and its log). Each procedure still
-releases what it holds, in the reverse order (resume, then remove the annotation). Start again once the cause is fixed.
+calls, and whatever it reads before it acts. A STOP there holds nothing and releases nothing. Each release block
+first checks that the helpers are defined: without them it releases nothing (a WAIT). After a hold, on a STOP, nothing
+is deleted: check what the message names (for a wait, the controller's pod and its log). Each procedure still releases
+what it holds, in the reverse order (resume, then remove the annotation). Start again once the cause is fixed.
 
 Paste each block into bash or dash (zsh does not split `$K`), on a system with GNU coreutils (`date +%N`, `timeout`)
-and awk, with no option, with `set -e`, or with `set -eo pipefail`: under each, no line of a block ends the shell. A
-failed step of a hold sets `STOP`, and nothing is deleted or restored after it. A failed step of a release, or a
-readback other than the one it expects, sets `LEFT`; the release goes on, then says to run it again. A release that
-cannot run yet (a restore that has not ended, or a failed read of the time) is a WAIT, and releases nothing. Each
-`kubectl` call is bounded by `--request-timeout=20s`, each `flux` call by its own `--timeout` (5m unless given).
+and awk, with no option, with `set -e`, or with `set -eo pipefail` in a shell that has it (Ubuntu's dash has not):
+under each, no line of a block ends the shell. A failed step of a hold sets `STOP`, and nothing is deleted or restored
+after it. A failed step of a release, or a readback other than the one it expects, sets `LEFT`; the release goes on,
+then says to run it again. A release that cannot run yet (a restore that has not ended, a failed read of the time, or
+a shell without the helpers) is a WAIT, and releases nothing. Each `kubectl` call is bounded by
+`--request-timeout=20s`, each `flux` call by its own `--timeout` (5m unless given).
 
 <!-- procedure: helpers -->
 ```sh
@@ -148,10 +153,11 @@ resumed() {
 # and every restore named nibe-restore-* have ended. HR set: the HelmRelease was held too. A WAIT releases nothing.
 release_restore() {
   LEFT=
-  if [ -n "$R" ] && ! ended "$R" 0; then
-    echo "WAIT: nothing released; run release_restore again once restore $R has ended"; return 0
+  if [ -n "$R" ] && ! ended "$R" 0 || ! quiet; then
+    echo "WAIT: nothing released; run release_restore again once the restore has ended. In a new shell: paste the"
+    echo "  helpers, then R=$R; HR=$HR; release_restore"
+    return 0
   fi
-  quiet || { echo "WAIT: nothing released; run release_restore again once it has ended"; return 0; }
   flux --context admin@ai resume kustomization nibe-operator || LEFT=1
   $K -n flux-system annotate kustomization nibe-operator kustomize.toolkit.fluxcd.io/reconcile- || LEFT=1
   if got=$($K get validatingadmissionpolicybinding -l app.kubernetes.io/part-of=nibe -o name); then
@@ -211,8 +217,8 @@ is a STOP for any other. Then:
 STOP=; R=; HR=; UNSURE=
 # 0. Before any hold: the helpers and the tools; BACKUP, Completed, of a schedule that takes nibe; every restore
 #    named nibe-restore-* ended; the HelmRelease's lookup; the restore's name (a read of the time).
-type secs held idle ended quiet resumed release_restore flux velero timeout >/dev/null 2>&1 \
-  || { echo "STOP: the helpers above, flux, velero or timeout are missing"; STOP=1; }
+[ -n "$K" ] && type secs held idle ended quiet resumed release_restore flux velero timeout >/dev/null 2>&1 \
+  || { echo "STOP: the helpers above (K among them), flux, velero or timeout are missing"; STOP=1; }
 got=$($K -n velero get backups.velero.io "$BACKUP" \
   -o jsonpath='{.status.phase} {.metadata.labels.velero\.io/schedule-name}') || got="(no read)"
 case "$got" in
@@ -278,23 +284,28 @@ while there is no restore `$R`, `ended` is a WAIT: nothing is released. List the
 restore has ended. If `$R` is still not listed five minutes after the create, it was not made: run
 `UNSURE=; release_restore`.
 
-In a new shell (the one that ran the block is gone), paste the helpers, set `R` to the restore's name as
-`velero --kubecontext admin@ai restore get` lists it, and `HR` to `helmrelease.helm.toolkit.fluxcd.io/nibe` if step 1
-held the HelmRelease (its annotation `kustomize.toolkit.fluxcd.io/reconcile` reads `disabled`), empty otherwise. Then
-run only `release_restore`. While any restore named `nibe-restore-*` has not ended, it releases nothing (a WAIT), and
-step 0 of a second paste of the block above is a STOP: that paste holds nothing and releases nothing.
+In a new shell (the one that ran the block is gone), paste the helpers and set `R` and `HR` as the WAIT line printed
+them. Without that line: `R` is the restore's name as `velero --kubecontext admin@ai restore get` lists it, and `HR` is
+`helmrelease.helm.toolkit.fluxcd.io/nibe` if step 1 held the HelmRelease (its annotation
+`kustomize.toolkit.fluxcd.io/reconcile` reads `disabled`), empty otherwise. Then run only `release_restore`. While any
+restore named `nibe-restore-*` has not ended, it releases nothing (a WAIT), and step 0 of a second paste of the block
+above is a STOP: that paste holds nothing and releases nothing.
 
 If `nibe` reads `true` there after activation (`nibe.yaml` without `suspend`), the release's run of `nibe` fails
 (`LEFT`). Resume `nibe`, then run the HelmRelease's part of the release again:
 
 ```sh
 LEFT=
-flux --context admin@ai resume kustomization nibe || LEFT=1
-if [ -n "$HR" ]; then
-  flux --context admin@ai reconcile kustomization nibe -n flux-system || LEFT=1
-  resumed || LEFT=1   # empty or false
+if [ -z "$K" ] || ! type resumed >/dev/null 2>&1; then
+  echo "WAIT: the helpers are not defined; nothing released: paste the helpers block, then this block again"
+else
+  flux --context admin@ai resume kustomization nibe || LEFT=1
+  if [ -n "$HR" ]; then
+    flux --context admin@ai reconcile kustomization nibe -n flux-system || LEFT=1
+    resumed || LEFT=1   # empty or false
+  fi
+  [ -z "$LEFT" ] || echo "CHECK: a step of the release failed (above); once its cause is fixed, run it again"
 fi
-[ -z "$LEFT" ] || echo "CHECK: a step of the release failed (above); once its cause is fixed, run it again"
 ```
 
 The other bindings stay throughout, among them `nibe-heat-pump-probe-hosts`, which holds every namespace.
@@ -306,7 +317,8 @@ deleting the binding alone does not last, and neither does a suspend that `flux-
 
 <!-- procedure: rollback -->
 ```sh
-STOP=; type secs held idle flux >/dev/null 2>&1 || { echo "STOP: the helpers above or flux are missing"; STOP=1; }
+STOP=; [ -n "$K" ] && type secs held idle flux >/dev/null 2>&1 \
+  || { echo "STOP: the helpers above (K among them) or flux are missing"; STOP=1; }
 if [ -n "$STOP" ]; then
   echo "STOPPED before any hold: nothing is held, and nothing to release"
 else
@@ -330,11 +342,15 @@ Resume only then (at once after a STOP): resumed earlier, the unit applies the b
 
 ```sh
 LEFT=
-flux --context admin@ai resume kustomization nibe-operator || LEFT=1   # applies the revert, which prunes the policy
-$K -n flux-system annotate kustomization nibe-operator kustomize.toolkit.fluxcd.io/reconcile- || LEFT=1
-gone=$($K get validatingadmissionpolicy nibe-heat-pump-probe-hosts --ignore-not-found -o name) || gone="(no read)"
-[ -z "$gone" ] || echo "CHECK: the policy reads '$gone', not NotFound (as expected only after a STOP)"
-[ -z "$LEFT" ] || echo "CHECK: a step of the release failed (above); once its cause is fixed, run it again"
+if [ -z "$K" ] || ! type resumed >/dev/null 2>&1; then
+  echo "WAIT: the helpers are not defined; nothing released: paste the helpers block, then this block again"
+else
+  flux --context admin@ai resume kustomization nibe-operator || LEFT=1   # applies the revert, which prunes the policy
+  $K -n flux-system annotate kustomization nibe-operator kustomize.toolkit.fluxcd.io/reconcile- || LEFT=1
+  gone=$($K get validatingadmissionpolicy nibe-heat-pump-probe-hosts --ignore-not-found -o name) || gone="(no read)"
+  [ -z "$gone" ] || echo "CHECK: the policy reads '$gone', not NotFound (as expected only after a STOP)"
+  [ -z "$LEFT" ] || echo "CHECK: a step of the release failed (above); once its cause is fixed, run it again"
+fi
 ```
 
 ## A HelmRelease suspended by hand
@@ -345,7 +361,8 @@ anybody but the unit. The unit's next apply takes a hand-set `spec.suspend` back
 
 <!-- procedure: helmrelease-by-hand -->
 ```sh
-STOP=; type secs held idle flux >/dev/null 2>&1 || { echo "STOP: the helpers above or flux are missing"; STOP=1; }
+STOP=; [ -n "$K" ] && type secs held idle flux >/dev/null 2>&1 \
+  || { echo "STOP: the helpers above (K among them) or flux are missing"; STOP=1; }
 if [ -n "$STOP" ]; then
   echo "STOPPED before any hold: nothing is held, and nothing to release"
 else
@@ -363,10 +380,14 @@ hand-set field back, and admission admits that from the unit:
 
 ```sh
 LEFT=
-$K -n nibe annotate helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile- || LEFT=1
-flux --context admin@ai reconcile kustomization nibe -n flux-system || LEFT=1
-resumed || LEFT=1   # empty or false
-[ -z "$LEFT" ] || echo "CHECK: a step of the release failed (above); once its cause is fixed, run it again"
+if [ -z "$K" ] || ! type resumed >/dev/null 2>&1; then
+  echo "WAIT: the helpers are not defined; nothing released: paste the helpers block, then this block again"
+else
+  $K -n nibe annotate helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile- || LEFT=1
+  flux --context admin@ai reconcile kustomization nibe -n flux-system || LEFT=1
+  resumed || LEFT=1   # empty or false
+  [ -z "$LEFT" ] || echo "CHECK: a step of the release failed (above); once its cause is fixed, run it again"
+fi
 ```
 
 If it still reads `true` (`resumed` says so, a CHECK), merge a PR that sets `spec.suspend: false` in
