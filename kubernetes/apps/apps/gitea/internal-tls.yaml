@@ -1,0 +1,55 @@
+# The forge's in-cluster TLS listener (ADR 0051, the image signer's condition 8; docs/runbooks/workbricks-cell.md).
+#
+# Gitea serves one listener, plain http on 3000 (Service gitea-http), and pod traffic between nodes crosses the LAN
+# unencrypted (Cilium runs without encryption: infra/bootstrap/cilium-values.yaml), so a reader on another node sends
+# its token and reads the forge's answers in plain. This adds a second door that a reader can verify: a Caddy sidecar
+# in the forge's own pod (gitea.yaml, extraContainers) terminates TLS on 3443 with this ailab-ca certificate and
+# proxies to 127.0.0.1:3000, so the plain hop is the pod's loopback. Gitea's own listener and every other reader
+# (cloudflared, the edge proxy, Flux, ci-rerun-watchdog, ...) are unchanged.
+#
+# Readers today: none. The Workbricks image signer moves here in its unsuspend change
+# (infrastructure/workbricks-release: FORGE_URL, FORGE_CACERT, and its egress to this port alone), which merges only
+# once this listener answers. The certificate names the Service's cluster name alone (internal-tls.Caddyfile).
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: gitea-tls
+  namespace: gitea
+  labels:
+    app.kubernetes.io/name: gitea-tls
+    app.kubernetes.io/part-of: gitea
+spec:
+  secretName: gitea-tls-cert
+  duration: 2160h
+  renewBefore: 720h
+  dnsNames:
+    - gitea-tls.gitea.svc.cluster.local
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages: [server auth, digital signature]
+  issuerRef:
+    name: ailab-ca
+    kind: ClusterIssuer
+    group: cert-manager.io
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gitea-tls
+  namespace: gitea
+  labels:
+    app.kubernetes.io/name: gitea-tls
+    app.kubernetes.io/part-of: gitea
+spec:
+  type: ClusterIP
+  # The chart's pod selector (gitea-http's): the forge pod, whose sidecar listens on 3443.
+  selector:
+    app.kubernetes.io/name: gitea
+    app.kubernetes.io/instance: gitea
+  ports:
+    - name: https
+      port: 3443
+      targetPort: 3443
+      protocol: TCP

@@ -14,6 +14,7 @@ resources:
   - actions-storage.yaml # 40Gi qnap-iscsi PVC for Actions artifacts/logs (W1) — takes the USB disk off Gitea's critical path
   - gitea-actions-retention.sops.yaml # SOPS: PAT of the non-admin `actions-retention` user (Actions unit only) — .example has the mint recipe
   - actions-run-retention.yaml # CronJob: deletes completed Actions RUNS older than RETENTION_DAYS, paced + replication-gated (ailab#923)
+  - internal-tls.yaml # the forge pod's TLS listener for in-cluster readers (ailab-ca Certificate, Service gitea-tls:3443)
 # The one-shot Actions migration Job and its versitygw CA are REMOVED here, not merely deleted from
 # the cluster: the Job lives in Flux's desired state, so `kubectl delete job` would only make Flux
 # recreate it. Removing the manifest is what actually prunes it — and it must be gone before Gitea
@@ -47,3 +48,11 @@ configMapGenerator:
     namespace: gitea # the generator does not inherit one; without it Flux rejects the ConfigMap and the WHOLE layer stalls (2026-09-28)
     files:
       - gitea-actions-run-retention.sh
+  # The in-pod TLS listener's Caddyfile and reloader (internal-tls.yaml). NOT hashed: gitea.yaml's HelmRelease names
+  # it in its values, which kustomize does not rewrite; its pod annotation `internal-tls` carries the files' hash.
+  - name: gitea-internal-tls
+    namespace: gitea
+    options: { disableNameSuffixHash: true }
+    files:
+      - Caddyfile=internal-tls.Caddyfile
+      - internal-tls-reloader.sh
