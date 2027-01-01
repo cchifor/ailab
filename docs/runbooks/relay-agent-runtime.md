@@ -168,7 +168,7 @@ site's key: `check` refuses a policy for another key than the one in the approva
 **The signer runs before it.** CronJob `relay-agent-policy-signer` comes suspended. When the log of the provision Job has the line
 `auth/kubernetes/role/relay-agent-policy-signer written`, one merge sets `suspend: false` in
 `kubernetes/apps/relay-agent-release/policy-signer-cronjob.yaml`. The first run after it publishes two things in one write: the public half of
-the key, and that no epoch was signed yet. The second command below takes the half from there, and fails before. The third refuses while the
+the key, and that no epoch was taken yet. The second command below takes the half from there, and fails before. The third refuses while the
 CronJob is suspended in this tree. So the report has its answer when the automation makes the first policy, which comes only after C.
 
 ```bash

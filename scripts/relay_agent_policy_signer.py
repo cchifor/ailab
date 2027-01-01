@@ -29,7 +29,8 @@ first policy it publishes epoch 0: whoever makes the next policy counts on from 
 that there was none. With an empty ConfigMap and a signed policy that does not verify it says nothing of an epoch, and the run fails.
 
 AN EPOCH IS TAKEN BEFORE THE SIGNATURE IS ASKED FOR: the ConfigMap has the epoch and the digest then, and no signature. So no signature can
-exist whose epoch nobody remembers, and an epoch stands for one policy for good.
+exist whose epoch nobody remembers, and an epoch stands for one policy, unless the ConfigMap is lost and the merge of the request is taken
+back before the signed policy is merged.
 
 THE PUBLIC HALF IT PUBLISHES IS THE ONE OF THE KEY THAT IS THERE. A key can be lost with OpenBao's storage, and the provision Job makes
 another one. So the half is read again when it was read more than an hour ago, and in every run until one is committed: the merge that
