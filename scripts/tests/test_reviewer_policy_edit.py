@@ -27,12 +27,27 @@ FIVE = ["ailab", "llm-router", "dsh-team-conductor", "cloudlab", "platform"]
 NEW = [".gitea/workflows/s2s-phase4.yaml", ".gitea/workflows/edge-runtime.yaml",
        ".gitea/workflows/workbricks-c1-provision.yaml"]
 LINES = [f'owner_approval_paths_by_repo > cchifor/ailab: "{path}"' for path in NEW]  # as the tool prints them, after its + or -
+# The owner token that FAKE mints (FAKE takes it from here), and the check that no run's output holds it or its start. The
+# output also holds commit and blob ids, random hex that may hold "c0ffee" anywhere inside (CI run 223369: blob
+# df6f7aa6e57c0ffee26a7943088ccdbfa8ffc170). So the check looks for c0ffee where a run of hex begins, and not followed by
+# a hex digit the token does not have next: it is c0ffee and zeros. An id that begins with c0ffee0, about one in 268
+# million, is red. Each stream is searched on its own: joined, the end of stdout would stand before the start of stderr.
+MINTED = "c0ffee".ljust(40, "0")
+MINTED_LEAK = re.compile(r"(?<![0-9a-f])c0ffee(?![1-9a-f])")
+
+
+def assert_no_minted(test, *streams):
+    """The check of run_tool here and of run_program in test_reviewer_list_complete: no stream holds the token or its start."""
+    for stream in streams:
+        test.assertIsNone(MINTED_LEAK.search(stream), "the owner token, or its start")
+
 
 # The stand-in for both programs. State is files in FAKE: policy.git, token (the live owner token), dsh (the repositories
 # that still have dsh), mode (what goes wrong), calls (one line per call that matters), slow (seconds that a delete takes).
 FAKE = r'''#!/usr/bin/env python3
 import base64, json, os, re, signal, subprocess, sys, time
 D, args, me = os.environ["FAKE"], sys.argv[1:], os.path.basename(sys.argv[0])
+MINTED = "@MINTED@"  # the owner token this stand-in mints: MINTED of the test module
 at = lambda name: os.path.join(D, name)
 def read(name):
     with open(at(name)) as f:
@@ -77,11 +92,11 @@ if me == "kubectl":
             sys.exit("error: the pod does not answer")
         if mode == "hold mint":  # the pod makes the token also when kubectl has been stopped by then
             put("held", "mint")
-            subprocess.Popen(["sh", "-c", f"sleep 1; printf %s {'c0ffee'.ljust(40, '0')} >{at('token')}"], start_new_session=True,
+            subprocess.Popen(["sh", "-c", f"sleep 1; printf %s {MINTED} >{at('token')}"], start_new_session=True,
                              stdout=subprocess.DEVNULL)
             time.sleep(1.5)
         else:
-            put("token", "c0ffee".ljust(40, "0"))
+            put("token", MINTED)
         print(read("token"))
     elif "psql" in line:
         sql = sys.stdin.read()
@@ -131,7 +146,8 @@ else:
         answer(422, json.dumps({"message": f"sha does not match [given: {body['sha']}, expected: {live}]"}))
     commit(base64.b64decode(body["content"], validate=True), body["message"])
     lost() if mode == "lost after" else answer(200, "{}")
-'''
+'''.replace('"@MINTED@"', repr(MINTED), 1)
+assert f"MINTED = {MINTED!r}  #" in FAKE and "@MINTED@" not in FAKE, "the stand-in mints MINTED"
 
 
 def policy(**changes):
@@ -256,7 +272,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
                            stdin=subprocess.DEVNULL, timeout=120)
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         self.assertEqual(os.listdir(self.tmpdir), [], "the private request is gone")
-        self.assertNotIn("c0ffee", r.stdout + r.stderr)
+        assert_no_minted(self, r.stdout, r.stderr)
         return r.stdout + r.stderr
 
     def assert_sent(self, puts):

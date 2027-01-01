@@ -310,7 +310,7 @@ class ReviewerListCompleteTest(unittest.TestCase):
         self.assertEqual(r.returncode, code, said)
         self.assertEqual(os.listdir(self.tmpdir), [], "the private request is gone")
         self.assertNotIn(TOKEN, said)
-        self.assertNotIn("c0ffee", said)
+        first.assert_no_minted(self, r.stdout, r.stderr)
         return said
 
     def ids(self, **other):
@@ -883,6 +883,45 @@ class ReviewerListCompleteTest(unittest.TestCase):
             self.assertEqual(len([line for line in text.splitlines() if not line.startswith("#")]), 1, "one call")
             self.assertFalse(os.path.exists(os.path.join(REPO, "scripts", "owner-ops", f"reviewer-list-{kind}.json")))
         self.assertIn("NOT BEFORE THE OWNER'S YES", self.module().__doc__)
+
+
+class TheMintedTokenCheckTest(unittest.TestCase):
+    """first.assert_no_minted, the check of run_program here and of run_tool there: no run prints the owner token the fake
+    mints. A run's output also holds the ids of the fixture's commits and blobs, which change with every run, because the
+    commits carry the time of the run. CI run 223369 went red on one while the tool printed no token: the check was a bare
+    substring, and the blob id held c0ffee."""
+
+    BLOB = "df6f7aa6e57c0ffee26a7943088ccdbfa8ffc170"  # relay-agent-final-cut.json in CI run 223369, job 1170616
+
+    def test_the_fakes_mint_this_token(self):
+        """FAKE here is first.FAKE with lines added (the module's FAKE = first.FAKE.replace(...)), so it mints the same
+        MINTED: no copy of the token to keep in step."""
+        self.assertTrue(FAKE.startswith(first.FAKE[:first.FAKE.index("MINTED = ")]), "derived from first.FAKE")
+        for fake in (first.FAKE, FAKE):
+            self.assertEqual(fake.count("MINTED = "), 1)
+            self.assertIn(f"MINTED = {first.MINTED!r}  #", fake)
+        self.assertRegex(first.MINTED, r"^c0ffee0{34}$")
+
+    def test_an_id_that_holds_c0ffee_is_not_the_token(self):
+        for said in (f"{RECORD} is blob {self.BLOB}\n", f"main {'1' * 20}c0ffee{'2' * 14}, policy 0c0ffee{'3' * 33}",
+                     f"head c0ffee1{'4' * 33}", f"head c0ffeea{'5' * 33}"):
+            with self.subTest(said=said):
+                self.assertIn("c0ffee", said, "the old check, a bare substring, is red on this output")
+                first.assert_no_minted(self, said)
+                first.assert_no_minted(self, "", said)
+
+    def test_the_token_or_its_start_is_found_wherever_it_stands(self):
+        for said in (first.MINTED, f"{first.MINTED}\n", f"token {first.MINTED}", f"Authorization: token {first.MINTED[:12]}",
+                     f'{{"sha1": "{first.MINTED}"}}', f"={first.MINTED[:6]}", f"minted {first.MINTED[:6]}...",
+                     f"minted {first.MINTED[:7]}"):
+            with self.subTest(said=said), self.assertRaises(AssertionError):
+                first.assert_no_minted(self, "ok\n", said)
+
+    def test_a_token_at_the_start_of_stderr_is_found_after_any_stdout(self):
+        stdout, stderr = "the last id is 0123abcd", f"{first.MINTED} minted\n"  # stdout ends in hex, with no newline
+        self.assertIsNone(first.MINTED_LEAK.search(stdout + stderr), "joined, the end of stdout hides it")
+        with self.assertRaises(AssertionError):
+            first.assert_no_minted(self, stdout, stderr)
 
 
 class TheReviewedListTest(unittest.TestCase):
