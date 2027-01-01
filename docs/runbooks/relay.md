@@ -331,6 +331,10 @@ the old control plane before the replacement Pod runs these steps:
    containers start only after all three init containers succeed. The runtime
    has neither the backup credential nor a mount of the backup volume.
 
+So the hub is away for as long as these steps take, not for some seconds. Once
+an agent runs in a Proxmox VM, an absence of more than 15 minutes ends it:
+nobody could renew its lease ([the VM agent's runbook](relay-agent-runtime.md#the-switches)).
+
 This permits a fresh backup and deployment entirely through the normal reviewed
 GitOps change when an imperative deployment kubeconfig is unavailable. Pin the
 receipt's application image digest in both `migrate` and `relay`, update the
@@ -1099,6 +1103,7 @@ account with **no Relay membership at rest**:
    `list-hosts [--match TEXT]`,
    `delete-host ID --expect-name NAME --expect-revision N --expect-last-seen TEXT|null` (see below),
    `remove-cluster-agent WORKER --expect-name NAME --installation ID --owner-decision KEY` (see below),
+   `pause-vm-site` and `resume-vm-site` (`docs/runbooks/relay-agent-runtime.md`, "Pausing the site"),
    `approve-host ID --expect-name NAME --expect-revision N --expect-account ACCOUNT --expect-sockets default
    --owner-decision KEY` (see below), the only approval there is, and none without an owner decision. There is no
    grant, no policy, no delegation, no key creation and no key reveal;

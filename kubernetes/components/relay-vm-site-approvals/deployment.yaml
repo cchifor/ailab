@@ -1,4 +1,8 @@
 # The whole directory, never a subPath: a subPath file is not refreshed, and an approval would wait for a rollout.
+#
+# THE SECRET is made by approver.yaml, once the owner has named the approver. Until then it is not there, the hub finds no file
+# and approves nothing. It may be missing, because nothing but External Secrets makes a Secret of this name: Relay's installer
+# may create ConfigMaps in this namespace, and no Secret.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -18,6 +22,7 @@ spec:
           readOnly: true
       volumes:
       - name: vm-site-approvals
-        configMap:
-          name: relay-vm-site-approvals
+        secret:
+          secretName: relay-vm-site-approvals
+          optional: true
           defaultMode: 0444

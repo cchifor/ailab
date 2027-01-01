@@ -1,0 +1,29 @@
+# The hub opens the two listeners of the VM agent: 8443 answers the binding and readiness challenges, 8444 the liveness
+# challenge. Additive to policy `relay` (kubernetes/apps/apps/relay/network-policy.yaml), whose egress leaves every private
+# range out. EGRESS ONLY: nothing here admits a source to the hub. The agent reaches the hub at the edge like every other
+# caller, so the hub's client address header stays trustworthy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: relay-vm-agent-egress
+  namespace: relay
+  labels:
+    app.kubernetes.io/part-of: relay
+spec:
+  podSelector:
+    matchLabels:
+      app: relay
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: relay-vm-agent
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: relay-vm-agent
+    ports:
+    - protocol: TCP
+      port: 8443
+    - protocol: TCP
+      port: 8444

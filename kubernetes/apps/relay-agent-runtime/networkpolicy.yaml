@@ -1,0 +1,92 @@
+# Default deny for the namespace, then what each of the two pods opens.
+#
+#   agent      ingress: the hub's pods, TCP 8443 (binding, readiness) and 8444 (liveness)     } policies of Relay's bundle,
+#              egress:  DNS; the Proxmox API                                                    } which the installer applies
+#              egress:  the Kubernetes API; the hub, at the edge                               here
+#   installer  egress:  DNS; the Kubernetes API; the hub, at the edge. No ingress. NO PROXMOX  here
+#
+# WHY TWO OF THE AGENT'S ARE HERE. Relay's bundle opens the API server and the hub by address (ipBlock). Under Cilium an
+# ipBlock matches no pod and no API server: the API server has an identity of its own, and relay.chifor.me is the edge's
+# address, which Cilium turns into a connection to an edge pod on 8443 (kubernetes/apps/apps/edge/proxy/cluster-egress.yaml).
+# The Proxmox API is outside the cluster, so the bundle's address rule does match it: it is the one address in this
+# namespace, it is in the site input, and it is not repeated here.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: relay-vm-agent-namespace
+  namespace: relay-vm-agent
+  labels:
+    app.kubernetes.io/part-of: relay
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: relay-vm-agent-install
+  namespace: relay-vm-agent
+  labels:
+    app.kubernetes.io/part-of: relay
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: relay-vm-agent-install
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: relay-vm-agent-edge
+  namespace: relay-vm-agent
+  labels:
+    app.kubernetes.io/part-of: relay
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [relay-vm-agent, relay-vm-agent-install]
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: edge
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: edge-proxy
+      ports:
+        - { protocol: TCP, port: 8443 }
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: relay-vm-agent-kubernetes-api
+  namespace: relay-vm-agent
+  labels:
+    app.kubernetes.io/part-of: relay
+spec:
+  endpointSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [relay-vm-agent, relay-vm-agent-install]
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+            - { port: "6443", protocol: TCP }
