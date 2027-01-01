@@ -24,7 +24,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 TOOL = os.path.join(REPO, "scripts", "reviewer-policy-edit.py")
 ROLE = os.path.join(REPO, "ansible", "roles", "pr_reviewer", "defaults", "main.yml")
 FIVE = ["ailab", "llm-router", "dsh-team-conductor", "cloudlab", "platform"]
-NEW = ["scripts/relay-operator.py", "scripts/relay-admin-call.py"]
+NEW = [".gitea/workflows/s2s-phase4.yaml", ".gitea/workflows/edge-runtime.yaml",
+       ".gitea/workflows/workbricks-c1-provision.yaml"]
 LINES = [f'owner_approval_paths_by_repo > cchifor/ailab: "{path}"' for path in NEW]  # as the tool prints them, after its + or -
 
 # The stand-in for both programs. State is files in FAKE: policy.git, token (the live owner token), dsh (the repositories
@@ -708,17 +709,20 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         return module
 
     def test_the_paths_that_are_there_stay_where_they_are(self):
-        # Their neighbours are other paths, not other spellings: the tests, a longer name, the same with _ for -, the directory.
-        there = ["scripts/tests/test_relay_operator.py", "z/", f"{NEW[0]}.md", NEW[1].replace("-", "_"), "scripts/", ".gitea/workflows/"]
+        # Their neighbours are other paths, not other spellings: a file beside them, a longer name, the same with _ for -,
+        # the directories.
+        there = [".gitea/workflows/manifests.yaml", "z/", f"{NEW[0]}.md", NEW[1].replace("-", "_"), "scripts/",
+                 ".gitea/workflows/"]
         self.start_from(compact(paths(there)))
         out = self.run_tool("write", "--execute")
         self.assertEqual(json.loads(self.live()), paths([*there, *NEW]))
         self.assertEqual(re.findall(r"^[-+] .*", out, re.M), [f"+ {line}" for line in LINES], out)
 
     def test_it_refuses_a_file_in_which_the_change_is_not_the_one_that_was_decided(self):
+        # The first: the file's own name with a capital letter, whatever the paths of the decision are.
         spellings = [other for path in NEW for other in (
-            path.replace("relay-", "Relay-"), path.upper(), f"/{path}", f"./{path}", f"{path}/", f" {path}",
-            path.replace("/", "//", 1), path.replace("/", "/./", 1))]
+            re.sub(r"[^/]+$", lambda name: name.group(0).capitalize(), path), path.upper(),
+            f"/{path}", f"./{path}", f"{path}/", f" {path}", path.replace("/", "//", 1), path.replace("/", "/./", 1))]
         for why, raw in (
                 ("already: there is nothing to change", compact(paths([".gitea/workflows/", *NEW]))),
                 # One without the other is not the file of the decision either.
