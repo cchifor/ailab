@@ -513,7 +513,7 @@ class TemplateModule(unittest.TestCase):
         self.assertIn('interface    = "scsi2"', cache)
         self.assertNotIn('"scsi1"', self.vm)
         # The relay release is attached the way the cloud image is, for the build.
-        for line in ("for_each = keys(local.relay_rootfs)", "import_from  = proxmox_download_file.relay_release[disk.value].id",
+        for line in ("for_each = local.relay_pinned", "import_from  = proxmox_download_file.relay_release[disk.value].id",
                      'interface    = "scsi3"', "datastore_id = var.vm_datastore_id"):
             self.assertIn(line, release)
         # The time of the snapshot archive goes in with it, as its serial, and with no other disk. Without a time there is no serial.
@@ -571,7 +571,7 @@ class TemplateModule(unittest.TestCase):
         """The applier may not delete a file of the image storage. A digest that the module does not name any more is planned for
         deletion, and then every apply of the workspace fails. So whoever moves the pin adds the digest that it leaves. What main has
         pinned says its history: each job that runs this has all of it, and without it nobody knows, so this is red and not skipped."""
-        self.assertIn("  relay_files = distinct(concat(keys(local.relay_rootfs), local.former_rootfs))\n", self.main)
+        self.assertIn("  relay_files = distinct(concat(local.relay_pinned, local.former_rootfs))\n", self.main)
         self.assertEqual(self.not_named(), [], "add it to `former_rootfs` of kubernetes/infra/relay-agent-template/main.tf, without `sha256:`")
 
     def test_a_former_release_that_is_commented_out_is_not_named(self):
@@ -591,8 +591,8 @@ class TemplateModule(unittest.TestCase):
         tofu = shutil.which("tofu") or shutil.which("tofu", path=str(pathlib.Path.home() / ".tofubin"))
         if tofu is None:
             self.skipTest("tofu is not installed")
-        lines = [line for line in self.main.splitlines() if re.match(r"  relay_(release|rootfs|files) +=", line)]
-        self.assertEqual(len(lines), 3)
+        lines = [line for line in self.main.splitlines() if re.match(r"  relay_(release|rootfs|pinned|files) +=", line)]
+        self.assertEqual(len(lines), 4)
         lines.append(self.former_block(read(TEMPLATE / "main.tf"))[0])  # as it stands there, with its comments: OpenTofu reads it here
         with tempfile.TemporaryDirectory() as tmp:
             module = pathlib.Path(tmp) / "kubernetes/infra/relay-agent-template"

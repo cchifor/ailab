@@ -82,6 +82,7 @@ locals {
   # reviewed digest. All null while none is pinned, and then there is no download and no disk.
   relay_release = yamldecode(file("${path.module}/../../../ansible/relay-agent-vm-image-inputs.yml")).relay_agent_vm_relay_release
   relay_rootfs  = local.relay_release.rootfs == null ? {} : { (trimprefix(local.relay_release.rootfs, "sha256:")) = local.relay_release }
+  relay_pinned  = keys(local.relay_rootfs)
 
   # THE APPLIER MAY NOT DELETE A FILE OF THE IMAGE STORAGE. So the files of former releases stay there, some 20 MB each, and they
   # stay in the state: a digest that is not named any more would be planned for deletion, and that apply fails each time. WHOEVER
@@ -94,7 +95,7 @@ locals {
   former_rootfs = [
     "ccd658f8af4e6d5285cee3aef3fbfba9bdf54f5566504cec12148583dc0021bc", # v0.30.0
   ]
-  relay_files = distinct(concat(keys(local.relay_rootfs), local.former_rootfs))
+  relay_files = distinct(concat(local.relay_pinned, local.former_rootfs))
 
   # What a rebuild is keyed on. Also written into the build VM's description, so that the image-build Job can
   # tell which inputs the VM it finds was created for (image_inputs_marker in
@@ -321,7 +322,7 @@ resource "proxmox_virtual_environment_vm" "build" {
   # The guest reads it before the first install and takes nothing but this form; what it used is in its result, and the Job
   # makes no template when that is another one. The serial is gone with the disk. Proxmox takes 20 characters, a time has 16.
   dynamic "disk" {
-    for_each = keys(local.relay_rootfs) # the pinned release alone, and none of the former ones
+    for_each = local.relay_pinned # the pinned release alone, and none of the former ones
 
     content {
       datastore_id = var.vm_datastore_id
