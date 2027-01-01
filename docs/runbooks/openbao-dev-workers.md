@@ -1137,7 +1137,7 @@ printed.
    `kubectl --context admin@ai -n openbao logs job/openbao-devworker-provision | tail -1` shows
    `devworker provision complete`, and `bao policy read dev-operator` (breakglass token inline) is the one
    `path "af/data/operator-hosts/dev-operator"` line.
-2. Mint a new `workstation-bot` token for the VM, with the same four scopes as `ws-20261007`
+2. Mint a new `workstation-bot` token for the VM, with the same four scopes as the workstation's token (`ws-20270101` since 2027-01-01)
    (`write:repository`, `write:issue`, `read:organization`, `read:user`), into the 0600 file
    `"$MINT/gitea-pat"`. A token of its own can be revoked without touching the workstation's.
 
