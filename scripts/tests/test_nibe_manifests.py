@@ -17,7 +17,10 @@ import fnmatch
 import functools
 import ipaddress
 import json
+import posixpath
 import re
+import shutil
+import tempfile
 import unittest
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -238,10 +241,15 @@ class OidcEgress(unittest.TestCase):
         self.assertCountEqual(peers, ["cloudflared", "edge-proxy"])
 
 
+def suspended(spec):
+    """Whether the Flux object with `spec` is suspended: `suspend: true`. Absent or false is resumed."""
+    return spec.get("suspend") is True
+
+
 def smoke_for(unit_spec):
     """The registry's smoke entries for host nibe while Flux's unit nibe has `unit_spec`: the edge's own 502 while the
     release is suspended (no Service), the app's answers once it runs."""
-    if unit_spec.get("suspend") is True:
+    if suspended(unit_spec):
         return [{"path": "/", "status": 502}, {"path": "/auth/login", "status": 502}]
     return [{"path": "/", "status": 200},
             {"path": "/auth/login", "status": 303,
@@ -318,6 +326,14 @@ PLACEHOLDER = "${NIBE_OIDC_CLIENT_SECRET}"
 
 
 NIBE_AUTH_KEYS = {"NIBE_OIDC_CLIENT_SECRET", "NIBE_SESSION_SECRET", "NIBE_SETTINGS_ENCRYPTION_KEY"}
+DEPLOY_KEY_KEYS = {"identity", "known_hosts"}  # what the GitRepository's SSH secretRef reads
+
+
+def bootstrap_listed(root=BOOTSTRAP):
+    """The `resources` of kubernetes/apps/nibe-bootstrap, each path normalised (./nibe-auth.sops.yaml is
+    nibe-auth.sops.yaml)."""
+    k = yaml.safe_load((root / "kustomization.yaml").read_text(encoding="utf-8")) or {}
+    return {posixpath.normpath(p) for p in k.get("resources") or [] if isinstance(p, str)}
 
 
 def realm_nibe_imported(files):
@@ -335,21 +351,115 @@ def realm_nibe_imported(files):
     return False
 
 
+def realm_nibe_staged_listed(files):
+    """Whether the keycloak-realms generator's `files` list the staged file itself: an entry whose path, normalised, is
+    realm-nibe.json in apps/keycloak, under its own name or a key=path key that ends in .json. The positive evidence of
+    activation; realm_nibe_imported is the broad detection, for the prerequisites."""
+    for entry in files:
+        key, sep, path = entry.partition("=")
+        if not sep:
+            key, path = "", key
+        if (posixpath.normpath(posixpath.join("apps/keycloak", path)) == "apps/keycloak/realm-nibe.json"
+                and (not sep or key.endswith(".json"))):
+            return True
+    return False
+
+
+def _strings(node):
+    """Every string of a parsed YAML or JSON document, keys and values, in document order."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield from _strings(key)
+            yield from _strings(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _strings(value)
+    elif isinstance(node, str):
+        yield node
+
+
+REALM_NIBE = re.compile(r'realm-nibe\.json|\$\{NIBE_OIDC_CLIENT_SECRET\}|"realm"\s*:\s*"nibe"')
+
+
+def realm_nibe_elsewhere(root=KEYCLOAK):
+    """The files under `root` (apps/keycloak) that name realm-nibe.json, hold realm nibe's client-secret placeholder or
+    declare realm nibe, other than realm-nibe.json itself and the keycloak-realms generator of kustomization.yaml:
+    another generator, a ConfigMap, a patch, a copy. A YAML file is read parsed, so its comments do not count."""
+    found = []
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        if path == root / "realm-nibe.json":
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if path.suffix in (".yaml", ".yml"):
+            try:
+                documents = list(yaml.safe_load_all(text))
+            except yaml.YAMLError:
+                documents = None
+            if documents is not None:
+                if path == root / "kustomization.yaml":
+                    for d in documents:  # the generator's `files` alone, which realm_nibe_imported reads
+                        for g in (d.get("configMapGenerator") or []) if isinstance(d, dict) else []:
+                            if isinstance(g, dict) and g.get("name") == "keycloak-realms":
+                                g.pop("files", None)
+                text = "\n".join(_strings(documents))
+        if REALM_NIBE.search(text):
+            found.append(path.relative_to(root).as_posix())
+    return found
+
+
+def keycloak_realms_files(root=KEYCLOAK):
+    """The `files` of the one keycloak-realms generator of apps/keycloak (ValueError unless there is exactly one)."""
+    gen = yaml.safe_load((root / "kustomization.yaml").read_text(encoding="utf-8")).get("configMapGenerator") or []
+    (files,) = [g.get("files") or [] for g in gen if g.get("name") == "keycloak-realms"]
+    return files
+
+
+def realm_nibe_listed(root=KEYCLOAK):
+    """Whether Keycloak is given realm nibe: listed in the keycloak-realms generator's files, or present anywhere else
+    under apps/keycloak, its `literals` included (which test_realm_nibe_only_in_its_generator refuses as well)."""
+    return realm_nibe_imported(keycloak_realms_files(root)) or bool(realm_nibe_elsewhere(root))
+
+
+def encrypted(value):
+    """Whether `value` is a SOPS leaf, ENC[...]."""
+    return isinstance(value, str) and value.startswith("ENC[") and value.endswith("]")
+
+
+def sops_problems(d, keys=None):
+    """What keeps the Secret document `d` from SOPS's form: [] when it carries a `sops` block with a `mac` and age
+    entries, each with an age1... recipient and its encrypted data key, and each stringData/data value (of `keys` alone,
+    when given) is an ENC[...] leaf."""
+    block = d.get("sops")
+    age = block.get("age") if isinstance(block, dict) else None
+    recipients = isinstance(age, list) and bool(age) and all(
+        isinstance(r, dict) and isinstance(r.get("recipient"), str) and r["recipient"].startswith("age1")
+        and isinstance(r.get("enc"), str) and r["enc"] for r in age)
+    problems = [] if isinstance(block, dict) and encrypted(block.get("mac")) and recipients else [
+        "no sops block with a mac and an age recipient"]
+    for field in ("stringData", "data"):
+        for key, value in (d.get(field) or {}).items():
+            if (keys is None or key in keys) and not encrypted(value):
+                problems.append(f"{field}.{key} is not an ENC[...] value")
+    return problems
+
+
 def sops_keys(path, name):
-    """The stringData/data key names of Secret `name` in a SOPS file (names are plaintext, values ENC[...])."""
+    """The stringData/data key names of Secret `name` in the SOPS file `path` that hold ENC[...] values: none when the
+    file is missing or has no sops block, and never the name of a plaintext value."""
     if not path.exists():
         return set()
     for d in docs(path):
         if d.get("kind") == "Secret" and d["metadata"]["name"] == name:
-            return set(d.get("stringData") or {}) | set(d.get("data") or {})
+            if sops_problems({"sops": d.get("sops")}):
+                return set()
+            return {k for f in ("stringData", "data") for k, v in (d.get(f) or {}).items() if encrypted(v)}
     return set()
 
 
 class KeycloakRealm(unittest.TestCase):
     def setUp(self):
         self.realm = json.loads((KEYCLOAK / "realm-nibe.json").read_text(encoding="utf-8"))
-        gen = yaml.safe_load((KEYCLOAK / "kustomization.yaml").read_text(encoding="utf-8"))["configMapGenerator"]
-        (self.realms,) = [g["files"] for g in gen if g["name"] == "keycloak-realms"]
+        self.realms = keycloak_realms_files()
 
     def test_realm_settings(self):
         r = self.realm
@@ -383,6 +493,129 @@ class KeycloakRealm(unittest.TestCase):
                             (["realm-nibe.json=realm-relay.json"], True), (["a.json=../keycloak/realm-nibe.json"], True)):
             with self.subTest(files=files):
                 self.assertIs(realm_nibe_imported(files), want)
+        # the positive evidence of activation: the staged file itself, not another file under its name
+        for files, want in ((["realm-relay.json", "realm-llm-router.json"], False), (["x.json=realm-relay.json"], False),
+                            (["realm-nibe.json"], True), (["realm-nibe.json=realm-nibe.json"], True),
+                            (["nibe.json=realm-nibe.json"], True), (["./realm-nibe.json"], True),
+                            (["a.json=../keycloak/realm-nibe.json"], True), (["realm-nibe.json=realm-relay.json"], False),
+                            (["x.txt=realm-nibe.json"], False), (["x/realm-nibe.json"], False)):
+            with self.subTest(staged=files):
+                self.assertIs(realm_nibe_staged_listed(files), want)
+
+    def test_realm_nibe_only_in_its_generator(self):
+        # The tripwire above reads the keycloak-realms generator. Everywhere else under apps/keycloak, realm-nibe.json,
+        # its placeholder and a realm named nibe are refused: another generator, a plain ConfigMap, a copy.
+        self.assertEqual(realm_nibe_elsewhere(), [])
+        realm = (KEYCLOAK / "realm-nibe.json").read_text(encoding="utf-8")
+
+        def generator(kind, entry):
+            def change(root):
+                k = yaml.safe_load((root / "kustomization.yaml").read_text(encoding="utf-8"))
+                k.setdefault(kind, []).append({"name": "x", "files": [entry]})
+                (root / "kustomization.yaml").write_text(yaml.safe_dump(k), encoding="utf-8")
+            return change
+
+        def in_keycloak_realms(field, entry):
+            def change(root):
+                k = yaml.safe_load((root / "kustomization.yaml").read_text(encoding="utf-8"))
+                [g for g in k["configMapGenerator"] if g["name"] == "keycloak-realms"][0].setdefault(field, []).append(entry)
+                (root / "kustomization.yaml").write_text(yaml.safe_dump(k), encoding="utf-8")
+            return change
+
+        def write(name, text):
+            def change(root):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding="utf-8")
+            return change
+
+        configmap = yaml.safe_dump({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "x"},
+                                    "data": {"realm.json": realm}})
+        cases = {
+            "another configMapGenerator": (generator("configMapGenerator", "realm-nibe.json"), ["kustomization.yaml"]),
+            "another, under another key": (generator("configMapGenerator", "x.json=realm-nibe.json"),
+                                           ["kustomization.yaml"]),
+            "a secretGenerator": (generator("secretGenerator", "realm-nibe.json"), ["kustomization.yaml"]),
+            "a plain ConfigMap": (write("realms.yaml", configmap), ["realms.yaml"]),
+            "a copy of the file": (write("copy.json", realm), ["copy.json"]),
+            "a copy without the placeholder": (write("copy.json", realm.replace(PLACEHOLDER, "x")), ["copy.json"]),
+            "the placeholder alone": (write("x.yaml", yaml.safe_dump({"data": {"s": PLACEHOLDER}})), ["x.yaml"]),
+            "in a subdirectory": (write("sub/realm.json", realm), ["sub/realm.json"]),
+            # keycloak-realms itself: only its `files` are the tripwire's; its literals are read here
+            "a literal of keycloak-realms": (in_keycloak_realms("literals", "realm-nibe.json=" + realm.replace("\n", "")),
+                                             ["kustomization.yaml"]),
+            "a literal naming it": (in_keycloak_realms("literals", "realm-nibe.json=x"), ["kustomization.yaml"]),
+            "a literal with the placeholder": (in_keycloak_realms("literals", "nibe.json=" + PLACEHOLDER),
+                                               ["kustomization.yaml"]),
+            # controls: the generator's own `files` are the tripwire's, and comments are not read
+            "listed in keycloak-realms": (in_keycloak_realms("files", "realm-nibe.json"), []),
+            "a comment": (write("note.yaml", "# realm-nibe.json " + PLACEHOLDER + "\nkind: ConfigMap\n"), []),
+        }
+        def unlisted(root):  # the tree before activation, also once realm-nibe.json is listed
+            k = yaml.safe_load((root / "kustomization.yaml").read_text(encoding="utf-8"))
+            g = [g for g in k["configMapGenerator"] if g["name"] == "keycloak-realms"][0]
+            g["files"] = [f for f in g["files"] if not realm_nibe_imported([f])]
+            (root / "kustomization.yaml").write_text(yaml.safe_dump(k), encoding="utf-8")
+
+        for what, (change, want) in cases.items():
+            with self.subTest(what), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "keycloak"
+                shutil.copytree(KEYCLOAK, root)
+                unlisted(root)
+                self.assertEqual(realm_nibe_elsewhere(root), [])
+                self.assertIs(realm_nibe_listed(root), False)
+                change(root)
+                self.assertEqual(realm_nibe_elsewhere(root), want)
+                # anywhere but a comment, Keycloak is given the realm: its secret's prerequisites hold
+                self.assertIs(realm_nibe_listed(root), what != "a comment")
+
+    def test_the_secrets_in_git_are_sops_encrypted(self):
+        # nibe-auth and nibe-deploy-key wherever a manifest declares them, and keycloak-secrets' NIBE_OIDC_CLIENT_SECRET
+        # once it is there: a sops block (mac, age recipients) and ENC[...] values.
+        for path, d in nibe_auth_declarations() + nibe_auth_declarations(name="nibe-deploy-key"):
+            with self.subTest(str(path)):
+                self.assertEqual(sops_problems(d), [])
+        kc = KEYCLOAK / "keycloak-secrets.sops.yaml"
+        if kc.exists():
+            (secret,) = [d for d in docs(kc) if d.get("kind") == "Secret" and d["metadata"]["name"] == "keycloak-secrets"]
+            self.assertEqual(sops_problems(secret, keys={"NIBE_OIDC_CLIENT_SECRET"}), [])
+
+    def test_the_sops_form_check(self):
+        enc = "ENC[AES256_GCM,data:eA==,iv:eA==,tag:eA==,type:str]"
+        good = {"kind": "Secret", "metadata": {"name": "nibe-auth"}, "stringData": dict.fromkeys(NIBE_AUTH_KEYS, enc),
+                "sops": {"mac": enc, "age": [{"recipient": "age1x", "enc": "x"}]}}
+        self.assertEqual(sops_problems(good), [])
+        cases = {
+            "no sops block": lambda d: d.pop("sops"),
+            "a block without a mac": lambda d: d["sops"].pop("mac"),
+            "a block without an age recipient": lambda d: d["sops"].update(age=[]),
+            "an age entry without a recipient": lambda d: d["sops"].update(age=[{}]),
+            "an age entry without its key": lambda d: d["sops"]["age"][0].pop("enc"),
+            "a recipient that is not age's": lambda d: d["sops"]["age"][0].update(recipient="x"),
+            "a second entry without a recipient": lambda d: d["sops"]["age"].append({"enc": "x"}),
+            "a plaintext mac": lambda d: d["sops"].update(mac="x"),
+            "a plaintext value": lambda d: d["stringData"].update(NIBE_SESSION_SECRET="x"),
+            "a plaintext data value": lambda d: d.update(data={"NIBE_SESSION_SECRET": "eA=="}),
+            "an ENC[ prefix alone": lambda d: d["stringData"].update(NIBE_SESSION_SECRET="ENC[x"),
+            "a number": lambda d: d["stringData"].update(NIBE_SESSION_SECRET=1),
+        }
+        for what, change in cases.items():
+            d = copy.deepcopy(good)
+            change(d)
+            with self.subTest(what):
+                self.assertNotEqual(sops_problems(d), [])
+        plain = copy.deepcopy(good)
+        plain["stringData"]["NIBE_SESSION_SECRET"] = "x"
+        self.assertEqual(sops_problems(plain, keys={"NIBE_OIDC_CLIENT_SECRET"}), [])  # another key's value
+        self.assertNotEqual(sops_problems(plain, keys={"NIBE_SESSION_SECRET"}), [])
+        # sops_keys names only encrypted values, and nothing of a file without the block
+        with tempfile.TemporaryDirectory() as tmp:
+            for what, d, want in (("good", good, NIBE_AUTH_KEYS), ("plain", plain, NIBE_AUTH_KEYS - {"NIBE_SESSION_SECRET"}),
+                                  ("no block", {k: v for k, v in good.items() if k != "sops"}, set())):
+                path = Path(tmp) / f"{what}.sops.yaml"
+                path.write_text(yaml.safe_dump(d), encoding="utf-8")
+                with self.subTest(sops_keys=what):
+                    self.assertEqual(sops_keys(path, "nibe-auth"), want)
+            self.assertEqual(sops_keys(Path(tmp) / "missing.sops.yaml", "nibe-auth"), set())
 
     def test_imported_only_with_its_secret(self):
         # Listing the realm (under any key or path) without NIBE_OIDC_CLIENT_SECRET in Keycloak's Secret would import
@@ -391,12 +624,12 @@ class KeycloakRealm(unittest.TestCase):
         # secretKeyRef (no `optional`), so the pod does not start without it.
         # This sees key NAMES only (the values are encrypted). That both copies hold the same value is checked at
         # activation, by comparing their digests (the PR's activation step): that comparison is the real check.
-        if not realm_nibe_imported(self.realms):
+        # Listed means anywhere under apps/keycloak, a literal of the generator included (realm_nibe_listed).
+        if not realm_nibe_listed():
             return
         self.assertIn("NIBE_OIDC_CLIENT_SECRET", sops_keys(KEYCLOAK / "keycloak-secrets.sops.yaml", "keycloak-secrets"))
         self.assertLessEqual(NIBE_AUTH_KEYS, sops_keys(BOOTSTRAP / "nibe-auth.sops.yaml", "nibe-auth"))
-        self.assertIn("nibe-auth.sops.yaml", yaml.safe_load((BOOTSTRAP / "kustomization.yaml").read_text(
-            encoding="utf-8"))["resources"])
+        self.assertIn("nibe-auth.sops.yaml", bootstrap_listed())
         (kc,) = one(KEYCLOAK / "keycloak.yaml", "Deployment")["spec"]["template"]["spec"]["containers"]
         refs = [e.get("valueFrom", {}).get("secretKeyRef") for e in kc.get("env") or []
                 if e["name"] == "NIBE_OIDC_CLIENT_SECRET"]
@@ -412,29 +645,60 @@ APP = ROOT / "kubernetes/apps/nibe"
 class FluxUnit(unittest.TestCase):
     """The qnap-csi pattern: the HelmRelease is this repo's, the app's repository gives the chart and its values files."""
 
-    def test_suspended_unit_applies_this_repo(self):
+    def test_the_unit_applies_this_repo(self):
         ks = one(CLUSTER / "nibe.yaml", "Kustomization")["spec"]
-        self.assertIs(ks["suspend"], True)
         self.assertEqual(ks["sourceRef"], {"kind": "GitRepository", "name": "flux-system"})
         self.assertEqual(ks["path"], "./kubernetes/apps/nibe")
         self.assertNotIn("serviceAccountName", ks)  # applied as Flux, from main: no identity of the app's
         self.assertNotIn("decryption", ks)
         self.assertEqual(ks["dependsOn"], [{"name": "nibe-operator"}, {"name": "nibe-git-auth"}])
         auth = one(CLUSTER / "nibe-git-auth.yaml", "Kustomization")["spec"]
-        self.assertIs(auth["suspend"], True)
         self.assertEqual(auth["decryption"], {"provider": "sops", "secretRef": {"name": "sops-age"}})
         self.assertEqual(auth["dependsOn"], [{"name": "nibe-operator"}])  # nibe-auth lands in the nibe namespace
+
+    def test_the_suspends_follow_the_activation(self):
+        # PR #3034, Order: step 3 lists nibe-auth and the deploy key, lists realm-nibe.json with its secret, and resumes
+        # nibe-git-auth; step 5 resumes the GitRepository nibe and the Kustomization nibe together, with the smoke
+        # entries (Edge.test_registry_host). Step 3 merges before step 5. This reads the state of the tree, not the
+        # order of the PRs: each suspend is tied to what its step adds, so the activation PRs change the suspends and
+        # these pass unchanged.
+        ks = one(CLUSTER / "nibe.yaml", "Kustomization")["spec"]
+        src = one(CLUSTER / "nibe.yaml", "GitRepository", "nibe")["spec"]
+        auth = one(CLUSTER / "nibe-git-auth.yaml", "Kustomization")["spec"]
+        for what, spec in (("Kustomization nibe", ks), ("GitRepository nibe", src), ("nibe-git-auth", auth)):
+            self.assertIsInstance(spec.get("suspend", False), bool, what)  # a boolean (not 1 or "true"), or absent
+        listed = bootstrap_listed()
+        self.assertIs(suspended(auth), "nibe-auth.sops.yaml" not in listed,
+                      "nibe-git-auth is resumed in the PR that lists nibe-auth")
+        if not suspended(auth):  # step 3: the Secret nibe-git-auth applies is the app's own, in nibe
+            (secret,) = [d for d in docs(BOOTSTRAP / "nibe-auth.sops.yaml")
+                         if d.get("kind") == "Secret" and d["metadata"]["name"] == "nibe-auth"]
+            self.assertEqual(secret["metadata"].get("namespace"), "nibe")
+        self.assertIs(suspended(src), suspended(ks), "the GitRepository nibe and the Kustomization nibe resume together")
+        if suspended(ks):
+            return
+        self.assertFalse(suspended(auth), "the app is resumed after nibe-git-auth")
+        self.assertLessEqual({"nibe-auth.sops.yaml", "nibe-deploy-key.sops.yaml"}, listed,
+                             "the app is resumed with both bootstrap Secrets listed")
+        (key,) = [d for d in docs(BOOTSTRAP / "nibe-deploy-key.sops.yaml")
+                  if d.get("kind") == "Secret" and d["metadata"]["name"] == "nibe-deploy-key"]
+        self.assertEqual(key["metadata"].get("namespace"), "flux-system")  # beside the GitRepository nibe
+        self.assertEqual(sops_problems(key), [])
+        self.assertLessEqual(DEPLOY_KEY_KEYS, sops_keys(BOOTSTRAP / "nibe-deploy-key.sops.yaml", "nibe-deploy-key"))
+        # the staged realm-nibe.json itself is listed in its generator's files (not another file under its name);
+        # KeycloakRealm.test_imported_only_with_its_secret then holds its secret's prerequisites
+        self.assertTrue(realm_nibe_staged_listed(keycloak_realms_files()), "the app is resumed with realm nibe listed")
 
     def test_the_source_ships_only_the_chart(self):
         src = one(CLUSTER / "nibe.yaml", "GitRepository", "nibe")["spec"]
         self.assertEqual(src["secretRef"], {"name": "nibe-deploy-key"})
         self.assertEqual(src["ignore"].split("\n")[:4], ["/*", "!/deploy/", "/deploy/*", "!/deploy/helm/"])
 
-    def test_the_source_is_suspended_and_pinned(self):
-        # Suspended until activation (no deploy key yet), and pinned to one commit: every app version that reaches the
-        # heat pump's one admitted workload comes through a PR here. With `branch` too, the commit must be on main.
+    def test_the_source_is_pinned(self):
+        # Suspended until activation (test_the_suspends_follow_the_activation), and pinned to one commit: every app
+        # version that reaches the heat pump's one admitted workload comes through a PR here. With `branch` too, the
+        # commit must be on main.
         src = one(CLUSTER / "nibe.yaml", "GitRepository", "nibe")["spec"]
-        self.assertIs(src["suspend"], True)
         self.assertEqual(sorted(src["ref"]), ["branch", "commit"])  # no tag, semver or name to follow instead
         self.assertEqual(src["ref"]["branch"], "main")
         self.assertRegex(src["ref"]["commit"], r"^[0-9a-f]{40}$")
@@ -1096,9 +1360,25 @@ def from_unit(obj, unit):
     return obj
 
 
+def server_defaults(obj):
+    """`obj` as the API server hands it to admission, after the defaulting that the fences read: a NetworkPolicy
+    port without a protocol is TCP."""
+    if not isinstance(obj, dict) or obj.get("kind") != "NetworkPolicy":
+        return obj
+    obj = copy.deepcopy(obj)
+    for direction in ("ingress", "egress"):
+        for rule in (obj.get("spec") or {}).get(direction) or []:
+            for port in (rule or {}).get("ports") or []:
+                if isinstance(port, dict):
+                    port.setdefault("protocol", "TCP")
+    return obj
+
+
 def verdicts(obj, user, op="CREATE", old=None, resource=None, name=None, groups=(), namespace="nibe"):
     """{policy: its refusals} for each policy of admission-guards.yaml that matches the request and refuses it. {} is
-    admitted. A DELETE has no `obj`: admission gives the object as `old`."""
+    admitted. A DELETE has no `obj`: admission gives the object as `old`. Both are taken as the API server defaults
+    them (server_defaults)."""
+    obj, old = server_defaults(obj), server_defaults(old)
     subject = obj if obj is not None else old
     group, res = resource or RESOURCE[subject["kind"]]
     request = {"operation": op, "namespace": namespace, "name": subject["metadata"]["name"] if name is None else name,
@@ -1464,7 +1744,7 @@ class NamespaceFence(unittest.TestCase):
 
     def test_no_network_policy_but_the_charts_own(self):
         netpol = ("The one NetworkPolicy in nibe is the chart's, and it allows egress only to the heat pump "
-                  "(192.168.30.250/32) on TCP 8443, no DNS, and ingress only from the edge proxy.")
+                  "(192.168.30.250/32) on TCP 8443, no DNS, and ingress only from the edge proxy on TCP 8000.")
         anywhere = {"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}], "ports": [{"protocol": "TCP", "port": 443}]}
         kube_dns = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
                     "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}
@@ -1484,15 +1764,28 @@ class NamespaceFence(unittest.TestCase):
             "egress to []": lambda s: s["egress"].append({"to": [], "ports": [{"protocol": "TCP", "port": 8443}]}),
             "egress on ports []": lambda s: s["egress"].append({"to": [{"ipBlock": {"cidr": "192.168.30.250/32"}}],
                                                                 "ports": []}),
-            "ingress from []": lambda s: s["ingress"].append({"from": []}),
+            "ingress from []": lambda s: s["ingress"].append({"from": [], "ports": [{"protocol": "TCP", "port": 8000}]}),
             "the heat pump on 22": lambda s: s["egress"][0]["ports"].append({"protocol": "TCP", "port": 22}),
             "the heat pump on a range": lambda s: s["egress"][0]["ports"][0].update(endPort=9000),
             "the heat pump over UDP": lambda s: s["egress"][0]["ports"][0].update(protocol="UDP"),
             "the heat pump's /24": lambda s: s["egress"][0]["to"][0]["ipBlock"].update(cidr="192.168.30.0/24"),
             "the heat pump and kube-dns": lambda s: s["egress"][0]["to"].append(kube_dns),
-            "ingress from everywhere": lambda s: s["ingress"].append({}),
+            "ingress from everywhere": lambda s: s["ingress"].append({"ports": [{"protocol": "TCP", "port": 8000}]}),
+            "ingress from everywhere, on every port": lambda s: s["ingress"].append({}),
             "ingress from another namespace": lambda s: s["ingress"][0]["from"].append(
                 {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "default"}}}),
+            # ingress is the edge proxy on TCP 8000 alone: without ports, a rule is every port
+            "ingress without ports": lambda s: s["ingress"][0].pop("ports"),
+            "ingress on ports []": lambda s: s["ingress"][0].update(ports=[]),
+            "ingress on another port": lambda s: s["ingress"][0]["ports"][0].update(port=8080),
+            "ingress on 8000 and 22": lambda s: s["ingress"][0]["ports"].append({"protocol": "TCP", "port": 22}),
+            "ingress on a range": lambda s: s["ingress"][0]["ports"][0].update(endPort=9000),
+            "ingress over UDP": lambda s: s["ingress"][0]["ports"][0].update(protocol="UDP"),
+            "ingress over SCTP": lambda s: s["ingress"][0]["ports"][0].update(protocol="SCTP"),
+            "ingress without a port number": lambda s: s["ingress"][0]["ports"][0].pop("port"),
+            "ingress on a named port": lambda s: s["ingress"][0]["ports"][0].update(port="http"),
+            "a second ingress rule on 8080": lambda s: s["ingress"].append(
+                {"from": copy.deepcopy(CHART_NETPOL["ingress"][0]["from"]), "ports": [{"protocol": "TCP", "port": 8080}]}),
         }
         for what, change in cases.items():
             spec = copy.deepcopy(CHART_NETPOL)
@@ -1500,6 +1793,15 @@ class NamespaceFence(unittest.TestCase):
             with self.subTest(what):
                 self.assertEqual(verdicts(thing("NetworkPolicy", "nibe", spec=spec), CHART),
                                  {"nibe-fence-objects": [netpol]})
+        # The API server defaults a port's omitted protocol to TCP before admission (server_defaults): admitted.
+        # (pop with a default: a chart whose own policy leaves the protocol out is admitted too)
+        for what, change in (("ingress", lambda s: s["ingress"][0]["ports"][0].pop("protocol", None)),
+                             ("egress", lambda s: s["egress"][0]["ports"][0].pop("protocol", None)),
+                             ("both", lambda s: [r["ports"][0].pop("protocol", None) for r in s["ingress"] + s["egress"]])):
+            spec = copy.deepcopy(CHART_NETPOL)
+            change(spec)
+            with self.subTest(f"{what} without a protocol"):
+                self.assertEqual(verdicts(thing("NetworkPolicy", "nibe", spec=spec), CHART), {})
         for obj, user in ((thing("NetworkPolicy", "x", spec=CHART_NETPOL), CHART),
                           (from_unit(thing("NetworkPolicy", "nibe", spec=CHART_NETPOL), "other"), FLUX),
                           (thing("NetworkPolicy", "nibe", spec=CHART_NETPOL), "admin")):
@@ -1757,19 +2059,19 @@ class HeatPumpProbeHosts(unittest.TestCase):
 VELERO = ROOT / "kubernetes/apps/backup/velero/helmrelease.yaml"
 
 
-def nibe_auth_declarations(root=ROOT / "kubernetes/apps"):
-    """(file, document) for every Secret nibe-auth that a manifest under `root` declares."""
+def nibe_auth_declarations(root=ROOT / "kubernetes/apps", name="nibe-auth"):
+    """(file, document) for every Secret `name` (nibe-auth by default) that a manifest under `root` declares."""
     found = []
     for path in sorted(root.rglob("*.y*ml")):
         text = path.read_text(encoding="utf-8", errors="replace")
-        if "nibe-auth" not in text:
+        if name not in text:
             continue
         try:
             documents = list(yaml.safe_load_all(text))
         except yaml.YAMLError:
             continue
         found += [(path, d) for d in documents if isinstance(d, dict) and d.get("kind") == "Secret"
-                  and (d.get("metadata") or {}).get("name") == "nibe-auth"]
+                  and (d.get("metadata") or {}).get("name") == name]
     return found
 
 
@@ -1812,8 +2114,9 @@ class Backups(unittest.TestCase):
 
     def test_nibe_git_auth_runs_only_with_nibe_auth_declared(self):
         unit = one(CLUSTER / "nibe-git-auth.yaml", "Kustomization", "nibe-git-auth")
-        listed = one(BOOTSTRAP / "kustomization.yaml", "Kustomization").get("resources") or []
-        declared = [path for path, _ in nibe_auth_declarations(BOOTSTRAP) if path.name in listed]
+        listed = bootstrap_listed()
+        declared = [path for path, _ in nibe_auth_declarations(BOOTSTRAP)
+                    if path.relative_to(BOOTSTRAP).as_posix() in listed]
         if unit["spec"].get("suspend") is not True:
             self.assertTrue(declared, "nibe-git-auth runs, so kubernetes/apps/nibe-bootstrap lists nibe-auth")
         text = (BOOTSTRAP / "kustomization.yaml").read_text(encoding="utf-8")
@@ -1827,6 +2130,231 @@ class Backups(unittest.TestCase):
         for template in nightly:
             self.assertIs(template.get("defaultVolumesToFsBackup"), True)
             self.assertFalse([p for p in template.get("excludedNamespaces", []) if fnmatch.fnmatchcase("nibe", p)])
+
+
+RUNBOOK = ROOT / "docs/runbooks/nibe.md"
+# In text order: a fenced code block (``` or ~~~, with any info string or none: sh, bash, ...), a procedure marker
+# (<!-- procedure: ID -->), or a heading, which ends the marker's reach.
+RUNBOOK_TOKEN = re.compile(r"^(?P<fence>```|~~~)[^\n]*\n(?P<body>.*?)^(?P=fence)[ \t]*$"
+                           r"|<!--\s*procedure:\s*(?P<id>[\w-]+)\s*-->|^(?P<heading>#{1,6}\s)", re.M | re.S)
+
+
+def runbook_procedures(text):
+    """({procedure id, or None outside every procedure: the command lines of its code blocks}, [the markers' ids in
+    text order]) of the runbook `text`. A marker holds the blocks after it up to the next marker or heading. In each
+    line, continuations are joined, comments dropped and each run of whitespace is one space."""
+    blocks, markers, current = {}, [], None
+    for m in RUNBOOK_TOKEN.finditer(text):
+        if m.group("id"):
+            current = m.group("id")
+            markers.append(current)
+        elif m.group("heading"):
+            current = None
+        else:
+            body = m.group("body").replace("\\\n", " ")
+            blocks.setdefault(current, []).extend(
+                y for y in (" ".join(re.sub(r"(^|\s)#.*", "", x).split()) for x in body.splitlines()) if y)
+    return blocks, markers
+
+
+def go_seconds(duration):
+    """A Flux duration of hours, minutes and seconds (spec.timeout), in seconds."""
+    m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", duration)
+    if not duration or not m:
+        raise ValueError(duration)
+    h, mi, s = (int(x or 0) for x in m.groups())
+    return h * 3600 + mi * 60 + s
+
+
+FLUX_CLI = "flux --context admin@ai"
+DISABLED = "kustomize.toolkit.fluxcd.io/reconcile"
+CONTROLLER = {"kustomization": "kustomize-controller", "helmrelease": "helm-controller"}
+
+
+def wait_seconds(kind, name):
+    """How long the runbook waits for the object's controller: the object's own spec.timeout in git."""
+    path = {("kustomization", "nibe-operator"): CLUSTER / "nibe-operator.yaml",
+            ("kustomization", "nibe"): CLUSTER / "nibe.yaml", ("helmrelease", "nibe"): APP / "helmrelease.yaml"}
+    return go_seconds(one(path[kind, name], {"kustomization": "Kustomization", "helmrelease": "HelmRelease"}[kind],
+                          name)["spec"]["timeout"])
+
+
+def hold(ns, kind, name, parent):
+    """The runbook's recipe for one object ("Suspending a Flux object so that it stays suspended, and its controller is
+    idle"): annotate it, suspend it, a run of its parent, `held` (the readback), `idle` (a new reconcile request, and
+    the wait, at most the object's spec.timeout, until its controller has handled it)."""
+    return [f"$K -n {ns} annotate {kind} {name} {DISABLED}=disabled",
+            f"{FLUX_CLI} suspend {kind} {name}" + ("" if ns == "flux-system" else f" -n {ns}"),
+            f"{FLUX_CLI} reconcile kustomization {parent} -n flux-system",
+            f"held {kind} {name} {ns}",
+            f"idle {kind} {name} {ns} {wait_seconds(kind, name)} {CONTROLLER[kind]}"]
+
+
+HELPERS = [
+    'K="kubectl --context admin@ai"',
+    "held() {",
+    "got=$($K -n \"$3\" get \"$1\" \"$2\" -o jsonpath='{.spec.suspend} "
+    "{.metadata.annotations.kustomize\\.toolkit\\.fluxcd\\.io/reconcile}')",
+    "[ \"$got\" = \"true disabled\" ] || { echo \"STOP: $1 $2 reads '$got', not 'true disabled'\"; STOP=1; }",
+    "}",
+    "idle() {",
+    "was=$($K -n \"$3\" get \"$1\" \"$2\" -o jsonpath='{.status.lastHandledReconcileAt}')",
+    "T=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)",
+    "$K -n \"$3\" annotate --overwrite \"$1\" \"$2\" reconcile.fluxcd.io/requestedAt=\"$T\" >/dev/null || "
+    "{ STOP=1; return 1; }",
+    "end=$(( $(date +%s) + $4 ))",
+    "while now=$($K -n \"$3\" get \"$1\" \"$2\" -o jsonpath='{.status.lastHandledReconcileAt}'); "
+    "[ \"$now\" != \"$T\" ]; do",
+    "if [ \"$now\" != \"$was\" ]; then",
+    "echo \"STOP: $1 $2 handled another request ($now), not $T\"; STOP=1; return 1",
+    "fi",
+    "if [ \"$(date +%s)\" -ge \"$end\" ]; then",
+    "echo \"STOP: $1 $2 has not handled $T in $4 s. Check the $5 pod and its log:\"",
+    "echo \" $K -n flux-system get pods -l app=$5; $K -n flux-system logs deploy/$5 --since=20m | grep $2\"",
+    "STOP=1; return 1",
+    "fi",
+    "sleep 5",
+    "done",
+    "}",
+]
+HR_RESUMED = [f"$K -n nibe annotate helmrelease nibe {DISABLED}-",
+              f"{FLUX_CLI} reconcile kustomization nibe -n flux-system",
+              "$K -n nibe get helmrelease nibe -o jsonpath='{.spec.suspend}{\"\\n\"}'"]
+
+
+@functools.lru_cache(maxsize=None)
+def sequences():
+    """Each procedure of the runbook, by its marker's id, line by line: the order is the procedure. The HelmRelease
+    nibe (when it exists) is held before the unit nibe and the unit nibe before nibe-operator (a run of nibe depends
+    on nibe-operator); the HelmRelease is checked again once nibe is idle; a binding is deleted only inside
+    `if [ -z "$STOP" ]`, after every object of its procedure is held and idle."""
+    hr = hold("nibe", "helmrelease", "nibe", "nibe")
+    operator = hold("flux-system", "kustomization", "nibe-operator", "flux-system")
+    return {
+        "helpers": HELPERS,
+        "restore": ["STOP=", "HR=$($K -n nibe get helmrelease nibe --ignore-not-found -o name)",
+                    'if [ -n "$HR" ]; then'] + hr + ["fi"] + hold("flux-system", "kustomization", "nibe", "flux-system") + [
+            "now=$($K -n nibe get helmrelease nibe --ignore-not-found -o jsonpath='{.metadata.name} {.spec.suspend}')",
+            "[ \"$now\" = \"${HR:+nibe true}\" ] || { echo \"STOP: the HelmRelease reads '$now' after step 1\"; STOP=1; }",
+        ] + operator + [
+            'if [ -z "$STOP" ]; then',
+            "$K delete validatingadmissionpolicybinding nibe-helmrelease-scope nibe-fence-workloads nibe-fence-objects",
+            "velero --kubecontext admin@ai restore create --from-backup <backup> --include-namespaces nibe"
+            " --exclude-resources helmreleases.helm.toolkit.fluxcd.io",
+            "velero --kubecontext admin@ai restore describe <restore>",
+            'else echo "STOPPED: no binding deleted, nothing restored; step 6 resumes what is held"; fi',
+            f"{FLUX_CLI} resume kustomization nibe-operator",
+            "$K get validatingadmissionpolicybinding -l app.kubernetes.io/part-of=nibe",
+            f"$K -n flux-system annotate kustomization nibe-operator {DISABLED}-",
+            f"$K -n flux-system annotate kustomization nibe {DISABLED}-",
+            f"{FLUX_CLI} reconcile kustomization flux-system -n flux-system",
+            "$K -n flux-system get kustomization nibe -o jsonpath='{.spec.suspend}{\"\\n\"}'",
+            'if [ -n "$HR" ]; then'] + HR_RESUMED + ["fi"],
+        "rollback": ["STOP="] + operator + [
+            'if [ -z "$STOP" ]; then',
+            "$K delete validatingadmissionpolicybinding nibe-heat-pump-probe-hosts",
+            'else echo "STOPPED: the binding stays; resume the unit and remove its annotation (the last two lines)"; fi',
+            f"{FLUX_CLI} get sources git flux-system",
+            f"{FLUX_CLI} resume kustomization nibe-operator",
+            "$K get validatingadmissionpolicy nibe-heat-pump-probe-hosts",
+            f"$K -n flux-system annotate kustomization nibe-operator {DISABLED}-"],
+        "helmrelease-by-hand": ["STOP="] + hr + HR_RESUMED,
+    }
+
+
+# What only those procedures may run.
+HELD_VERB = re.compile(r"\bflux\b.*\b(suspend|resume)\b|\bdelete validatingadmissionpolicy|\brestore create\b|"
+                       r"reconcile=disabled|reconcile-(\s|$)")
+
+
+def sequence_problems(blocks, markers):
+    """What differs between the runbook (runbook_procedures: `blocks`, `markers`) and sequences(): a procedure
+    marked other than once, or its lines other than its sequence, line for line; a marker of no known procedure; or a
+    suspend, resume, annotation removal, binding deletion or restore outside the known procedures."""
+    problems = []
+    for pid, want in sequences().items():
+        if markers.count(pid) != 1:
+            problems.append(f"{pid}: marked {markers.count(pid)} times")
+        got = blocks.get(pid, [])
+        for i in range(max(len(got), len(want))):
+            g, w = (got[i] if i < len(got) else None), (want[i] if i < len(want) else None)
+            if g != w:
+                problems.append(f"{pid}, line {i + 1}: {g!r}, not {w!r}")
+                break
+    problems += [f"unknown procedure {pid}" for pid in markers if pid not in sequences()]
+    for pid, lines in blocks.items():
+        if pid not in sequences():
+            problems += [f"{pid or 'outside the procedures'}: {x!r}" for x in lines if HELD_VERB.search(x)]
+    return problems
+
+
+class Runbook(unittest.TestCase):
+    """docs/runbooks/nibe.md. What this proves: each procedure there (by its `procedure` marker) equals sequences(),
+    line by line, and no other code block of the runbook, in any fence, suspends, resumes, removes the annotation,
+    deletes a binding or restores. What it does not prove: that the order is right. That rests on the review of hold()
+    and sequences() (the runbook's section "Suspending a Flux object ..." says why each step is where it is). The
+    controls below show only that the comparison sees every line and every fence; they are not an independent check
+    of the order."""
+
+    def test_each_procedure_is_its_sequence(self):
+        text = RUNBOOK.read_text(encoding="utf-8")
+        blocks, markers = runbook_procedures(text)
+        self.assertEqual(sequence_problems(blocks, markers), [])
+        # controls on the parsed procedures: each line dropped, moved to the front, or swapped with the next
+        for pid in sequences():
+            lines = blocks[pid]
+            for i in range(len(lines)):
+                changed = {"dropped": lines[:i] + lines[i + 1:],
+                           "moved to the front": [lines[i]] + lines[:i] + lines[i + 1:]}
+                if i + 1 < len(lines) and lines[i] != lines[i + 1]:
+                    changed["swapped with the next"] = lines[:i] + [lines[i + 1], lines[i]] + lines[i + 2:]
+                for what, new in changed.items():
+                    if new == lines:
+                        continue
+                    with self.subTest(procedure=pid, line=lines[i], change=what):
+                        self.assertNotEqual(sequence_problems({**blocks, pid: new}, markers), [])
+
+    def test_the_parser_sees_every_fence_and_marker(self):
+        # The cases name no heading, so that renaming one never fails this test.
+        text = RUNBOOK.read_text(encoding="utf-8")
+        suspend = f"{FLUX_CLI} suspend kustomization nibe-operator"
+        restore = text.index("<!-- procedure: restore -->")
+        restore_end = text.index("\n```\n", restore) + len("\n```\n")  # the end of the restore's block
+        cases = {
+            "a ```bash block": text + f"\n```bash\n{suspend}\n```\n",
+            "a ```shell block": text + f"\n```shell\n{suspend}\n```\n",
+            "a bare ``` block": text + f"\n```\n{suspend}\n```\n",
+            "a ~~~ block": text + f"\n~~~sh\n{suspend}\n~~~\n",
+            "a deletion in a second block": text + "\n```sh\n$K delete validatingadmissionpolicybinding nibe-fence-objects\n```\n",
+            "a restore under a heading after a procedure": text[:restore_end] + "\n### More\n\n```bash\nvelero "
+            "--kubecontext admin@ai restore create --from-backup x\n```\n" + text[restore_end:],
+            "an unknown procedure": text + f"\n<!-- procedure: other -->\n```sh\n{suspend}\n```\n",
+            "a procedure marked twice": text + "\n<!-- procedure: rollback -->\n",
+            "a procedure unmarked": text.replace("<!-- procedure: rollback -->\n", ""),
+            "a suspend in the resume block of the HelmRelease by hand": text.replace(
+                "```sh\n$K -n nibe annotate helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile-\n",
+                f"```sh\n{FLUX_CLI} suspend helmrelease nibe -n nibe\n"
+                "$K -n nibe annotate helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile-\n"),
+        }
+        for what, new in cases.items():
+            self.assertNotEqual(new, text, what)
+            with self.subTest(what):
+                self.assertNotEqual(sequence_problems(*runbook_procedures(new)), [])
+        # every heading renamed: the markers, not the headings, name the procedures
+        renamed = re.sub(r"^(#{1,6}) ", r"\1 Renamed: ", text, flags=re.M)
+        self.assertNotEqual(renamed, text)
+        self.assertEqual(sequence_problems(*runbook_procedures(renamed)), [])
+
+    def test_each_wait_is_the_objects_timeout(self):
+        self.assertEqual([go_seconds(x) for x in ("5m", "10m", "1h2m3s", "90s")], [300, 600, 3723, 90])
+        for bad in ("", "5", "5x", "m"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                go_seconds(bad)
+        # each object the runbook holds declares its spec.timeout (hold() reads it), and the runbook waits that long
+        for kind, name in (("kustomization", "nibe-operator"), ("kustomization", "nibe"), ("helmrelease", "nibe")):
+            with self.subTest(kind=kind, name=name):
+                self.assertGreater(wait_seconds(kind, name), 0)
+                self.assertIn(f"idle {kind} {name} ", " ".join(" ".join(v) for v in sequences().values()))
 
 
 if __name__ == "__main__":
