@@ -17,6 +17,18 @@ OPs (the allowlist; nothing else is reachable):
                                         task, an instruction or a message)
     fleet-options                       GET  /api/fleets/options: where a new fleet can be made now. Each
                                         installation's id, name, free places and the ids and names of its templates
+    read-report BUS THREAD [--message ID]
+                                        one agent's answer in that thread with its report, as one JSON object on
+                                        stdout. Only relay-operator.py's own `read-report` starts it, which puts
+                                        that into a file (READ_REPORT_MARK).
+                                        GET /api/conversations/buses/BUS/threads/THREAD (no text):
+                                        exactly one answer must fit, else nothing is opened. An answer is a fleet
+                                        agent's direct message to another one, without an intent. Then POST
+                                        .../buses/BUS/disclosure under a new random view id ("Show message text":
+                                        one event in Activity), POST /api/conversations/messages/records for that one
+                                        message, GET its attachment when it is a report; then DELETE .../disclosure,
+                                        and the attachment again: the report is handed out only when Relay now
+                                        refuses it (disclosure_required)
     enrollment-token ID [--ttl S]       POST /api/infrastructure/installations/ID/enrollment-token
                                         (new operationId each time; ONLY the raw token goes to stdout)
     list-agent-keys [--match TEXT]      GET  /api/agent-keys, each key reduced to KEY_FIELDS (the list
@@ -184,6 +196,9 @@ FLEET_AGENT_FIELDS = ("id", "name", "state", "templateId", "template", "generati
                       "detail", "observedAt")
 RECENT_USE_S = 24 * 3600  # revoke-agent-key refuses a key used more recently unless --allow-recently-used
 OBSERVED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")  # the hub's exact microsecond text
+# A variable of the container that only relay-operator.py's `read_report` sets, which puts stdout into a file. Its `call`
+# prints stdout to the terminal, and hands on what a person typed as arguments of this program, which set no variable.
+READ_REPORT_MARK = "RELAY_OPERATOR_READ_REPORT"
 
 
 class Fail(Exception):
@@ -222,10 +237,10 @@ class Client:
     def has_session(self) -> bool:
         return any(c.name == "relay_session" for c in self.jar)
 
-    def api(self, method: str, path: str, payload: dict | None = None):
+    def api(self, method: str, path: str, payload: dict | None = None, headers: dict | None = None):
         body = None if payload is None else json.dumps(payload).encode()
         hdr = {"Content-Type": "application/json"} if body is not None else {}
-        status, _, raw = self.request(method, self.relay + path, body, hdr)
+        status, _, raw = self.request(method, self.relay + path, body, {**hdr, **(headers or {})})
         try:
             data = json.loads(raw) if raw else None
         except ValueError:
@@ -337,6 +352,117 @@ def fleet_options(c: Client) -> list[dict]:
         raise Fail(f"GET /api/fleets/options: HTTP {st}, or not a list of installations with their templates")
     return [{**some(s, ("id", "name", "available", "capacity")), "templates": [some(t, ("id", "name")) for t in s["templates"]]}
             for s in sites]
+
+
+def _coded(status, out) -> str:
+    """What may be told of a hub's answer about a message: its status and its error code, never a word of its text."""
+    code = out.get("code") if isinstance(out, dict) else None
+    return f"HTTP {status}" + (f", {code}" if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,60}", code) else "")
+
+
+def find_answer(c: Client, bus: str, thread: str, message: str | None) -> dict:
+    """The one answer of a thread on this bus, by what Relay tells of every message without its text: nothing is
+    opened for it. An answer is a readable direct message of a fleet agent to another message, and asks for nothing: a
+    request, such as an agent's follow-up task, can be a reply too, and has an intent."""
+    st, out = c.api("GET", f"/api/conversations/buses/{bus}/threads/{thread}")
+    rows = out.get("messages") if isinstance(out, dict) else None
+    if st != 200 or not isinstance(rows, list) or not all(isinstance(m, dict) for m in rows):
+        raise Fail(f"read-report: the thread's messages: {_coded(st, out)}. Nothing was opened")
+    found = [m for m in rows
+             if m.get("status") == "current" and m.get("channelId") == bus and m.get("threadId") == thread
+             and m.get("kind") == "direct" and m.get("intent", "unknown") is None and isinstance(m.get("replyTo"), str)
+             and isinstance(m.get("sender"), dict) and m["sender"].get("kind") == "fleet"
+             and UUID_RE.fullmatch(str(m.get("id"))) and epoch_s(m.get("createdAt"))]
+    hits = [m for m in found if message in (None, m["id"])]
+    more = out.get("nextCursor", "unknown") is not None  # Relay gives a thread's newest messages, and tells of older ones
+    if len(hits) != 1 or (more and message is None):  # one answer on this page is not the only one in the thread
+        listed = "; ".join(f"{m['id']} at {m['createdAt']}, {m.get('size')} bytes" for m in found) or "none"
+        older = " among the newest messages, and the thread has older ones" if more else ""
+        raise Fail(f"read-report: answers that fit: {len(hits)}{older}. Exactly one is needed (--message ID). "
+                   f"The answers seen: {listed}. Nothing was opened")
+    return hits[0]
+
+
+def _summary(c: Client, bus: str, message: dict, view: dict) -> str:
+    """The text of this one answer, which must have a report. Relay's record also has the start of the message that is
+    answered (`excerpt`, server/conversations/bus.ts). It is dropped here."""
+    st, out = c.api("POST", "/api/conversations/messages/records", {"channelId": bus, "ids": [message["id"]], "text": True}, view)
+    rows = out.get("records") if isinstance(out, dict) else None
+    row = rows[0] if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else {}
+    if st != 200 or row.get("id") != message["id"] or not isinstance(row.get("body"), str):
+        raise Fail(f"read-report: the answer's text: {_coded(st, out)}, or it is not there")
+    if row.get("attachment") != "report":  # a task's brief is not read, and an answer may have no report
+        raise Fail("read-report: the answer has no report")
+    return row["body"]
+
+
+def _report(c: Client, bus: str, message: dict, view: dict) -> dict:
+    """The report of this one answer, with the scope of its task."""
+    st, out = c.api("GET", f"/api/conversations/buses/{bus}/messages/{message['id']}/attachment", None, view)
+    if (st != 200 or not isinstance(out, dict) or out.get("kind") != "report"
+            or not isinstance(out.get("text"), str) or not isinstance(out.get("scope"), str)):
+        raise Fail(f"read-report: the report: {_coded(st, out)}, or it is of another shape")
+    return out
+
+
+def close_text(c: Client, bus: str, message: str, view: dict, is_report: bool) -> str | None:
+    """Hides the bus's text again for this view, then asks Relay whether it is closed. None when it is, else what was
+    seen. Never raises. When the message is known to have a report, it asks for that once more: only the refusal for want
+    of an opening counts. Else the attachment could be a task's brief, which is not read. Then it asks for the message's
+    record without any text, whose `text` says whether this view has an opening."""
+    seen = "nothing"
+    for _ in range(2):  # hiding twice does no harm
+        try:
+            c.api("DELETE", f"/api/conversations/buses/{bus}/disclosure", None, view)
+        except Exception:  # noqa: BLE001 - what the next read shows decides
+            pass
+        try:
+            if is_report:
+                st, out = c.api("GET", f"/api/conversations/buses/{bus}/messages/{message}/attachment", None, view)
+                closed = st == 403 and isinstance(out, dict) and out.get("code") == "disclosure_required"
+            else:
+                st, out = c.api("POST", "/api/conversations/messages/records",
+                                {"channelId": bus, "ids": [message], "text": False}, view)
+                closed = st == 200 and isinstance(out, dict) and out.get("text") is False
+        except Exception as e:  # noqa: BLE001 - whatever it is, there is a second try, and the outcome is told
+            seen = _failure(e)
+            continue
+        if closed:
+            return None
+        seen = _coded(st, out)
+    return seen
+
+
+def read_report(c: Client, bus: str, thread: str, message: str | None) -> dict:
+    """One answer with its report. Relay opens message text for a whole bus, one person and one view, for ten minutes
+    (server/conversations/disclosure.ts). Here the view is a new random id that nobody else has, two reads use it, and
+    it is closed before anything is handed out."""
+    found = find_answer(c, bus, thread, message)
+    view = {"x-relay-view": str(uuid.uuid4())}
+    # Until Relay has answered the opening, it may still carry it out, also after the DELETE and the read that follow it.
+    # So they do not show then that the text is closed. An HTTP 5xx can be a gateway's, and is no such answer.
+    unsure = "the opening got no answer"
+    is_report = False  # until Relay's record of the answer says so
+    try:  # from here on the text may be open
+        st, out = c.api("POST", f"/api/conversations/buses/{bus}/disclosure", {}, view)
+        unsure = f"the opening got {_coded(st, out)}" if st >= 500 else None
+        if st != 200 or not isinstance(out, dict) or out.get("text") is not True:
+            raise Fail(f"read-report: the text was not opened: {_coded(st, out)}")
+        print(f"relay-admin-call: read-report: opened bus {bus}, at the latest until {_show(out.get('textUntil'))}",
+              file=sys.stderr)
+        summary = _summary(c, bus, found, view)
+        is_report = True
+        report = _report(c, bus, found, view)
+    finally:
+        still = close_text(c, bus, found["id"], view, is_report) or unsure
+        print("relay-admin-call: read-report: " + ("closed again" if still is None else
+              f"NOT CONFIRMED CLOSED ({still}): this identity loses access with its membership, which is taken away next; "
+              "the opening itself ends after its ten minutes"), file=sys.stderr)
+    if still is not None:
+        raise Fail("read-report: the report is not handed out, because its opening was not confirmed closed")
+    return {"version": 1, "kind": "relay-task-report", "threadId": found["threadId"], "messageId": found["id"],
+            "sentAt": round(epoch_s(found["createdAt"]) * 1000), "scope": report["scope"], "summary": summary,
+            "report": report["text"]}
 
 
 def key_view(k) -> dict:
@@ -1469,6 +1595,7 @@ def main() -> int:
     sub.add_parser("list-installations")
     sub.add_parser("list-fleets")
     sub.add_parser("fleet-options")
+    rr = sub.add_parser("read-report"); rr.add_argument("bus"); rr.add_argument("thread"); rr.add_argument("--message")
     g = sub.add_parser("get-installation"); g.add_argument("id")
     t = sub.add_parser("enrollment-token"); t.add_argument("id"); t.add_argument("--ttl", type=int, default=900)
     lk = sub.add_parser("list-agent-keys"); lk.add_argument("--match")
@@ -1508,8 +1635,12 @@ def main() -> int:
     ah.add_argument("--owner-decision", required=True,  # without `choices`: approval_decision_refusal says it in words
                     help="the owner decision that names this host (APPROVE_DECISIONS)")
     a = p.parse_args()
+    if a.op == "read-report" and os.environ.get(READ_REPORT_MARK) != "1":
+        p.error("read-report: refused, nothing sent: only relay-operator.py's own `read-report` starts it, which puts the text into a file")
     if getattr(a, "id", None) is not None and not UUID_RE.fullmatch(a.id):
         p.error("ID must be a lowercase UUID")
+    if a.op == "read-report" and not all(UUID_RE.fullmatch(v) for v in (a.bus, a.thread, a.message) if v is not None):
+        p.error("BUS, THREAD and --message must be lowercase UUIDs")
     for opt in ("holder", "operation_id", "expect_host", "installation"):
         v = getattr(a, opt, None)
         if v is not None and a.op != "revoke-agent-key" and not UUID_RE.fullmatch(v):
@@ -1569,6 +1700,8 @@ def main() -> int:
             print(json.dumps({"status": 200, "fleets": list_fleets(c)}, indent=1))
         elif a.op == "fleet-options":
             print(json.dumps({"status": 200, "installations": fleet_options(c)}, indent=1))
+        elif a.op == "read-report":
+            print(json.dumps(read_report(c, a.bus, a.thread, a.message)))
         elif a.op == "list-agent-keys":
             keys = [k for k in list_keys(c) if not a.match or key_matches(k, a.match)]
             print(json.dumps({"status": 200, "count": len(keys), "keys": keys}, indent=1))
