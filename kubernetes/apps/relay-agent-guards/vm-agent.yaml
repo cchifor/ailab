@@ -19,9 +19,7 @@
 # state of the installation) and into the rest of the agent's pod and account is the installer's. Its image is pinned, signed, and
 # of the same release as the agent.
 #
-# THE THREE WARN FOR NOW, and refuse nothing: their bindings say `Warn` and `Audit`. They get `Deny` after the objects that the
-# measurement asks about were compared with those that the installer of the release renders by itself, and before the unit
-# relay-agent-runtime is switched on. Until then scripts/tests/test_relay_agent_guards.py holds both as they are.
+# THE THREE REFUSE TOGETHER, and the agent is not switched on while one of them only warns (scripts/relay_agent_runtime.py check).
 #
 # THE BLOCK between BEGIN and END is generated (scripts/relay_agent_site.py render): the pods of the two Jobs from their manifests,
 # the agent's from scripts/relay_agent_guards.py, which scripts/relay_agent_chart_contract.py compares with the Relay release, and
@@ -322,7 +320,7 @@ metadata:
   annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
 spec:
   policyName: relay-agent-guard-agent
-  validationActions: [Warn, Audit]
+  validationActions: [Deny]
 ---
 # These kinds are asked about in the whole cluster. For everybody but the installer the answer is yes at the first word, with
 # one exception: the level of the agent's namespace.
@@ -399,7 +397,7 @@ metadata:
   annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
 spec:
   policyName: relay-agent-guard-installer
-  validationActions: [Warn, Audit]
+  validationActions: [Deny]
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -443,4 +441,4 @@ metadata:
   annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
 spec:
   policyName: relay-agent-guard-hub
-  validationActions: [Warn, Audit]
+  validationActions: [Deny]

@@ -114,13 +114,8 @@ class Guards(Policies):
         self.assertEqual(self.count, 2 * len(self.policies))
         self.assertEqual({spec["failurePolicy"] for spec in self.policies.values()}, {"Fail"})
         self.assertFalse([p for p, spec in self.policies.items() if "matchConditions" in spec or "paramKind" in spec])
-        # The three over the VM agent go together, and the path of merges goes on from the day they all refuse.
-        mine = {f"relay-agent-guard-{name}" for name in THE_AGENTS}
-        (agents,) = {tuple(spec["validationActions"]) for spec in self.bindings if spec["policyName"] in mine}
-        self.assertIn(agents, {("Deny",), ("Warn", "Audit")})
         self.assertEqual(sorted(self.bindings, key=str), sorted(
-            ({"policyName": f"relay-agent-guard-{name}", "validationActions": list(agents) if name in THE_AGENTS else ["Deny"]}
-             for name in self.policies), key=str))
+            ({"policyName": f"relay-agent-guard-{name}", "validationActions": ["Deny"]} for name in self.policies), key=str))
 
     def test_every_namespace_of_the_trees_is_guarded(self):
         made = {doc["metadata"]["name"] for _, doc in tree_objects() if doc["kind"] == "Namespace"}
@@ -339,11 +334,6 @@ class TheAgent(Policies):
             made = guards.objects(lambda rel, text=text: text if rel == job else read(rel), [job])[-1]
             self.assertIn(f"scripts configMap {form}", guards.volumes(guards.pod_of(made)))
         self.assertIsNone(re.fullmatch(form, "relay-vm-agent-recovery-scripts-0123456789"))
-
-    def test_the_agents_unit_is_off_while_one_of_its_rules_only_warns(self):
-        warn = sorted(spec["policyName"] for spec in self.bindings if "Deny" not in spec["validationActions"])
-        if warn:
-            self.assertIs(units()["relay-agent-runtime"]["spec"].get("suspend"), True, f"these refuse nothing yet: {', '.join(warn)}")
 
     def test_the_agents_ways_out_are_the_sites(self):
         """Each of the six policies of Relay's bundle has its own, and two of them have none."""
