@@ -290,6 +290,9 @@ same request, and the plans are offered, approved and cleared like every other o
    `ansible/roles/relay_agent_vm/tests/base-image-kernel.py` when the Ubuntu image is another one, and in both cases start
    [the build in a virtual machine](#the-build-in-a-virtual-machine) on that commit: it uses the time that the commit names. The plan
    replaces the template, and the CronJob builds the new image in the VM that comes.
+   **Before the first newer Ubuntu image the module needs a change:** it would replace the file of Ubuntu's image, and the applier may not
+   delete the old one, so that apply would end red. The module has to keep that file first, as it keeps those of the former relay releases
+   ([How the release reaches the build VM](#how-the-release-reaches-the-build-vm)).
 3. **The protection comes back**, when ConfigMap `relay-agent-vm-image` says `template` again: merge
    `relay-agent/template-protection`. The word on the age changes by itself, with the next run.
 
@@ -511,7 +514,9 @@ credential. So the root filesystem comes as a **disk**, `scsi3`, the same way as
 
 1. `kubernetes/infra/relay-agent-template` reads the generated block. The Proxmox host downloads
    `https://registry.chifor.me/v2/relay/vm-guest/blobs/<rootfs>` to the image storage and compares its sha256. The
-   file's name carries the digest. While the block is null there is no download and no disk.
+   file's name carries the digest. While the block is null there is no download of a release and no disk with one.
+   **The files of former releases stay there**, some 20 MB each: the applier may not delete a file of the image storage, so the module
+   keeps their digests (`former_rootfs` in its `main.tf`), and a plan has nothing to do with them. The disk takes the pinned one alone.
 2. In the build VM `scripts/relay-agent-vm-build-guest.sh` reads the pinned number of bytes from the disk, compares
    their digest with the checkout's own block, and unpacks them. It stops at its `relay` step when the disk is
    missing or holds anything else.
@@ -522,6 +527,14 @@ The serial of this disk is no name of it: it is the time of [Ubuntu's archives](
 **The order of a new release**: the pull request with the digest, then `plan_commit` for the template module, then the
 release tag that asks for the build. A tag before the module is applied gives a build that stops at `relay`: the
 disk still holds the old release. Nothing is damaged; apply, and tag again.
+
+**The same pull request adds the digest that the pin leaves** to `former_rootfs`: the old `rootfs` of the generated block, without
+`sha256:`. `scripts/tests/test_relay_agent_tofu_modules.py` names it and is red until it is there. Without it the plan says `will be
+destroyed` for the old file, and that apply ends red, and so does each one after it. Such a plan is not approved. Nobody takes a digest
+out of the list again, and nobody removes such a file by hand: the next plan would load it once more.
+
+**A pin that goes back** to a former release finds its file there and in the state. The plan neither loads it nor removes the newer one,
+whose digest goes into the list with that pull request.
 
 ## How the build job applies it (for S18a)
 

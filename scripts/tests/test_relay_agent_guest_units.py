@@ -697,7 +697,7 @@ class Signature(Fixture):
         self.assertRegex(module, r'relay_release += yamldecode\(file\("[^"]*/' + re.escape(tool.INPUTS) + r'"\)\)\.' + tool.RELEASE_KEY + r"\n")
         self.assertIn('(trimprefix(local.relay_release.rootfs, "sha256:")) = local.relay_release }', module)
         download = module.split('resource "proxmox_download_file" "relay_release"')[1].split("\n}\n")[0]
-        for line in (r"for_each = local\.relay_rootfs", r'url += ".*/blobs/sha256:\$\{each\.key\}"', r"checksum += each\.key",
+        for line in (r"for_each = toset\(local\.relay_files\)",r'url += ".*/blobs/sha256:\$\{each\.key\}"', r"checksum += each\.key",
                      r'checksum_algorithm += "sha256"'):
             self.assertRegex(download, line)
 

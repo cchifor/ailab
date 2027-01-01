@@ -114,16 +114,18 @@ ANSWERS = {
 DOWNLOADED = override("resource", "proxmox_download_file.relay_release", id="store:import/relay-vm-guest.raw")
 
 NONE = run("no_release_is_no_download_and_no_disk",
-           ("length(proxmox_download_file.relay_release) == 0", "nothing is downloaded"),
+           ("toset(keys(proxmox_download_file.relay_release)) == toset(local.former_rootfs)", "no file but those of the former releases"),
            (f"length({disk('interface', 'scsi3')}) == 0", "no disk is attached for it"),
            (f"{disk('size', 'scsi0')} == [40]", "the root disk is there"))
 PINNED = run("the_release_is_downloaded_by_its_digest_and_is_the_disk_scsi3",
-             (f'join(" ", keys(proxmox_download_file.relay_release)) == "{ROOTFS}"', "one download, of the pinned digest"),
+             (f'setunion(["{ROOTFS}"], local.former_rootfs) == toset(keys(proxmox_download_file.relay_release))',
+              "the pinned digest and the former ones, whose files the applier may not delete"),
+             (f'length(local.former_rootfs) > 0 && !contains(local.former_rootfs, "{ROOTFS}")', "so there is more than one file here"),
              (f'proxmox_download_file.relay_release["{ROOTFS}"].url == "{guest.REGISTRY}/v2/{guest.REPOSITORY}/blobs/sha256:{ROOTFS}"',
               "the blob, by its digest"),
              (f'proxmox_download_file.relay_release["{ROOTFS}"].checksum == "{ROOTFS}"', "Proxmox compares the digest"),
              (f'proxmox_download_file.relay_release["{ROOTFS}"].file_name == "relay-vm-guest-{ROOTFS}.raw"', "a file of its own"),
-             (f'{disk("import_from", "scsi3")} == [proxmox_download_file.relay_release["{ROOTFS}"].id]', "scsi3 is that download"),
+             (f'{disk("import_from", "scsi3")} == [proxmox_download_file.relay_release["{ROOTFS}"].id]', "scsi3 is the pinned one, and there is one"),
              (f'{disk("import_from", "scsi0")} == [proxmox_download_file.ubuntu_cloud.id]', "the root disk is still the cloud image"),
              (f"{disk('size', 'scsi3')} == [1]", "the smallest disk that holds it"),
              (f"[for s in {disk('serial', 'scsi3')} : s if try(length(s), 0) > 0] == []", "without a time of the archive it has no serial"))

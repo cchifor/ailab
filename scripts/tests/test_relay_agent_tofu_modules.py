@@ -513,8 +513,8 @@ class TemplateModule(unittest.TestCase):
         self.assertIn('interface    = "scsi2"', cache)
         self.assertNotIn('"scsi1"', self.vm)
         # The relay release is attached the way the cloud image is, for the build.
-        for line in ("for_each = proxmox_download_file.relay_release", "import_from  = disk.value.id", 'interface    = "scsi3"',
-                     "datastore_id = var.vm_datastore_id"):
+        for line in ("for_each = local.relay_rootfs", "import_from  = proxmox_download_file.relay_release[disk.key].id",
+                     'interface    = "scsi3"', "datastore_id = var.vm_datastore_id"):
             self.assertIn(line, release)
         # The time of the snapshot archive goes in with it, as its serial, and with no other disk. Without a time there is no serial.
         self.assertIn('serial       = var.apt_snapshot == "none" ? null : var.apt_snapshot', release)
@@ -522,7 +522,7 @@ class TemplateModule(unittest.TestCase):
 
     def test_the_relay_release_is_downloaded_by_the_node_by_its_digest_and_needs_no_other_right(self):
         release = block(self.main, 'resource "proxmox_download_file" "relay_release"')
-        for line in ("for_each = local.relay_rootfs", 'url          = "https://registry.chifor.me/v2/relay/vm-guest/blobs/sha256:${each.key}"',
+        for line in ("for_each = toset(local.relay_files)", 'url          = "https://registry.chifor.me/v2/relay/vm-guest/blobs/sha256:${each.key}"',
                      'file_name    = "relay-vm-guest-${each.key}.raw"', "checksum           = each.key"):
             self.assertIn(line, release)
         # Everything else is the cloud image's own: the same endpoint, storage and node, checked the same way.
@@ -535,21 +535,55 @@ class TemplateModule(unittest.TestCase):
         import relay_agent_guest_units as guest
         self.assertIn(f"{guest.REGISTRY}/v2/{guest.REPOSITORY}/blobs/", release)
 
-    def relay_rootfs(self, inputs):
-        """What OpenTofu makes of the inputs file: the module's own two expressions, with no provider and no state."""
+    def former(self):
+        """The digests of the former releases whose files the module keeps."""
+        kept = re.findall(r'"([^"]*)"', re.search(r"(?m)^  former_rootfs = \[\n(.*?)^  \]$", self.main, re.S | re.M)[1])
+        for digest in kept:
+            self.assertRegex(digest, r"\A[0-9a-f]{64}\Z")
+        self.assertEqual(len(kept), len(set(kept)))
+        return kept
+
+    def test_the_file_of_every_release_that_main_has_pinned_stays(self):
+        """The applier may not delete a file of the image storage. A digest that the module does not name any more is planned for
+        deletion, and then every apply of the workspace fails. So whoever moves the pin adds the digest that it leaves. What main has
+        pinned says its history: each job that runs this has all of it, and without it nobody knows, so this is red and not skipped."""
+        import relay_agent_guest_units as guest
+        import relay_agent_site as site
+        git = site.Git(ROOT)
+        git.require_history()
+        pinned = [(commit, yaml.safe_load(git.text(commit, guest.INPUTS))[guest.RELEASE_KEY]["rootfs"]) for commit in git.pins((guest.INPUTS,))]
+        now = yaml.safe_load(read(ROOT / guest.INPUTS))[guest.RELEASE_KEY]["rootfs"]
+        named = {f"sha256:{digest}" for digest in self.former()} | {now}
+        self.assertEqual([f"{rootfs} (pinned by {commit[:10]})" for commit, rootfs in pinned if rootfs and rootfs not in named], [],
+                         "add it to `former_rootfs` of kubernetes/infra/relay-agent-template/main.tf, without `sha256:`")
+
+    def relay_rootfs(self, inputs, what="relay_rootfs"):
+        """What OpenTofu makes of the inputs file: the module's own expressions, with no provider and no state."""
         tofu = shutil.which("tofu") or shutil.which("tofu", path=str(pathlib.Path.home() / ".tofubin"))
         if tofu is None:
             self.skipTest("tofu is not installed")
-        lines = [line for line in self.main.splitlines() if re.match(r"  relay_(release|rootfs) +=", line)]
-        self.assertEqual(len(lines), 2)
+        lines = [line for line in self.main.splitlines() if re.match(r"  relay_(release|rootfs|files) +=", line)]
+        self.assertEqual(len(lines), 3)
+        lines.append("  former_rootfs = " + json.dumps(self.former()))
         with tempfile.TemporaryDirectory() as tmp:
             module = pathlib.Path(tmp) / "kubernetes/infra/relay-agent-template"
             module.mkdir(parents=True)
             (module / "main.tf").write_text("locals {\n%s\n}\n" % "\n".join(lines), encoding="utf-8")
             (pathlib.Path(tmp) / "ansible").mkdir()
             (pathlib.Path(tmp) / "ansible/relay-agent-vm-image-inputs.yml").write_text(inputs, encoding="utf-8")
-            return subprocess.run([tofu, f"-chdir={module}", "console"], input="jsonencode(local.relay_rootfs)\n", capture_output=True,
+            return subprocess.run([tofu, f"-chdir={module}", "console"], input=f"jsonencode(local.{what})\n", capture_output=True,
                                   text=True, timeout=120)
+
+    def test_a_pin_that_moves_or_goes_back_leaves_no_file_out(self):
+        import relay_agent_guest_units as guest
+        former = self.former()
+        release = {"version": "v1.2.3", "commit": "a1" * 20, "artifact": "sha256:" + "c" * 64, "rootfs_bytes": 10240,
+                   "harness": {"codex": "0.159.1", "pi": "1.1.0"}, "probe": {"path": guest.PROBE, "sha256": "sha256:" + "b" * 64}}
+        for what, pinned, files in (("none", None, former), ("a new one", "d" * 64, ["d" * 64, *former]), ("a former one", former[0], former)):
+            with self.subTest(what):
+                block_ = guest.block({**release, "rootfs": f"sha256:{pinned}"} if pinned else guest.NO_RELEASE)
+                said = self.relay_rootfs(block_, "relay_files")
+                self.assertEqual((said.returncode, sorted(json.loads(json.loads(said.stdout or "null") or "null"))), (0, sorted(files)), said.stderr)
 
     def test_no_release_is_no_download_and_no_disk(self):
         import relay_agent_guest_units as guest
