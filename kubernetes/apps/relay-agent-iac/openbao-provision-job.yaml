@@ -728,13 +728,18 @@ spec:
           image: quay.io/openbao/openbao:2.6.6@sha256:91f37e006ca5a1ea274b146c5406e2abfb67e5338267ce56c0874285879d9e2d
           # A new pod can be given the ConfigMap as it was before the merge. So it runs the script of the annotation or none: the
           # kubelet brings the new one within about a minute, and the Job's own tries (backoffLimit) go on for longer than that.
+          # It can do so between two reads, so the file is read once: what was hashed is what runs.
           command:
             - /bin/sh
             - -c
             - |
-              have="$({ cat /scripts/provision.sh; echo; } | sha256sum | cut -c1-12)"
-              [ "$have" = "$SCRIPT_HASH" ] || { echo "REFUSING: this pod was given the script $have, and its Job is for $SCRIPT_HASH" >&2; exit 1; }
-              exec /bin/sh /scripts/provision.sh
+              refuse() { echo "REFUSING: $1" >&2; exit 1; }
+              printf '%s\n' "$SCRIPT_HASH" | grep -qxE '[0-9a-f]{12}' || refuse "the Job's annotation has no hash of its script: '$SCRIPT_HASH'"
+              script="$(cat /scripts/provision.sh && echo .)" || refuse "the script cannot be read"
+              script="${script%.}" # with the newline at its end, which the recipe of the hash counts
+              have="$(printf '%s\n' "$script" | sha256sum | cut -c1-12)"
+              [ "$have" = "$SCRIPT_HASH" ] || refuse "this pod was given the script '$have', and its Job is for '$SCRIPT_HASH'"
+              exec /bin/sh -c "$script"
           env:
             - { name: SCRIPT_HASH, valueFrom: { fieldRef: { fieldPath: "metadata.annotations['checksum/provision-script']" } } }
             # The six inputs, a row for each setting of the ConfigMap. They come from this Job's own annotations and never from that

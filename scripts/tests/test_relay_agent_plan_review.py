@@ -1094,21 +1094,27 @@ class PlanReview(Case):
         notice.image = {job.IMAGE_STATE: "template", job.IMAGE_RELEASE: HOST_RELEASE, job.IMAGE_UBUNTU: days["ubuntu"],
                         job.IMAGE_PACKAGES: days["packages"]}
         for record, code in ((dict(IMAGE), None), ({**IMAGE, "image_digest": "sha256:" + IMAGE["image_digest"]}, "image_record_invalid"),
-                             ({"template_name": IMAGE["template_name"]}, "image_record_invalid"), (None, "configmap_read_failed")):
-            notice.published, said = record, None
+                             ({"template_name": IMAGE["template_name"]}, "image_record_invalid"), ({}, None), (None, "configmap_read_failed")):
+            notice.published, notice.reported, said = record, None, None
             try:
                 job.notice(notice.config)
             except job.Failure as failure:
                 said = failure.code
             with self.subTest(record=record):
                 self.assertEqual(said, code)
+                self.assertIsNotNone(notice.reported, "a report of this round")
                 ended, out = self.run_main({**notice.reported, "updated_at": self.report()["updated_at"]})
                 self.assertEqual((ended, self.forge.open_branches()), (0, [review.RUNS_BRANCH]), out)
                 self.assertEqual(self.git("ls-remote", "origin", f"refs/heads/{review.RUNS_BRANCH}"), head)
-        # A cluster that says what its image build does, and names no image, has none. So has one whose report is from before that member.
+                self.assertEqual("a template stands, and the report does not name it" in out, record == {})
+        # The older notice wrote a null beside the state of a record that it could not read. Without the member, or without a template,
+        # the cluster has none.
         before = self.built()
         del before["built_image"]
-        self.assertEqual((self.run_main(before)[0], self.forge.open_branches()), (0, []))
+        for report, left in ((self.built(image=None), [review.RUNS_BRANCH]), (before, []), (self.built(), [review.RUNS_BRANCH]),
+                             (self.built(image=None, state="none"), [])):
+            with self.subTest(report=report):
+                self.assertEqual((self.run_main(report)[0], self.forge.open_branches()), (0, left))
 
     def test_an_image_of_a_release_that_the_hub_does_not_run_is_held_back_and_a_plan_is_not(self):
         self.pin_release()

@@ -367,11 +367,13 @@ def stands(root, report):
 
 def runs_wanted(root, report):
     """What agents in VMs should run from -> ({branch: action}, [why the finished image is not proposed]). None for the first
-    while the image's state cannot be read: what is open then stays open. That comes first: a report of a record that could not be read
-    names no image either, like one from before there was an image."""
-    image = image_of(report)
-    if (report.get("image") or {}).get("state") is None:
+    while the image's state cannot be read, or while the report says that a template stands and has a null for its name: what is open then
+    stays open. That comes first, because such a report names no image either. One without that member is from before there was an image."""
+    image, state = image_of(report), (report.get("image") or {}).get("state")
+    if state is None:
         return None, []
+    if image is None and state == "template" and "built_image" in report:
+        return None, ["the VM image: a template stands, and the report does not name it. What is open about it stays"]
     if image is None:
         return {}, []
     why = stands(root, report)

@@ -1312,25 +1312,42 @@ class OpenBaoProvision(unittest.TestCase):
         self.assertEqual(set(re.findall(r'(?m)^[A-Z_]+="\$\{(RELAY_\w+):-\}"$', self.script)), set(self.config["data"]))
 
     def test_the_job_runs_the_script_of_its_annotation_or_none(self):
-        """Its own command, with another directory for the mount: a new pod can be given the ConfigMap as it was before the merge."""
+        """Its own command, with another directory for the mount: a new pod can be given the ConfigMap as it was before the merge, and the
+        kubelet can bring another one while the command runs."""
         (container,) = self.job["spec"]["template"]["spec"]["containers"]
         (given,) = [e for e in container["env"] if e["name"] == "SCRIPT_HASH"]
         self.assertEqual(given["valueFrom"], {"fieldRef": {"fieldPath": "metadata.annotations['checksum/provision-script']"}})
         self.assertEqual((container["command"][:2], "args" in container), (["/bin/sh", "-c"], False))
-        ran = "the script ran"
-        with tempfile.TemporaryDirectory() as tmp:
-            text = self.script.replace("set -eu\n", f"echo '{ran}'; exit 0\n", 1)
-            self.assertNotEqual(text, self.script)
-            Path(tmp, "provision.sh").write_bytes(text.encode("utf-8"))
-            right = hashlib.sha256((text + "\n").encode("utf-8")).hexdigest()[:12]  # by the recipe, as in the test above
-            command = [part.replace("/scripts/", f"{Path(tmp).as_posix()}/") for part in container["command"]]
-            for wanted, code in ((right, 0), (hashlib.sha256(text.encode("utf-8")).hexdigest()[:12], 1), ("0" * 12, 1), ("", 1)):
-                done = subprocess.run(["sh", *command[1:]], env={"PATH": os.environ["PATH"], "SCRIPT_HASH": wanted}, text=True, timeout=60,
+        self.assertLess(len(self.script.encode("utf-8")), 128 * 1024, "the most that Linux takes as one argument")
+        text = self.script.replace("set -eu\n", "echo 'the script ran'; exit 0\n", 1)
+        self.assertNotEqual(text, self.script)
+
+        def recipe(content):  # as in the test below
+            return hashlib.sha256((content + "\n").encode("utf-8")).hexdigest()[:12]
+        right, empty = recipe(text), recipe("")
+        another = f"#!/bin/sh\n{shutil.which('cat')} \"$@\"\necho 'echo another one' > provision.sh\n"
+        fails = "#!/bin/sh\nexit 1\n"
+        no_hash, no_script = "the Job's annotation has no hash of its script: '{}'", "the script cannot be read"
+        other = "this pod was given the script '{}', and its Job is for '{}'"
+        for wanted, tools, refusal in (
+                (right, {}, None), (right, {"cat": another}, None),
+                *((wanted, {}, other.format(right, wanted)) for wanted in (hashlib.sha256(text.encode("utf-8")).hexdigest()[:12], "0" * 12)),
+                *((wanted, {}, no_hash.format(wanted)) for wanted in ("", right[:11], right + "0", "g" * 12)),
+                *(("", {name: fails}, no_hash.format("")) for name in ("cat", "sha256sum", "cut")),
+                *((right, {name: fails}, other.format("", right)) for name in ("sha256sum", "cut")),
+                *((wanted, {"cat": fails}, no_script) for wanted in (right, empty))):
+            with self.subTest(wanted=wanted, tools=tools), tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, "provision.sh").write_bytes(text.encode("utf-8"))
+                for name, content in tools.items():
+                    Path(tmp, name).write_bytes(content.encode("utf-8"))
+                    Path(tmp, name).chmod(0o755)
+                done = subprocess.run(["sh", *(part.replace("/scripts/", "./") for part in container["command"][1:])], cwd=tmp, text=True,
+                                      env={"PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}", "SCRIPT_HASH": wanted}, timeout=60,
                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                with self.subTest(wanted=wanted):
-                    self.assertEqual((done.returncode, done.stdout), (code, f"{ran}\n" if code == 0 else ""), done.stderr)
-                    self.assertEqual(done.stderr, "" if code == 0 else
-                                     f"REFUSING: this pod was given the script {right}, and its Job is for {wanted}\n")
+                self.assertEqual((done.returncode, done.stdout, done.stderr),
+                                 (1, "", f"REFUSING: {refusal}\n") if refusal else (0, "the script ran\n", ""))
+                if "cat" in tools and refusal is None:
+                    self.assertEqual(Path(tmp, "provision.sh").read_text(encoding="utf-8"), "echo another one\n", "it was there in time")
 
     def test_a_changed_script_replaces_the_job(self):
         """The recipe is in the Job's comment; `yq -r` writes a newline after the value."""
