@@ -1,10 +1,10 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-# ailab Keycloak at id.chifor.me (ADR 0038): one realm per application: `relay` and `llm-router`, and `nibe` staged.
+# ailab Keycloak at id.chifor.me (ADR 0038): one realm per application: `relay`, `llm-router` and `nibe`.
 # Runbook: docs/runbooks/keycloak.md. Its database is the `keycloak` DB on infra-pg (databases layer).
 resources:
   - namespace.yaml
-  - keycloak-secrets.sops.yaml # SOPS: bootstrap admin, DB password, relay + llm-router client secrets
+  - keycloak-secrets.sops.yaml # SOPS: bootstrap admin, DB password, relay + llm-router + nibe client secrets
   - keycloak.yaml # Deployment + Service
   - network-policy.yaml # ingress only from the tunnel; egress only DNS + infra-pg
 
@@ -15,17 +15,16 @@ configMapGenerator:
   # One ConfigMap holds every realm file: the import skips a realm that already exists, so adding a file
   # imports only the new realm (renamed from keycloak-realm-relay when llm-router was added, 2026-10-26).
   #
-  # realm-nibe.json (the NIBE heat-pump app, byte-identical to cchifor/nibe deploy/keycloak/realm-nibe.json) is
-  # STAGED, not listed: its client secret is the placeholder ${NIBE_OIDC_CLIENT_SECRET}, and an import without that
-  # variable would store the literal placeholder as the secret, which the import never revisits. It is listed in the
-  # change that adds NIBE_OIDC_CLIENT_SECRET to keycloak-secrets.sops.yaml and the same value to the app's Secret
-  # (kubernetes/apps/nibe-bootstrap), generated once, off the workstation ("Adding a realm" in the runbook, which also
-  # asks for a Gatus discovery check). The same change gives keycloak.yaml's container NIBE_OIDC_CLIENT_SECRET as a
-  # required `secretKeyRef` (keycloak-secrets, no `optional`), so the pod does not start without it.
-  # scripts/tests/test_nibe_manifests.py refuses the listing, under any key or path, without the key in both Secrets,
-  # the app's other two keys and that secretKeyRef.
+  # realm-nibe.json (the NIBE heat-pump app, byte-identical to cchifor/nibe deploy/keycloak/realm-nibe.json at the
+  # pinned commit): its client secret is the placeholder ${NIBE_OIDC_CLIENT_SECRET}, which the import fills from
+  # keycloak.yaml's container (a required `secretKeyRef` to keycloak-secrets, no `optional`, so the pod does not start
+  # without it). The value was generated once, off the workstation, into keycloak-secrets.sops.yaml and the app's
+  # Secret (kubernetes/apps/nibe-bootstrap/nibe-auth.sops.yaml), and both copies were compared by digest ("Adding a
+  # realm" in the runbook). scripts/tests/test_nibe_manifests.py refuses the listing, under any key or path, without
+  # the key in both Secrets, the app's other two keys and that secretKeyRef.
   - name: keycloak-realms
     namespace: keycloak # the generator does not inherit one; without it Flux rejects the ConfigMap
     files:
       - realm-relay.json
       - realm-llm-router.json
+      - realm-nibe.json

@@ -41,6 +41,10 @@ spec:
             - secretRef:
                 name: keycloak-secrets # KC_BOOTSTRAP_ADMIN_*, KC_DB_PASSWORD, RELAY_OIDC_CLIENT_SECRET, LLM_ROUTER_OIDC_CLIENT_SECRET
           env:
+            # realm-nibe.json's ${NIBE_OIDC_CLIENT_SECRET}, by a REQUIRED reference (no `optional`): without the key
+            # the pod does not start, so the import never stores the literal placeholder as the client secret.
+            - name: NIBE_OIDC_CLIENT_SECRET
+              valueFrom: { secretKeyRef: { name: keycloak-secrets, key: NIBE_OIDC_CLIENT_SECRET } }
             - { name: KC_DB, value: postgres }
             - { name: KC_DB_URL_HOST, value: infra-pg-rw.databases.svc.cluster.local }
             - { name: KC_DB_URL_DATABASE, value: keycloak }
