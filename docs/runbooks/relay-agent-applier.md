@@ -65,7 +65,8 @@ downloaded from (`kubernetes/apps/relay-agent-iac/networkpolicy.yaml`).
 What runs beside a Proxmox token, and who writes there, is decided in one place:
 `kubernetes/apps/relay-agent-guards/guards.yaml`, after the pattern of ADR 0051. It has seven `ValidatingAdmissionPolicy` objects that fail closed. They hold for the seven
 namespaces `relay-agent-sdn`, `relay-agent-vm`, the two `-controller` ones, `relay-agent-release`, `relay-agent-gate` and
-`relay-agent-bootstrap`, where the two accounts of the bootstrap are and no pod may run.
+`relay-agent-bootstrap`, where the two accounts of the bootstrap are and no pod may run, and for `relay-vm-agent`, the VM
+agent's own ([below](#the-vm-agents-namespace)).
 A second file, `estate.yaml` beside it, has the rules for live parts of the estate.
 
 - **What runs**: only the known workloads, by name, service account and the digest of every image. The list is generated
@@ -126,6 +127,24 @@ our paths in OpenBao, the breakglass token outside a closed list of files, a sec
 External Secrets, a webhook over all objects, a Velero restore, and what no test can read (a remote base, `postBuild`, a patch
 by operations that writes an account or a binding).
 
+<a id="the-vm-agents-namespace"></a>
+**The VM agent's namespace.** [The VM agent](relay-agent-runtime.md) is not brought by Flux: Relay's installer makes it, from
+a pod in the same namespace. So `kubernetes/apps/relay-agent-guards/vm-agent.yaml` has three more policies, which say of that
+one writer what it may write, object by object:
+
+- the agent's Deployment, exactly: its name, account, released digest, argument, mounts, Secrets and label. No variable, no
+  hook, no second container;
+- the installer's own pod likewise. Its token goes to Relay's installer image alone, and not to the script of this estate that
+  runs beside it;
+- each ConfigMap and Secret of the namespace from its one writer. The scripts, the site input and the signed policy come only
+  from Flux, the Proxmox token only from External Secrets, the site's keys only from the installer, and `kube-root-ca.crt` only
+  from the controller of Kubernetes that publishes it;
+- the installer's network policy `relay-vm-agent-egress-proxmox`, for the agent's pod alone, to the one address and port of the
+  site input (`kubernetes/infra/relay-agent-identity/relay-site-input.json`). The render writes both into the guard, so an
+  address that changes in the inventory changes there in the same pull request;
+- in the cluster: one control namespace, one binding in it, the right to read one namespace's UID, and in the hub's namespace one
+  ConfigMap and no certificate. The level `restricted` of the agent's namespace stays, whoever writes it.
+
 **The lists are asked of the built objects too.** A patch changes an object after its file was read. So the required check
 `manifests` builds every path that Flux applies and then asks the same closed lists of the result
 (`scripts/relay_agent_built.py`): who is an administrator, who writes Flux objects, who runs with which account, who reads
@@ -149,9 +168,9 @@ The limits of these rules are recorded with the owner and the operator.
 - When a guard itself is wrong and holds up a repair, a cluster admin deletes its binding
   (`ValidatingAdmissionPolicyBinding`), and Flux puts it back at the next reconcile.
 
-**Measured** on 2026-12-28 against the API server of the cluster's version (v1.35.9), started alone on a workstation with
+**Measured** on 2027-01-01 against the API server of the cluster's version (v1.35.9), started alone on a workstation with
 `scripts/relay_agent_guards_measure.py`: every object of the five trees and every known writer was admitted, and every
-case above was refused by the guard that is meant for it (948 answers, none of them not as expected).
+case above was refused by the guard that is meant for it (1130 answers, none of them not as expected).
 `.gitea/workflows/relay-agent-guards.yaml` repeats it on a change. The rules on live parts were also run once, on 2026-12-26,
 with the real controller manager of that version, kustomize-controller v1.8.5, helm-controller v1.5.5, Flux's committed
 manifest and the chart 2.7.0 of External Secrets. The controllers applied the guards and all seven Deployments, upgraded them,
@@ -680,6 +699,12 @@ one, also not when the file of the unit goes.
    The controller of ADR 0052 is not this work's and stays, and the forge goes on signing.
 
 Removing `openbao-provision-job.yaml` from Git does not undo its writes; step 6 does.
+
+**A revert of the merge that brought the VM agent's login**, while R2 is not on, is one revert. The provision Job of before then writes
+its own form of the bootstrap's policy again and says so in its log. The policy and the Kubernetes-auth role `af-app-relay-vm-agent` stay
+in OpenBao: that Job does not know them, also not in step 6. When the merge comes again, the Job writes both whole, and there is nothing to
+do. When it does not, the operator removes them: `bao delete auth/kubernetes/role/af-app-relay-vm-agent`, then
+`bao policy delete af-app-relay-vm-agent`.
 
 **What this teardown leaves, on purpose or because nothing removes it:**
 

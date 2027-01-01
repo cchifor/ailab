@@ -35,6 +35,8 @@ and the generated files, which nobody edits, are
     kubernetes/apps/relay-agent-guards/guards.yaml        the two blocks between its GENERATED markers: the known workloads of
                                                           the applier's namespaces, with every image by digest, and the
                                                           forge's key
+    kubernetes/apps/relay-agent-guards/vm-agent.yaml      the block between its GENERATED markers: the containers of the VM
+                                                          agent's namespace, and the address and port of Proxmox
     scripts/owner-ops/relay-agent-host-tag-protection.json   whole: the forge's rule over the release tags
     kubernetes/infra/relay-agent-identity/relay-site-input.json   whole: this estate's half of relay's site input file, with
                                                           which its VM agent is installed later (R2)
@@ -140,12 +142,12 @@ NAMESPACES = f"{IAC}/namespaces.yaml"
 PRUNE = "kustomize.toolkit.fluxcd.io/prune"
 RELEASE_VALUES = "kubernetes/apps/relay-agent-release/site-values.yaml"
 TAG_RULE = "scripts/owner-ops/relay-agent-host-tag-protection.json"
-RELAY_SITE = "kubernetes/infra/relay-agent-identity/relay-site-input.json"
+RELAY_SITE = guards.SITE_INPUT
 SOURCES = (IDENTITY, INPUTS, HOST_FACTS, VNETS, INVENTORY, EDGE_PINS, SEED_DEFAULTS, HUB_DEFAULTS, FOREIGN, TEMPLATE_VARIABLES, source.KEY,
            NAMESPACES, *network_rows.SOURCES, guards.RELEASE,
            *(rel for rel in guards.WORKLOADS if rel not in CONTROLLERS))
 GENERATED = (SITE_VALUES, PROBE_CONFIG, *TERRAFORM_FILES.values(), *TEARDOWNS.values(), *CONTROLLERS, RELEASE_VALUES,
-             TAG_RULE, RELAY_SITE, guards.GUARDS)
+             TAG_RULE, RELAY_SITE, guards.GUARDS, guards.AGENT_GUARDS)
 # What the workspaces plan: the three modules, and the two data files they read with yamldecode(). The
 # identity directory's site.yaml is NOT here: no module reads it.
 PIN_PATHS = (
@@ -1219,7 +1221,12 @@ def generated(root=ROOT, git=None):
     texts[RELEASE_VALUES] = release_values_text(release)
     texts[TAG_RULE] = tag_rule_text(read(TAG_RULE), release["release_tag_pattern"])
     texts[RELAY_SITE] = json.dumps(jobs_json.get(RELAY_SITE), indent=2) + "\n"  # null while a source is open
-    texts[guards.GUARDS] = guards.text(lambda rel: texts.get(rel) or read(rel))  # the workloads as they come out here
+
+    def made(rel):
+        """As it comes out here, else as committed."""
+        return texts.get(rel) or read(rel)
+
+    texts[guards.GUARDS], texts[guards.AGENT_GUARDS] = guards.text(made), guards.agent_text(made)
     return {rel: texts[rel] for rel in GENERATED}, problems
 
 

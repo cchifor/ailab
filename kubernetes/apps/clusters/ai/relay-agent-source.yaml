@@ -1,6 +1,6 @@
 # The verified source of the Relay agent VM applier (relay#1051; ADR 0052, condition 8). Objects: kubernetes/apps/relay-agent-source.
 #
-# THE ONE UNIT OF THIS WORK THAT READS `flux-system`: it brings the source that the other seven read. Without it none of them
+# THE ONE UNIT OF THIS WORK THAT READS `flux-system`: it brings the source that the others read. Without it none of them
 # has a source, so none of them can start before it.
 #
 # A UNIT OF ITS OWN, AND NOT TWO OBJECTS IN clusters/ai, because of the guards. They refuse another key or another address, and

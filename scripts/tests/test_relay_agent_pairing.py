@@ -231,7 +231,11 @@ class CollectorUnit(unittest.TestCase):
     def test_the_flux_object(self):
         (flux,) = documents(ROOT / pairing.SWITCH)
         self.assertEqual(flux["spec"]["path"], "./kubernetes/apps/relay-agent-pairing")
-        self.assertEqual([row["name"] for row in flux["spec"]["dependsOn"]], ["relay-agent-release"])
+        self.assertEqual([row["name"] for row in flux["spec"]["dependsOn"]], ["relay-agent-release", "relay-agent-runtime"])
+        # One merge turns the two units on, and the collector's Role is in the namespace that the other one brings.
+        brings = [d["metadata"]["name"] for d in documents(ROOT / "kubernetes/apps/relay-agent-runtime/namespace.yaml") if d["kind"] == "Namespace"]
+        roles = {d["metadata"]["namespace"] for d in documents(TREE / "rbac.yaml") if d["kind"] == "Role"}
+        self.assertLessEqual(set(brings), roles)
 
     @unittest.skipUnless(KUSTOMIZE, NO_KUSTOMIZE)
     def test_it_builds_and_the_namespace_reaches_the_pod(self):

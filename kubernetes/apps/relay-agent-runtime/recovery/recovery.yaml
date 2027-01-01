@@ -1,0 +1,130 @@
+# THE ONE DELETION OF RUN 2, as a Job: it follows the VM agent's log, and when the agent has sent the delete of a VM it deletes the
+# agent's pod, once (relay_agent_recovery.py). It ends with one record, and by itself after six hours.
+#
+# WHAT ITS ACCOUNT MAY DO: list and delete the pods of this namespace and read their logs. No Secret, no other namespace. Nothing
+# can start a pod with this account but this Job (kubernetes/apps/relay-agent-guards).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relay-vm-agent-recovery
+  namespace: relay-vm-agent
+  labels:
+    app.kubernetes.io/name: relay-vm-agent-recovery
+    app.kubernetes.io/part-of: relay
+automountServiceAccountToken: false # the pod names the container that gets one
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-vm-agent-recovery
+  namespace: relay-vm-agent
+  labels:
+    app.kubernetes.io/name: relay-vm-agent-recovery
+    app.kubernetes.io/part-of: relay
+rules:
+  # The pod's name ends in letters that nobody knows before, so no rule can name it. The script asks with its uid.
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, delete]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-vm-agent-recovery
+  namespace: relay-vm-agent
+  labels:
+    app.kubernetes.io/name: relay-vm-agent-recovery
+    app.kubernetes.io/part-of: relay
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-vm-agent-recovery
+subjects:
+  - kind: ServiceAccount
+    name: relay-vm-agent-recovery
+    namespace: relay-vm-agent
+---
+# Its one way out. The API server by its address, which the pod has from Kubernetes: no DNS.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: relay-vm-agent-recovery
+  namespace: relay-vm-agent
+  labels:
+    app.kubernetes.io/part-of: relay
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: relay-vm-agent-recovery
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+            - { port: "6443", protocol: TCP }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: relay-vm-agent-recovery
+  namespace: relay-vm-agent
+  labels:
+    app.kubernetes.io/name: relay-vm-agent-recovery
+    app.kubernetes.io/part-of: relay
+  annotations:
+    kustomize.toolkit.fluxcd.io/force: "enabled" # a Job cannot be changed, only replaced
+spec:
+  # One pod, one deletion: a pod that ended is not started again. No ttlSecondsAfterFinished: Flux would make a Job that is gone
+  # again, and a second one would wait for a second delete.
+  backoffLimit: 0
+  activeDeadlineSeconds: 21900 # LIMIT of the script and five minutes
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: relay-vm-agent-recovery
+        app.kubernetes.io/part-of: relay
+    spec:
+      serviceAccountName: relay-vm-agent-recovery
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: recovery
+          image: mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
+          imagePullPolicy: IfNotPresent
+          command: [python3, -u, -B, /scripts/relay_agent_recovery.py]
+          volumeMounts:
+            - { name: kubernetes, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+            - { name: scripts, mountPath: /scripts, readOnly: true }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 200m, memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+      volumes:
+        - name: kubernetes
+          projected:
+            defaultMode: 292 # 0444
+            sources:
+              - serviceAccountToken: { path: token, expirationSeconds: 3600 }
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - { key: ca.crt, path: ca.crt }
+        - name: scripts
+          configMap:
+            name: relay-vm-agent-recovery-scripts
+            defaultMode: 365 # 0555

@@ -1,0 +1,296 @@
+# RELAY'S INSTALLER OF THE VM SITE, as a Job. It makes the site's keys, publishes what the site asks to be approved with, waits
+# for the approval and for the signed fleet policy, and then applies the agent. Nobody types any of its steps
+# (docs/runbooks/relay-agent-runtime.md, "What the installer does").
+#
+# THE RIGHTS AND THE JOB ARE RELAY'S (`deploy/vm-agent/manifests/install-job.yaml` of the release that vm-agent-release.yaml
+# names), written for this estate. scripts/relay_agent_chart_contract.py compares them with what Relay's chart rendered. Two
+# init containers are added, which put the hub's recovery generation into the reviewed input. That value is never in Git.
+#
+# WHO GETS THE TOKEN. The account may make the agent's Deployment, and with it reach the Proxmox token. So no container gets
+# its token by itself: the two of Relay's installer image mount it, and the estate's script runs without any credential. Which
+# objects the account may write is held by the admission guards (kubernetes/apps/relay-agent-guards/vm-agent.yaml), and so are the
+# pods, the rights and the way to Proxmox. What is in the agent's configuration and in its other network policies is the installer's.
+#
+# What the installer may do in the hub's namespace is in kubernetes/components/relay-vm-sites/installer-role.yaml.
+#
+# DO NOT MAKE THIS UNIT WAIT for the Job: it runs until a person has approved the site, for up to seven days.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relay-vm-agent-install
+  namespace: relay-vm-agent
+  labels:
+    app.kubernetes.io/name: relay-vm-agent-install
+    app.kubernetes.io/part-of: relay
+automountServiceAccountToken: false # the pod names the containers that get one
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-vm-agent-install
+  namespace: relay-vm-agent
+  labels:
+    app.kubernetes.io/name: relay-vm-agent-install
+    app.kubernetes.io/part-of: relay
+rules:
+  # The three Secrets it makes. NOT the Proxmox token: it has no right to read that one. The first name is another
+  # one for each pairing: generated.yaml, by kustomization.yaml.
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [relay-vm-agent-installation-key-unset, relay-vm-agent-liveness-key, relay-vm-agent-enrollment-token]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [relay-vm-agent-enrollment-token]
+    verbs: [update]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  # What the agent is made of.
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, create, update, patch]
+  - apiGroups: [""]
+    resources: [serviceaccounts, services]
+    verbs: [get, create, patch]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, create, patch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, create, patch, list, watch]
+  - apiGroups: [cert-manager.io]
+    resources: [certificates]
+    verbs: [get, create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-vm-agent-install
+  namespace: relay-vm-agent
+  labels:
+    app.kubernetes.io/name: relay-vm-agent-install
+    app.kubernetes.io/part-of: relay
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-vm-agent-install
+subjects:
+  - kind: ServiceAccount
+    name: relay-vm-agent-install
+    namespace: relay-vm-agent
+---
+# What the AGENT may do in its control namespace: one Lease and one ConfigMap. The hub derives that namespace's name from the
+# installation key, so neither the namespace nor a Role in it can be written before the key exists. The installer makes the
+# namespace and binds this role there, and it may bind no other.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: relay-vm-agent-control
+  labels:
+    app.kubernetes.io/name: relay-vm-agent-install
+    app.kubernetes.io/part-of: relay
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-installation-fence]
+    verbs: [get, update]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [relay-infrastructure-agent]
+    verbs: [get, update]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: relay-vm-agent-install
+  labels:
+    app.kubernetes.io/name: relay-vm-agent-install
+    app.kubernetes.io/part-of: relay
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, create]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    verbs: [get, create]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles]
+    resourceNames: [relay-vm-agent-control]
+    verbs: [bind]
+  # The agent's right to read the cluster's UID. Kubernetes lets nobody make a role with more than they hold themselves.
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles, clusterrolebindings]
+    verbs: [create]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles, clusterrolebindings]
+    resourceNames: [relay-vm-agent-relay-vm-agent-cluster-uid]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: relay-vm-agent-install
+  labels:
+    app.kubernetes.io/name: relay-vm-agent-install
+    app.kubernetes.io/part-of: relay
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: relay-vm-agent-install
+subjects:
+  - kind: ServiceAccount
+    name: relay-vm-agent-install
+    namespace: relay-vm-agent
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: relay-vm-agent-install
+  namespace: relay-vm-agent
+  labels:
+    app.kubernetes.io/name: relay-vm-agent-install
+    app.kubernetes.io/part-of: relay
+  annotations:
+    # A Job cannot be changed. A new image, input or policy changes `run` below, and Flux then replaces the Job.
+    kustomize.toolkit.fluxcd.io/force: "enabled"
+spec:
+  # No ttlSecondsAfterFinished: Flux would make a Job that is gone again.
+  backoffLimit: 6
+  podFailurePolicy:
+    rules:
+      # Exit 3: it waits for a person. Exit 4: another run stored the site's state in between. The next pod goes on where the
+      # last one stopped, and neither is a failure. Nor is a pod that ends because its node is drained.
+      - action: Ignore
+        onExitCodes:
+          containerName: installer
+          operator: In
+          values: [3, 4]
+      - action: Ignore
+        onPodConditions:
+          - type: DisruptionTarget
+            status: "True"
+  activeDeadlineSeconds: 604800
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: relay-vm-agent-install
+        app.kubernetes.io/part-of: relay
+      annotations:
+        relay-agent-runtime/run: "" # generated.yaml, by kustomization.yaml
+    spec:
+      serviceAccountName: relay-vm-agent-install
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Reads the hub's ConfigMap with the generation, which kubernetes/components/relay-vm-sites/installer-role.yaml allows.
+        - name: recovery-generation
+          image: registry.invalid/relay-vm-agent-install:unset # generated.yaml, by kustomization.yaml
+          imagePullPolicy: IfNotPresent
+          command: [sh, -euc]
+          args:
+            - exec kubectl --namespace relay get configmap relay-recovery-generation --output json >/hub/configmap.json
+          volumeMounts:
+            - { name: kubernetes, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+            - { name: hub, mountPath: /hub }
+          resources:
+            requests: { cpu: 10m, memory: 64Mi }
+            limits: { cpu: 200m, memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+        # Puts the generation into the reviewed input (relay_agent_runtime_input.py). It has no token.
+        - name: site-input
+          image: mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
+          imagePullPolicy: IfNotPresent
+          command: [python3, -u, -B, /scripts/relay_agent_runtime_input.py]
+          args: [/reviewed/site.json, /hub/configmap.json, /site/site.json]
+          volumeMounts:
+            - { name: scripts, mountPath: /scripts, readOnly: true }
+            - { name: site-input, mountPath: /reviewed, readOnly: true }
+            - { name: hub, mountPath: /hub, readOnly: true }
+            - { name: site, mountPath: /site }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 200m, memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+      containers:
+        - name: installer
+          image: registry.invalid/relay-vm-agent-install:unset # generated.yaml, by kustomization.yaml
+          imagePullPolicy: IfNotPresent
+          command: [node, dist/scripts/vm-agent-install.js]
+          args:
+            - run
+            - /etc/relay-vm-agent-install/site.json
+            - "" # the epoch of the fleet policy, or empty while there is none: generated.yaml, by kustomization.yaml
+          volumeMounts:
+            - { name: kubernetes, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+            - { name: site, mountPath: /etc/relay-vm-agent-install, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+      volumes:
+        # What Kubernetes would mount into every container by itself.
+        - name: kubernetes
+          projected:
+            defaultMode: 292 # 0444
+            sources:
+              - serviceAccountToken: { path: token, expirationSeconds: 3600 }
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - { key: ca.crt, path: ca.crt }
+              - downwardAPI:
+                  items:
+                    - { path: namespace, fieldRef: { fieldPath: metadata.namespace } }
+        - name: hub
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: scripts
+          configMap:
+            name: relay-vm-agent-runtime-scripts
+            defaultMode: 365 # 0555
+        - name: site-input
+          configMap:
+            name: relay-vm-agent-site-input-unset # each run has its own input: generated.yaml, by kustomization.yaml
+            optional: false
+            defaultMode: 292 # 0444
+            items:
+              - { key: site.json, path: site.json }
+        - name: site
+          emptyDir:
+            medium: Memory
+            sizeLimit: 4Mi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 32Mi

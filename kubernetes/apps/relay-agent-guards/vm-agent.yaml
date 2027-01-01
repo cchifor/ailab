@@ -1,0 +1,374 @@
+# ADMISSION GUARDS of the VM agent (relay#1051; docs/runbooks/relay-agent-applier.md, "The guards"). guards.yaml holds for its
+# namespace relay-vm-agent too: who may start what there, with which account and image, who gets a token, who writes. This file
+# adds what is particular about it: ONE OF ITS WRITERS IS A POD.
+#
+# Relay's installer makes the agent, so its account may create a Deployment there. It may also create roles, bindings and
+# namespaces, which Kubernetes cannot tie to a name. So each object that it may write is named here:
+#
+#   agent       in relay-vm-agent: one writer for each object, by name; the agent's pod, the installer's and that of run 2 exactly
+#               as they are known; the Secrets in the agent's pod alone; the label that the network policies select by on nothing
+#               else; the way to Proxmox for the agent's pod, to one address and one port.
+#   installer   in the cluster: the namespace keeps its level `restricted`, whoever writes it, and the installer makes one
+#               control namespace, one binding in it, and the agent's right to read the cluster's id.
+#   hub         in the hub's namespace: the installer writes the ConfigMap of the site and nothing else.
+#
+# What is in the agent's configuration, in the CAs it trusts and in its other network policies is the installer's. Its image is
+# pinned, signed, and of the same release as the agent.
+#
+# THE BLOCK between BEGIN and END is generated (scripts/relay_agent_site.py render): the pods of the two Jobs from their manifests,
+# the agent's from scripts/relay_agent_guards.py, which scripts/relay_agent_chart_contract.py compares with the Relay release, and
+# the address of Proxmox from kubernetes/infra/relay-agent-identity/relay-site-input.json.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-agent-guard-agent
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: [relay-vm-agent]
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [pods, configmaps, secrets, serviceaccounts, services]
+      - apiGroups: [apps]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [deployments, replicasets]
+      - apiGroups: [batch]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [jobs, cronjobs]
+      - apiGroups: [networking.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [networkpolicies]
+      - apiGroups: [cert-manager.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [certificates, issuers]
+  variables:
+    # BEGIN GENERATED (scripts/relay_agent_site.py render)
+    # The containers of each service account's pod, the init containers first.
+    - name: order
+      expression: >-
+        {
+          'relay-vm-agent': ['agent'],
+          'relay-vm-agent-install': ['recovery-generation', 'site-input', 'installer'],
+          'relay-vm-agent-recovery': ['recovery']
+        }
+    # What each runs, and where it mounts what. A number in `args` is the policy's epoch: any.
+    - name: shapes
+      expression: >-
+        {
+          'agent': {
+            'command': [],
+            'args': ['/etc/relay-vm-agent/config.json'],
+            'mounts': [
+              'config /etc/relay-vm-agent',
+              'enrollment-token /run/relay/enrollment',
+              'fleet-policy /run/relay/fleet-policy',
+              'fleet-tls /run/relay/fleet-tls',
+              'hub-client-ca /run/relay/hub-client-ca',
+              'installation-key /run/relay/installation',
+              'kubernetes /run/relay/kubernetes',
+              'liveness-key /run/relay/liveness',
+              'proxmox-ca /run/relay/proxmox-ca',
+              'proxmox-token /run/relay/proxmox',
+              'tmp /tmp'
+            ]
+          },
+          'recovery-generation': {
+            'command': ['sh', '-euc'],
+            'args': ['exec kubectl --namespace relay get configmap relay-recovery-generation --output json >/hub/configmap.json'],
+            'mounts': [
+              'hub /hub',
+              'kubernetes /var/run/secrets/kubernetes.io/serviceaccount'
+            ]
+          },
+          'site-input': {
+            'command': ['python3', '-u', '-B', '/scripts/relay_agent_runtime_input.py'],
+            'args': ['/reviewed/site.json', '/hub/configmap.json', '/site/site.json'],
+            'mounts': [
+              'hub /hub',
+              'scripts /scripts',
+              'site /site',
+              'site-input /reviewed'
+            ]
+          },
+          'installer': {
+            'command': ['node', 'dist/scripts/vm-agent-install.js'],
+            'args': ['run', '/etc/relay-vm-agent-install/site.json', ''],
+            'mounts': [
+              'kubernetes /var/run/secrets/kubernetes.io/serviceaccount',
+              'site /etc/relay-vm-agent-install',
+              'tmp /tmp'
+            ]
+          },
+          'recovery': {
+            'command': ['python3', '-u', '-B', '/scripts/relay_agent_recovery.py'],
+            'args': [],
+            'mounts': [
+              'kubernetes /var/run/secrets/kubernetes.io/serviceaccount',
+              'scripts /scripts'
+            ]
+          }
+        }
+    # Where the site input says that Proxmox is.
+    - name: proxmox
+      expression: "{'cidr': '192.168.2.4/32', 'port': '8006'}"
+    # END GENERATED
+    - name: user
+      expression: "request.userInfo.username"
+    - name: name
+      expression: "has(object.metadata.name) ? object.metadata.name : ''"
+    - name: what
+      expression: "request.resource.resource"
+    - name: flux
+      expression: "variables.user == 'system:serviceaccount:flux-system:kustomize-controller'"
+    - name: installer
+      expression: "variables.user == 'system:serviceaccount:relay-vm-agent:relay-vm-agent-install'"
+    # Nothing but metadata changes: a finalizer, a revision, an owner. Or the Deployment controller scales the ReplicaSet of the
+    # release before, whose pod may have had another shape, and changes nothing else in it.
+    - name: same
+      expression: >-
+        request.operation == 'UPDATE' && !variables.flux &&
+        object.all(k, k in ['metadata', 'status'] || (k in oldObject && object[k] == oldObject[k]) ||
+          (k == 'spec' && variables.what == 'replicasets' &&
+           variables.user == 'system:serviceaccount:kube-system:deployment-controller' &&
+           object.spec.all(f, f == 'replicas' || (f in oldObject.spec && object.spec[f] == oldObject.spec[f])) &&
+           oldObject.spec.all(f, f == 'replicas' || f in object.spec))) &&
+        oldObject.all(k, k in ['metadata', 'status'] || k in object)
+    - name: runs
+      expression: "variables.what in ['pods', 'replicasets', 'deployments', 'jobs']"
+    - name: template
+      expression: "variables.what == 'pods' ? object : object.spec.template"
+    - name: pod
+      expression: "variables.template.spec"
+    - name: account
+      expression: "has(variables.pod.serviceAccountName) ? variables.pod.serviceAccountName : 'default'"
+    - name: containers
+      expression: "(has(variables.pod.initContainers) ? variables.pod.initContainers : []) + variables.pod.containers"
+    - name: secrets
+      expression: >-
+        (has(variables.pod.volumes) ? variables.pod.volumes : []).map(v,
+          (has(v.secret) ? [has(v.secret.secretName) ? v.secret.secretName : '?'] : []) +
+          (has(v.projected) && has(v.projected.sources) ?
+            v.projected.sources.filter(s, has(s.secret)).map(s, has(s.secret.name) ? s.secret.name : '?') : []))
+  validations:
+    - expression: >-
+        variables.same || variables.what in ['pods', 'replicasets'] ||
+        (variables.what == 'deployments' && variables.installer && variables.name == 'relay-vm-agent') ||
+        (variables.what == 'jobs' && variables.flux && variables.name in ['relay-vm-agent-install', 'relay-vm-agent-recovery']) ||
+        (variables.what == 'configmaps' && (
+          (variables.user == 'system:serviceaccount:kube-system:root-ca-cert-publisher' && variables.name == 'kube-root-ca.crt') ||
+          (variables.flux && (variables.name.startsWith('relay-vm-agent-runtime-scripts-') ||
+            variables.name.startsWith('relay-vm-agent-recovery-scripts-') ||
+            variables.name.matches('^relay-vm-agent-site-input-[0-9a-f]{12}$') ||
+            variables.name in ['relay-vm-agent-openbao-ca', 'relay-vm-agent-fleet-policy'])) ||
+          (variables.installer && (variables.name.matches('^relay-vm-agent-config-[a-z0-9]{10}$') || variables.name in [
+            'relay-vm-agent-proxmox-ca', 'relay-vm-agent-hub-client-ca', 'relay-vm-site-approval-request',
+            'relay-vm-agent-install-state'])))) ||
+        (variables.what == 'secrets' && (
+          (variables.installer && (variables.name.matches('^relay-vm-agent-installation-key-[0-9a-f]{12}$') ||
+            variables.name in ['relay-vm-agent-liveness-key', 'relay-vm-agent-enrollment-token'])) ||
+          (variables.user == 'system:serviceaccount:external-secrets:external-secrets' &&
+           variables.name == 'relay-vm-agent-proxmox-token') ||
+          (variables.user == 'system:serviceaccount:cert-manager:cert-manager' &&
+           variables.name.startsWith('relay-vm-agent-fleet-tls')))) ||
+        (variables.what == 'serviceaccounts' && (variables.name == 'default' ||
+          (variables.installer && variables.name == 'relay-vm-agent') ||
+          (variables.flux && variables.name in ['relay-vm-agent-install', 'relay-vm-agent-recovery', 'relay-vm-agent-eso']))) ||
+        (variables.what == 'services' && variables.installer && variables.name == 'relay-vm-agent') ||
+        (variables.what == 'networkpolicies' && (
+          (variables.flux && variables.name in ['relay-vm-agent-namespace', 'relay-vm-agent-install', 'relay-vm-agent-edge']) ||
+          (variables.installer && variables.name in ['relay-vm-agent-default-deny', 'relay-vm-agent-ingress-hub',
+            'relay-vm-agent-egress-dns', 'relay-vm-agent-egress-kubernetes-api', 'relay-vm-agent-egress-hub',
+            'relay-vm-agent-egress-proxmox']))) ||
+        (variables.what == 'certificates' && variables.installer && variables.name == 'relay-vm-agent-fleet-tls')
+      message: "Not an object of the VM agent, or not from its one writer: Flux or Relay's installer."
+    # The network policies select by this label. No `same` here: a label is metadata.
+    - expression: >-
+        !variables.runs || (has(variables.template.metadata.labels) &&
+        'app.kubernetes.io/name' in variables.template.metadata.labels &&
+        variables.template.metadata.labels['app.kubernetes.io/name'] == variables.account)
+      message: "The label app.kubernetes.io/name of a pod here is the name of its service account."
+    - expression: >-
+        !variables.runs || variables.same || (variables.account in variables.order &&
+        variables.containers.map(c, c.name) == variables.order[variables.account] &&
+        variables.containers.all(c,
+          (has(c.command) ? c.command : []) == variables.shapes[c.name].command &&
+          (has(c.args) ? c.args : []).map(a, a.matches('^[0-9]+$') ? '' : a) == variables.shapes[c.name].args &&
+          (has(c.volumeMounts) ? c.volumeMounts : []).all(m, m.name + ' ' + m.mountPath in variables.shapes[c.name].mounts)))
+      message: "Not the known containers of this pod, with their commands and mounts."
+    - expression: >-
+        !variables.runs || variables.same || variables.containers.all(c,
+          !has(c.env) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.workingDir) && !has(c.livenessProbe) &&
+          !has(c.startupProbe) && (!has(c.readinessProbe) || !has(c.readinessProbe.exec)))
+      message: "No variable, hook or probe of its own: each can run something else in a pod that holds a credential."
+    - expression: >-
+        !variables.runs || variables.same || (has(variables.pod.automountServiceAccountToken) &&
+        !variables.pod.automountServiceAccountToken &&
+        variables.secrets.all(names, names.all(n, variables.account == 'relay-vm-agent' &&
+          (n.matches('^relay-vm-agent-installation-key-[0-9a-f]{12}$') || n in ['relay-vm-agent-proxmox-token',
+            'relay-vm-agent-liveness-key', 'relay-vm-agent-enrollment-token', 'relay-vm-agent-fleet-tls']))))
+      message: "Only the agent's own pod mounts a Secret here, and no container gets a token that it does not name."
+    # A policy of the installer opens nothing for the installer itself, which has no way to Proxmox.
+    - expression: >-
+        variables.what != 'networkpolicies' || !variables.installer || (has(object.spec.podSelector.matchLabels) &&
+        object.spec.podSelector.matchLabels == {'app.kubernetes.io/name': 'relay-vm-agent'} &&
+        !has(object.spec.podSelector.matchExpressions))
+      message: "The installer's network policies are for the agent's pod."
+    - expression: >-
+        variables.what != 'networkpolicies' || !variables.installer || variables.name != 'relay-vm-agent-egress-proxmox' ||
+        (has(object.spec.egress) && object.spec.egress.size() == 1 && object.spec.egress.all(rule,
+          has(rule.to) && rule.to == [{'ipBlock': {'cidr': variables.proxmox.cidr}}] &&
+          has(rule.ports) && rule.ports.size() == 1 && rule.ports.all(p, p.protocol == 'TCP' && has(p.port) &&
+            string(p.port) == variables.proxmox.port && !has(p.endPort))))
+      message: "The way to Proxmox is the one address and the one port of the site input."
+    - expression: >-
+        variables.what != 'services' || variables.same || ((!has(object.spec.type) || object.spec.type == 'ClusterIP') &&
+        !has(object.spec.externalIPs))
+      message: "The agent is reached inside the cluster only."
+    - expression: >-
+        variables.what != 'certificates' || variables.same || (
+        object.spec.secretName == 'relay-vm-agent-fleet-tls' && object.spec.usages == ['server auth'] &&
+        object.spec.dnsNames == ['relay-vm-agent.relay-vm-agent.svc.cluster.local'] &&
+        (!has(object.spec.isCA) || !object.spec.isCA) && (!has(object.spec.ipAddresses) || object.spec.ipAddresses == []) &&
+        ['commonName', 'uris', 'emailAddresses', 'otherNames', 'subject', 'literalSubject'].all(k, !(k in object.spec)))
+      message: "The one certificate here is that of the agent's two listeners, for their one name."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-agent-guard-agent
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  policyName: relay-agent-guard-agent
+  validationActions: [Deny]
+---
+# These kinds are asked about in the whole cluster. For everybody but the installer the answer is yes at the first word, with
+# one exception: the level of the agent's namespace.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-agent-guard-installer
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [namespaces]
+      - apiGroups: [rbac.authorization.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [clusterroles, clusterrolebindings, roles, rolebindings]
+  variables:
+    - name: installer
+      expression: "request.userInfo.username == 'system:serviceaccount:relay-vm-agent:relay-vm-agent-install'"
+    - name: labels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: agent
+      expression: >-
+        has(object.subjects) && object.subjects.size() == 1 && object.subjects[0].kind == 'ServiceAccount' &&
+        object.subjects[0].name == 'relay-vm-agent' && object.subjects[0].namespace == 'relay-vm-agent'
+  validations:
+    - expression: >-
+        request.kind.kind != 'Namespace' || object.metadata.name != 'relay-vm-agent' ||
+        ('pod-security.kubernetes.io/enforce' in variables.labels &&
+         variables.labels['pod-security.kubernetes.io/enforce'] == 'restricted')
+      message: "The namespace relay-vm-agent keeps the Pod Security level `restricted`."
+    - expression: >-
+        !variables.installer || request.kind.kind != 'Namespace' ||
+        (object.metadata.name.matches('^relay-[0-9a-f]{8}-control$') &&
+         'pod-security.kubernetes.io/enforce' in variables.labels &&
+         variables.labels['pod-security.kubernetes.io/enforce'] == 'restricted')
+      message: "The installer makes one namespace, the control namespace of its installation, with the level `restricted`."
+    - expression: >-
+        !variables.installer || request.kind.kind != 'ClusterRole' ||
+        (object.metadata.name == 'relay-vm-agent-relay-vm-agent-cluster-uid' && !has(object.aggregationRule) &&
+         object.rules.size() == 1 && object.rules[0].verbs == ['get'] && object.rules[0].resources == ['namespaces'] &&
+         object.rules[0].apiGroups == [''] && object.rules[0].resourceNames == ['kube-system'])
+      message: "The installer makes one ClusterRole: to read the namespace kube-system, whose UID is the cluster's."
+    - expression: >-
+        !variables.installer || request.kind.kind != 'ClusterRoleBinding' ||
+        (object.metadata.name == 'relay-vm-agent-relay-vm-agent-cluster-uid' && variables.agent &&
+         object.roleRef.kind == 'ClusterRole' && object.roleRef.name == 'relay-vm-agent-relay-vm-agent-cluster-uid')
+      message: "The installer binds that one ClusterRole, to the agent alone."
+    # The label tells the namespace that the installer made from the control namespace of another Relay installation: it may
+    # create a namespace, and it may change none.
+    - expression: >-
+        !variables.installer || request.kind.kind != 'RoleBinding' ||
+        (object.metadata.name == 'relay-vm-agent-control' && variables.agent &&
+         object.roleRef.kind == 'ClusterRole' && object.roleRef.name == 'relay-vm-agent-control' &&
+         request.namespace.matches('^relay-[0-9a-f]{8}-control$') && has(namespaceObject.metadata.labels) &&
+         'app.kubernetes.io/name' in namespaceObject.metadata.labels &&
+         namespaceObject.metadata.labels['app.kubernetes.io/name'] == 'relay-vm-agent')
+      message: "The installer binds the agent's role in the control namespace that it made, and nowhere else."
+    - expression: "!variables.installer || request.kind.kind != 'Role'"
+      message: "The installer makes no Role."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-agent-guard-installer
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  policyName: relay-agent-guard-installer
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-agent-guard-hub
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: [relay]
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [configmaps]
+      - apiGroups: [cert-manager.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [certificates]
+  variables:
+    - name: installer
+      expression: "request.userInfo.username == 'system:serviceaccount:relay-vm-agent:relay-vm-agent-install'"
+  validations:
+    - expression: >-
+        !variables.installer || request.kind.kind != 'ConfigMap' || object.metadata.name == 'relay-vm-site-binding'
+      message: "The installer writes one ConfigMap of the hub: the binding of the site."
+    # A Certificate writes the Secret of whatever name it states. The hub's one comes with its own component.
+    - expression: "!variables.installer || request.kind.kind != 'Certificate'"
+      message: "The installer writes no certificate of the hub."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-agent-guard-hub
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  policyName: relay-agent-guard-hub
+  validationActions: [Deny]

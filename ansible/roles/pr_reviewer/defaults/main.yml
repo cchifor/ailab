@@ -517,6 +517,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     #   the VM agent and the hub's side of its site: the switches, the owner's policy, and what the installer may do
     - kubernetes/components/relay-vm-sites/
     - kubernetes/components/relay-fleet-policy/
+    - kubernetes/apps/relay-agent-runtime/
     #   what is planned: the identities and their rights, the site values, the modules
     - kubernetes/infra/relay-agent-identity/
     - kubernetes/infra/relay-agent-sdn/

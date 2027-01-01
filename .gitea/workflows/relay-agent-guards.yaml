@@ -1,6 +1,6 @@
 # Relay VM-per-agent provider, relay issue 1051.
 #
-# Asks a real Kubernetes API server whether the admission guards of the Relay agent VM applier admit the committed trees
+# Asks a real Kubernetes API server whether the admission guards of the Relay agent VM applier and of the VM agent admit the committed trees
 # and refuse what they are there for (scripts/relay_agent_guards_measure.py lists the cases). A unit test can read the
 # rules; only the server evaluates them.
 #
@@ -28,6 +28,10 @@ on:
       - "kubernetes/apps/relay-agent-jobs/**"
       - "kubernetes/apps/relay-agent-pairing/**"
       - "kubernetes/apps/relay-agent-release/**"
+      - "kubernetes/apps/relay-agent-runtime/**"
+      - "kubernetes/components/relay-vm-sites/client-certificate.yaml"
+      - "kubernetes/infra/relay-agent-identity/vm-agent-release.yaml"
+      - "kubernetes/infra/relay-agent-identity/relay-site-input.json"
       - "kubernetes/apps/relay-agent-source/**"
       - "kubernetes/apps/clusters/ai/flux-system/gotk-components.yaml"
       - "kubernetes/apps/clusters/ai/relay-agent-*.yaml"
@@ -67,6 +71,10 @@ on:
       - "kubernetes/apps/relay-agent-jobs/**"
       - "kubernetes/apps/relay-agent-pairing/**"
       - "kubernetes/apps/relay-agent-release/**"
+      - "kubernetes/apps/relay-agent-runtime/**"
+      - "kubernetes/components/relay-vm-sites/client-certificate.yaml"
+      - "kubernetes/infra/relay-agent-identity/vm-agent-release.yaml"
+      - "kubernetes/infra/relay-agent-identity/relay-site-input.json"
       - "kubernetes/apps/relay-agent-source/**"
       - "kubernetes/apps/clusters/ai/flux-system/gotk-components.yaml"
       - "kubernetes/apps/clusters/ai/relay-agent-*.yaml"

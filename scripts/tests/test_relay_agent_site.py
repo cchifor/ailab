@@ -227,7 +227,7 @@ class Generate(Tree):
     def test_a_decided_site_is_written_to_every_copy_from_its_one_source(self):
         self.decide()
         git = FakeGit()
-        # The two controllers follow another change's files (Controllers below), and the guards the workloads.
+        # The two controllers follow another change's files (Controllers below), and the applier's guards the workloads.
         self.assertEqual(sorted(site.render(self.root, git)),
                          sorted(set(site.GENERATED) - set(site.CONTROLLERS) - {site.guards.GUARDS}))
         self.assertEqual(site.stale(self.root, git), ([], []))
@@ -282,9 +282,11 @@ class Generate(Tree):
         site.render(self.root, git)
         node = yaml.safe_load((self.root / site.IDENTITY).read_text(encoding="utf-8"))["node"]
         self.edit(site.INVENTORY, lambda doc: self.pve_hosts(doc)[node].update(ansible_host="192.0.2.11", relay_agent_lan_address="192.0.2.11"))
-        # The address reaches the vars of the three workspaces, so the hash of each committed spec moves too.
+        # The address reaches the vars of the three workspaces, so the hash of each committed spec moves too, and the guard of the
+        # VM agent's way to Proxmox.
         self.assertEqual(sorted(site.stale(self.root, git)[0]), sorted(
-            [site.SITE_VALUES, site.PROBE_CONFIG, *site.TERRAFORM_FILES.values(), *site.TEARDOWNS.values(), site.RELAY_SITE]))
+            [site.SITE_VALUES, site.PROBE_CONFIG, *site.TERRAFORM_FILES.values(), *site.TEARDOWNS.values(), site.RELAY_SITE,
+             site.guards.AGENT_GUARDS]))
         site.render(self.root, git)
         self.edit(site.INPUTS, lambda doc: doc["release"].update(signing_key="another-key"))
         self.assertEqual(site.stale(self.root, git)[0], [site.SITE_VALUES, site.RELEASE_VALUES], "no plan depends on it")

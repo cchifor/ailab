@@ -1,7 +1,8 @@
-"""The admission guards of the Relay agent VM applier (kubernetes/apps/relay-agent-guards).
+"""The admission guards of the Relay agent VM applier and of the VM agent (kubernetes/apps/relay-agent-guards).
 
-Offline, in six parts:
-  Guards      the policies fail closed, deny, and see every namespace, Flux unit, workload and account of the four trees;
+Offline, in eight parts:
+  Guards      the policies fail closed, deny, and see every namespace, Flux unit, workload and account of the five trees;
+  TheAgent    what vm-agent.yaml says of the VM agent is what its manifests and its site input say;
   Order       no namespace, credential store or token role of this work comes before the guards;
   Measured    a change of a file that the measurement reads starts it;
   Source      everything of this work but its source is read from a commit with the forge's signature (ADR 0052, condition 8);
@@ -29,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest import mock
 
@@ -51,6 +53,7 @@ BRINGS_SOURCE = "relay-agent-source"  # the one unit that reads what nobody has 
 SOURCE_TREE = f"kubernetes/apps/{BRINGS_SOURCE}"
 VERIFIED = {"kind": "GitRepository", "name": "relay-agent-verified"}
 NAMESPACED = ("never", "workloads", "objects", "tokens")
+THE_AGENTS = ("agent", "installer", "hub")
 OUTSIDE = ("accounts", "identities", "readers")  # estate.yaml: they look at live parts of the estate
 LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
@@ -79,10 +82,10 @@ def tree_objects():
                     yield tree, doc
 
 
-class Guards(unittest.TestCase):
+class Policies(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        docs = [doc for rel in (guards.GUARDS, guards.ESTATE) for doc in yaml.safe_load_all(read(rel)) if doc]
+        docs = [doc for rel in (guards.GUARDS, guards.AGENT_GUARDS, guards.ESTATE) for doc in yaml.safe_load_all(read(rel)) if doc]
         cls.policies = {d["metadata"]["name"].removeprefix("relay-agent-guard-"): d["spec"] for d in docs
                         if d["kind"] == "ValidatingAdmissionPolicy"}
         cls.bindings = [d["spec"] for d in docs if d["kind"] == "ValidatingAdmissionPolicyBinding"]
@@ -97,10 +100,12 @@ class Guards(unittest.TestCase):
         """The quoted words of a CEL expression: names, accounts, images."""
         return set(re.findall(r"'([^']*)'", expression))
 
+
+class Guards(Policies):
     def test_every_guard_fails_closed_and_denies_without_exception(self):
-        self.assertEqual(set(self.policies), {*NAMESPACED, "stores", "units", "source", *OUTSIDE})
+        self.assertEqual(set(self.policies), {*NAMESPACED, "stores", "units", "source", *THE_AGENTS, *OUTSIDE})
         self.assertEqual(yaml.safe_load(read(posixpath.dirname(guards.GUARDS) + "/kustomization.yaml"))["resources"],
-                         [posixpath.basename(rel) for rel in (guards.GUARDS, guards.ESTATE)])
+                         [posixpath.basename(rel) for rel in (guards.GUARDS, guards.AGENT_GUARDS, guards.ESTATE)])
         self.assertEqual(self.count, 2 * len(self.policies))
         self.assertEqual({spec["failurePolicy"] for spec in self.policies.values()}, {"Fail"})
         self.assertFalse([p for p, spec in self.policies.items() if "matchConditions" in spec or "paramKind" in spec])
@@ -162,7 +167,7 @@ class Guards(unittest.TestCase):
         # What is committed is admitted, and says `suspend` itself: a stop by hand ends when Flux applies the file again.
         ours = self.words(self.variable("units", "ours")) - {"flux-system"}
         committed = [yaml.safe_load(read(f"{CLUSTER}{name}.yaml")) for name in sorted(ours)] + [yaml.safe_load(read(f"{SOURCE_TREE}/source.yaml"))]
-        self.assertEqual(len(committed), 11)
+        self.assertEqual(len(committed), 12)
         for doc in committed:
             metadata = doc["metadata"]
             self.assertFalse({*metadata.get("labels", {}), *metadata.get("annotations", {})} & set(measure.MARKS), metadata["name"])
@@ -178,14 +183,15 @@ class Guards(unittest.TestCase):
         self.assertLessEqual(running, {(ns, name) for ns, listed in names.items() for name in listed})
         images = {image for accounts in known.values() for listed in accounts.values() for image in listed}
         loose = {i for i in images if not re.search(r"@sha256:[0-9a-f]{64}$", i)}
-        self.assertLessEqual(loose, {"registry.invalid/relay-vm-provider-cli:unset"}, "an image without a digest")
+        self.assertLessEqual(loose, {"registry.invalid/relay-vm-provider-cli:unset", *(
+            guards.UNSET.format(name) for name in ("relay-vm-agent", "relay-vm-agent-install"))}, "an image without a digest")
 
     def test_the_accounts_that_may_get_a_token_are_the_credential_stores_own(self):
         stores = {f"{doc['metadata']['namespace']}/{doc['spec']['provider']['vault']['auth']['kubernetes']['serviceAccountRef']['name']}"
                   for _, doc in tree_objects() if doc["kind"] == "SecretStore"}
         rule = self.policies["tokens"]["validations"][0]["expression"]
-        self.assertEqual({w for w in self.words(rule) if re.match(r"relay-agent-.*/", w)}, stores)
-        self.assertEqual(len(stores), 3)
+        self.assertEqual({w for w in self.words(rule) if re.match(r"relay-[a-z-]+/", w)}, stores)
+        self.assertEqual(len(stores), 4)
 
     def test_no_store_of_the_cluster_reads_openbao_and_none_exists(self):
         """Who reads OpenBao has a SecretStore in its own namespace, so the rule needs no list of the ones that may not."""
@@ -299,12 +305,58 @@ class Guards(unittest.TestCase):
             self.assertTrue({(group, plural), (group, "*")} & matched, f"{doc['kind']} of {group or 'core'} is not guarded")
 
 
+class TheAgent(Policies):
+    """vm-agent.yaml: who writes each object of the VM agent's namespace, and what the installer may make elsewhere."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.tree = [doc for doc in yaml.safe_load_all("---\n".join(
+            path.read_text(encoding="utf-8") for path in sorted((REPO / guards.TREES[-1]).rglob("*.yaml"))  # with what run 2 adds
+            if path.name != "kustomization.yaml")) if doc]
+        cls.rules = "\n".join(v["expression"] for name in THE_AGENTS for v in cls.policies[name]["validations"])
+
+    def test_the_known_containers_are_the_manifests_own(self):
+        self.assertEqual(guards.agent_text(read), read(guards.AGENT_GUARDS), "run `python3 scripts/relay_agent_site.py render`")
+
+    def test_each_object_of_the_tree_has_its_writer(self):
+        """Flux may write what the tree holds in this namespace and what the generator adds to it, and the installer may not."""
+        first = " ".join(self.policies["agent"]["validations"][0]["expression"].split())
+        by_flux = self.words(" ".join(re.findall(
+            r"variables\.flux && [^&|]*?(?:'[^']*'|\[[^]]*\])(?:\) \|\| variables\.name(?:\.(?:matches|startsWith)\('[^']*'| in \[[^]]*\]))*", first)))
+        form, = [word for word in by_flux if word.startswith("^")]  # the input of a run has the run in its name
+        mine = {form if re.fullmatch(form, doc["metadata"]["name"]) else doc["metadata"]["name"] for doc in self.tree
+                if doc["metadata"].get("namespace") == guards.AGENT["namespace"]
+                and doc["kind"] in ("ConfigMap", "ServiceAccount", "NetworkPolicy", "Job")}
+        # By kustomize; once there is a policy.
+        generated = {"relay-vm-agent-runtime-scripts-", "relay-vm-agent-recovery-scripts-", "relay-vm-agent-fleet-policy"}
+        self.assertEqual(by_flux, mine | generated)
+
+    def test_the_installers_rights_are_all_named_here(self):
+        """A kind that the installer may create, here or in the cluster, is a kind that one of these policies asks about."""
+        asked = {(group, resource) for name in (*THE_AGENTS, "objects", "tokens") for rule in self.policies[name]["matchConstraints"]["resourceRules"]
+                 for group in rule["apiGroups"] for resource in rule["resources"]}
+        component = [doc for doc in yaml.safe_load_all(read("kubernetes/components/relay-vm-sites/installer-role.yaml")) if doc]
+        for doc in [*self.tree, *component]:
+            if doc["kind"] in ("Role", "ClusterRole") and doc["metadata"]["name"] == guards.INSTALL_JOB:
+                for rule in doc["rules"]:
+                    if {"create", "patch", "update"} & set(rule["verbs"]):
+                        for group in rule["apiGroups"]:
+                            self.assertLessEqual({(group, r) for r in rule["resources"]}, asked, doc["metadata"])
+
+    def test_the_root_ca_comes_from_its_controller_alone(self):
+        rule = " ".join(self.policies["agent"]["validations"][0]["expression"].split())
+        self.assertEqual(rule.count("'kube-root-ca.crt'"), 1)
+        self.assertIn("(variables.user == 'system:serviceaccount:kube-system:root-ca-cert-publisher' && "
+                      "variables.name == 'kube-root-ca.crt')", rule)
+
+
 class Admission(unittest.TestCase):
     """Every admission object of this work: the guards, and the rules that the trees bring."""
 
     @classmethod
     def setUpClass(cls):
-        cls.docs = [doc for rel in (guards.GUARDS, guards.ESTATE) for doc in yaml.safe_load_all(read(rel)) if doc] + [
+        cls.docs = [doc for rel in (guards.GUARDS, guards.AGENT_GUARDS, guards.ESTATE) for doc in yaml.safe_load_all(read(rel)) if doc] + [
             doc for _, doc in tree_objects() if doc["kind"].startswith("ValidatingAdmission")]
 
     def test_none_selects_by_a_label_that_somebody_can_take_off(self):
@@ -347,8 +399,9 @@ class Order(unittest.TestCase):
 
         for name in set(found) - {FIRST, BRINGS_SOURCE}:
             self.assertIn(FIRST, before(name), f"{name} may start before the guards")
-        self.assertEqual(before(FIRST), set())
         guard = found[FIRST]
+        self.assertNotIn("dependsOn", guard, "a rule that is wrong could hold up the unit that it waits for, and then the commit that "
+                                             "corrects the rule would never arrive")
         self.assertIs(guard["wait"], True, "a unit that does not wait is Ready before its objects are")
         self.assertEqual(guard["path"], "./" + posixpath.dirname(guards.GUARDS))
         self.assertEqual({str(s["sourceRef"]) for n, s in found.items() if n != BRINGS_SOURCE}, {str(VERIFIED)},
@@ -608,7 +661,11 @@ NAMED = re.compile(r"(?<![\w/-])(relay-agent-guard-[a-z]+|relay-agent-iac-approv
 READS_ONLY = {"PrometheusRule"}
 #: Helm templates: not YAML before Helm renders them. Their text is searched.
 TEMPLATES = "kubernetes/apps/infrastructure/helmtest/hack/smoke-chart/templates/"
-OWN = tuple(tree + "/" for tree in (*guards.TREES, posixpath.dirname(guards.GUARDS), SOURCE_TREE))
+#: The hub's side of the VM site names the agent's namespace: its policy opens a way there, and its Role is for the installer.
+OWN = tuple(tree + "/" for tree in (*guards.TREES, posixpath.dirname(guards.GUARDS), SOURCE_TREE, "kubernetes/components/relay-vm-sites"))
+#: But switch 1 of the VM site is this: the hub's one overlay builds from the one component. No other file and no other tree.
+SWITCH_1 = ("kubernetes/apps/apps/relay/kustomization.yaml", "kubernetes/components/relay-vm-sites/")
+HUB_TREE = "kubernetes/apps/apps"  # what Flux builds that overlay in
 BUILDS_FROM = ("resources", "bases", "components", "crds", "generators", "transformers", "patches", "patchesstrategicmerge",
                "patchesjson6902", "replacements")
 #: What everything here comes through, and the one file that may define it.
@@ -666,7 +723,8 @@ def walk(value):
     if isinstance(value, dict):
         for key, inner in value.items():
             yield key
-            yield from walk(inner)
+            if key != "excludedNamespaces":  # what a backup leaves out gives nobody anything
+                yield from walk(inner)
     elif isinstance(value, list):
         for inner in value:
             yield from walk(inner)
@@ -784,12 +842,51 @@ def built_from(name, raw):
                     if "\n" in target:
                         continue
                     path = posixpath.normpath(posixpath.join(posixpath.dirname(name), target)) + "/"
+                    if (name, path) == SWITCH_1:
+                        continue
                     if path.startswith(OWN) or (path.startswith(CLUSTER) and not name.startswith(CLUSTER)):
                         out.append(f"{name}: builds from {target}")
                     elif not (REPO / path).is_dir() and not (
                             target.lower().endswith((".yaml", ".yml", ".json")) and (REPO / path.rstrip("/")).is_file()):
                         out.append(f"{name}: builds from {target}, which is no directory and no YAML file of this repository")
     return out
+
+
+class Sent(unittest.TestCase):
+    """What scripts/relay_agent_guards_measure.py sends is what kustomize would, or it measures a Job that no guard knows."""
+
+    def test_every_job_that_is_sent_is_one_that_the_guards_know(self):
+        import relay_agent_guards_measure as measure
+        images = {name: f"registry.chifor.me/relay/{name}@sha256:" + "7" * 64 for name in ("vm-agent", "vm-agent-install", "vm-provider-cli")}
+
+        def later(rel):
+            """The repository after the first promotion, and with a run of the gate."""
+            text = read(rel)
+            if rel == guards.RELEASE:
+                release = yaml.safe_load(text)
+                text = yaml.safe_dump({**release, "agent_image": images["vm-agent"], "installer_image": images["vm-agent-install"]})
+            if rel == guards.SITE:
+                docs = list(yaml.safe_load_all(text))
+                site, = [doc["data"] for doc in docs if doc["metadata"]["name"] == "relay-agent-jobs-site"]
+                site.update(gate_run="r1-7", gate_image=images["vm-provider-cli"])
+                text = yaml.safe_dump_all(docs)
+            return text
+
+        for now in (read, later):
+            names, known = guards.table(now)
+            with unittest.mock.patch.object(measure, "read", now):
+                docs = [doc for tree in guards.TREES for doc in measure.documents(tree)]
+            sent = [doc for doc in docs if doc["kind"] in ("Job", "CronJob", "Deployment") and doc["metadata"]["namespace"] != "openbao"]
+            self.assertGreater(len(sent), 5)
+            for doc in sent:
+                pod, namespace = guards.pod_of(doc), doc["metadata"]["namespace"]
+                with self.subTest(name=doc["metadata"]["name"], later=now is later):
+                    self.assertIn(doc["metadata"]["name"], names[namespace])
+                    for container in (*pod.get("initContainers", ()), *pod["containers"]):
+                        self.assertIn(container["image"], known[namespace][pod["serviceAccountName"]])
+            if now is later:
+                self.assertLessEqual({images["vm-agent-install"], images["vm-provider-cli"]}, {
+                    c["image"] for doc in sent for c in (*guards.pod_of(doc).get("initContainers", ()), *guards.pod_of(doc)["containers"])})
 
 
 class Elsewhere(unittest.TestCase):
@@ -855,6 +952,9 @@ class Elsewhere(unittest.TestCase):
                 ("another key", "x.yaml", "apiVersion: v1\nkind: Secret\nmetadata: {name: relay-agent-forge-key}\n"),
                 ("our unit twice", "x.yaml", unit % ("relay-agent-guards", "./kubernetes/x")),
                 ("an overlay", "kubernetes/apps/x/kustomization.yaml", "resources: [../relay-agent-iac/vm]\n"),
+                ("the hub's VM sites in another overlay", "kubernetes/apps/apps/x/kustomization.yaml", "components: [../../../components/relay-vm-sites]\n"),
+                ("a file of them in the hub's overlay", SWITCH_1[0], "resources: [../../../components/relay-vm-sites/alert.yaml]\n"),
+                ("the agent's tree in the hub's overlay", SWITCH_1[0], "resources: [../../relay-agent-runtime]\n"),
                 ("a pod as kustomize-controller", "x.yaml", account % ("flux-system", "kustomize-controller")),
                 ("a pod as External Secrets", "x.yaml", account % ("external-secrets", "external-secrets")),
                 ("a pod as a controller of Kubernetes", "x.yaml", account % ("kube-system", "job-controller")),
@@ -899,6 +999,7 @@ class Elsewhere(unittest.TestCase):
                 ("a Job in Flux's namespace with its own account", "x.yaml", account % ("flux-system", "trueswarm-git-bootstrap")),
                 ("the breakglass token where it is known", BREAKGLASS[0], pod % "openbao" + "# x\n---\napiVersion: v1\nkind: X\nname: openbao-breakglass-token\n"),
                 ("a directory of the repository", "kubernetes/apps/x/kustomization.yaml", "resources: [../node-fstrim/base, ../tofu-controller/admission.yaml]\n"),
+                ("switch 1 of the VM site", SWITCH_1[0], "components: [../../../components/relay-vm-sites, ../../../components/relay-vm-site-approvals]\n"),
                 ("operations on something else", "x.yaml", "- {op: replace, path: /spec/replicas, value: 1}\n"),
                 ("an operation that only compares", "x.yaml", "- {op: test, path: /roleRef/name, value: x}\n"),
                 ("a Role for one Secret of OpenBao", "x.yaml", "apiVersion: a/v1\nkind: Role\nmetadata: {name: x, namespace: openbao}\n"
@@ -934,12 +1035,28 @@ class BuiltElsewhere(unittest.TestCase):
                 return FLUX_COMPONENTS
             return next((rel for rel, docs in files.items() if doc in docs), where)
 
-        cls.elsewhere = [(origin(where, doc), doc) for where, doc in cls.all
-                         if not (where + "/").startswith(OWN) and not re.fullmatch(re.escape(CLUSTER) + r"relay-agent-[a-z-]+\.yaml", where)]
+        cls.sites = [doc for path in sorted((REPO / SWITCH_1[1]).glob("*.yaml")) for doc in build.documents(path.read_text(encoding="utf-8"))]
+        cls.elsewhere = [(origin(where, doc), doc) for where, doc in cls.all if not cls.of_switch_1(where, doc)
+                         and not (where + "/").startswith(OWN) and not re.fullmatch(re.escape(CLUSTER) + r"relay-agent-[a-z-]+\.yaml", where)]
+
+    @classmethod
+    def of_switch_1(cls, where, doc):
+        """An object of the component of the VM site, in the tree of the hub, as its file says it. What something changed on the way is none."""
+        return where == HUB_TREE and doc in cls.sites
 
     def test_no_object_that_flux_applies_reaches_into_these_namespaces(self):
         self.assertGreater(len(self.elsewhere), 600)
         self.assertEqual([p for name, doc in self.elsewhere for p in judged(name, list(walk(doc)), {doc["kind"]})], [])
+
+    def test_switch_1_of_the_vm_site_brings_its_objects_as_their_files_say_and_no_other(self):
+        """While the switch is off none of them is built, and this says all the same what will be let through."""
+        ours = [doc for doc in self.sites if "apiVersion" in doc and judged(HUB_TREE, list(walk(doc)), {doc["kind"]})]
+        self.assertGreater(len(ours), 2)
+        for doc in ours:
+            with self.subTest(kind=doc["kind"], name=doc["metadata"]["name"]):
+                self.assertTrue(self.of_switch_1(HUB_TREE, doc))
+                self.assertFalse(self.of_switch_1("kubernetes/apps/infrastructure", doc))
+                self.assertFalse(self.of_switch_1(HUB_TREE, {**doc, "metadata": {**doc["metadata"], "labels": {"x": "y"}}}))
 
     def test_what_everything_comes_through_is_built_once_and_as_its_file_says(self):
         for (kind, name), rel in ROOTS.items():
@@ -1013,20 +1130,27 @@ class BuiltElsewhere(unittest.TestCase):
                 self.assertEqual(built, sorted(approval.built(REPO / path), key=by_name))
 
     def test_the_hub_gets_the_reviewed_vm_sites_from_one_tree(self):
-        """scripts/relay_agent_pairing.py builds the hub's tree and no other. A second unit with a ConfigMap of that name would write it in
-        turn with the first one."""
+        """scripts/relay_agent_pairing.py builds the hub's tree and no other. A second unit with one of these objects would write it in
+        turn with the first one: the ConfigMap of the reviewed file, the Secret that the hub reads, and what fills the one from the other."""
         import relay_agent_pairing as pairing
+        name = "relay-vm-site-approvals"
 
         def given(objects):
-            return [(where, {key: o[key] for key in ("data", "binaryData") if o.get(key)}) for where, doc in objects
-                    for o in build.embedded(doc, ("ConfigMap",))
-                    if (o["metadata"].get("name"), o["metadata"].get("namespace")) == ("relay-vm-site-approvals", "relay")]
-        reviewed = (pairing.HUB_BUILT, {"data": {"approvals.json": read(pairing.APPROVALS)}})
+            return [(where, o["kind"], o.get("data")) for where, doc in objects
+                    for o in build.embedded(doc, ("ConfigMap", "Secret", "ExternalSecret")) if o["metadata"].get("namespace") == "relay"
+                    and name in (o["metadata"].get("name"), ((o.get("spec") or {}).get("target") or {}).get("name"))]
+        reviewed = [(pairing.HUB_BUILT, "ConfigMap", {"approvals.json": read(pairing.APPROVALS)})]
+        if pairing.approver(REPO) is not None:
+            reviewed.append((pairing.HUB_BUILT, "ExternalSecret", None))
+        included = f"components/{name}\n" in read(pairing.HUB_OVERLAY)
+        self.assertLessEqual(pairing.switched_on(REPO), included)
         found = given(self.all)
-        self.assertEqual(found, [reviewed] if pairing.switched_on(REPO) else [])
-        second = {"kind": "ConfigMap", "metadata": {"name": "relay-vm-site-approvals", "namespace": "relay"}, "data": {"approvals.json": "{}"}}
-        for doc in (second, {"kind": "HelmRelease", "spec": {"values": {"extraObjects": [second]}}}):
-            self.assertEqual(given([*self.all, ("another/unit", doc)]), [*found, ("another/unit", {"data": {"approvals.json": "{}"}})])
+        self.assertCountEqual(found, reviewed if included else [])
+        for second in ({"kind": "ConfigMap", "data": {"approvals.json": "{}"}}, {"kind": "Secret"}, {"kind": "ExternalSecret"},
+                       {"kind": "ExternalSecret", "metadata": {"name": "x"}, "spec": {"target": {"name": name}}}):
+            second = {**second, "metadata": {"name": name, **second.get("metadata", {}), "namespace": "relay"}}
+            for doc in (second, {"kind": "HelmRelease", "spec": {"values": {"extraObjects": [second]}}}):
+                self.assertEqual(given([*self.all, ("another/unit", doc)]), [*found, ("another/unit", second["kind"], second.get("data"))])
 
     def test_nobody_new_is_an_administrator(self):
         """By the rules of a role and not by its name: scripts/relay_agent_final_cut.py asks the same of the live cluster."""
@@ -1166,6 +1290,12 @@ class BuiltInCi(unittest.TestCase):
         for text in (template, *(template.replace("roleRef", key) for key in ('"role\\u0052ef"', '"role\\x52ef"', '"role\\U00000052ef"'))):
             with self.subTest(text), self.assertRaisesRegex(build.Problem, "a roleRef cannot be read"):
                 list(build.embedded({"values": [text]}, ("ClusterRoleBinding",)))
+        # The expression of an admission rule asks about a binding and is none. In any other object the same words are the error.
+        rule = {"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicy", "metadata": {"name": "x"},
+                "spec": {"validations": [{"expression": "!variables.one || request.kind.kind != 'RoleBinding' || object.roleRef.name == 'x'"}]}}
+        self.assertEqual(list(build.embedded([rule], ("RoleBinding", "ClusterRoleBinding"))), [])
+        with self.assertRaisesRegex(build.Problem, "a roleRef cannot be read"):
+            list(build.embedded([{**rule, "kind": "ConfigMap"}], ("RoleBinding",)))
 
 
 if __name__ == "__main__":

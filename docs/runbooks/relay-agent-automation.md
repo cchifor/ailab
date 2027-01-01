@@ -696,7 +696,7 @@ step 7 waits until the operator has looked at the new hub: the pod, the digest o
 | 23 | The bootstrap's objects go | 25 | The tokens, before OpenBao forgets who may read them |
 | 24 | `teardown: the OpenBao side absent`, `teardown: the namespaces may go`, and last the files | 24 | The provision Job; the garbage collection of Flux |
 | any time | When its cause happens | 20, 21, 22, 23, 28, 29, 43, 46 | A create that never settled, an orphan, a rotation, a lost passphrase, a stop for heat, new facts of the hosts, an approval that stands too long, a signature tag that is not the release workflow's |
-| R2 | Pairing by a commit | 30, 31 | The unit `relay-agent-pairing` |
+| R2 | Pairing by a commit | 30, 31 | The units `relay-agent-runtime` and `relay-agent-pairing` |
 
 ## The sittings
 

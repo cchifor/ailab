@@ -248,7 +248,7 @@ class FluxKustomizations(unittest.TestCase):
         for name, spec in units.items():
             self.assertIsInstance(spec.get("suspend", False), bool, f"{name}: said in one place, as a word")
             if not spec.get("suspend", False):
-                for needed in (d["name"] for d in spec["dependsOn"]):
+                for needed in (d["name"] for d in spec.get("dependsOn", ())):
                     self.assertFalse(units.get(needed, {}).get("suspend", False), f"{name} runs and {needed} does not")
 
     def test_paths_order_and_wait(self):
