@@ -13,14 +13,17 @@ kind: Kustomization
 #                               NIBE_OIDC_CLIENT_SECRET (byte-identical to the same key in
 #                               apps/keycloak/keycloak-secrets.sops.yaml, which the same change adds, together with
 #                               realm-nibe.json in that kustomization's realm generator), NIBE_SESSION_SECRET and
-#                               NIBE_SETTINGS_ENCRYPTION_KEY (its own value: without it the app derives the key that
-#                               encrypts the heat-pump credential on its volume from the session secret, so rotating
-#                               sessions would lose that credential). Its metadata carries the label
-#                               velero.io/exclude-from-backup: "true", so Velero leaves it out of every backup.
+#                               NIBE_SETTINGS_ENCRYPTION_KEY (its own value: without it the app keeps the key that
+#                               encrypts the heat-pump credential in a file on its own volume, /data/.settings.key;
+#                               backend/app/config.py at the pinned commit). All three keys are required. Its metadata
+#                               carries the label velero.io/exclude-from-backup: "true", so Velero leaves it out of every
+#                               backup.
 # and lists both under `resources`.
 #
 # THE LABEL GOES INTO nibe-auth.sops.yaml ITSELF, in the Secret's own metadata, not into a kustomize patch or `labels`
 # here: the label belongs with the Secret's own definition, so no patch can drop it.
-# scripts/tests/test_nibe_manifests.py (Backups) refuses a nibe-auth without the label, and a running nibe-git-auth
-# without a nibe-auth.
+# Admission keeps it there: nibe-fence-objects (infrastructure/nibe-operator/admission-guards.yaml) refuses any create
+# or update of nibe-auth, from any writer, that leaves the label out or changes it.
+# scripts/tests/test_nibe_manifests.py (Backups) refuses a nibe-auth without the label or without any of the three keys,
+# and a running nibe-git-auth without a nibe-auth.
 resources: []

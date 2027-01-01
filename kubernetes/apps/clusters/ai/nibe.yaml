@@ -8,7 +8,8 @@
 # BOTH OBJECTS ARE SUSPENDED until (1) nibe-git-auth has applied the deploy key and the app's auth Secret, and realm
 # nibe is imported (apps/keycloak/kustomization.yaml), and (2) the app's blocking changes from its review are merged in
 # cchifor/nibe. ref.commit already names a commit of the app's main, the merge of #3 (after #2). Activation = one
-# reviewed PR that drops `suspend: true` from the GitRepository AND the Kustomization.
+# reviewed PR that drops `suspend: true` from the GitRepository AND the Kustomization, and sets host nibe's smoke
+# entries in kubernetes/edge/hostnames.yaml to the app's answers (200, 303), in place of the edge's 502.
 #
 # EVERY APP VERSION COMES THROUGH A PR HERE: the GitRepository follows a pinned commit, not the app's branch. This app is
 # the one workload allowed to reach the heat pump (infrastructure/nibe-operator/heat-pump-egress.yaml), so a new commit
@@ -16,6 +17,10 @@
 # the new commit with both values files and this repo's inline values (apps/nibe/helmrelease.yaml), checks that the
 # Deployment still carries the agent-node pin, and brings the render's copies in scripts/tests/test_nibe_manifests.py
 # (CHART_POD, CHART_NETPOL, CHART_RENDERED_AT) up to date: the namespace's admission fence holds the chart to them.
+# The same PR restates the DNS-names check: at the new commit the app's server looks up only the issuer's host
+# (NIBE_OIDC_ISSUER, no NIBE_OIDC_INTERNAL_URL) and reaches the heat pump by IP address, so the four names of
+# infrastructure/nibe-operator/oidc-egress.yaml are still all it resolves (OidcEgress in the tests derives them from
+# the render; a new outbound name is a change to that policy, in the same PR).
 #
 # THE BOUNDARY: helm-controller renders the app's chart as nibe/nibe-helm (infrastructure/nibe-operator/
 # helm-applier-rbac.yaml), a Role in `nibe` alone, never as itself (cluster-admin). Admission (admission-guards.yaml)

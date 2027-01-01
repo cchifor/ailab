@@ -15,7 +15,8 @@
 #   Kubernetes                     ReplicaSets (deployment-controller), Pods (replicaset-controller), ServiceAccount default
 # A Flux unit is known by the labels kustomize.toolkit.fluxcd.io/name and /namespace, which kustomize-controller writes on
 # every object it applies (relay-agent-guard-units refuses a Kustomization that would set them by hand). An UPDATE that
-# changes only metadata is admitted from anybody, so the controllers can add their finalizers and annotations.
+# changes only metadata is admitted from anybody, so the controllers can add their finalizers and annotations; the one
+# exception is nibe-auth's label velero.io/exclude-from-backup: "true", which every write keeps (nibe-fence-objects).
 # Deletes are matched for the two CiliumNetworkPolicies alone (nibe-fence-deletes).
 #
 # WHAT THESE GUARDS DO NOT CLAIM. helm-controller renders the chart as nibe-helm, so the chart itself acts with the
@@ -28,10 +29,11 @@
 # connect with a node's address whatever a guard here admits: they are cluster-administrator trust.
 #
 #   nibe-helmrelease-scope  HelmReleases: from Flux's unit nibe alone (anybody else may only set spec.suspend: true, never
-#                           clear it); as nibe/nibe-helm, into nibe; the chart ./deploy/helm/nibe of GitRepository
-#                           flux-system/nibe, with its two values files in order; the inline values exactly the
-#                           agent-node pin and networkPolicy.allowDns: false; no other spec field, so no valuesFrom,
-#                           postRenderers, commonMetadata, kubeConfig or chartRef.
+#                           clear it); named nibe, release nibe; as nibe/nibe-helm, into nibe; the chart ./deploy/helm/nibe
+#                           of GitRepository flux-system/nibe, reconciled by Revision, with its two values files in order;
+#                           the inline values exactly the agent-node pin and networkPolicy.allowDns: false; no
+#                           upgrade.preserveValues: true; no other spec field, so no valuesFrom, postRenderers,
+#                           commonMetadata, kubeConfig or chartRef.
 #   nibe-service-exposure   ClusterIP Services only, no externalIPs. The way in is the edge proxy, behind Cloudflare Access
 #                           (kubernetes/edge/hostnames.yaml `nibe`), and the pods admit the proxy alone
 #                           (ingress-edge-proxy-only.yaml). quota.yaml also counts LoadBalancers and NodePorts at 0.
@@ -49,6 +51,7 @@
 #                           their writer above, by name. The one RoleBinding binds Role nibe-helm-applier to nibe-helm
 #                           alone. The chart's NetworkPolicy allows egress only to the heat pump on TCP 8443, and ingress
 #                           only from the edge proxy; the pods' DNS is oidc-egress.yaml's, for id.chifor.me alone.
+#                           nibe-auth keeps the label velero.io/exclude-from-backup: "true" on every write, from anybody.
 #   nibe-fence-tokens       TokenRequests for nibe's ServiceAccounts: from a kubelet, for a pod, alone. For nibe-helm from
 #                           nobody: helm-controller impersonates it and needs no token.
 #   nibe-fence-deletes      the two CiliumNetworkPolicies are deleted by Flux's unit nibe-operator (its prune) or by the
@@ -70,7 +73,8 @@
 # whose volume it restores. The restore is a break-glass (docs/runbooks/nibe.md): suspend Flux's unit nibe-operator,
 # delete those three bindings, restore, then resume the unit, which applies them again. Admitting velero-server instead
 # would still leave its helper container refused, and would add a writer to every list here for a rare, supervised act.
-# nibe-auth is not in the backups at all (velero.io/exclude-from-backup); Flux's unit nibe-git-auth applies it again.
+# nibe-auth is not in the backups at all (velero.io/exclude-from-backup, which nibe-fence-objects holds on every write);
+# Flux's unit nibe-git-auth applies it again.
 #
 # A CHANGE TO THIS FILE is proven after it applies with server-side dry runs (PR #3034, Order step 2; they persist
 # nothing) of objects the rules admit as well as of objects they refuse, not by the tests alone:
@@ -150,6 +154,17 @@ spec:
       message: >-
         HelmReleases in nibe install release nibe from ./deploy/helm/nibe with values.yaml, then values/ailab.yaml, and
         nothing else (no ignoreMissingValuesFiles, no verify).
+    - expression: "object.metadata.name == 'nibe'"
+      message: "The one HelmRelease in nibe is named nibe, as in kubernetes/apps/nibe."
+    # The CRD defaults an unset reconcileStrategy to ChartVersion, which this refuses.
+    - expression: >-
+        has(object.spec.chart) && has(object.spec.chart.spec.reconcileStrategy) &&
+        object.spec.chart.spec.reconcileStrategy == 'Revision'
+      message: "HelmReleases in nibe set chart.spec.reconcileStrategy: Revision, as in kubernetes/apps/nibe."
+    - expression: >-
+        !has(object.spec.upgrade) || !has(object.spec.upgrade.preserveValues) ||
+        object.spec.upgrade.preserveValues == false
+      message: "HelmReleases in nibe do not set upgrade.preserveValues: true; each upgrade takes the values given here."
     # The API server compiles CEL with homogeneous list and map literals: dyn() marks the mixed entries of the one
     # matchExpressions item.
     - expression: >-
@@ -466,6 +481,14 @@ spec:
       message: >-
         Secrets in nibe: nibe-auth from Flux's unit nibe-git-auth, and the release records of release nibe from
         helm-controller as nibe-helm. Nothing else, from nobody else.
+    # Held on every write, from every writer, a metadata-only update included: `same` does not admit it.
+    - expression: >-
+        variables.what != 'secrets' || variables.name != 'nibe-auth' ||
+        ('velero.io/exclude-from-backup' in variables.labels &&
+        variables.labels['velero.io/exclude-from-backup'] == 'true')
+      message: >-
+        Secret nibe-auth in nibe carries the label velero.io/exclude-from-backup: "true" on every create and update, from
+        every writer; an update that removes or changes it is refused.
     - expression: >-
         variables.what != 'serviceaccounts' || variables.same ||
         (variables.unit == 'nibe-operator' && variables.name == 'nibe-helm') ||

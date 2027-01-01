@@ -238,6 +238,16 @@ class OidcEgress(unittest.TestCase):
         self.assertCountEqual(peers, ["cloudflared", "edge-proxy"])
 
 
+def smoke_for(unit_spec):
+    """The registry's smoke entries for host nibe while Flux's unit nibe has `unit_spec`: the edge's own 502 while the
+    release is suspended (no Service), the app's answers once it runs."""
+    if unit_spec.get("suspend") is True:
+        return [{"path": "/", "status": 502}, {"path": "/auth/login", "status": 502}]
+    return [{"path": "/", "status": 200},
+            {"path": "/auth/login", "status": 303,
+             "location_contains": "https://id.chifor.me/realms/nibe/protocol/openid-connect/auth"}]
+
+
 class Edge(unittest.TestCase):
     def setUp(self):
         self.reg = yaml.safe_load((ROOT / "kubernetes/edge/hostnames.yaml").read_text(encoding="utf-8"))
@@ -252,10 +262,18 @@ class Edge(unittest.TestCase):
         self.assertNotIn("authelia_group", h)
         self.assertEqual(h["backend"], {"url": "http://nibe.nibe.svc.cluster.local:80"})
         self.assertTrue(h.get("publish", True))
-        # anonymous: the SPA (its login page), and /auth/login starts the realm's sign-in
-        self.assertIn({"path": "/", "status": 200}, h["smoke"])
-        self.assertIn({"path": "/auth/login", "status": 303,
-                       "location_contains": "https://id.chifor.me/realms/nibe/protocol/openid-connect/auth"}, h["smoke"])
+        self.assertEqual(h["smoke"], smoke_for(one(CLUSTER / "nibe.yaml", "Kustomization")["spec"]))
+
+    def test_the_smoke_follows_the_release(self):
+        # suspended: no Service, so the edge answers 502; resumed: the SPA (its login page), and /auth/login starts the
+        # realm's sign-in
+        self.assertEqual(smoke_for({"suspend": True}), [{"path": "/", "status": 502},
+                                                        {"path": "/auth/login", "status": 502}])
+        for spec in ({}, {"suspend": False}):
+            self.assertEqual(smoke_for(spec), [
+                {"path": "/", "status": 200},
+                {"path": "/auth/login", "status": 303,
+                 "location_contains": "https://id.chifor.me/realms/nibe/protocol/openid-connect/auth"}])
 
     def test_no_authelia(self):
         conf = (ROOT / "kubernetes/apps/apps/auth/configuration.yml").read_text(encoding="utf-8")
@@ -299,6 +317,24 @@ BOOTSTRAP = ROOT / "kubernetes/apps/nibe-bootstrap"
 PLACEHOLDER = "${NIBE_OIDC_CLIENT_SECRET}"
 
 
+NIBE_AUTH_KEYS = {"NIBE_OIDC_CLIENT_SECRET", "NIBE_SESSION_SECRET", "NIBE_SETTINGS_ENCRYPTION_KEY"}
+
+
+def realm_nibe_imported(files):
+    """Whether the keycloak-realms generator's `files` import realm nibe. A kustomize entry is `path` or `key=path`; it
+    imports the realm when its key or its path names realm-nibe.json, or when the file holds the client-secret
+    placeholder of realm nibe (a copy under another name)."""
+    for entry in files:
+        key, sep, path = entry.partition("=")
+        if not sep:
+            key, path = "", key
+        target = KEYCLOAK / path
+        if "realm-nibe.json" in (key, Path(path).name) or (
+                target.is_file() and PLACEHOLDER in target.read_text(encoding="utf-8")):
+            return True
+    return False
+
+
 def sops_keys(path, name):
     """The stringData/data key names of Secret `name` in a SOPS file (names are plaintext, values ENC[...])."""
     if not path.exists():
@@ -340,17 +376,34 @@ class KeycloakRealm(unittest.TestCase):
         self.assertEqual(text.count('"secret"'), 1)
         self.assertNotRegex(text, r'"(password|value|hashedSaltedValue)"\s*:')
 
+    def test_the_tripwire_reads_every_form_of_a_generator_entry(self):
+        for files, want in ((["realm-relay.json", "realm-llm-router.json"], False), (["x.json=realm-relay.json"], False),
+                            (["realm-nibe.json"], True), (["realm-nibe.json=realm-nibe.json"], True),
+                            (["nibe.json=realm-nibe.json"], True), (["./realm-nibe.json"], True),
+                            (["realm-nibe.json=realm-relay.json"], True), (["a.json=../keycloak/realm-nibe.json"], True)):
+            with self.subTest(files=files):
+                self.assertIs(realm_nibe_imported(files), want)
+
     def test_imported_only_with_its_secret(self):
-        # Listing the realm without NIBE_OIDC_CLIENT_SECRET in Keycloak's Secret would import the literal placeholder
-        # as the client secret, and the import never revisits a realm. The app's copy must be there too.
+        # Listing the realm (under any key or path) without NIBE_OIDC_CLIENT_SECRET in Keycloak's Secret would import
+        # the literal placeholder as the client secret, and the import never revisits a realm. The app's copy must be
+        # there too, with the app's other two keys, and Keycloak's container takes the variable by a required
+        # secretKeyRef (no `optional`), so the pod does not start without it.
         # This sees key NAMES only (the values are encrypted). That both copies hold the same value is checked at
         # activation, by comparing their digests (the PR's activation step): that comparison is the real check.
-        if "realm-nibe.json" not in self.realms:
+        if not realm_nibe_imported(self.realms):
             return
         self.assertIn("NIBE_OIDC_CLIENT_SECRET", sops_keys(KEYCLOAK / "keycloak-secrets.sops.yaml", "keycloak-secrets"))
-        self.assertIn("NIBE_OIDC_CLIENT_SECRET", sops_keys(BOOTSTRAP / "nibe-auth.sops.yaml", "nibe-auth"))
+        self.assertLessEqual(NIBE_AUTH_KEYS, sops_keys(BOOTSTRAP / "nibe-auth.sops.yaml", "nibe-auth"))
         self.assertIn("nibe-auth.sops.yaml", yaml.safe_load((BOOTSTRAP / "kustomization.yaml").read_text(
             encoding="utf-8"))["resources"])
+        (kc,) = one(KEYCLOAK / "keycloak.yaml", "Deployment")["spec"]["template"]["spec"]["containers"]
+        refs = [e.get("valueFrom", {}).get("secretKeyRef") for e in kc.get("env") or []
+                if e["name"] == "NIBE_OIDC_CLIENT_SECRET"]
+        self.assertEqual(len(refs), 1, "Keycloak's container takes NIBE_OIDC_CLIENT_SECRET by one secretKeyRef")
+        self.assertEqual({k: v for k, v in (refs[0] or {}).items() if k != "optional"},
+                         {"name": "keycloak-secrets", "key": "NIBE_OIDC_CLIENT_SECRET"})
+        self.assertIsNot((refs[0] or {}).get("optional"), True)
 
 
 APP = ROOT / "kubernetes/apps/nibe"
@@ -1073,6 +1126,16 @@ def helmrelease(unit="nibe"):
     return from_unit(hr, unit) if unit else hr
 
 
+BACKUP_LABEL = "velero.io/exclude-from-backup"
+
+
+def nibe_auth():
+    """Secret nibe-auth as nibe-bootstrap declares it: its own label keeps it out of Velero's backups."""
+    auth = thing("Secret", "nibe-auth", type="Opaque", data={"k": "YQ=="})
+    auth["metadata"]["labels"] = {BACKUP_LABEL: "true"}
+    return auth
+
+
 def chart_objects():
     """What the chart renders, as helm-controller creates it as nibe-helm."""
     return [workload("Deployment", CHART_POD, "nibe"), thing("ServiceAccount", "nibe", automountServiceAccountToken=False),
@@ -1239,8 +1302,7 @@ class NamespaceFence(unittest.TestCase):
         self.assertLessEqual({("ServiceAccount", "nibe-helm"), ("Role", "nibe-helm-applier"),
                               ("RoleBinding", "nibe-helm-applier"), ("CiliumNetworkPolicy", "nibe-oidc-egress"),
                               ("CiliumNetworkPolicy", "nibe-ingress-edge-proxy-only")}, seen)
-        auth = thing("Secret", "nibe-auth", type="Opaque", data={"k": "YQ=="})
-        self.assertEqual(verdicts(from_unit(auth, "nibe-git-auth"), FLUX), {})
+        self.assertEqual(verdicts(from_unit(nibe_auth(), "nibe-git-auth"), FLUX), {})
         self.assertEqual(verdicts(thing("ServiceAccount", "default"), KCM + "service-account-controller"), {})
         self.assertEqual(verdicts(from_unit(helmrelease(None), "nibe"), FLUX), {})
 
@@ -1329,15 +1391,14 @@ class NamespaceFence(unittest.TestCase):
                    "from helm-controller as nibe-helm. Nothing else, from nobody else.")
         stash = thing("Secret", "stash", type="Opaque", stringData={"token": "x"})
         for obj, user in ((stash, CHART), (from_unit(stash, "other"), FLUX), (from_unit(stash, "nibe-git-auth"), FLUX),
-                          (stash, "admin"), (thing("Secret", "nibe-auth", type="Opaque"), "admin"),
-                          (from_unit(thing("Secret", "nibe-auth", type="Opaque"), "nibe-operator"), FLUX),
+                          (stash, "admin"), (nibe_auth(), "admin"), (from_unit(nibe_auth(), "nibe-operator"), FLUX),
                           (thing("Secret", "sh.helm.release.v1.other.v1", type="helm.sh/release.v1"), CHART),
                           (thing("Secret", "sh.helm.release.v1.nibe.v1", type="Opaque"), CHART),
                           (thing("Secret", "sh.helm.release.v1.nibe.v1", type="helm.sh/release.v1"), HELM)):
             with self.subTest(name=obj["metadata"]["name"], user=user):
                 self.assertEqual(verdicts(obj, user).get("nibe-fence-objects"), [secrets])
         # a label by hand is metadata: admitted; new data is not
-        auth = from_unit(thing("Secret", "nibe-auth", type="Opaque", data={"k": "YQ=="}), "nibe-git-auth")
+        auth = from_unit(nibe_auth(), "nibe-git-auth")
         labelled, rewritten = copy.deepcopy(auth), copy.deepcopy(auth)
         labelled["metadata"]["labels"]["x"] = "y"
         rewritten["data"]["k"] = "Yg=="
@@ -1347,6 +1408,59 @@ class NamespaceFence(unittest.TestCase):
         for obj, user in ((thing("ServiceAccount", "nibe-helm"), CHART), (thing("ServiceAccount", "x"), CHART),
                           (from_unit(thing("ServiceAccount", "nibe"), "other"), FLUX)):
             self.assertEqual(verdicts(obj, user), {"nibe-fence-objects": [accounts]}, (obj["metadata"]["name"], user))
+
+    def test_nibe_auth_keeps_its_backup_label(self):
+        # Refused from every writer, as a create and as a metadata-only update: nibe-auth without the label, or with
+        # another value. Admitted: its unit's apply with the label, and any other label change that keeps it.
+        kept = ('Secret nibe-auth in nibe carries the label velero.io/exclude-from-backup: "true" on every create and '
+                "update, from every writer; an update that removes or changes it is refused.")
+        auth = from_unit(nibe_auth(), "nibe-git-auth")
+        self.assertEqual(verdicts(auth, FLUX), {})
+        dropped, changed, other = copy.deepcopy(auth), copy.deepcopy(auth), copy.deepcopy(auth)
+        del dropped["metadata"]["labels"][BACKUP_LABEL]
+        changed["metadata"]["labels"][BACKUP_LABEL] = "false"
+        other["metadata"]["labels"]["x"] = "y"
+        no_labels = copy.deepcopy(auth)
+        del no_labels["metadata"]["labels"]
+        for user in (CHART, HELM, FLUX, "admin", KCM + "generic-garbage-collector"):
+            for what, new in (("dropped", dropped), ("changed", changed), ("no labels at all", no_labels)):
+                with self.subTest(user=user, what=what):
+                    self.assertIn(kept, verdicts(new, user, "UPDATE", auth).get("nibe-fence-objects", []))
+            with self.subTest(user=user, what="another label"):
+                self.assertEqual(verdicts(other, user, "UPDATE", auth), {})
+        for what, new in (("dropped", dropped), ("changed", changed)):  # its own unit, on create
+            with self.subTest(what=what, op="CREATE"):
+                self.assertEqual(verdicts(new, FLUX), {"nibe-fence-objects": [kept]})
+        # the label rule holds nibe-auth alone: a release record has no such label
+        self.assertEqual(verdicts(thing("Secret", "sh.helm.release.v1.nibe.v1", type="helm.sh/release.v1"), CHART), {})
+
+    def test_one_helmrelease_by_revision_without_preserved_values(self):
+        # Refused, from Flux's unit nibe too: another name for release nibe, another reconcileStrategy (unset is the
+        # CRD's ChartVersion), and upgrade.preserveValues: true. Admitted: preserveValues false.
+        named = "The one HelmRelease in nibe is named nibe, as in kubernetes/apps/nibe."
+        revision = "HelmReleases in nibe set chart.spec.reconcileStrategy: Revision, as in kubernetes/apps/nibe."
+        preserve = ("HelmReleases in nibe do not set upgrade.preserveValues: true; each upgrade takes the values given "
+                    "here.")
+        hr = helmrelease()
+        self.assertEqual(hr["metadata"]["name"], "nibe")
+        self.assertEqual(hr["spec"]["chart"]["spec"]["reconcileStrategy"], "Revision")
+        self.assertNotIn("preserveValues", hr["spec"].get("upgrade", {}))
+        cases = {
+            "another name": (lambda h: h["metadata"].update(name="nibe-2"), named),
+            "ChartVersion": (lambda h: h["spec"]["chart"]["spec"].update(reconcileStrategy="ChartVersion"), revision),
+            "no reconcileStrategy": (lambda h: h["spec"]["chart"]["spec"].pop("reconcileStrategy"), revision),
+            "preserveValues": (lambda h: h["spec"]["upgrade"].update(preserveValues=True), preserve),
+            "preserveValues alone": (lambda h: h["spec"].update(upgrade={"preserveValues": True}), preserve),
+        }
+        for what, (change, message) in cases.items():
+            h = helmrelease()
+            change(h)
+            for user, op, old in ((FLUX, "CREATE", None), (FLUX, "UPDATE", helmrelease())):
+                with self.subTest(what, op=op):
+                    self.assertIn(message, verdicts(h, user, op, old).get("nibe-helmrelease-scope", []))
+        kept = helmrelease()
+        kept["spec"]["upgrade"]["preserveValues"] = False
+        self.assertEqual(verdicts(kept, FLUX), {})
 
     def test_no_network_policy_but_the_charts_own(self):
         netpol = ("The one NetworkPolicy in nibe is the chart's, and it allows egress only to the heat pump "
@@ -1665,6 +1779,12 @@ def unlabelled(found):
             if ((d.get("metadata") or {}).get("labels") or {}).get("velero.io/exclude-from-backup") != "true"]
 
 
+def without_all_keys(found):
+    """The files among `found` whose nibe-auth lacks one of the app's three keys (stringData or data)."""
+    return [str(path) for path, d in found
+            if not NIBE_AUTH_KEYS <= set(d.get("stringData") or {}) | set(d.get("data") or {})]
+
+
 class Backups(unittest.TestCase):
     """Velero's nightly schedules take namespace nibe with filesystem backup: the volume is in them, nibe-auth is not
     (its own label). kubernetes/apps/nibe-bootstrap/kustomization.yaml says where the label goes."""
@@ -1677,6 +1797,18 @@ class Backups(unittest.TestCase):
         good = copy.deepcopy(bare)
         good["metadata"]["labels"] = {"velero.io/exclude-from-backup": "true"}
         self.assertEqual(unlabelled([("bare", bare), ("other", other), ("good", good)]), ["bare", "other"])
+
+    def test_nibe_auth_holds_all_three_keys(self):
+        # NIBE_OIDC_CLIENT_SECRET, NIBE_SESSION_SECRET and NIBE_SETTINGS_ENCRYPTION_KEY, in every nibe-auth declared
+        # (key names; the values are encrypted)
+        self.assertEqual(without_all_keys(nibe_auth_declarations()), [])
+        full = {"kind": "Secret", "metadata": {"name": "nibe-auth"}, "stringData": dict.fromkeys(NIBE_AUTH_KEYS, "x")}
+        cases = [("full", full), ("as data", {**full, "stringData": None, "data": dict.fromkeys(NIBE_AUTH_KEYS, "eA==")})]
+        for key in sorted(NIBE_AUTH_KEYS):
+            cut = copy.deepcopy(full)
+            del cut["stringData"][key]
+            cases.append((key, cut))
+        self.assertEqual(without_all_keys(cases), sorted(NIBE_AUTH_KEYS))
 
     def test_nibe_git_auth_runs_only_with_nibe_auth_declared(self):
         unit = one(CLUSTER / "nibe-git-auth.yaml", "Kustomization", "nibe-git-auth")

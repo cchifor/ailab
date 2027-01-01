@@ -4,6 +4,9 @@ The NIBE heat-pump app at nibe.chifor.me: Flux units `nibe-operator`, `nibe-git-
 (`kubernetes/apps/clusters/ai/nibe*.yaml`), the namespace's guards in
 `kubernetes/apps/infrastructure/nibe-operator/admission-guards.yaml`.
 
+Every command here names its context: `kubectl --context admin@ai`, `flux --context admin@ai`,
+`velero --kubecontext admin@ai`. The default context of the workstation's kubeconfig is another cluster.
+
 ## What the backups hold
 
 Both nightly Velero schedules (`kubernetes/apps/backup/velero/helmrelease.yaml`) take namespace `nibe` with filesystem
@@ -14,7 +17,9 @@ backup:
 - **Not in them:** the Secret `nibe-auth` (`NIBE_SETTINGS_ENCRYPTION_KEY`, `NIBE_SESSION_SECRET`,
   `NIBE_OIDC_CLIENT_SECRET`). It carries `velero.io/exclude-from-backup: "true"`, set in
   `kubernetes/apps/nibe-bootstrap/nibe-auth.sops.yaml` before encryption. `scripts/tests/test_nibe_manifests.py`
-  (`Backups`) refuses a `nibe-auth` without it. Flux's unit `nibe-git-auth` applies it from git.
+  (`Backups`) refuses a `nibe-auth` without it or without any of the three keys, and `nibe-fence-objects` refuses a
+  create or update of `nibe-auth`, from any writer, that drops or changes the label. Flux's unit `nibe-git-auth`
+  applies it from git.
 
 ## After a restore
 
@@ -33,8 +38,8 @@ whose volume it restores. So a restore lifts those three bindings for its durati
 K="kubectl --context admin@ai"
 flux --context admin@ai suspend kustomization nibe-operator     # so Flux does not apply the bindings mid-restore
 $K delete validatingadmissionpolicybinding nibe-helmrelease-scope nibe-fence-workloads nibe-fence-objects
-velero restore create --from-backup <backup> --include-namespaces nibe
-velero restore describe <restore>                                # wait for Completed
+velero --kubecontext admin@ai restore create --from-backup <backup> --include-namespaces nibe
+velero --kubecontext admin@ai restore describe <restore>         # wait for Completed
 flux --context admin@ai resume kustomization nibe-operator      # applies the three bindings again
 $K get validatingadmissionpolicybinding -l app.kubernetes.io/part-of=nibe   # 10 bindings
 ```
@@ -61,6 +66,7 @@ Resume only after the revert is in the source: resumed earlier, the unit applies
 
 ## A HelmRelease suspended by hand
 
-Outside Flux's unit `nibe`, the HelmRelease `nibe/nibe` can be suspended (`flux suspend helmrelease nibe -n nibe`) and
-not resumed: `nibe-helmrelease-scope` refuses clearing `spec.suspend`. To resume it, merge a PR that sets
-`spec.suspend: false` in `kubernetes/apps/nibe/helmrelease.yaml`; the unit's server-side apply takes the field over.
+Outside Flux's unit `nibe`, the HelmRelease `nibe/nibe` can be suspended
+(`flux --context admin@ai suspend helmrelease nibe -n nibe`) and not resumed: `nibe-helmrelease-scope` refuses
+clearing `spec.suspend`. To resume it, merge a PR that sets `spec.suspend: false` in
+`kubernetes/apps/nibe/helmrelease.yaml`; the unit's server-side apply takes the field over.

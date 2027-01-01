@@ -357,9 +357,14 @@ hosts:
     access_gated: true
     lan_dns: false
     backend: { url: "http://nibe.nibe.svc.cluster.local:80" }
+    # 502 is the edge's own answer while the app's release is suspended (clusters/ai/nibe.yaml): no Service exists yet.
+    # The activation PR (the one that resumes the Kustomization nibe) sets the app's answers instead:
+    #   - { path: /, status: 200 }
+    #   - { path: /auth/login, status: 303, location_contains: "https://id.chifor.me/realms/nibe/protocol/openid-connect/auth" }
+    # scripts/tests/test_nibe_manifests.py (Edge) holds this list to the Kustomization's suspend.
     smoke:
-      - { path: /, status: 200 }
-      - { path: /auth/login, status: 303, location_contains: "https://id.chifor.me/realms/nibe/protocol/openid-connect/auth" }
+      - { path: /, status: 502 }
+      - { path: /auth/login, status: 502 }
   k8s:
     exposure: public
     edge: tunnel

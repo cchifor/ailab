@@ -20,7 +20,10 @@ configMapGenerator:
   # variable would store the literal placeholder as the secret, which the import never revisits. It is listed in the
   # change that adds NIBE_OIDC_CLIENT_SECRET to keycloak-secrets.sops.yaml and the same value to the app's Secret
   # (kubernetes/apps/nibe-bootstrap), generated once, off the workstation ("Adding a realm" in the runbook, which also
-  # asks for a Gatus discovery check). scripts/tests/test_nibe_manifests.py refuses the listing without the key.
+  # asks for a Gatus discovery check). The same change gives keycloak.yaml's container NIBE_OIDC_CLIENT_SECRET as a
+  # required `secretKeyRef` (keycloak-secrets, no `optional`), so the pod does not start without it.
+  # scripts/tests/test_nibe_manifests.py refuses the listing, under any key or path, without the key in both Secrets,
+  # the app's other two keys and that secretKeyRef.
   - name: keycloak-realms
     namespace: keycloak # the generator does not inherit one; without it Flux rejects the ConfigMap
     files:
