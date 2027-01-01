@@ -650,6 +650,9 @@ one, also not when the file of the unit goes.
    `relay-agent-pool` (stage 1).
 3. A commit sets `template.protection: false`; approve and apply. Then a commit uncomments stage 2 of
    the overlay (`relay-agent-template`).
+   **Open:** this destroy removes the VM and then ends red at the files on the image storage, Ubuntu's image and those of the relay
+   releases, which the applier may not delete. Before this stage the module has to give them up without deleting them (a `removed` block
+   with `destroy = false` for each of the two resources). That change is not made yet.
 4. A commit points `path` of `kubernetes/apps/clusters/ai/relay-agent-iac-sdn.yaml` at
    `./kubernetes/apps/relay-agent-iac/teardown/sdn` (stage 3, `relay-agent-sdn`), once the destroys of steps 2 and 3 are
    **applied**. The notice and the guards are those of an apply. The module does not look for a guest that still names a

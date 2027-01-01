@@ -23,7 +23,7 @@ resources:
   - hubble-metrics-servicemonitor.yaml # Cilium agents' Hubble drop metric (the chart renders the Service, not this: no CRDs at Cilium bootstrap)
   - edge-direct-callers-rules.yaml # policy drops towards the edge proxy (the 2026-12-08 silent-caller gap) + the Hubble scrape. Fixtures in edge-direct-callers-rules.test.yaml (NOT a resource)
   - kube-prometheus-stack.yaml
-  - loki-lan.yaml # journald ingestion from the reviewer VMs, push only (loki-networkpolicy.yaml)
+  - loki-lan.yaml # journald ingestion from the reviewer VMs, push only, until both send to ../loki-push-gateway
   - prometheus-lan.yaml # LAN NodePort :30090 — nightly k6 remote-write + baseline queries from the CI runner VMs (exposure trade-off in file header)
   - loki.yaml
   - loki-networkpolicy.yaml # who may write to Loki and who may read it, by method and path. Verified every 5 minutes by ../log-store-check, which holds a reviewed copy of it (docs/runbooks/log-store.md)

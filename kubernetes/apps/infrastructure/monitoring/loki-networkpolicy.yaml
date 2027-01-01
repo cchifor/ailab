@@ -1,7 +1,7 @@
 # Who may write to Loki and who may read it. The policy admits the callers named below, each with the requests it makes:
-# the collector and, for now, the reviewer machines push; Grafana, Gatus, Homepage, the platform's failure reader and
-# log-store-check read, and, for now, readers on the LAN query; Loki reaches its own gRPC and memberlist ports.
-# Another pod needs a rule of its own here.
+# the collector, the gateway and, for now, the reviewer machines push; Grafana, Gatus, Homepage, the platform's failure
+# reader and log-store-check read, and, for now, readers on the LAN query; Loki reaches its own gRPC and memberlist
+# ports. Another pod needs a rule of its own here.
 #
 # NO RULE FOR PROMETHEUS, ON PURPOSE: nothing scrapes Loki's /metrics. loki.yaml enables no ServiceMonitor, and on
 # 2027-01-01 Prometheus had no target and no series of Loki's, and 15 minutes of flows to the pod had no Prometheus in
@@ -45,8 +45,21 @@ spec:
           rules:
             http:
               - { method: "POST", path: "/loki/api/v1/push" }
-    # INTERIM, until the gateway replaces loki-lan.yaml: the journals of the two reviewer machines. Push only.
-    # While this rule exists log-store-check does not write the attestation.
+    # The gateway for the journals of the reviewer machines (../loki-push-gateway): it checks a credential and sets the
+    # labels before it pushes.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: loki-push
+            k8s:io.cilium.k8s.policy.serviceaccount: loki-push-gateway
+            app.kubernetes.io/name: loki-push-gateway
+      toPorts:
+        - ports:
+            - { port: "3100", protocol: TCP }
+          rules:
+            http:
+              - { method: "POST", path: "/loki/api/v1/push" }
+    # INTERIM, until loki-lan.yaml is removed: the journals of a reviewer machine that has not moved to the gateway yet.
+    # Push only. While this rule exists log-store-check does not write the attestation.
     # Their pushes reach the pod through the NodePort as `world` (Hubble, 2027-01-01). NOT `host`: the node's
     # own traffic, the kubelet's readiness probe (GET /ready) among it, is admitted by Cilium outside these
     # rules; naming `host` in an HTTP rule would send the probe through the proxy, which admits only what the

@@ -85,10 +85,14 @@ class MergeKey(unittest.TestCase):
         self.assertEqual(api, {"toEntities": ["kube-apiserver"], "toPorts": [{"ports": [{"port": "6443", "protocol": "TCP"}]}]})
 
     def test_helm_reads_the_fingerprint_only_and_waits_for_it(self):
-        """Helm keeps the values of every release in a Secret of its own, and that one is backed up."""
-        self.assertEqual(self.release["spec"]["valuesFrom"], [
+        """Helm keeps the values of every release in a Secret of its own, and that one is backed up. The other entry,
+        the in-pod TLS listener's CA certificate, is test_gitea_internal_tls.py's."""
+        self.assertEqual([e for e in self.release["spec"]["valuesFrom"] if e.get("name") == NAME], [
             {"kind": "Secret", "name": NAME, "valuesKey": "fingerprint", "targetPath": "gitea.podAnnotations.merge-key"}],
             "without `optional`: an upgrade before the key is there would be a second restart")
+        self.assertEqual([e for e in self.release["spec"]["valuesFrom"] if e.get("name") != NAME],
+                         [{"kind": "Secret", "name": "gitea-tls-cert", "valuesKey": "ca.crt", "targetPath": "internalTlsIssuer"}],
+                         "nothing else reaches Helm's values from a Secret")
 
     def test_the_forge_holds_the_key_in_memory_and_its_containers_see_the_secret_only_before_the_start(self):
         volumes = {v["name"]: v for v in self.values["extraVolumes"]}
@@ -96,7 +100,8 @@ class MergeKey(unittest.TestCase):
         self.assertIs(volumes["merge-key"]["secret"]["optional"], True, "the forge must start without the key")
         self.assertEqual([i["key"] for i in volumes["merge-key"]["secret"]["items"]], ["private.asc"])
         self.assertEqual(volumes["merge-key-home"]["emptyDir"]["medium"], "Memory")
-        self.assertEqual(self.values["gitea"]["podAnnotations"]["backup.velero.io/backup-volumes-excludes"], "merge-key-home")
+        self.assertIn("merge-key-home",
+                      self.values["gitea"]["podAnnotations"]["backup.velero.io/backup-volumes-excludes"].split(","))
         running = {m["name"]: m["mountPath"] for m in self.values["extraContainerVolumeMounts"]}
         starting = {m["name"]: m["mountPath"] for m in self.values["extraInitVolumeMounts"]}
         self.assertNotIn("merge-key", running)

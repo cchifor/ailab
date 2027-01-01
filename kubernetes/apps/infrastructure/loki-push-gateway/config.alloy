@@ -1,0 +1,81 @@
+// Which labels the lines of the reviewer machines have. A credential says who sends, not where a line belongs, so the
+// labels are decided here. Four are left, and the sender chooses one:
+//   host   the name of the credential (Caddy passes it as the tenant header)
+//   job    always host-journal
+//   unit   as sent (the systemd unit)
+//   via    always loki-push-gateway: the mark of a line that came this way (old_door_lines in ../log-store-check/check.py
+//          counts the others)
+// roles/journal_ship sends the first three with the same values, so nothing changes for the queries on them.
+//
+// Structured metadata comes back from a query next to the labels, so the names the collector uses for pods are taken out
+// of it, and this gateway's own four (loki.process below).
+
+loki.source.api "push" {
+	// Localhost only: Caddy, in the same pod, is the one client.
+	http {
+		listen_address = "127.0.0.1"
+		listen_port    = 3500
+	}
+
+	grpc {
+		listen_address = "127.0.0.1"
+		listen_port    = 0
+	}
+
+	// The time of the journal line, not of its arrival: a sender that was stopped catches up with the right times.
+	use_incoming_timestamp = true
+	max_send_message_size  = "8MiB"
+	forward_to             = [loki.process.metadata.receiver]
+}
+
+// The first line is every label monitoring/alloy.yaml gives a pod's line, with the two its file reader and its cri stage
+// add; the second is this gateway's own. scripts/tests/test_loki_push_gateway.py compares the first with alloy.yaml.
+loki.process "metadata" {
+	stage.structured_metadata_drop {
+		values = [
+			"namespace", "pod", "container", "node", "app", "service", "level", "filename", "stream",
+			"host", "job", "unit", "via",
+		]
+	}
+
+	forward_to = [loki.relabel.labels.receiver]
+}
+
+// A stage of its own, NOT the source's relabel_rules: Alloy adds __tenant_id__ (the header Caddy sets) after those rules
+// have run, so there the keep rule below would drop every line while the sender still got its 204.
+loki.relabel "labels" {
+	forward_to = [loki.write.store.receiver]
+
+	// No name, no entry. Caddy always sets one; this holds if the header is ever lost.
+	rule {
+		source_labels = ["__tenant_id__"]
+		regex         = "reviewer-[12]"
+		action        = "keep"
+	}
+
+	rule {
+		source_labels = ["__tenant_id__"]
+		target_label  = "host"
+	}
+
+	rule {
+		target_label = "job"
+		replacement  = "host-journal"
+	}
+
+	rule {
+		target_label = "via"
+		replacement  = "loki-push-gateway"
+	}
+
+	rule {
+		regex  = "host|job|unit|via"
+		action = "labelkeep"
+	}
+}
+
+loki.write "store" {
+	endpoint {
+		url = sys.env("LOKI_PUSH_URL")
+	}
+}
