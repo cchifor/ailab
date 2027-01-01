@@ -1280,11 +1280,17 @@ def patch_of(log):
     stand between two rows. So the sum of the patch decides, and one that is not whole is refused. Some packed rows can become any size, so no more
     than LARGEST is unpacked."""
     lines = [re.sub(r"^[0-9-]+T[0-9:.]+Z ", "", line) for line in log.splitlines()]
-    begins = [number for number, line in enumerate(lines) if PATCH.fullmatch(line)]
+    # Each line that begins as that one does, also one that is cut or damaged: of two attempts in one log nobody knows which one is meant. The
+    # runner prints the text of the step too, and there `echo` stands before it.
+    begins = [number for number, line in enumerate(lines) if line.startswith("----- BEGIN")]
     if len(begins) != 1:
-        raise Problem(f"this log has {len(begins)} lines that begin a patch, and not one: save the log of a run of "
+        raise Problem(f"this log has {len(begins)} lines that begin a patch, and not one: save the log of one run of "
                       "relay-agent-site-render that ended red for a stale file")
-    rows, wanted = PATCH.fullmatch(lines[begins[0]]).groups()
+    begin = PATCH.fullmatch(lines[begins[0]])
+    if begin is None:
+        raise Problem("the line that begins the patch in this log is NOT WHOLE. Nothing comes out of it. Run the job again, and save the log of "
+                      "that run")
+    rows, wanted = begin.groups()
     packed = [line for line in lines[begins[0] + 1:] if re.fullmatch("[0-9a-f]+", line)][:int(rows)]
     unpack = zlib.decompressobj(wbits=31)  # gzip
     try:
@@ -1296,6 +1302,8 @@ def patch_of(log):
     if not unpack.eof or hashlib.sha256(patch).hexdigest() != wanted:
         raise Problem(f"the patch in this log is NOT WHOLE: it has {len(packed)} of {rows} rows, and not the sum that the job named. "
                       "Nothing comes out of it. Run the job again, and save the log of that run")
+    if not patch:
+        raise Problem("the patch in this log is empty, and the job prints none when no file is stale. There is nothing to apply")
     return patch
 
 

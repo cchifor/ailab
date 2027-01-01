@@ -24,6 +24,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
+from unittest import mock
 
 import yaml
 
@@ -786,8 +788,10 @@ class ThePatch(unittest.TestCase):
         patch = "".join(f"+{hashlib.sha256(bytes([number])).hexdigest()}\n" for number in range(99)).encode("ascii")
         packed = gzip.compress(patch).hex()
         rows = [packed[at:at + 160] for at in range(0, len(packed), 160)]
-        begin = f"----- BEGIN PATCH: {len(rows)} rows, sha256 {hashlib.sha256(patch).hexdigest()} -----"
-        whole = ["a line of the step", begin, *rows, "----- END PATCH -----", "Cleaning", "Job failed"]
+        total = hashlib.sha256(patch).hexdigest()
+        begin = f"----- BEGIN PATCH: {len(rows)} rows, sha256 {total} -----"
+        # The runner prints the text of the step before it runs it.
+        whole = ['  echo "----- BEGIN PATCH: ${ROWS} rows, sha256 ${SUM%% *} -----"', begin, *rows, "----- END PATCH -----", "Cleaning", "Job failed"]
         self.assertEqual(site.patch_of("\n".join(whole)), patch)
         self.assertEqual(site.patch_of("\r\n".join(f"2027-01-01T18:32:30.7410547Z {line}" for line in whole)), patch)
         self.assertEqual(site.patch_of("\n".join([*whole[:4], "  a line of the runner", *whole[4:-3]])), patch, "the sum decides, not the last line")
@@ -796,21 +800,61 @@ class ThePatch(unittest.TestCase):
                 ("the order", [*whole[:2], rows[1], rows[0], *whole[4:]], "NOT WHOLE"), ("every row", whole[:2], f"0 of {len(rows)} rows"),
                 ("a word", [*whole[:2], rows[0][:9] + "***" + rows[0][11:], *whole[3:]], "NOT WHOLE"),
                 ("the sum", [whole[0], begin.replace(begin[-20:], "0" * 14 + " -----"), *whole[2:]], "NOT WHOLE"),
-                ("no patch", ["a line of the step"], "0 lines that begin a patch"), ("two", whole + whole, "2 lines that begin a patch")):
+                ("its first line", [whole[0], begin[:-30], *whole[2:]], "begins the patch in this log is NOT WHOLE"),
+                ("no patch", ["a line of the step"], "0 lines that begin a patch"), ("two", whole + whole, "2 lines that begin a patch"),
+                # A whole attempt, and a second one that is not: the first is not what this run ended with.
+                ("a second, cut", [*whole, begin[:-30]], "2 lines that begin a patch"), ("a second, cut early", [*whole, begin[:18]], "2 lines"),
+                ("a second, with a sum that is none", [*whole, begin.replace(total, total.upper()), *rows], "2 lines that begin a patch")):
             with self.subTest(what=what), self.assertRaisesRegex(site.Problem, said):
                 site.patch_of("\n".join(lines))
 
+    @staticmethod
+    def log_of(patch, packed):
+        return f"----- BEGIN PATCH: 1 rows, sha256 {hashlib.sha256(patch).hexdigest()} -----\n{packed.hex()}\n----- END PATCH -----\n"
+
+    def test_the_end_of_the_gzip_counts_beside_the_sum(self):
+        """Without its last eight bytes all of the patch comes out, and the sum is right: and the log has still lost something."""
+        patch = b"+a line\n" * 9
+        self.assertEqual(site.patch_of(self.log_of(patch, gzip.compress(patch))), patch)
+        self.assertEqual(zlib.decompressobj(wbits=31).decompress(gzip.compress(patch)[:-8]), patch)
+        with self.assertRaisesRegex(site.Problem, "NOT WHOLE"):
+            site.patch_of(self.log_of(patch, gzip.compress(patch)[:-8]))
+
+    def test_an_empty_patch_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pathlib.Path(tmp, "job.log").write_text(self.log_of(b"", gzip.compress(b"")), encoding="utf-8")
+            done = subprocess.run([sys.executable, "-B", site.__file__, "patch", f"{tmp}/job.log"], capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+        self.assertIn("the patch in this log is empty", done.stderr)
+
     def test_a_few_rows_do_not_become_any_size(self):
+        given = []
+
+        class Unpack:
+            """zlib's own, and it keeps what it was asked for: a limit that only looks at the result has unpacked everything by then."""
+            def __init__(self, **kind):
+                self.real = made(**kind)
+
+            def decompress(self, packed, most=0):
+                given.append(most)
+                return self.real.decompress(packed, most)
+
+            @property
+            def eof(self):
+                return self.real.eof
+
+        made = zlib.decompressobj
         for size in (site.LARGEST, site.LARGEST + 1):
             patch = bytes(size)
-            packed = gzip.compress(patch).hex()
-            self.assertLess(len(packed), 50_000)
-            log = f"----- BEGIN PATCH: 1 rows, sha256 {hashlib.sha256(patch).hexdigest()} -----\n{packed}\n----- END PATCH -----"
-            if size == site.LARGEST:
-                self.assertEqual(hashlib.sha256(site.patch_of(log)).hexdigest(), hashlib.sha256(patch).hexdigest())
-            else:
-                with self.assertRaisesRegex(site.Problem, "larger than 16 MiB"):
-                    site.patch_of(log)
+            packed = gzip.compress(patch)
+            self.assertLess(len(packed), 25_000)
+            with mock.patch.object(site.zlib, "decompressobj", Unpack):
+                if size == site.LARGEST:
+                    self.assertEqual(hashlib.sha256(site.patch_of(self.log_of(patch, packed))).hexdigest(), hashlib.sha256(patch).hexdigest())
+                else:
+                    with self.assertRaisesRegex(site.Problem, "larger than 16 MiB"):
+                        site.patch_of(self.log_of(patch, packed))
+        self.assertEqual(given, [site.LARGEST + 1] * 2)
 
 
 @unittest.skipUnless(GIT, "git is not installed")
