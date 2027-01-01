@@ -176,6 +176,7 @@ SAMPLE_SITE = {
     "image_url": "https://images.example.com/noble.img",
     "image_sha256": "a" * 64,
     "image_file_name": "noble.qcow2",
+    "apt_snapshot": "20261224T000000Z",
     "source_commit": "b" * 40,
     "seed_file_name": "seed.yaml",
     "seed_version": "v1",
@@ -247,7 +248,7 @@ class FluxKustomizations(unittest.TestCase):
         for name, spec in units.items():
             self.assertIsInstance(spec.get("suspend", False), bool, f"{name}: said in one place, as a word")
             if not spec.get("suspend", False):
-                for needed in (d["name"] for d in spec["dependsOn"]):
+                for needed in (d["name"] for d in spec.get("dependsOn", ())):
                     self.assertFalse(units.get(needed, {}).get("suspend", False), f"{name} runs and {needed} does not")
 
     def test_paths_order_and_wait(self):
@@ -723,6 +724,7 @@ class SiteValues(unittest.TestCase):
         "image_url": r"https://[^/@\s]+/\S+",
         "image_sha256": r"[0-9a-f]{64}",
         "image_file_name": r"[A-Za-z0-9][A-Za-z0-9._-]*\.qcow2",
+        "apt_snapshot": r"none|\d{8}T\d{6}Z",
         "source_commit": r"[0-9a-f]{40}",
         "signing_key_name": r"[a-z][a-z0-9-]{1,61}[a-z0-9]",
         "seed_file_name": r"[A-Za-z0-9][A-Za-z0-9._-]*\.ya?ml",
@@ -1323,7 +1325,8 @@ class WhoMayApprove(unittest.TestCase):
     # incident. The two families of the other change are in the list before the files are in the tree.
     FAMILIES = (".gitea/workflows/relay-agent-*.yaml", "scripts/relay_agent_*.py", "scripts/relay-agent-*", "scripts/relay-agent-*/**/*",
                 "kubernetes/apps/clusters/ai/relay-agent-*.yaml", "kubernetes/apps/relay-agent-*/**/*",
-                "kubernetes/infra/relay-agent-*/**/*", "kubernetes/components/relay-vm-site-approvals/*", "ansible/relay-agent-host.yml", "ansible/relay-agent-vm-*.yml",
+                "kubernetes/infra/relay-agent-*/**/*", "kubernetes/components/relay-vm-site-approvals/*", "kubernetes/components/relay-vm-sites/*",
+                "kubernetes/components/relay-fleet-policy/*", "ansible/relay-agent-host.yml", "ansible/relay-agent-vm-*.yml",
                 "ansible/roles/relay_agent_vm*/**/*", "ansible/roles/relay_agent_host_pull/**/*",
                 "ansible/roles/relay_agent_outer_filter/**/*", "ansible/roles/relay_agent_sdn_guard/**/*",
                 "ansible/roles/relay_agent_vnet_dns/**/*", "ansible/roles/openbao_agent/**/*", "ansible/host_vars/ai-node*.yml",

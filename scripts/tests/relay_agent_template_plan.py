@@ -50,8 +50,8 @@ VARIABLES = {
         **API, "node_name": IDS["node"], "build_pool_id": IDS["pools"]["build"], "template_vmid": IDS["vmid"]["template"],
         "vm_datastore_id": IDS["storage"]["vm_disk"], "image_datastore_id": IDS["storage"]["image"],
         "image_url": "https://images.example.com/noble.img", "image_sha256": "a" * 64, "image_file_name": "noble.qcow2",
-        "source_commit": "b2" * 20, "seed_file_name": "seed.yaml", "seed_version": "sample-1", "cores": 4, "memory_mib": 8192,
-        "root_disk_gb": 40, "protection": True,
+        "apt_snapshot": "none", "source_commit": "b2" * 20, "seed_file_name": "seed.yaml", "seed_version": "sample-1",
+        "cores": 4, "memory_mib": 8192, "root_disk_gb": 40, "protection": True,
     },
     POOL: {
         **API, "node_name": IDS["node"], "pool_id": IDS["pools"]["build"], "vm_datastore_id": IDS["storage"]["vm_disk"],
@@ -75,8 +75,8 @@ def override(kind, target, **values):
     return f"override_{kind} {{\n  target = {target}\n  values = {{\n{indented(assigned(values), '    ')}  }}\n}}\n"
 
 
-def run(name, *asserts, expect_failures=None, variables=None, answers=None):
-    lines = [f'run "{name}" {{', f"  command = {'plan' if expect_failures or variables is not None else 'apply'}"]
+def run(name, *asserts, expect_failures=None, variables=None, answers=None, apply=False):
+    lines = [f'run "{name}" {{', f"  command = {'plan' if expect_failures or variables is not None and not apply else 'apply'}"]
     if variables:
         lines += ["", "  variables {", indented(assigned(variables), "    ").rstrip("\n"), "  }"]
     if answers:
@@ -111,21 +111,33 @@ ANSWERS = {
     TEMPLATE: vnet() + "\n" + override("resource", "proxmox_download_file.ubuntu_cloud", id="store:import/noble.qcow2"),
     POOL: template(),
 }
-DOWNLOADED = override("resource", "proxmox_download_file.relay_release", id="store:import/relay-vm-guest.raw")
+# The files of the relay releases are several instances of ONE resource. OpenTofu lets a test override the resource, and no single instance
+# of it, so each of them would have the same id, and a disk made from a former file would look like the pinned one. In the COPY the disk
+# therefore names the file in the form of the provider's id, <storage>:import/<file name>, and the file's name is the module's own.
+RELEASE_ID = re.compile(r"proxmox_download_file\.relay_release\[([^\n]*)\]\.id\b")
 
 NONE = run("no_release_is_no_download_and_no_disk",
-           ("length(proxmox_download_file.relay_release) == 0", "nothing is downloaded"),
+           ("toset(keys(proxmox_download_file.relay_release)) == toset(local.former_rootfs)", "no file but those of the former releases"),
            (f"length({disk('interface', 'scsi3')}) == 0", "no disk is attached for it"),
            (f"{disk('size', 'scsi0')} == [40]", "the root disk is there"))
 PINNED = run("the_release_is_downloaded_by_its_digest_and_is_the_disk_scsi3",
-             (f'join(" ", keys(proxmox_download_file.relay_release)) == "{ROOTFS}"', "one download, of the pinned digest"),
+             (f'setunion(["{ROOTFS}"], local.former_rootfs) == toset(keys(proxmox_download_file.relay_release))',
+              "the pinned digest and the former ones, whose files the applier may not delete"),
+             (f'length(local.former_rootfs) > 0 && !contains(local.former_rootfs, "{ROOTFS}")', "so there is more than one file here"),
              (f'proxmox_download_file.relay_release["{ROOTFS}"].url == "{guest.REGISTRY}/v2/{guest.REPOSITORY}/blobs/sha256:{ROOTFS}"',
               "the blob, by its digest"),
              (f'proxmox_download_file.relay_release["{ROOTFS}"].checksum == "{ROOTFS}"', "Proxmox compares the digest"),
              (f'proxmox_download_file.relay_release["{ROOTFS}"].file_name == "relay-vm-guest-{ROOTFS}.raw"', "a file of its own"),
-             (f'{disk("import_from", "scsi3")} == [proxmox_download_file.relay_release["{ROOTFS}"].id]', "scsi3 is that download"),
+             (f'{disk("import_from", "scsi3")} == ["store:import/relay-vm-guest-{ROOTFS}.raw"]', "scsi3 is the pinned one, and there is one"),
              (f'{disk("import_from", "scsi0")} == [proxmox_download_file.ubuntu_cloud.id]', "the root disk is still the cloud image"),
-             (f"{disk('size', 'scsi3')} == [1]", "the smallest disk that holds it"))
+             (f"{disk('size', 'scsi3')} == [1]", "the smallest disk that holds it"),
+             (f"[for s in {disk('serial', 'scsi3')} : s if try(length(s), 0) > 0] == []", "without a time of the archive it has no serial"))
+# The state of Ubuntu's archives that the guest reads as the serial of that disk.
+SNAPSHOT = "20261224T000000Z"
+AT_A_TIME = run("a_time_of_the_snapshot_archive_is_the_serial_of_that_disk_and_of_no_other",
+                (f'{disk("serial", "scsi3")} == ["{SNAPSHOT}"]', "the time, as it is written"),
+                (f"[for s in {disk('serial', 'scsi0')} : s if try(length(s), 0) > 0] == []", "the root disk has none"),
+                variables={"apt_snapshot": SNAPSHOT}, apply=True)
 MALFORMED = run("a_digest_of_another_form_is_refused", expect_failures="proxmox_download_file.relay_release")
 # The VNet as Proxmox has it, against the reviewed row.
 VNET = [run("a_vnet_without_port_isolation_is_refused", expect_failures="data.proxmox_sdn_vnet.agent", answers=vnet(isolate_ports=False)),
@@ -157,6 +169,8 @@ TEMPLATE_GUARD = [run("the_reviewed_values_pass", variables={})] + refused({
     **BOTH,
     "another_storage_of_the_image": ({"image_datastore_id": "another"}, GUARD),
     "another_pool": ({"build_pool_id": "another"}, GUARD),
+    "a_time_of_another_form": ({"apt_snapshot": "2026-12-24T00:00:00Z"}, "var.apt_snapshot"),
+    "no_time_and_not_the_word_for_it": ({"apt_snapshot": ""}, "var.apt_snapshot"),
 })
 POOL_GUARD = [
     run("the_lowest_vmid_of_the_band_passes", variables={"test_vm_id": BAND["lower"]}),
@@ -178,14 +192,13 @@ class Case(typing.NamedTuple):
     module: str
     runs: list
     release: dict = guest.NO_RELEASE
-    head: str = ""        # more of what the mocked provider answers
     guard: bool = False   # the guard alone: no provider and no network
     pools: dict = {}      # what the copy of the identity data says in place of the reviewed names
 
 
 CASES = {
     "template: none": Case(TEMPLATE, [*VNET, NONE]),
-    "template: pinned": Case(TEMPLATE, [PINNED], RELEASE, DOWNLOADED),
+    "template: pinned": Case(TEMPLATE, [PINNED, AT_A_TIME], RELEASE),
     "template: malformed": Case(TEMPLATE, [MALFORMED], {**RELEASE, "rootfs": "sha256:" + "D" * 64}),
     "template: guard": Case(TEMPLATE, TEMPLATE_GUARD, guard=True),
     "template: guard, one name for both pools": Case(TEMPLATE, [AGENT_POOL], guard=True, pools=ONE_NAME),
@@ -208,6 +221,14 @@ def guard_of(main):
     return "\n".join(parts)
 
 
+def each_file_by_its_name(main):
+    """The template module's main.tf with the disk's file named as above (RELEASE_ID)."""
+    main, found = RELEASE_ID.subn(r'"store:import/${proxmox_download_file.relay_release[\1].file_name}"', main)
+    if found != 1:
+        raise SystemExit(f"relay_agent_template_plan: main.tf asks {found} times for the id of a release's file, and not once")
+    return main
+
+
 def tree(work, case):
     """The module, what it reads and one test file, below `work`. Returns the module's copy."""
     module = work / case.module
@@ -215,6 +236,8 @@ def tree(work, case):
     for path in [*sorted((ROOT / case.module).glob("*.tf")), ROOT / case.module / ".terraform.lock.hcl"]:
         if path.exists() and (path.name == "variables.tf" or not case.guard):
             shutil.copy(path, module / path.name)
+    if case.module == TEMPLATE and not case.guard:
+        (module / "main.tf").write_text(each_file_by_its_name((module / "main.tf").read_text(encoding="utf-8")), encoding="utf-8")
     if case.guard:
         (module / "main.tf").write_text(guard_of((ROOT / case.module / "main.tf").read_text(encoding="utf-8")), encoding="utf-8")
     for rel in (IDENTITY, VNETS):
@@ -229,7 +252,7 @@ def tree(work, case):
     inputs = work / guest.INPUTS
     inputs.parent.mkdir(parents=True)
     inputs.write_text(block(case.release), encoding="utf-8")
-    head = [] if case.guard else ['mock_provider "proxmox" {}\n', ANSWERS[case.module], *([case.head] if case.head else [])]
+    head = [] if case.guard else ['mock_provider "proxmox" {}\n', ANSWERS[case.module]]
     (module / "tests").mkdir()
     (module / "tests/plan.tftest.hcl").write_text(
         "\n".join([*head, "variables {\n" + indented(assigned(VARIABLES[case.module])) + "}\n", *case.runs]), encoding="utf-8")

@@ -190,7 +190,7 @@ class Variables(unittest.TestCase):
         self.assertEqual(required(TEMPLATE), [
             "pve_endpoint", "pve_api_token", "pve_insecure",
             "node_name", "build_pool_id", "template_vmid", "vm_datastore_id", "image_datastore_id",
-            "image_url", "image_sha256", "image_file_name", "source_commit", "seed_file_name", "seed_version",
+            "image_url", "image_sha256", "image_file_name", "apt_snapshot", "source_commit", "seed_file_name", "seed_version",
             "cores", "memory_mib", "root_disk_gb", "protection",
         ])
         self.assertEqual(required(POOL), [
@@ -228,6 +228,7 @@ class Variables(unittest.TestCase):
         self.assertIn('\\\\.qcow2$"', declared["image_file_name"])
         self.assertIn('"^https://', declared["image_url"])
         self.assertIn('"^[0-9a-f]{40}$"', declared["source_commit"])
+        self.assertIn('"^(none|[0-9]{8}T[0-9]{6}Z)$"', declared["apt_snapshot"])
         self.assertIn('"^[0-9a-f]{64}$"', variables(POOL)["image_digest"])
 
     def test_no_site_value_is_written_into_a_module(self):
@@ -512,13 +513,16 @@ class TemplateModule(unittest.TestCase):
         self.assertIn('interface    = "scsi2"', cache)
         self.assertNotIn('"scsi1"', self.vm)
         # The relay release is attached the way the cloud image is, for the build.
-        for line in ("for_each = proxmox_download_file.relay_release", "import_from  = disk.value.id", 'interface    = "scsi3"',
-                     "datastore_id = var.vm_datastore_id"):
+        for line in ("for_each = local.relay_pinned", "import_from  = proxmox_download_file.relay_release[disk.value].id",
+                     'interface    = "scsi3"', "datastore_id = var.vm_datastore_id"):
             self.assertIn(line, release)
+        # The time of the snapshot archive goes in with it, as its serial, and with no other disk. Without a time there is no serial.
+        self.assertIn('serial       = var.apt_snapshot == "none" ? null : var.apt_snapshot', release)
+        self.assertEqual(self.vm.count("serial "), 1)
 
     def test_the_relay_release_is_downloaded_by_the_node_by_its_digest_and_needs_no_other_right(self):
         release = block(self.main, 'resource "proxmox_download_file" "relay_release"')
-        for line in ("for_each = local.relay_rootfs", 'url          = "https://registry.chifor.me/v2/relay/vm-guest/blobs/sha256:${each.key}"',
+        for line in ("for_each = toset(local.relay_files)", 'url          = "https://registry.chifor.me/v2/relay/vm-guest/blobs/sha256:${each.key}"',
                      'file_name    = "relay-vm-guest-${each.key}.raw"', "checksum           = each.key"):
             self.assertIn(line, release)
         # Everything else is the cloud image's own: the same endpoint, storage and node, checked the same way.
@@ -530,32 +534,95 @@ class TemplateModule(unittest.TestCase):
         # The pin tool's own words for the registry and the repository.
         import relay_agent_guest_units as guest
         self.assertIn(f"{guest.REGISTRY}/v2/{guest.REPOSITORY}/blobs/", release)
+        # It is one file for each digest: an instance has no value but its key, and nothing else of the module reads one of them.
+        self.assertNotIn("each.value", release)
+        every = "\n".join(uncommented(read(path)) for path in tf_files(TEMPLATE))
+        self.assertEqual(re.findall(r"proxmox_download_file\.relay_release\b([^\n]*)", every), ["[disk.value].id"])
 
-    def relay_rootfs(self, inputs):
-        """What OpenTofu makes of the inputs file: the module's own two expressions, with no provider and no state."""
+    def former_block(self, text):
+        found = re.search(r"^  former_rootfs = \[\n(.*?)^  \]$", text, re.S | re.M)
+        self.assertIsNotNone(found, "kubernetes/infra/relay-agent-template/main.tf has to have the list as `  former_rootfs = [`, one digest "
+                                    "on each line, and `  ]`: this test reads it")
+        return found
+
+    def former(self, text=None):
+        """The digests of the former releases whose files the module keeps: the entries of the list, and none that only a comment names."""
+        entries = [line.strip() for line in self.former_block(uncommented(text or read(TEMPLATE / "main.tf")))[1].splitlines() if line.strip()]
+        for entry in entries:
+            self.assertRegex(entry, r'\A"[0-9a-f]{64}",\Z')
+        self.assertEqual(len(entries), len(set(entries)))
+        return [entry[1:-2] for entry in entries]
+
+    def not_named(self, pinned, now, text=None):
+        """Which digests of PINNED, [(commit, rootfs)], the module names no more. NOW is the one that is pinned: it needs no entry."""
+        named = {f"sha256:{digest}" for digest in self.former(text)} | {now}
+        return [f"{rootfs} (pinned by {commit[:10]})" for commit, rootfs in pinned if rootfs and rootfs not in named]
+
+    def test_the_file_of_every_release_that_main_has_pinned_stays(self):
+        """The applier may not delete a file of the image storage. A digest that the module does not name any more is planned for
+        deletion, and then every apply of the workspace fails. So whoever moves the pin adds the digest that it leaves. What main has
+        pinned says its history: each job that runs this has all of it, and without it nobody knows, so this is red and not skipped."""
+        import relay_agent_guest_units as guest
+        import relay_agent_site as site
+        git = site.Git(ROOT)
+        git.require_history()
+        pinned = [(commit, yaml.safe_load(git.text(commit, guest.INPUTS))[guest.RELEASE_KEY]["rootfs"]) for commit in git.pins((guest.INPUTS,))]
+        now = yaml.safe_load(read(ROOT / guest.INPUTS))[guest.RELEASE_KEY]["rootfs"]
+        self.assertIn("  relay_files = distinct(concat(local.relay_pinned, local.former_rootfs))\n", self.main)
+        self.assertEqual(self.not_named(pinned, now), [],
+                         "add it to `former_rootfs` of kubernetes/infra/relay-agent-template/main.tf, without `sha256:`")
+
+    def test_a_former_release_that_is_commented_out_is_not_named(self):
+        """With pins of its own: what the main of a checkout has pinned is another thing in each of them."""
+        text, digest = read(TEMPLATE / "main.tf"), self.former()[0]
+        pinned, now = [("a" * 40, f"sha256:{digest}")], "sha256:" + "0" * 64
+        self.assertEqual(self.not_named(pinned, now, text), [])
+        entry = next(line for line in self.former_block(text)[1].splitlines() if line.startswith(f'    "{digest}",'))
+        for comment in ("    # {}", "    // {}", "    /* {} */", "    /*\n{}\n    */"):
+            with self.subTest(comment):
+                broken = text.replace(entry, comment.format(entry))
+                self.assertNotEqual(broken, text)
+                self.assertNotIn(digest, self.former(broken))
+                self.assertEqual(self.not_named(pinned, now, broken), [f"sha256:{digest} (pinned by aaaaaaaaaa)"])
+
+    def relay_rootfs(self, inputs, what="relay_rootfs"):
+        """What OpenTofu makes of the inputs file: the module's own expressions, with no provider and no state."""
         tofu = shutil.which("tofu") or shutil.which("tofu", path=str(pathlib.Path.home() / ".tofubin"))
         if tofu is None:
             self.skipTest("tofu is not installed")
-        lines = [line for line in self.main.splitlines() if re.match(r"  relay_(release|rootfs) +=", line)]
-        self.assertEqual(len(lines), 2)
+        lines = [line for line in self.main.splitlines() if re.match(r"  relay_(release|rootfs|pinned|files) +=", line)]
+        self.assertEqual(len(lines), 4)
+        lines.append(self.former_block(read(TEMPLATE / "main.tf"))[0])  # as it stands there, with its comments: OpenTofu reads it here
         with tempfile.TemporaryDirectory() as tmp:
             module = pathlib.Path(tmp) / "kubernetes/infra/relay-agent-template"
             module.mkdir(parents=True)
             (module / "main.tf").write_text("locals {\n%s\n}\n" % "\n".join(lines), encoding="utf-8")
             (pathlib.Path(tmp) / "ansible").mkdir()
             (pathlib.Path(tmp) / "ansible/relay-agent-vm-image-inputs.yml").write_text(inputs, encoding="utf-8")
-            return subprocess.run([tofu, f"-chdir={module}", "console"], input="jsonencode(local.relay_rootfs)\n", capture_output=True,
+            return subprocess.run([tofu, f"-chdir={module}", "console"], input=f"jsonencode(local.{what})\n", capture_output=True,
                                   text=True, timeout=120)
+
+    def decoded(self, said):
+        self.assertEqual(said.returncode, 0, said.stdout + said.stderr)
+        return json.loads(json.loads(said.stdout))
+
+    def test_a_pin_that_moves_or_goes_back_leaves_no_file_out(self):
+        import relay_agent_guest_units as guest
+        former = self.former()
+        release = {"version": "v1.2.3", "commit": "a1" * 20, "artifact": "sha256:" + "c" * 64, "rootfs_bytes": 10240,
+                   "harness": {"codex": "0.159.1", "pi": "1.1.0"}, "probe": {"path": guest.PROBE, "sha256": "sha256:" + "b" * 64}}
+        for what, pinned, files in (("none", None, former), ("a new one", "d" * 64, ["d" * 64, *former]), ("a former one", former[0], former)):
+            with self.subTest(what):
+                block_ = guest.block({**release, "rootfs": f"sha256:{pinned}"} if pinned else guest.NO_RELEASE)
+                self.assertEqual(sorted(self.decoded(self.relay_rootfs(block_, "relay_files"))), sorted(files))
 
     def test_no_release_is_no_download_and_no_disk(self):
         import relay_agent_guest_units as guest
-        none = self.relay_rootfs(guest.block(guest.NO_RELEASE))
-        self.assertEqual((none.returncode, json.loads(json.loads(none.stdout or "null") or "null")), (0, {}), none.stderr)
+        self.assertEqual(self.decoded(self.relay_rootfs(guest.block(guest.NO_RELEASE))), {})
         release = {"version": "v1.2.3", "commit": "a1" * 20, "artifact": "sha256:" + "c" * 64, "rootfs": "sha256:" + "d" * 64,
                    "rootfs_bytes": 10240, "harness": {"codex": "0.159.1", "pi": "1.1.0"},
                    "probe": {"path": guest.PROBE, "sha256": "sha256:" + "b" * 64}}
-        one = self.relay_rootfs(guest.block(release))
-        self.assertEqual((one.returncode, json.loads(json.loads(one.stdout or "null") or "null")), (0, {"d" * 64: release}), one.stderr)
+        self.assertEqual(self.decoded(self.relay_rootfs(guest.block(release))), {"d" * 64: release})
         # A file without the block is no release that is not decided yet: it stops the plan.
         missing = self.relay_rootfs("relay_agent_vm_build: {}\n")
         self.assertIn("Unsupported attribute", missing.stdout + missing.stderr)
@@ -599,10 +666,32 @@ class TemplateModule(unittest.TestCase):
             self.assertIn(line, sizes)
         trigger = block(self.main, 'resource "terraform_data" "image_inputs"')
         self.assertIn("triggers_replace = local.image_inputs", trigger)
-        inputs = re.search(r"image_inputs = sha256\(jsonencode\(\{\n(.*?)\n\s*\}\)\)", self.main, re.S).group(1)
-        self.assertEqual([line.split("=")[0].strip() for line in inputs.splitlines()],
-                         ["image_sha256", "source_commit", "seed_version"])
+        inputs = re.search(r"image_inputs = sha256\(jsonencode\(\{\n    for name, value in \{\n(.*?)\n    \} : name => value (.*?)\n  \}\)\)",
+                           self.main, re.S)
+        self.assertEqual([line.split("=")[0].strip() for line in inputs[1].splitlines()],
+                         ["image_sha256", "source_commit", "seed_version", "apt_snapshot"])
+        self.assertEqual(inputs[2], 'if name != "apt_snapshot" || value != "none"')
         self.assertIn("relay-image-inputs=${local.image_inputs}", self.vm)
+
+    def test_opentofu_and_the_job_make_the_same_number_of_the_inputs(self):
+        """The module's own expression, with no provider and no state, against image_inputs_marker of the Job's program."""
+        tofu = shutil.which("tofu") or shutil.which("tofu", path=str(pathlib.Path.home() / ".tofubin"))
+        if tofu is None:
+            self.skipTest("tofu is not installed")
+        sys.path.insert(0, str(ROOT / "kubernetes/apps/relay-agent-jobs"))
+        import relay_agent_vm_job as job
+        expression = re.search(r"  image_inputs = sha256\(jsonencode\(\{\n.*?\n  \}\)\)\n", self.main, re.S)[0]
+        given = {"image_sha256": "a" * 64, "source_commit": "b2" * 20, "seed_version": "sample-1"}
+        for snapshot in ("none", "20261224T000000Z"):
+            with self.subTest(snapshot), tempfile.TemporaryDirectory() as tmp:
+                values = {**given, "apt_snapshot": snapshot}
+                text = "".join(f'variable "{name}" {{\n  default = {json.dumps(value)}\n}}\n' for name, value in values.items())
+                (pathlib.Path(tmp) / "main.tf").write_text(f"{text}locals {{\n{expression}}}\n", encoding="utf-8")
+                said = subprocess.run([tofu, f"-chdir={tmp}", "console"], input="local.image_inputs\n", capture_output=True, text=True,
+                                      timeout=120)
+                self.assertEqual((said.returncode, f"relay-image-inputs={json.loads(said.stdout or 'null')}"),
+                                 (0, job.image_inputs_marker(*(given[key] for key in ("image_sha256", "source_commit", "seed_version")),
+                                                             snapshot)), said.stderr)
 
     def test_the_variables_are_held_to_the_identity_data(self):
         self.assertIn('yamldecode(file("${path.module}/../relay-agent-identity/identity.yaml"))', self.main)

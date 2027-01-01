@@ -56,8 +56,9 @@ EDGE_CLOSED_PORT = 80
 PVE_API_PORT, KUBERNETES_API_PORT = 8006, 6443
 HOST_PREFIX = 24  # of the network on a Proxmox host's own interface
 # The NodePorts of OpenBao that the probe tries whatever its settings say (relay: DEFAULT_OPENBAO_NODEPORTS): one for each
-# node of the cluster, as the release that is pinned has them. Its other own list, DEFAULT_DENY, is part of the typed deny list.
-# When relay adds a target to either, the table counts more than is expected here, and the Jobs fail until it is named.
+# node of the cluster, as the release that is pinned has them. Of its two other own lists DEFAULT_DENY is part of the typed deny
+# list, and DEFAULT_OTHER_RESOLVERS is in OTHER_RESOLVERS above. When relay adds a target to one of the three, the table counts more
+# than is expected here, and the Jobs fail until it is named.
 PROBE_NODEPORTS = tuple(f"192.168.0.{node}:30820" for node in (41, 42, 43, 47, 48, 49, 52))
 IPV4 = r"[0-9]+(?:\.[0-9]+){3}"
 

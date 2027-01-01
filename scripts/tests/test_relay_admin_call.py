@@ -1681,10 +1681,120 @@ class RemoveClusterAgent(unittest.TestCase):
                                     "--installation", RM_INST, "--owner-decision", RM_DECISION)[0], 2)
 
 
+SITE, SITE_NAME = "5f1c2f0e-1111-4222-8333-944445555666", "ailab-vm-1"
+ACT, LATER_ACT = "0a0a0a0a-0000-4000-8000-000000000001", "0a0a0a0a-0000-4000-8000-000000000002"
+
+
+class FakeSiteHub:
+    """A VM site as the hub keeps it: a pause that is repeated pauses again, a resume that was carried out once ends nothing more."""
+
+    def __init__(self, view=None, cluster=(404, {"code": "not_found"}), answer=None, raises=False, failed=()):
+        self.view = {"id": SITE, "name": SITE_NAME, "state": "ready", "recoveryGeneration": "G"} if view is None else view
+        self.cluster, self.answer, self.raises, self.failed = cluster, answer, raises, list(failed)
+        self.paused, self.resumed, self.calls = False, set(), []
+
+    def api(self, method, path, payload=None):
+        self.calls.append((method, path, payload))
+        if (method, path) == ("GET", f"/api/infrastructure/installations/{SITE}"):
+            return (200, dict(self.view)) if self.view else (404, {"code": "not_found"})
+        if (method, path) == ("GET", f"/api/clusters/{SITE}"):
+            return self.cluster
+        if method == "POST" and path in (f"/api/clusters/{SITE}/pause", f"/api/clusters/{SITE}/resume"):
+            if self.answer is None:
+                if path.endswith("/pause"):
+                    self.paused = True
+                elif payload["operationId"] not in self.resumed:
+                    self.paused = False
+                    self.resumed.add(payload["operationId"])
+            if self.raises:
+                raise TimeoutError("timed out")
+            return self.answer or (200, {"paused": self.paused, "removeIssued": 0, "removeFailed": self.failed})
+        raise AssertionError(f"unexpected call {method} {path}")
+
+    def posts(self):
+        return [call for call in self.calls if call[0] == "POST"]
+
+
+class PauseOfAVmSite(unittest.TestCase):
+    def run_it(self, hub, op, operation=ACT, name=SITE_NAME):
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["relay-admin-call.py", "--username", "u@x", op, SITE, "--expect-name", name, "--operation-id", operation]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stdin", io.StringIO("pw\n")), \
+                mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err), \
+                mock.patch.object(rac, "Client", return_value=hub), mock.patch.object(rac, "login"), \
+                mock.patch.object(rac, "logout", return_value=("logout 200", True)):
+            rc = rac.main()
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_each_is_one_call_with_the_given_operation(self):
+        hub = FakeSiteHub()
+        for op, operation, word, paused in (("pause-vm-site", ACT, "pause", True), ("resume-vm-site", LATER_ACT, "resume", False)):
+            rc, out, err = self.run_it(hub, op, operation)
+            self.assertEqual((rc, json.loads(out)["paused"], json.loads(out)["done"]), (0, paused, True), err)
+            self.assertEqual(hub.posts()[-1], ("POST", f"/api/clusters/{SITE}/{word}", {"operationId": operation}))
+        self.assertEqual(len(hub.posts()), 2)
+
+    def test_an_old_resume_that_is_repeated_ends_no_later_pause(self):
+        hub = FakeSiteHub()
+        self.assertEqual(self.run_it(hub, "pause-vm-site", ACT)[0], 0)
+        self.assertEqual(self.run_it(hub, "resume-vm-site", LATER_ACT)[0], 0)
+        self.assertEqual(self.run_it(hub, "pause-vm-site", ACT)[0], 0)
+        rc, out, err = self.run_it(hub, "resume-vm-site", LATER_ACT)
+        self.assertEqual((rc, json.loads(out)["paused"], hub.paused), (2, True, True))
+        self.assertIn("still PAUSED", err)
+
+    def test_a_resume_that_names_agents_says_that_the_site_is_not_paused(self):
+        rc, out, err = self.run_it(FakeSiteHub(answer=(200, {"paused": False, "removeFailed": [RM_WORKER]})), "resume-vm-site")
+        self.assertEqual((rc, json.loads(out)["paused"], json.loads(out)["done"]), (2, False, False))
+        self.assertIn("NOT paused any more, but the hub answered that 1 agent(s) could not be removed", err)
+
+    def test_what_is_not_this_vm_site_is_refused_before_anything_is_sent(self):
+        view = FakeSiteHub().view
+        for label, hub, name, word in (
+                ("no installation", FakeSiteHub(view={}), SITE_NAME, "HTTP 404"),
+                ("another installation", FakeSiteHub(view={**view, "id": ACT}), SITE_NAME, "not this installation"),
+                ("another name", FakeSiteHub(), "ailab-k8s-1", "name is 'ailab-vm-1'"),
+                ("revoked", FakeSiteHub(view={**view, "state": "revoked"}), SITE_NAME, "'revoked'"),
+                ("no state", FakeSiteHub(view={"id": SITE, "name": SITE_NAME}), SITE_NAME, "None"),
+                ("a Kubernetes cluster", FakeSiteHub(cluster=(200, {"installationId": SITE})), SITE_NAME, "on its page"),
+                ("unreadable", FakeSiteHub(cluster=(502, None)), SITE_NAME, "answers 502")):
+            for op in ("pause-vm-site", "resume-vm-site"):
+                with self.subTest(label, op=op):
+                    rc, _, err = self.run_it(hub, op, name=name)
+                    self.assertEqual((rc, hub.posts()), (2, []))
+                    self.assertIn("refused, nothing sent", err)
+                    self.assertIn(word, err)
+
+    def test_only_the_hubs_own_word_makes_it_done(self):
+        for label, hub, word in (
+                ("no answer", FakeSiteHub(raises=True), "the SAME --operation-id"),
+                ("a 502", FakeSiteHub(answer=(502, None)), "the SAME --operation-id"),
+                ("not of the form", FakeSiteHub(answer=(200, {"paused": "yes", "removeFailed": []})), "the SAME --operation-id"),
+                ("no list", FakeSiteHub(answer=(200, {"paused": True})), "the SAME --operation-id"),
+                ("refused", FakeSiteHub(answer=(409, {"code": "installation_revoked"})), "REFUSED it (HTTP 409, installation_revoked)"),
+                ("not paused", FakeSiteHub(answer=(200, {"paused": False, "removeFailed": []})), "NOT paused"),
+                ("an agent is left", FakeSiteHub(failed=[RM_WORKER]), "1 agent(s) could not be removed")):
+            with self.subTest(label):
+                rc, out, err = self.run_it(hub, "pause-vm-site")
+                self.assertEqual((rc, json.loads(out)["done"], len(hub.posts())), (2, False, 1))
+                self.assertIn(word, err)
+
+    def test_arguments(self):
+        for op in ("pause-vm-site", "resume-vm-site"):
+            for argv in ((op, "../../auth", "--expect-name", SITE_NAME, "--operation-id", ACT),
+                         (op, SITE.upper(), "--expect-name", SITE_NAME, "--operation-id", ACT),
+                         (op, SITE, "--expect-name", " ", "--operation-id", ACT),
+                         (op, SITE, "--expect-name", SITE_NAME, "--operation-id", "1"),
+                         (op, SITE, "--expect-name", SITE_NAME), (op, SITE, "--operation-id", ACT)):
+                with self.subTest(argv=argv):
+                    self.assertEqual(Arguments().run_main("--username", "u@x", *argv)[0], 2)
+
+
 AP_HOST = "5b5b5b5b-0000-4000-8000-000000000007"
 AP_ENV_HOST = "e4e4e4e4-0000-4000-8000-000000000008"
 AP_PERSON = "c0c0c0c0-0000-4000-8000-000000000009"
 AP_NAME, AP_ACCOUNT, AP_DECISION = "dev-worker-5", "c4", "a-decision-of-these-tests"
+AP_ENDED = ("2026-12-31-dev-workers-5-6", "2027-01-01-dev-operator")  # entries that were there, and were taken out
 # Made up here, and only here: the program has no entry (ApproveDecisions).
 AP_ENTRY = {"text": "made up", "granted": True, "notAfter": "2999-01-01T00:00:00Z",
             "hosts": ("dev-worker-5", "dev-worker-6"), "account": AP_ACCOUNT}
@@ -1774,11 +1884,11 @@ class ApproveDecisions(unittest.TestCase):
         self.assertFalse(set(rac.APPROVE_DECISIONS) & {*rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS})
 
     def test_without_a_decision_nothing_is_sent_for_any_host(self):
-        """Every way in: the entry that was there last, with its two hosts, the one of these tests, a decision for another
+        """Every way in: the entries that were there, with their hosts, the one of these tests, a decision for another
         operation, and none. The host waits as it should, so that the decision alone is what is missing."""
         why = "no owner decision names a host now, so this tool approves none; an administrator does it in Fleet"
-        for name in ("dev-worker-5", "dev-worker-6", HOST_NAME, ""):
-            for key in ("2026-12-31-dev-workers-5-6", AP_DECISION, *rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS, "", None):
+        for name in ("dev-worker-5", "dev-worker-6", "dev-operator", HOST_NAME, ""):
+            for key in (*AP_ENDED, AP_DECISION, *rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS, "", None):
                 with self.subTest(name=name, key=key):
                     f = FakeApprovals(hosts=[waiting(name=name)])
                     with self.assertRaises(rac.Fail) as cm:
@@ -1839,8 +1949,8 @@ class ApproveHost(unittest.TestCase):
             argv = [name if a == AP_NAME else a for a in self.ARGV]
             rc, err = Arguments().run_main("--username", "u@x", *argv)  # fails if it reaches the login
             self.assertEqual((rc, "refused, nothing sent" in err), (2, True), name)
-        # A decision for another operation, and the entry that was there last: neither approves beside an entry.
-        for key in (*rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS, "2026-12-31-dev-workers-5-6"):
+        # A decision for another operation, and the entries that were there: neither approves beside an entry.
+        for key in (*rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS, *AP_ENDED):
             f = FakeApprovals()
             self.assertIn("unknown owner decision", self.refused(f, decision=key))
             self.assertEqual(f.calls, [])

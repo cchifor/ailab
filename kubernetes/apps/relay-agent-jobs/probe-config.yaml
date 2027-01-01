@@ -44,7 +44,7 @@ data:
   # inventory/hosts.yml: the same value as the applier's.
   pve_api_cidr: "192.168.2.4/32"
   # site.yaml runs.probe: the R0 run. A new value runs the probe again.
-  probe_run: "r0-3"
+  probe_run: "r0-4"
   # site.yaml runs.gate: the R1 run. `unset` = no run, and the gate Job is then committed suspended.
   gate_run: "r1-3"
   # site.yaml runs.gate_image, by digest. The `.invalid` name of the unset state never resolves (RFC 2606).
@@ -64,9 +64,10 @@ data:
   pve-ca.crt: "-----BEGIN CERTIFICATE-----\nMIIF3TCCA8WgAwIBAgIUXq27Dzak+2oIibjeULr7kGOF+9IwDQYJKoZIhvcNAQEL\nBQAwdjEkMCIGA1UEAwwbUHJveG1veCBWaXJ0dWFsIEVudmlyb25tZW50MS0wKwYD\nVQQLDCQ4MzllZGJhZC03MDA0LTRkNmItYjFjNS01YzczZTFjMDFjMDMxHzAdBgNV\nBAoMFlBWRSBDbHVzdGVyIE1hbmFnZXIgQ0EwHhcNMjYwNjEyMTExMjQ1WhcNMzYw\nNjA5MTExMjQ1WjB2MSQwIgYDVQQDDBtQcm94bW94IFZpcnR1YWwgRW52aXJvbm1l\nbnQxLTArBgNVBAsMJDgzOWVkYmFkLTcwMDQtNGQ2Yi1iMWM1LTVjNzNlMWMwMWMw\nMzEfMB0GA1UECgwWUFZFIENsdXN0ZXIgTWFuYWdlciBDQTCCAiIwDQYJKoZIhvcN\nAQEBBQADggIPADCCAgoCggIBANRjHuUMlBedrv+iDHUhAtZG00IokBbj2M/Ec3EE\nttOw/jeSTc6nNFOVEXrWdZzGZVZADKIJsMk8aUp711AtrfnWp/DO9J4SYqMVgq5O\n4OyLQrVVcNMGNuL1mED2MJFNT3GcfhUx2C/R5yFZTtr1X5tJAJS3E8ZXT5NyBt/6\nIYJTy2d8ju+/lle5lTq4Vtnlj4tf5/2Y12a8OY+jxfpLV6yR/mJQG066pZ8TvY1e\nXM5TvWYY0Y+MzxCWU9l8yIXNEhbdqm8lUZbFqi9Kw4DRQOh6L+w0XrZ/u2NsboTY\nNq0bPORI9AZuh8YLF9hEz9KswND0g2vFM69Xqpc+PrRDHbPw9KnhYew0psgT3ktn\nBgx3t/SLQlglxr7uhIwYFRsOz8VkCZDEwBvG4z9m+bP4Jsl8NgJY3JmLZbzVdIay\nFW9kBY3haTg08Xslmv5IcR+WJLR3igGP0r/9hGwzkbdtrRkrR3zFETnE8+txApae\nYuO+1m9FtRYMT5aEYU5j1bS1FbVHI/V9KS+7muJDIs+/DjOJAwA7tjGsYDx0nXb2\nrGZOWvIeaHAHn/zYrarmRASClw9DyqYsJ8e5Q3j6iRH2nDkt0aB9pzdgWJBYE+kP\nSww+accrHMC/xU2H7ykB0vnKVbbofnodS/Fq90WfiwmJpyxpaISmGHoX9Z0R25AC\neZKtAgMBAAGjYzBhMB0GA1UdDgQWBBSVTDYeyQAp86HEFiFez6zimzD7FDAfBgNV\nHSMEGDAWgBSVTDYeyQAp86HEFiFez6zimzD7FDAPBgNVHRMBAf8EBTADAQH/MA4G\nA1UdDwEB/wQEAwIBBjANBgkqhkiG9w0BAQsFAAOCAgEArCgr+itnOI7Yq94k+dWp\nXB6LEnFLkqZh2L6kshAfCG949SxW7PwUDQEn2nlY/CYbjKmp8/bUFMElwexUxl/+\nE//jH1YG5TO/tbdBJYP1bFZ0xDfj6MFVhBInlBLtWAxTDor1ZJY0+mRPXudYLXBt\nL9xkiEPyBOWdbgfJbPoTZGPlCTeqdLx1k/7C2gukF05y2NHTGP61FF90j101Vtcm\nXnEfzHNX2reBQnQso641bi0ljCrnXMK4ii9RKBJvAkFCPNo9upEW9NItCazGogDZ\neFxoIA99shP1P1ytQ4Lnu5e9ufT+VHEDSjWAJJJSWZqFQZC54yVJKzirp8wjNB9K\ns1bSlAD7ZtrMhz4IsigU9jZvgwJ5/Pi+2xjtG2r/MukVOBuJY/l56JnbtW87g2D1\np5OsqrUnqAGSya7rvu3n8ydO5KtmOe9AHPedQZbJhJUdKttrqANP5SLitt9Xb/DT\nsgnb1p4IG9A+nsqpH1TL/8wPbMnu6VMFRJLrtcLC4jG2gkPAoJJgNQbriGf10fPd\nteBF00XAc56Rzw/FA7PTA5sde4VnqECLEQLcGzmCRsAscgaKmNWEzGbkPmUYDeAU\nlKMnZNiS9zAM12VUsBLuQy3L3e9wp3tH1C2ET1AjZAfOlFYULSgv6Uf+fQl1xuwV\nXmyS2K0Gej54vxhNUqHYRcM=\n-----END CERTIFICATE-----\n"
   # `probe.host_release` is typed, and goes with `runs.probe` of site.yaml: the number of the first host release
   # (relay-agent-host-<number>) whose commit names that run. No VM starts for the run before the host has applied it.
-  # `build.max_age_days` is how old the Ubuntu image in the VM image may get before RelayAgentVmImageOld. The number stands nowhere else but
-  # in the first row of "Proposed values, not decisions" of docs/runbooks/relay-agent-vm-image.md, with its reason; a test holds the two
-  # together.
+  # `build.max_age_days` is how old the Ubuntu image in the VM image may get before RelayAgentVmImageOld, and `build.max_packages_age_days`
+  # how old the state of Ubuntu's archives that its packages were brought to (`apt_snapshot`) before RelayAgentVmImagePackagesOld. Each
+  # number stands nowhere else but in "How old each may get" of docs/runbooks/relay-agent-vm-image.md, with the day it was decided and its
+  # reason; a test holds them together.
   jobs.json: |
     {
       "version": 1,
@@ -96,9 +97,9 @@ data:
         "etcd_members_expected": 3
       },
       "relay": {
-        "probe_commit": "7ac12a18709fd359801b62cd7c80c24575e5bb97",
+        "probe_commit": "45ff4081d1155bf2960bd1c3cb9d2a5a13a3eda9",
         "probe_path": "/opt/relay/guest/fleet-parity-probe.mjs",
-        "probe_sha256": "ab40f76b43ac315117f167b6825d1d9c8213293296e0993649bd6eb935f906b4"
+        "probe_sha256": "12253d07baf9938b39549b26f4c7e4b4d9d3f54c2f622aea8d823cf84c3a4fcc"
       },
       "build": {
         "token_file": "/run/relay-agent-token/pve-vm",
@@ -110,6 +111,7 @@ data:
         "deadline_seconds": 10800,
         "poll_seconds": 15,
         "max_age_days": 60,
+        "max_packages_age_days": 30,
         "configmap": "relay-agent-vm-image"
       },
       "probe": {
@@ -129,7 +131,7 @@ data:
         },
         "request_dir": "/run/relay-agent-vm-probe/request",
         "result_dir": "/run/relay-agent-vm-probe/result",
-        "host_release": 6,
+        "host_release": 7,
         "max_attempts": 3,
         "wait_vm_seconds": 10,
         "deadline_seconds": 600,

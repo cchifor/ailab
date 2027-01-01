@@ -1,0 +1,56 @@
+# The attestation: one UTC time. It says that at that time the reviewed policy of the log store was seen in force and a
+# push from a pod it does not name was refused, and nothing more. The platform's failure reader mounts this ConfigMap as a directory at /etc/strive/failure-source and reads the file `closed_at`
+# (cchifor/platform docs/specs/failure-records: valid while readable, at most 30 minutes old and at most
+# 5 minutes in the future).
+#
+# THE OBJECT IS CREATED EMPTY, ON PURPOSE, AND ITS DATA IS NOT IN GIT. Until the check has passed a whole round
+# there is no `closed_at`, so there is no file, and the reader says so (`source_open`). ssa: IfNotPresent makes
+# Flux create the object and then leave it alone, so a reconcile neither writes a time nor takes one away.
+# Declaring it here instead of letting the check create it keeps `create` out of the check's rights: that verb
+# cannot be limited to one name.
+#
+# prune: disabled, because the reader mounts it. When this tree goes (a revert deletes the Flux Kustomization, and
+# Flux then removes what it applied), the check, its namespace and its rights go; this object stays, so a restarting
+# reader still finds its mount. Emptied first (docs/runbooks/log-store.md, "Take the policy away again"), it says
+# only that there is no attestation; not emptied, its last time runs out within 30 minutes.
+#
+# strive-ailab is the platform's namespace; ailab manages only additive objects there (platform-access/rbac.yaml).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: failure-source
+  namespace: strive-ailab
+  labels:
+    app.kubernetes.io/name: log-store-check
+    app.kubernetes.io/component: attestation
+    app.kubernetes.io/part-of: log-store-check
+  annotations:
+    kustomize.toolkit.fluxcd.io/ssa: IfNotPresent
+    kustomize.toolkit.fluxcd.io/prune: disabled
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: log-store-check-attestation
+  namespace: strive-ailab
+  labels:
+    app.kubernetes.io/part-of: log-store-check
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["failure-source"]
+    verbs: ["patch"] # the answer to a patch is the object, so the check reads the time back without `get`
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: log-store-check-attestation
+  namespace: strive-ailab
+  labels:
+    app.kubernetes.io/part-of: log-store-check
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: log-store-check-attestation
+subjects:
+  - { kind: ServiceAccount, name: log-store-check, namespace: log-store-check }

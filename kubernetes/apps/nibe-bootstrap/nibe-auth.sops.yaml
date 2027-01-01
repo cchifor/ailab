@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: Secret
+metadata:
+    name: nibe-auth
+    namespace: nibe
+    labels:
+        velero.io/exclude-from-backup: "true"
+type: Opaque
+stringData:
+    NIBE_OIDC_CLIENT_SECRET: ENC[AES256_GCM,data:drS8bKQv9BlGcgCz/nU9q3JfJbu3WyXD/Or9pGNYFmNrka24Uh3NhkYrVgCgAqOBQC96VX/XOgf0O/iRxhoOaA==,iv:46Nvot0qh9TUoszV4y6a85FU2Btl/lT/jrr0gBsSNCI=,tag:eBw3oF+LkCf3kTvO1DvDlg==,type:str]
+    NIBE_SESSION_SECRET: ENC[AES256_GCM,data:kbyaprZYDh0Z5iYHNe800ywiQfI6B++9pYD0VJRjUWmYIC37sU+zjG34ZlCAJ/CsJyQ8t+qOPTVNqSAYonq76A==,iv:YaZ/NA9CP3ipEc59nlFjr3FZ/FgS2j2V/ltQNxJ6YLU=,tag:X9zgF3v7A6zT9Qh8u+cdTw==,type:str]
+    NIBE_SETTINGS_ENCRYPTION_KEY: ENC[AES256_GCM,data:rDc/570yQJtcK/zAi4qpMOxHo9aFhcDaHkS1UZOSv5mrTx0UW9seJ7D6Ez/Ba1McfYXvu8lZvdLpq1gebT/6pQ==,iv:UGr2XDw6bx+HxZArMdOYdOIlHpAELdZ8kkM5KaOwE1Y=,tag:e0SENr2EdQVOcMZ8uF3aKg==,type:str]
+sops:
+    age:
+        - enc: |
+            -----BEGIN AGE ENCRYPTED FILE-----
+            YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBvcVlQakREK01LMVZEU2s0
+            UU90bjM4bWlOM2ljUXRtQ2ZXVTdYWTNac1RNClE0YXlUTTl1enU5cDBEL1EzQTBp
+            Q3grSDdtUEtZQzBKMk9XbXdEVGdMVmcKLS0tIHE0Q3FwVEJMNDlHQUVOaFVjSUkx
+            Zm1Yd1ZsVERRK0hPV0cySnB5QkxHVGMKXqx53aCC9t0jJP8GiBTtU/nDKo87nKxm
+            81960TmA7WRg32BWUB8iO++edaJfNfT7Hj7jbZ2pMcFawABwjvTXBA==
+            -----END AGE ENCRYPTED FILE-----
+          recipient: age1g0exjqgq9l52m8g7hqkqelc3kcam4wwlkngzjhn5wv6dzxfjdceqdyfl4t
+    encrypted_regex: ^(data|stringData)$
+    lastmodified: "2027-01-01T13:03:40Z"
+    mac: ENC[AES256_GCM,data:mb/Q/2dlcXLgVlJfkSEiD3IRSnRQUn5v7ad9y4sRJVWsE6HhoV+OfkRzsb86hmIp25+MhAlLR+DzFfX0zNIWXRXaKzrphk87y3cIAQwnMjwFjW3IVxd+XBxXC6ve38w0XK5TMjG4OdPDdHyZY4elFBZMlIfGo182wH4dI99zRkY=,iv:0TL3MZ7KjpqS8xc1C52DSCicYgWwLmq/2BIqGViG5Js=,tag:WBY5cwW/knYbExQNi6BLZw==,type:str]
+    version: 3.13.3

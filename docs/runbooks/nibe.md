@@ -306,8 +306,75 @@ which the owner accepts then:
 - **(e)** helm-controller renders the chart as `nibe-helm`, whose Role reads Secrets in `nibe`: the chart can read
   `nibe-auth` at render time. The control is the review of each `ref.commit` bump and its render step
   (`kubernetes/apps/clusters/ai/nibe.yaml`).
-- **(f)** From the admin tier on the LAN, the edge proxy's direct listener serves `nibe.chifor.me` without Cloudflare
-  Access, by design: there the app's own Keycloak login is the gate.
+- **(f)** No Cloudflare Access in front of `nibe.chifor.me` (the owner, 2027-01-01, relayed: "remove Cloudflare Access
+  login for nibe. use teh same approach like specpulse"). From the internet, through the tunnel, and from the LAN tier,
+  on the edge proxy's direct listener, the app's own Keycloak login (realm nibe) is the only sign-in. The edge serves
+  only the app's paths, an anchored allowlist in `kubernetes/edge/hostnames.yaml` (`nibe`), and answers 404 to
+  everything else, `/api/health` included (the kubelet probes the pod directly).
 - **(g)** The firewall rule's source list is a control: it admits the agent nodes' addresses, `192.168.2.47`, `.48`
   and `.49`, and never the control planes' (`.41`-`.43`), because a control-plane source would admit connections that
   no pod policy governs.
+
+Accepted by the owner on 2027-01-01, relayed: "unblock teh nibe agent, I approve all!" (about 12:59Z), for (a), (d),
+(e), (f) and (g), and (f) as worded above the same day. (f) together with hardware writes on from the first start
+was confirmed first-hand the same day ("Hardware writes" below).
+
+## Hardware writes
+
+On from the app's activation (PR #3070): `kubernetes/apps/nibe/helmrelease.yaml` sets the chart's server-side write
+switch, `config.allowWrites: true` (env `NIBE_ALLOW_WRITES`), over the app's two values files, which both ship `false`.
+Everything else that holds a write is the app's, as it ships it: only the realm role `admin` writes, with CSRF; only
+the registers in the app's allowlist, within their bounds; at most `config.writeRateLimitPerMin` (10) a minute; every
+attempt in the app's JSON audit log on stdout (`kubectl --context admin@ai -n nibe logs deploy/nibe`). The heat pump's
+credential is entered by the owner in the app's settings and kept there (encrypted on the app's volume), not in SOPS
+or OpenBao.
+
+The owner's decisions:
+
+- Relayed: "2027-01-01, owner to networking: Allow writes now" (about 14:28Z, the owner's answer to networking's
+  question on app writes).
+- First-hand, owner, operator chat, 2027-01-01 about 15:30Z: "Nibe yes". It answers the operator's question of about
+  15:17Z on the combination. It confirms both at once: `nibe.chifor.me` public without Cloudflare Access (the
+  Keycloak sign-in, writes for the `admin` role only) AND hardware writes on from the first start, within the app's
+  allowlist, value ranges, rate limit (10 a minute) and confirmations.
+
+Writes off: a PR that sets `config.allowWrites: false` there, or removes `config`, and in the same PR sets
+`NIBE_ALLOW_WRITES` to `"false"` in `CHART_POD` (`scripts/tests/test_nibe_manifests.py`, the copy of the chart's
+render; `test_the_chart_copies_are_of_the_pinned_commit` holds the two together, and no other test changes).
+`nibe-helmrelease-scope` admits both forms as it stands, and the Helm upgrade rolls the pod with the switch off.
+
+## Stopping writes at once
+
+That PR is the durable step. To stop writes at once, before it, take these steps in this order:
+
+1. **The owner or the operator, in Keycloak:** take the realm role `admin` from every user of realm `nibe` who holds
+   it, and end their Keycloak sessions (the `kc` wrapper of `docs/runbooks/keycloak.md`):
+   ```sh
+   kc get roles/admin/users -r nibe --fields id,username
+   kc remove-roles -r nibe --uid <id> --rolename admin                  # each id above
+   kc create users/<id>/logout -r nibe -s realm=nibe -s user=<id>
+   ```
+   The app checks each session with Keycloak again at least every 240 seconds (a refresh-token renewal,
+   `backend/app/auth.py` at the pinned commit). It takes the role from the answer, and it ends the session when
+   Keycloak refuses. Within 4 minutes no session is admin, and a new sign-in gets the viewer role at most.
+2. **The owner or the operator, at once:** delete the app's pod. The app keeps its sessions in the pod's memory, so
+   every session ends now. The ReplicaSet starts a new pod, in which step 1 leaves nobody admin. The nibe guards
+   match deletes of the two CiliumNetworkPolicies alone, so this delete is admitted.
+   ```sh
+   kubectl --context admin@ai -n nibe delete pod -l app.kubernetes.io/name=nibe,app.kubernetes.io/instance=nibe
+   ```
+3. **Networking:** disable the firewall rule Infra -> IoT to `192.168.30.250` TCP 8443 (sources `192.168.2.47`,
+   `.48` and `.49`). It stops the app's reads and writes alike, at once.
+
+Then merge the writes-off PR above. Give the role back (`kc add-roles -r nibe --uid <id> --rolename admin`), and let
+networking enable the rule again, once it has merged or the cause is understood.
+
+## The heat pump's wired interface (an option)
+
+The heat pump also has a wired interface, reserved at `192.168.30.10` on the IoT network (100 Mb/s). If its local
+API answers there too, that path is steadier than its Wi-Fi at `192.168.30.250`. Moving to it is one change, with the
+owner's yes, made together with networking's firewall rule (its destination). Here that is `heat-pump-egress.yaml`'s
+CIDR, the heat pump's address in `admission-guards.yaml` (`nibe-fence-objects`' NetworkPolicy shape and
+`nibe-heat-pump-probe-hosts`' CIDR) and their tests. In the app it is the chart's `networkPolicy.heatPumpCidr` (its
+values files, a `ref.commit` bump with the render step) and the heat pump's address in the app's settings, which the
+owner enters.

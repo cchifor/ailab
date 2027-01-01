@@ -19,7 +19,14 @@ reads, and the file system says which those are: the access time of every file i
 after it (`Clone`), for any program in any language. A test is run again when one of them changed, and always when it asks
 the history. A file that came or went concerns a test that listed the directory, that read git's index, or that read a
 file which has the name in it. Where the file system keeps no access times every test runs after every step.
+Tests run side by side, and only a run that has ended can save another one. So the steps after which the files of the first run
+are the same make a group, and one of them goes first (`Tests._groups`).
 `--part N/M` takes the Nth of M shares of the tests, along the whole path.
+
+NOR IS A SHELL TEST STARTED TWICE that a module starts in the one form which is known to ask for its end (`scripts_of`): that is
+its run, and it is proved: the module is red when that test did not say ok, because it was skipped for example, and when the bash
+that it finds (`BASH`) did not end the script with 0. Every other one runs by itself, also when a module starts it in another form.
+The log and a red module name the scripts, and `--only` finds the module by them.
 
 THE SHORT WAY. Some files this work shares with the rest of the repository (`COMMON`), and the path changes only lines there
 that have its name, relay_agent or relay-agent. So a pull request has no part of the path in it when it changes no other file of
@@ -37,7 +44,9 @@ IT IS NOT PART OF `script-tests` NOR OF THE OFFLINE CHECK (its name does not sta
 scripts/tests/test_relay_agent_automation_index.py compares PATH with the list of human acts.
 """
 import argparse
+import ast
 import concurrent.futures
+import contextlib
 import datetime
 import fnmatch
 import importlib
@@ -45,7 +54,9 @@ import os
 import pathlib
 import queue
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -245,9 +256,13 @@ class Estate:
                          "text": f"the plan of {name}", "network_change": name == review.NETWORK_WORKSPACE,
                          "earliest_apply": "2026-01-02T11:00:00Z", "guard_ready_hosts": len(HOSTS), "refusal": None})
         release = host_facts.committed(self.root)["image_release_tag"] or None
+        asked, days = yaml.safe_load(self.read(site.INPUTS))["image"], {}
+        if self.image == "template":  # built from this main, and a run has said its days
+            days = site.job.image_days({"image_url": asked["url"], "apt_snapshot": asked["apt_snapshot"]})
         return {"version": 1, "updated_at": "2026-01-02T12:00:00Z", "plans": rows, "guard_refusal": None,
                 "approvals_to_clear": [f"{review.IAC}/{name}" for name in clear],
                 "image": {"state": self.image, "release": None if self.image == "none" else release,
+                          "ubuntu": days.get(site.job.IMAGE_UBUNTU), "packages": days.get(site.job.IMAGE_PACKAGES),
                           "applied_sequence": len(self.tags) or None}}
 
     def approve(self, name):
@@ -570,9 +585,92 @@ CREDENTIALS = re.compile(r"(BAO|VAULT|PROXMOX_VE|PVE|TF_VAR)_.*|TF_ENCRYPTION|(G
 TIMEOUT = 1200  # of one test: the longest takes over 7 minutes beside three others, and a busy runner is slower
 
 
+# The options that the call may have: none of them changes what the script does. `cwd` is the repository's root, and the output is kept.
+OPTIONS = {"cwd", "capture_output", "text", "timeout", "check", "encoding", "errors"}
+
+
+def started_by(test, constants):
+    """The path of the script that TEST starts, or None. Behind its docstring it begins with `done = subprocess.run([bash, script], ...)`,
+    and the next statement is `self.assertEqual(done.returncode, 0, ...)`. There the script is a string, a constant of the module, or
+    str() of one, and the constant is a string or Path(__file__).with_name("...")."""
+    def value(node):
+        return ast.unparse(constants.get(node.id, node) if isinstance(node, ast.Name) else node)
+
+    if ast.unparse(test.args) != "self" or any(isinstance(node, (ast.Yield, ast.YieldFrom)) for node in ast.walk(test)):
+        return None
+    match test.body[1 if ast.get_docstring(test) else 0:]:
+        case [ast.Assign(targets=[ast.Name(id=done)], value=ast.Call(args=[ast.List(elts=[bash, script])], keywords=options) as call),
+              ast.Expr(value=ast.Call(args=[asked, ast.Constant(value=0), *_]) as check), *_]:
+            given = {option.arg: value(option.value) for option in options}
+        case _:
+            return None
+    if (ast.unparse(call.func) != "subprocess.run" or value(bash) not in ("'bash'", "shutil.which('bash')")
+            or ast.unparse(check.func) != "self.assertEqual" or ast.unparse(asked) != f"{done}.returncode"
+            or not given.keys() <= OPTIONS or given.get("capture_output") != "True"
+            or given.get("cwd", "Path(__file__).resolve().parents[2]").removeprefix("pathlib.") != "Path(__file__).resolve().parents[2]"):
+        return None
+    match script:
+        case ast.Constant(value=str(path)):
+            return path
+        case ast.Name(id=name) | ast.Call(func=ast.Name(id="str"), args=[ast.Name(id=name)], keywords=[]):
+            match constants.get(name):
+                case ast.Constant(value=str(path)):
+                    return path
+                case ast.Call(func=func, args=[ast.Constant(value=str(beside))]) if ast.unparse(func) == "Path(__file__).with_name":
+                    return f"scripts/tests/{beside}"
+    return None
+
+
+def scripts_of(root):
+    """{module: {a test-relay-agent-*.sh: the (class, test) that starts it}}. A test that says ok has to have seen the script end with 0,
+    and that is read from the syntax tree: the form of `started_by`, in a class that has nothing in it but tests, with no decorator
+    but a skip, and with names that the module gives once. Any other script is not in here, and the path starts it by itself. That only
+    settles who starts a script. Whether it ran is never taken from here (`left_out`)."""
+    out, scripts = {}, {f"scripts/tests/{path.name}": path.name for path in (root / "scripts/tests").glob("test-relay-agent-*.sh")}
+    for path in sorted((root / "scripts/tests").glob("test_relay_agent_*.py")):
+        text = path.read_text(encoding="utf-8")
+        if "test-relay-agent-" not in text:
+            continue
+        module = ast.parse(text)
+        given = [node.name if isinstance(node, (ast.ClassDef, ast.FunctionDef)) else ast.unparse(node) for node in ast.walk(module)
+                 if isinstance(node, (ast.ClassDef, ast.FunctionDef)) or isinstance(getattr(node, "ctx", None), ast.Store)]
+        constants = {node.targets[0].id: node.value for node in module.body if isinstance(node, ast.Assign)
+                     and isinstance(node.targets[0], ast.Name) and given.count(node.targets[0].id) == 1}
+        for case in module.body if "subprocess.run" not in given else ():
+            if not isinstance(case, ast.ClassDef) or given.count(case.name) > 1 or [*map(ast.unparse, case.bases)] != ["unittest.TestCase"]:
+                continue
+            tests = case.body[1 if ast.get_docstring(case) else 0:]
+            if not all(isinstance(test, ast.FunctionDef) and test.name.startswith("test") for test in tests):
+                continue
+            for test in tests:
+                script = scripts.get(started_by(test, constants))
+                if script and given.count(test.name) == 1 and all(ast.unparse(one).startswith("unittest.skip")
+                                                                  for one in (*case.decorator_list, *test.decorator_list)):
+                    out.setdefault(path.stem, {})[script] = (case.name, test.name)
+    return out
+
+
+def left_out(scripts, output, ended):
+    """A line for each of the SCRIPTS of a module (`scripts_of`) without a good run. The test that starts it has to say ok in the OUTPUT
+    of the module: it may be skipped. And bash has to have ENDED it, with 0 each time (`Clone.ended`): the test may start another file."""
+    lines = []
+    for script, (case, test) in scripts.items():
+        # A test with a docstring says its name, and the docstring on the next line. Any other one says the result behind its name.
+        ok = re.search(rf"(?m)^{test} \([\w.]*\b{case}\b[\w.]*\)(?:\n.*)? \.\.\. ok$", output)
+        why = ([] if ok else [f"{case}.{test} does not say ok"]) + ([] if ended.get(script) == {"0"} else [
+            f"bash ended it with {', '.join(sorted(ended[script]))}" if script in ended else "no bash ended it"])
+        if why:
+            lines.append(f"no good run of {script}, and the path starts it nowhere else: {', and '.join(why)}")
+    return lines
+
+
+TESTS = ("scripts/tests/test_relay_agent_*.py", "scripts/tests/test-relay-agent-*.sh")
+
+
 def suite(root):
-    """{name: command} of what has to be green: as scripts/relay-agent-offline-check.sh finds it, and NEIGHBOURS."""
-    out = {}
+    """{name: command} of what has to be green: as scripts/relay-agent-offline-check.sh finds it, and NEIGHBOURS. But a shell test that a
+    module starts (`scripts_of`) is not started a second time, and that module says which tests it ran (-v)."""
+    out, started = {}, scripts_of(root)
     for path in sorted((root / "scripts").glob("relay_agent_*.py")):
         if re.search(r"""["']check["']""", path.read_text(encoding="utf-8")):
             out[f"{path.stem} check"] = (sys.executable, f"scripts/{path.name}", "check")
@@ -580,33 +678,37 @@ def suite(root):
     for name in (*sorted(path.stem for path in tests.glob("test_relay_agent_*.py")), *NEIGHBOURS):
         # As script-tests runs them, one module at a time.
         out[name] = (sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests", "-p", f"{name}.py",
-                     *(f"-k={part}" for part in NEIGHBOURS.get(name, ())))
+                     *(f"-k={part}" for part in NEIGHBOURS.get(name, ())), *(("-v",) if name in started else ()))
     for path in sorted(tests.glob("test-relay-agent-*.sh")):
-        out[path.name] = ("bash", f"scripts/tests/{path.name}")
+        if not any(path.name in scripts for scripts in started.values()):
+            out[path.name] = ("bash", f"scripts/tests/{path.name}")
     return out
 
 
 # What the long tests take along the whole path on a runner, four at once, all runs of a test together, in seconds. Only the
-# sharing hangs on it: a wrong number makes one part longer, and no test is lost. Measured on 27 December 2026, in three parts.
+# sharing hangs on it: a wrong number makes one part longer, and no test is lost. Each log ends with the numbers of its part. These
+# are the medians of five whole green runs of 1 January 2027, in five parts. A part takes a quarter of its sum and about two minutes.
 SECONDS = {
-    "test_relay_agent_owner_bootstrap": 5789,
-    "test-relay-agent-owner-bootstrap.sh": 5268,
-    "test_relay_agent_vm_job": 5076,
-    "test_relay_agent_plan_review": 4128,
-    "test_relay_agent_host_pull": 3019,
-    "test_relay_agent_site": 2109,
-    "test_relay_agent_guest_units": 1976,
-    "test_relay_agent_host_run": 1903,
-    "test_relay_agent_sdn_guard": 1534,
-    "test_relay_agent_iac_manifests": 831,
-    "test_relay_agent_iac_provision": 677,
-    "test-relay-agent-iac-provision.sh": 660,
-    "test_relay_agent_pairing": 631,
-    "test_relay_agent_guards": 381,
-    "test_relay_agent_vm_image": 330,
-    "test_relay_agent_network_change_alert": 230,
+    "test_relay_agent_vm_job": 5844,
+    "test_relay_agent_owner_bootstrap": 4419,
+    "test_relay_agent_plan_review": 3812,
+    "test_relay_agent_site": 3520,
+    "test_relay_agent_host_run": 2892,
+    "test_relay_agent_guest_units": 2496,
+    "test_relay_agent_host_pull": 2015,
+    "test_relay_agent_sdn_guard": 1333,
+    "test_relay_agent_iac_manifests": 884,
+    "test_relay_agent_pairing": 715,
+    "test_relay_agent_guards": 550,
+    "test_relay_agent_iac_provision": 530,
+    "test_relay_agent_ci_workflows": 363,
+    "test_relay_agent_vm_image": 294,
+    "test_relay_agent_network_change_alert": 247,
+    "test_relay_agent_outer_filter": 202,
+    "test_tofu_controller": 126,
+    "test_relay_agent_vm_build_vm": 125,
 }
-OTHER = 100  # a test that is not named above: a short one, or a new one
+OTHER = 20  # a test that is not named above: a short one, or a new one. The 34 short ones take 19 seconds each on average
 
 
 def share(names, seconds, part, parts):
@@ -726,12 +828,30 @@ def short_way(root):
         return False, f"what changed cannot be read: {type(error).__name__}: {' '.join(str(error).split())[:300]}"
 
 
+# What a module that starts shell tests finds first in PATH as `bash`. It is the real one, and where a test-relay-agent-*.sh is all that it
+# gets, it writes down how that ended. So a run is proved by its end, and not only by what the module says of it.
+BASH = """#!/bin/sh
+case "$#:$1" in
+  1:*test-relay-agent-*.sh) ;;
+  *) exec {bash} "$@" ;;
+esac
+{bash} "$1"
+status=$?
+printf '%s\\t%s\\t%s\\n' "$status" "$(pwd -P)" "$1" >>{ends}
+exit "$status"
+"""
+
+
 class Clone:
-    """A clone of the estate in which one test runs at a time, and what that test read."""
+    """A clone of the estate in which one test runs at a time, what that test read, and how its shell tests ended."""
 
     def __init__(self, estate, directory):
-        self.root, self.temporary = directory / "clone", directory / "tmp"
+        self.root, self.temporary, self.shell, self.ends = (directory / name for name in ("clone", "tmp", "shell", "ends"))
         self.temporary.mkdir(parents=True)
+        self.shell.mkdir()
+        text = BASH.format(bash=shlex.quote(shutil.which("bash") or "/bin/bash"), ends=shlex.quote(str(self.ends)))
+        (self.shell / "bash").write_text(text, encoding="utf-8", newline="\n")
+        (self.shell / "bash").chmod(0o755)
         command(directory, "git", "clone", "--quiet", "--shared", str(estate.root), str(self.root))
         self.commit, self.rows = None, {}
 
@@ -747,9 +867,18 @@ class Clone:
         self.rows = dict(reversed(row.split("\t")) for row in
                          command(self.root, "git", "ls-tree", "-r", "--format=%(objectname)%x09%(path)", commit).split("\n"))
 
-    def run(self, arguments):
+    def ended(self):
+        """{a test-relay-agent-*.sh of this clone: the exit statuses it ended with} in the last run, when that was one with a PROOF."""
+        out = {}
+        for status, place, path in (row.split("\t") for row in self.ends.read_text(encoding="utf-8").splitlines()):
+            path = pathlib.Path(place, path).resolve()
+            if path.parent == (self.root / "scripts/tests").resolve():
+                out.setdefault(path.name, set()).add(status)
+        return out
+
+    def run(self, arguments, proof=False):
         """-> (exit status, output, what it saw: (the paths of the tree, {file it read: blob}, the directories it listed or
-        None when it read the index), or None when it asked the history)."""
+        None when it read the index), or None when it asked the history). With a PROOF, `ended` knows how its shell tests ended."""
         files = [rel for rel in self.rows if not (self.root / rel).is_symlink()]
         refs = [path for path in (self.root / ".git/refs", self.root / ".git/packed-refs") if path.exists()]
         refs = [path for ref in refs for path in ([ref] if ref.is_file() else (p for p in ref.rglob("*") if p.is_file()))]
@@ -759,12 +888,26 @@ class Clone:
             os.utime(path, ns=(0, path.stat().st_mtime_ns))
         env = {key: value for key, value in os.environ.items() if not CREDENTIALS.fullmatch(key)}
         env.update(ENVIRONMENT, TMPDIR=str(self.temporary))
-        try:
-            done = subprocess.run(arguments, cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, timeout=TIMEOUT, text=True, encoding="utf-8", errors="replace")
-            status, output = done.returncode, done.stdout
-        except subprocess.TimeoutExpired as error:
-            status, output = 124, f"{error.stdout or ''}\nno end after {TIMEOUT} seconds"
+        self.ends.write_text("", encoding="utf-8")
+        if proof:
+            env["PATH"] = f"{self.shell}{os.pathsep}{env.get('PATH', os.defpath)}"
+        # As in script-tests.yaml, the test and all that it starts are one process group, and what is left of it when the test has ended is
+        # killed. Until wait() no other group can have its number. Here `timeout` kills the whole group at the limit. ALRM is what its own
+        # clock sends, so it does the same when this program is taken away with a cancelled run. There TERM would not be enough: it can be
+        # ignored, and nobody is left to kill later. The system sends it when the THREAD ends that started the child: a place of the pool,
+        # and that one waits here. The output goes to a file: a program in a session of its own could hold a pipe open.
+        begun = time.monotonic()
+        with tempfile.TemporaryFile() as said:
+            leader = subprocess.Popen(["setpriv", "--pdeathsig", "ALRM", "timeout", "--signal=KILL", str(TIMEOUT), *arguments],
+                                      cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=said, stderr=subprocess.STDOUT,
+                                      process_group=0)
+            os.waitid(os.P_PID, leader.pid, os.WEXITED | os.WNOWAIT)
+            os.killpg(leader.pid, signal.SIGKILL)
+            status = leader.wait()
+            said.seek(0)
+            output = said.read().decode("utf-8", "replace")
+        if status != 0 and time.monotonic() - begun >= TIMEOUT:
+            status, output = 124, f"{output}\nno end after {TIMEOUT} seconds"
 
         def used(path):
             try:
@@ -797,6 +940,7 @@ class Tests:
         for number in range(jobs):
             self.clones.put(Clone(estate, directory / f"clone-{number}"))
         self.pool = concurrent.futures.ThreadPoolExecutor(jobs)
+        self.scripts = scripts_of(estate.root)
         self.green = {}  # name -> [what it saw (`Clone.run`)]
         self.names = {}  # (blob, name) -> whether the file has that name in it
         self.remember = keeps_access_times(directory)
@@ -808,8 +952,8 @@ class Tests:
         try:
             clone.at(commit)
             begun = time.monotonic()
-            status, output, saw = clone.run(arguments)
-            return name, status, output, saw, time.monotonic() - begun
+            status, output, saw = clone.run(arguments, proof=name in self.scripts)
+            return name, status, output, saw, clone.ended(), time.monotonic() - begun
         finally:
             self.clones.put(clone)
 
@@ -843,28 +987,74 @@ class Tests:
         """-> (name, status, output, seconds), or None when it was green on the same files."""
         if self.remember and any(self._the_same(saw, rows) for saw in tuple(self.green.get(name, ()))):
             return None
-        name, status, output, saw, seconds = self._one(name, self.wanted[name], commit)
+        name, status, output, saw, ended, seconds = self._one(name, self.wanted[name], commit)
+        for line in left_out(self.scripts.get(name, {}), output, ended) if status == 0 else ():
+            status, output = 1, f"{output}\n{line}"
         if status == 0 and saw is not None:
             self.green.setdefault(name, []).append(saw)
         return name, status, output, seconds
 
+    def _groups(self, name, rows):
+        """The steps behind the first one, as lists of their numbers. To a test that reads the files which the first run read, the steps of
+        one list are the same. So when the first of them has run it nearly always saves the others. That is only a guess about the
+        order: `_unless_seen` decides by what a run really saw. Without a good first run every step stands alone."""
+        if not self.remember or name not in self.green:
+            return [[number] for number in range(1, len(rows))]
+        _, read, listed = self.green[name][0]
+        groups = []  # [(what such a test would see after the first step of the list, the list)]
+        for number in range(1, len(rows)):
+            for would_see, steps in groups:
+                if self._the_same(would_see, rows[number]):
+                    steps.append(number)
+                    break
+            else:
+                here = {rel: rows[number][rel] for rel in read if rel in rows[number]}
+                groups.append(((frozenset(rows[number]), here, listed), [number]))
+        return [steps for _, steps in groups]
+
     def along(self, commits):
-        """Start every test on the first of COMMITS, and each on the others as soon as it is known what it reads.
-        -> [{name: the future of `_unless_seen`} of each commit]."""
+        """Start every test on the first of COMMITS, and each on the others as soon as it is known what it reads, one of each group first.
+        -> [{name: the future of `_unless_seen`} of each commit]. Stuck when one of them changes a test."""
         rows = [dict(reversed(row.split("\t")) for row in
                      self.estate.git("ls-tree", "-r", "--format=%(objectname)%x09%(path)", commit).split("\n")) for commit in commits]
+        changed = sorted({rel for tree in rows for rel, _ in tree.items() ^ rows[-1].items()
+                          if any(fnmatch.fnmatchcase(rel, one) for one in TESTS)})
+        if changed:
+            raise Stuck(f"a step of the path changes {', '.join(changed)}. Which tests there are, and which of them start a shell test, "
+                        "is read only once, on the last commit")
         found = [{name: concurrent.futures.Future() for name in self.wanted} for _ in commits]
 
-        def one(name, number):
+        def hand_out(name, groups):
+            """Each of these GROUPS of steps to the pool. When it refuses one, for want of a thread, the steps of this one and of all
+            behind it get the error: nobody else would end the wait for them."""
+            for position, (number, *others) in enumerate(groups):
+                try:
+                    self.pool.submit(one, name, number, others)
+                except Exception as error:  # noqa: BLE001 - whoever waits for these futures gets it
+                    for left in (step for group in groups[position:] for step in group):
+                        # The pool puts a group into its queue before it asks for the thread. So another place may run this one all the
+                        # same, and who comes second finds the future done.
+                        with contextlib.suppress(concurrent.futures.InvalidStateError):
+                            found[left][name].set_exception(error)
+                    return
+
+        def one(name, number, others=()):
+            """The test after step NUMBER, and then the OTHERS of its group, whatever its end was. A red run saves none of them: each runs
+            by itself, so the log shows whether a fault is there after every step or came once. Nothing in the pool waits for another."""
             try:
                 found[number][name].set_result(self._unless_seen(name, commits[number], rows[number]))
             except Exception as error:  # noqa: BLE001 - whoever waits for this future gets it
                 found[number][name].set_exception(error)
+            hand_out(name, [[other] for other in others])
 
         def first(name):
             one(name, 0)
-            for number in range(1, len(commits)):
-                self.pool.submit(one, name, number)
+            try:
+                groups = self._groups(name, rows)
+            except Exception as error:  # noqa: BLE001 - only the order is lost: `one` asks the same for each step, and hands the error on
+                print(f"path-of-merges: no groups for {name}: {type(error).__name__}: {error}", flush=True)
+                groups = [[number] for number in range(1, len(rows))]
+            hand_out(name, groups)
 
         for name in self.wanted:
             self.pool.submit(first, name)
@@ -905,15 +1095,24 @@ def main(argv=None):
             for number, (title, _) in enumerate(steps):
                 print(f"{number:3} {title}")
             return 0
-        # The path adds and removes no test, so the tests of the last commit are those of every one.
-        every = {name: arguments for name, arguments in suite(estate.root).items() if re.search(args.only, name)}
+        # The path changes no test (`Tests.along` asks), so the tests of the last commit are those of every one.
+        started = scripts_of(estate.root)
+        every = {name: arguments for name, arguments in suite(estate.root).items()
+                 if any(re.search(args.only, one) for one in (name, *started.get(name, ())))}
         mine = share(every, SECONDS, part, parts)
+        for name in sorted(mine & started.keys()):
+            print(f"path-of-merges: {name} starts {', '.join(started[name])}", flush=True)
         tests, spent = Tests(estate, directory, args.jobs, {name: every[name] for name in every if name in mine}), {}
         first = len(steps) - 1 if short else 0
         if short:
             print(f"path-of-merges: SHORT: this part runs its {len(mine)} tests on the last commit alone. LEFT OUT: these tests on "
                   f"the {first} commits before it. On the tree as it is, relay-agent-offline-check and script-tests run them", flush=True)
-        for number, futures in enumerate(tests.along([commit for _, commit in steps[first:]]), first):
+        try:
+            along = tests.along([commit for _, commit in steps[first:]])
+        except Stuck as error:
+            print(f"FAIL {error}", flush=True)
+            return 1
+        for number, futures in enumerate(along, first):
             title, ran = steps[number][0], [done for done in (future.result() for future in futures.values()) if done]
             red = [(name, output) for name, status, output, _ in ran if status != 0]
             for name, _, _, seconds in ran:
@@ -921,6 +1120,7 @@ def main(argv=None):
             print(f"{'FAIL' if red else 'ok  '} {number:3} {title}: {len(ran)} ran, {len(futures) - len(ran)} would see nothing that "
                   f"changed ({time.monotonic() - begun:.0f} s)", flush=True)
             for name, output in red:
+                name += f" (it starts {', '.join(started[name])})" if name in started else ""
                 bad.append(f"{number} {title}: {name}")
                 print(f"  RED {name}\n{end_of(output)}", flush=True)
         print("path-of-merges: seconds by test: " + ", ".join(f"{name} {spent[name]:.0f}" for name in sorted(spent, key=spent.get)[::-1]))

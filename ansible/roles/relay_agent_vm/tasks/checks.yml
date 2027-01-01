@@ -105,6 +105,14 @@
   changed_when: false
   tags: [always]
 
+# The same for the setting that held apt to one state of Ubuntu's archives: nothing below installs a package.
+- name: Remove the build's setting of apt
+  ansible.builtin.file:
+    path: "{{ relay_agent_vm_apt_setting }}"
+    state: absent
+  changed_when: false
+  tags: [always]
+
 # systemd breaks an ordering cycle by dropping one of its jobs, which can be any unit of the boot: a workspace.mount
 # without `nofail` cost systemd-tmpfiles-setup.service, and with it every directory below /run/relay. The boot itself
 # says little about it, so the order is worked out here, from the files, by systemd's own code. Nothing is started.

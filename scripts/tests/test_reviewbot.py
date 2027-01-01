@@ -6827,10 +6827,13 @@ class ReviewerModeTest(unittest.TestCase):
                          self.render(load["community.sops.load_vars"]["file"]))
         self.values["reviewbot_openbao_credentials"] = {host: dict(role_id="role", secret_id="dummy")}
         self.assertTrue(self.matches(self.main[1]["when"]))
+        self.values["pr_reviewer_readable_secret_files"] = self.values["pr_reviewer_extra_secret_files"]
         imported, = [t for t in self.tasks("tasks/legacy.yml") if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
         self.assertTrue(self.matches(imported["when"]))
         self.assertIn("openbao", imported["tags"])
-        guard, preflight, agent, account, directory, template, *_ = self.tasks("tasks/openbao.yml")
+        guard, preflight, agent, ask, keep, say, account, directory, template, *_ = self.tasks("tasks/openbao.yml")
+        for task in (ask, keep, say):
+            self.assertFalse(self.matches(task["when"]), task["name"])
         self.assertFalse(self.matches(guard["when"]))
         self.assertFalse(self.matches(account["when"]))
         self.assertFalse(self.matches(preflight["when"]))
@@ -6850,7 +6853,7 @@ class ReviewerModeTest(unittest.TestCase):
         self.assertFalse(self.matches(imported["when"]))
         combined = self.render(source.read_text(encoding="utf-8"))
         self.assertIn('destination = "/home/codexrun/.codex/auth.json"', combined)
-        self.assertEqual(4, combined.count("template {"))
+        self.assertEqual(5, combined.count("template {"))
         self.assertNotIn("codex-auth.ctmpl", self.render(preflight["ansible.builtin.shell"]))
 
     def test_first_combined_render_creates_and_keeps_login_owner(self):
@@ -6858,6 +6861,7 @@ class ReviewerModeTest(unittest.TestCase):
         self.values.update(self.tasks("../openbao_agent/defaults/main.yml"))
         self.values.update(reviewer_vars(host), inventory_hostname=host, pr_reviewer_enable_openbao=True,
                            pr_reviewer_packaged_secrets_from_openbao=True, pr_reviewer_llm_sudo_user="codexrun")
+        self.values["pr_reviewer_readable_secret_files"] = self.values["pr_reviewer_extra_secret_files"]
         self.resolve_codex_login()
         early, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
         legacy = self.tasks("tasks/legacy.yml")
@@ -6886,7 +6890,7 @@ class ReviewerModeTest(unittest.TestCase):
                     path = self.role / "templates" / task["ansible.builtin.template"]["src"]
                     configs.append(self.render(path.read_text(encoding="utf-8")))
             config, = configs
-            self.assertEqual(4, config.count("template {"))
+            self.assertEqual(5, config.count("template {"))
             self.assertIn("/home/codexrun/.codex/auth.json", config)
             for path in self.values["pr_reviewer_credential_files"].values():
                 self.assertIn(path, config)
@@ -6932,7 +6936,7 @@ class ReviewerModeTest(unittest.TestCase):
         preflight = tasks[1]
         health = tasks[-1]["block"][0]
         self.assertNotIn("no_log", health)
-        self.values.update(pr_reviewer_packaged_secrets_from_openbao=True)
+        self.values.update(pr_reviewer_packaged_secrets_from_openbao=True, pr_reviewer_readable_secret_files=[])
         fields = self.values["pr_reviewer_required_credentials"]
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -6982,6 +6986,68 @@ class ReviewerModeTest(unittest.TestCase):
             (root / "gitea_pat").chmod(0o644)
             run(health, "gitea_pat requires mode 0600")
 
+    def test_a_file_that_is_not_the_reviewers_does_not_stop_the_converge(self):
+        # The converge's own script, against a stand-in for `bao`: which answers let the file into the agent's config.
+        guard, preflight, bootstrap, ask, keep, say, *_ = self.tasks("tasks/openbao.yml")
+        script = ROOT / "ansible/roles/openbao_agent/files/can-read-field.sh"
+        self.assertEqual("{{ role_path }}/../openbao_agent/files/can-read-field.sh", ask["ansible.builtin.script"].split(" {{ (")[0])
+        self.assertIs(False, ask["failed_when"])
+        self.assertEqual({"BAO_ADDR": "{{ openbao_agent_addr }}"}, ask["environment"])
+        source = (self.role / "templates/openbao-agent.hcl.j2").read_text(encoding="utf-8")
+        host = "reviewer-1"
+        self.values.update(self.tasks("../openbao_agent/defaults/main.yml"))
+        self.values.update(reviewer_vars(host), inventory_hostname=host, pr_reviewer_packaged_secrets_from_openbao=True)
+        self.resolve_codex_login()
+        entry, = self.values["pr_reviewer_extra_secret_files"]
+        self.values["item"] = entry
+        args = shlex.split(self.render(ask["ansible.builtin.script"].split("can-read-field.sh ")[1]))
+        self.assertEqual([f"af/data/loki-push/{host}", "password"], args)
+        self.assertNotIn("loki-push", self.render(preflight["ansible.builtin.shell"]))
+        good = json.dumps({"data": {"data": {"password": "test-credential"}}})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "role-id").write_text("test-role\n")
+            (root / "secret-id").write_text("test-secret\n")
+            bao = root / "bao"
+            bao.write_text("""#!/bin/sh
+echo "test-credential" >&2
+case "$1 $2" in
+  "write -field=token") cat > login; [ "$LOGIN" = 0 ] && printf test-token; exit "$LOGIN" ;;
+  "read -format=json") [ "$BAO_TOKEN" = test-token ] || exit 9; printf '%s' "$ANSWER"; exit "$READ" ;;
+  "token revoke") echo revoked > revoked; exit 0 ;;
+esac
+exit 8
+""")
+            bao.chmod(0o700)
+            text = script.read_text(encoding="utf-8").replace("/etc/openbao-agent", tmp).replace("/usr/local/bin/bao", str(bao))
+            for name, login, read, answer, readable in (
+                    ("readable", 0, 0, good, True),
+                    ("no grant or no document", 0, 2, "", False),
+                    ("deleted document", 0, 0, json.dumps({"data": {"data": None}}), False),
+                    ("no field", 0, 0, json.dumps({"data": {"data": {"other": "x"}}}), False),
+                    ("empty field", 0, 0, json.dumps({"data": {"data": {"password": " "}}}), False),
+                    ("no login", 2, 0, good, False)):
+                with self.subTest(name):
+                    (root / "revoked").unlink(missing_ok=True)
+                    result = _SUBPROCESS_RUN_AT_IMPORT(["bash", "-c", text, "can-read-field.sh", *args], cwd=tmp, text=True, capture_output=True,
+                                                       env=dict(PATH="/usr/bin:/bin", LOGIN=str(login), READ=str(read), ANSWER=answer))
+                    self.assertEqual(readable, result.returncode == 0, result.stderr)
+                    self.assertNotRegex(result.stdout + result.stderr, "test-|Traceback")
+                    self.assertEqual({"role_id": "test-role", "secret_id": "test-secret"}, json.loads((root / "login").read_text()))
+                    self.assertEqual(login == 0, (root / "revoked").exists())
+                    self.values[ask["register"]] = {"results": [{"item": entry, "rc": result.returncode}]}
+                    fact, = keep["ansible.builtin.set_fact"]
+                    self.assertEqual("pr_reviewer_readable_secret_files", fact)
+                    kept = [entry] if readable else []
+                    self.values[fact] = kept
+                    self.assertEqual(str(kept), self.render(keep["ansible.builtin.set_fact"][fact]))
+                    self.assertEqual(4 if readable else 3, self.render(source).count("template {"))
+                    self.assertEqual(readable, not self.matches(say["when"]))
+        for task in (ask, keep):
+            self.assertTrue(self.matches(task["when"]))
+        # Its line has the words that scripts/fleet-converge-daily.sh keeps.
+        self.assertIn("the log password is not rendered", say["ansible.builtin.debug"]["msg"][0])
+
     def test_packaged_openbao_is_opt_in_on_both_hosts_and_precedes_download(self):
         agent, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
         legacy, = [t for t in self.tasks("tasks/legacy.yml") if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
@@ -6989,7 +7055,7 @@ class ReviewerModeTest(unittest.TestCase):
         self.assertIn("openbao", agent["tags"])
         self.assertLess(self.block.index(agent), self.block.index(prepare))
         tasks = self.tasks("tasks/openbao.yml")
-        guard, preflight, bootstrap, account, directory, config, backup = tasks[:7]
+        guard, preflight, bootstrap, _, _, _, account, directory, config, backup = tasks[:10]
         self.assertEqual("openbao_agent", bootstrap["ansible.builtin.import_role"]["name"])
         self.assertNotIn("no_log", preflight)
         self.assertEqual("openbao-agent.hcl.j2", config["ansible.builtin.template"]["src"])
@@ -6999,6 +7065,7 @@ class ReviewerModeTest(unittest.TestCase):
         self.values.update(self.tasks("../openbao_agent/defaults/main.yml"))
         for host in ("reviewer-1", "reviewer-2"):
             self.values.update(reviewer_vars(host), inventory_hostname=host)
+            self.values["pr_reviewer_readable_secret_files"] = self.values["pr_reviewer_extra_secret_files"]
             self.resolve_codex_login()
             self.assertIs(CHECKED_IN_OPENBAO[host], self.values["pr_reviewer_packaged_secrets_from_openbao"])
             for flag in (True, False):
@@ -7034,7 +7101,13 @@ class ReviewerModeTest(unittest.TestCase):
             hcl = self.render(source)
             self.assertNotIn("codex-auth.ctmpl", hcl)
             templates = hcl.split("template {")[1:]
-            self.assertEqual(3, len(templates))
+            self.assertEqual(4, len(templates))
+            # The password this host sends its journal with (group_vars/reviewers.yml): its own document, its reader's file.
+            shipper, = [t for t in templates if "/run/journal-ship/loki-password" in t]
+            self.assertIn(f'with secret "af/data/loki-push/{host}" }}}}{{{{ .Data.data.password }}}}', shipper)
+            self.assertRegex(shipper, r'perms\s*= "0600"')
+            self.assertIn('"chown alloy:alloy /run/journal-ship/loki-password"', shipper)
+            self.assertIn("'600 alloy'", health)
             for field in ("gitea_pat", "webhook_secret", "router_key"):
                 dest = "/run/reviewer-secrets/" + field
                 self.assertIn(dest, health)

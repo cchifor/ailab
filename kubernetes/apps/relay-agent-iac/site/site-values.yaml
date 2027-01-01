@@ -42,7 +42,7 @@ data:
   # workspaces plan from (source.yaml). An approval never moves it. NOT a module variable. Empty until the
   # Proxmox API of the site is decided; the one value that is not refused in the cluster while empty
   # (source.yaml says what refuses it instead).
-  plan_commit: "694186e149aea63c682d2b705d221d8b9c117d97"
+  plan_commit: "bf1a46fc58ed6c3508552f9a6703cb3a63e16657"
   # site.yaml release.signing_key: the transit key of the host-tier releases. For the OpenBao
   # provision Job, which refuses an empty name; not a module variable.
   signing_key_name: "relay-agent-host-release"
@@ -80,6 +80,9 @@ data:
   image_sha256: "ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2"
   # site.yaml image.file_name
   image_file_name: "ubuntu-24.04-server-cloudimg-amd64-20261213.qcow2"
+  # site.yaml image.apt_snapshot: the state of Ubuntu's archives that the build brings the packages to, or
+  # `none`. A change replaces the build VM.
+  apt_snapshot: "none"
   # git: the commit of the release tag host-facts.yaml names (image_release_tag): the ailab commit
   # the build VM builds from, which the host tier verified when it wrote the seed.
   source_commit: "78ff099c7d9f7a706896629fd2133a5449510e8f"

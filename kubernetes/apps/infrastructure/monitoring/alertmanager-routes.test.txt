@@ -57,6 +57,17 @@ ntfy      alertname=NtfyUpstreamBudgetHigh severity=warning
 ntfy      alertname=VLLMContentProbeMissing severity=warning name=vllm-cloud2
 ntfy      alertname=SpecPulseProvisioningSignalMissing severity=warning namespace=specpulse-hosted name=sp-deferred group=SpecPulse
 ntfy      alertname=DevWorkerDiskCritical severity=critical job=dev-worker-node instance=192.168.0.10:9100 mountpoint=/workspace
+# CI left stopped or red, with the labels they really carry (both aggregate, so no namespace): a runner paused past
+# its resume deadline (the warning by name, the critical 4 hours later as every critical), and a red or cancelled
+# scheduled run of a listed workflow. The bookkeeping alerts beside them stay off the phone.
+ntfy      alertname=CIRunnerPausedPastDeadline severity=warning runner=ci-runner-3 deadline=default
+ntfy      alertname=CIRunnerPausedPastDeadline severity=warning runner=ci-runner-9 deadline=recorded
+ntfy      alertname=CIRunnerPausedPastDeadline severity=critical runner=ci-runner-3 deadline=default
+ntfy      alertname=CIScheduledRunFailed severity=warning repo=cchifor/platform workflow=ci.yml
+ntfy-low  alertname=CIRunnerPauseRecordUnused severity=warning runner=ci-runner-9 reason=ai-node3
+ntfy-low  alertname=CIScheduledRunOverdue severity=warning repo=cchifor/platform workflow=contract.yml
+ntfy-low  alertname=CIScheduledRunNeverFinished severity=warning repo=cchifor/platform workflow=ci.yml
+ntfy-low  alertname=CIScheduledRunStatusStale severity=warning repo=cchifor/platform workflow=contract.yml
 
 # RelayAgentSourceNotChecked is a max by (name), RelayAgentControllerStopped a min by (namespace). They go to both: the
 # operators' stream at any hour, the phone from 06:00 to 20:00 UTC, so at 10:00 and not at 03:00. The critical alert after them
@@ -71,6 +82,7 @@ ntfy-low       alertname=RelayAgentSourceNotReady severity=warning customresourc
 ntfy-low       alertname=RelayAgentHostPullNotCurrent severity=warning job=proxmox-node instance=192.168.0.4:9100
 # The image of the agent VMs is old, or nobody knows how old: the same stream. It has waited for weeks and is no reason to ring.
 ntfy-low       alertname=RelayAgentVmImageOld severity=warning namespace=relay-agent-vm configmap=relay-agent-vm-image
+ntfy-low       alertname=RelayAgentVmImagePackagesOld severity=warning namespace=relay-agent-vm configmap=relay-agent-vm-image
 ntfy-low       alertname=RelayAgentVmImageAgeUnknown severity=warning namespace=relay-agent-vm cronjob=relay-agent-vm-image-build
 
 # A paging name is not enough: the named routes also require severity=warning.
@@ -88,6 +100,9 @@ ntfy-low  alertname=ReviewbotMergeBlocked severity=warning namespace=monitoring
 ntfy-low  alertname=McpParamsConsentVisibilityUnconfirmed severity=warning namespace=strive-ailab
 # MCP scrape health: warning only, never the phone
 ntfy-low  alertname=McpParamsConsentScrapeMissing severity=warning namespace=strive-ailab
+# A Flux unit that is not Ready, and the state of all units of a kind missing: warnings, with the labels they really carry.
+ntfy-low  alertname=FluxUnitNotReady severity=warning customresource_kind=Kustomization exported_namespace=flux-system name=apps
+ntfy-low  alertname=FluxUnitStateMissing severity=warning customresource_kind=HelmRelease
 ntfy-low  alertname=SomethingWithoutSeverity
 
 # The one info alert that is delivered: the notice of a host network change (relay#1051), with the labels it

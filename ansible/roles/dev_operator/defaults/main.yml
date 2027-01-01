@@ -2,7 +2,8 @@
 # dev_operator: the operator VM (inventory group `operators`, host dev-operator; docs/runbooks/dev-workers.md,
 # "The operator VM"). It gets the dev-worker tool set by importing dev_worker's task files one by one
 # (tasks/main.yml), plus the operator-only tools and the admin set from OpenBao. It is NOT a dev-worker slot
-# and gets none of the fleet features: no web terminal, no tunnel, no Relay connector, no dev-worker policy.
+# and gets none of the fleet features: no web terminal, no tunnel, no dev-worker policy. Its Relay connector is not
+# this role's: ansible/relay-connectors.yml runs it in an account of its own.
 dev_operator_enabled: false # opt-in; group_vars/operators.yml flips it
 
 # The one interactive user. cloud-init creates it (sudoer, SSH key). The imported dev_worker task files use

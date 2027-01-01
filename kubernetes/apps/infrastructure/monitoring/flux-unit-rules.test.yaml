@@ -1,0 +1,393 @@
+# `promtool test rules` fixtures for flux-unit-rules.yaml. Run by scripts/rules-lint.sh on every PR. NOT a kustomize resource.
+#
+# The series carry the labels that kube-state-metrics gives them (customResourceState in kube-prometheus-stack.yaml).
+# `namespace` is the one of the scrape, `exported_namespace` the one of the object.
+rule_files:
+  - flux-unit-rules.yaml
+evaluation_interval: 1m
+tests:
+  # Not Ready from minute 0, first "Unknown", then "False", then "Unknown" again at a new revision, and "False" from minute 29:
+  # one time, not four. At minute 30 the series of the last two states both count, and it is one alert.
+  - name: a Kustomization fires once, at 30 minutes and not at 29, whatever ready and revision change to meanwhile
+    interval: 1m
+    input_series:
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="apps",namespace="monitoring",ready="Unknown",suspended="false",revision="main@sha1:aaaa"}
+        values: 1x9 stale
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="apps",namespace="monitoring",ready="False",suspended="false",revision="main@sha1:aaaa"}
+        values: _x10 1x9 stale
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="apps",namespace="monitoring",ready="Unknown",suspended="false",revision="main@sha1:bbbb"}
+        values: _x20 1x8 stale
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="apps",namespace="monitoring",ready="False",suspended="false",revision="main@sha1:bbbb"}
+        values: _x29 1x20
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: FluxUnitNotReady
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: FluxUnitNotReady
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              customresource_kind: Kustomization
+              exported_namespace: flux-system
+              name: apps
+            exp_annotations:
+              summary: Flux Kustomization flux-system/apps has not been Ready for 30 minutes
+              description: >-
+                What was merged for flux-system/apps may not be in the cluster, and the units
+                that depend on it wait. Look first at `flux --context admin@ai get kustomizations -A --status-selector ready=false`,
+                then at the same with `helmreleases`: the cause is the unit whose message does not name a dependency.
+                See docs/runbooks/flux-units.md.
+
+  - name: a HelmRelease of which Flux has never reported a state counts too
+    interval: 1m
+    input_series:
+      - series: gotk_resource_info{customresource_kind="HelmRelease",exported_namespace="gitea",name="gitea",namespace="monitoring"}
+        values: 1x40
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: FluxUnitNotReady
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: FluxUnitNotReady
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              customresource_kind: HelmRelease
+              exported_namespace: gitea
+              name: gitea
+            exp_annotations:
+              summary: Flux HelmRelease gitea/gitea has not been Ready for 30 minutes
+              description: >-
+                What was merged for gitea/gitea may not be in the cluster, and the units
+                that depend on it wait. Look first at `flux --context admin@ai get kustomizations -A --status-selector ready=false`,
+                then at the same with `helmreleases`: the cause is the unit whose message does not name a dependency.
+                See docs/runbooks/flux-units.md.
+
+  # The exclusion rests on `suspended` alone. The first is as it is in the cluster on 2026-12-27: no `ready` at all.
+  # The last four are sources, of the three kinds of a source that the metric has (customResourceState in
+  # kube-prometheus-stack.yaml). Flux keeps no state of a HelmRepository of the type `oci`
+  # (kubernetes/apps/infrastructure/sources/kro.yaml): it never has a `ready`, and would count for ever.
+  # The names of the last two are made up.
+  - name: a suspended unit is silent, with no ready, with "False" and with "Unknown", and so is a source
+    interval: 1m
+    input_series:
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="workbricks-c1",namespace="monitoring",suspended="true"}
+        values: 1x300
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",ready="False",suspended="true"}
+        values: 1x300
+      - series: gotk_resource_info{customresource_kind="HelmRelease",exported_namespace="gitea",name="gitea",namespace="monitoring",ready="Unknown",suspended="true"}
+        values: 1x300
+      - series: gotk_resource_info{customresource_kind="HelmRepository",exported_namespace="flux-system",name="kro",namespace="monitoring"}
+        values: 1x300
+      - series: gotk_resource_info{customresource_kind="GitRepository",exported_namespace="flux-system",name="flux-system",namespace="monitoring",ready="False"}
+        values: 1x300
+      - series: gotk_resource_info{customresource_kind="OCIRepository",exported_namespace="flux-system",name="some-chart",namespace="monitoring",ready="Unknown"}
+        values: 1x300
+      - series: gotk_resource_info{customresource_kind="OCIRepository",exported_namespace="flux-system",name="another-chart",namespace="monitoring",ready="False"}
+        values: 1x300
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: FluxUnitNotReady
+        exp_alerts: []
+      - eval_time: 5h
+        alertname: FluxUnitNotReady
+        exp_alerts: []
+
+  # A plan of the network that waits for its approval for ten hours, and the unit that waits for it. The unit that both wait for has a
+  # shorter name and is none of the two: it counts. So does a longer name, and an object with one of the two names that is of another
+  # kind or in another namespace. `specpulse-hosted-move` was left out during its move, which ended on 2026-12-28: it counts.
+  - name: the two units of the Relay agent workspaces are silent while a plan waits, and nothing else that has their name or begins like it
+    interval: 1m
+    input_series:
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="relay-agent-iac-sdn",namespace="monitoring",ready="False",suspended="false"}
+        values: 1x600
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="relay-agent-iac-vm",namespace="monitoring",ready="Unknown",suspended="false"}
+        values: 1x600
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="relay-agent-iac",namespace="monitoring",ready="False",suspended="false"}
+        values: 1x600
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="relay-agent-iac-vm-next",namespace="monitoring",ready="False",suspended="false"}
+        values: 1x600
+      - series: gotk_resource_info{customresource_kind="HelmRelease",exported_namespace="flux-system",name="relay-agent-iac-vm",namespace="monitoring",ready="False",suspended="false"}
+        values: 1x600
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="relay-agent-sdn",name="relay-agent-iac-sdn",namespace="monitoring",ready="False",suspended="false"}
+        values: 1x600
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="specpulse-hosted-move",namespace="monitoring",ready="False"}
+        values: 1x600
+    promql_expr_test:
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 600m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="relay-agent-iac"}
+            value: 1
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="relay-agent-iac-vm-next"}
+            value: 1
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="HelmRelease",exported_namespace="flux-system",name="relay-agent-iac-vm"}
+            value: 1
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="relay-agent-sdn",name="relay-agent-iac-sdn"}
+            value: 1
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="specpulse-hosted-move"}
+            value: 1
+
+  # The evening of 2026-12-23. `apps` came back after 27 minutes. Three of the four that hung on it stand for them here, each
+  # a few minutes later than the one before. No alert has a `namespace`: together they are one group of Alertmanager, whose
+  # waiting time (15 minutes, kube-prometheus-stack.yaml) is longer than the time between the first and the last.
+  - name: a chain of units gives one alert each, and none for the one that came back before 30 minutes
+    interval: 1m
+    input_series:
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="apps",namespace="monitoring",ready="False"}
+        values: 1x26 stale
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="apps",namespace="monitoring",ready="True"}
+        values: _x27 1x40
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="edge-certificates",namespace="monitoring",ready="False"}
+        values: 1x60
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="edge-proxy",namespace="monitoring",ready="False"}
+        values: _x5 1x60
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="edge-connector",namespace="monitoring",ready="False"}
+        values: _x10 1x60
+    promql_expr_test:
+      - expr: ALERTS{alertname="FluxUnitNotReady", alertstate="firing"}
+        eval_time: 40m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="edge-certificates"}
+            value: 1
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="edge-proxy"}
+            value: 1
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="edge-connector"}
+            value: 1
+
+  - name: twice 20 minutes with Ready in between is not 30 minutes
+    interval: 1m
+    input_series:
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",ready="False"}
+        values: 1x19 stale _x4 1x19 stale
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",ready="True"}
+        values: _x20 1x4 stale _x19 1x20
+    promql_expr_test:
+      - expr: count(ALERTS{alertname="FluxUnitNotReady", alertstate="pending"})
+        eval_time: 44m
+        exp_samples:
+          - value: 1
+      - expr: ALERTS{alertname="FluxUnitNotReady", alertstate="firing"}
+        eval_time: 44m
+        exp_samples: []
+
+  # kube-state-metrics restarts: its last state is of minute 19, and the next one, of a new pod, of minute 24. That is the longest
+  # gap that is bridged.
+  - name: a gap of 5 minutes before the alert fires does not begin the 30 minutes again
+    interval: 1m
+    input_series:
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",instance="10.244.0.1:8080",ready="False"}
+        values: 1x19 stale
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",instance="10.244.0.2:8080",ready="False"}
+        values: _x24 1x40
+    promql_expr_test:
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 29m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="pending",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="databases"}
+            value: 1
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 30m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="databases"}
+            value: 1
+
+  # The last state is of minute 19, and the next one of minute 26: the alert comes at 56 and not at 30.
+  - name: a longer gap begins the 30 minutes again
+    interval: 1m
+    input_series:
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",ready="False"}
+        values: 1x19 stale _x5 1x40
+    promql_expr_test:
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 55m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="pending",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="databases"}
+            value: 1
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 56m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="databases"}
+            value: 1
+
+  # The state of all Kustomizations is gone from minute 20 on. This alert cannot fire then, and the other one does.
+  - name: when the state stays away, FluxUnitStateMissing takes over after 15 minutes
+    interval: 1m
+    input_series:
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",ready="False"}
+        values: 1x19 stale
+      - series: gotk_resource_info{customresource_kind="HelmRelease",exported_namespace="gitea",name="gitea",namespace="monitoring",ready="True"}
+        values: 1x60
+    promql_expr_test:
+      - expr: ALERTS
+        eval_time: 34m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitStateMissing",alertstate="pending",severity="warning",customresource_kind="Kustomization"}
+            value: 1
+      - expr: ALERTS
+        eval_time: 35m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitStateMissing",alertstate="firing",severity="warning",customresource_kind="Kustomization"}
+            value: 1
+
+  # A scrape that fails takes all series away until the next one, at minute 29 for example. The unit that is excluded by name is
+  # pending then, since the `unless` has nothing to look at. The next good scrape takes it out again, and it never fires.
+  - name: one scrape of three failing for 30 minutes does not delay the alert
+    interval: 1m
+    input_series:
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",ready="False"}
+        values: 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="relay-agent-iac-sdn",namespace="monitoring",ready="False"}
+        values: 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale 1 1 stale
+    promql_expr_test:
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 28m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="pending",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="databases"}
+            value: 1
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 29m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="pending",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="databases"}
+            value: 1
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="pending",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="relay-agent-iac-sdn"}
+            value: 1
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 30m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="databases"}
+            value: 1
+
+  # The state is in the labels, so the series from before a change would count for up to 5 minutes more. `databases` is Ready and
+  # `identity` suspended from minute 29 on. `gitea` is suspended at 35, when its alert fires. `apps` is deleted at 35: no series
+  # says so, and its alert ends when the 5 minutes are over.
+  - name: Ready and suspended count at once, and a unit that was deleted ends after at most 5 minutes
+    interval: 1m
+    input_series:
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",ready="False",suspended="false"}
+        values: 1x28 stale
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",ready="True",suspended="false"}
+        values: _x29 1x30
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="identity",namespace="monitoring",ready="False",suspended="false"}
+        values: 1x28 stale
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="identity",namespace="monitoring",ready="False",suspended="true"}
+        values: _x29 1x30
+      - series: gotk_resource_info{customresource_kind="HelmRelease",exported_namespace="gitea",name="gitea",namespace="monitoring",ready="False",suspended="false"}
+        values: 1x34 stale
+      - series: gotk_resource_info{customresource_kind="HelmRelease",exported_namespace="gitea",name="gitea",namespace="monitoring",ready="False",suspended="true"}
+        values: _x35 1x30
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="apps",namespace="monitoring",ready="False",suspended="false"}
+        values: 1x34 stale
+    promql_expr_test:
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 30m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="HelmRelease",exported_namespace="gitea",name="gitea"}
+            value: 1
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="apps"}
+            value: 1
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 35m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="apps"}
+            value: 1
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 40m
+        exp_samples: []
+
+  # The alert fires from minute 30 on. The unit is Ready from 35 to 39 and fails again at 40.
+  - name: a unit that fails again soon after it was Ready gets 30 new minutes
+    interval: 1m
+    input_series:
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",ready="False"}
+        values: 1x34 stale _x4 1x40
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",ready="True"}
+        values: _x35 1x4 stale
+    promql_expr_test:
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 34m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="databases"}
+            value: 1
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 41m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="pending",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="databases"}
+            value: 1
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 69m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="pending",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="databases"}
+            value: 1
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 70m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="databases"}
+            value: 1
+
+  # kube-state-metrics restarts at minute 35 and is back at 38. The unit gets Ready at 50.
+  - name: a gap in the series does not end a firing alert, and Ready ends it at once
+    interval: 1m
+    input_series:
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",instance="10.244.0.1:8080",ready="False"}
+        values: 1x34 stale
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",instance="10.244.0.2:8080",ready="False"}
+        values: _x38 1x11 stale
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",instance="10.244.0.2:8080",ready="True"}
+        values: _x50 1x30
+    promql_expr_test:
+      - expr: count(ALERTS{alertname="FluxUnitNotReady", alertstate="firing"})
+        eval_time: 36m
+        exp_samples:
+          - value: 1
+      - expr: count(ALERTS{alertname="FluxUnitNotReady", alertstate="firing"})
+        eval_time: 49m
+        exp_samples:
+          - value: 1
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 50m
+        exp_samples: []
+
+  - name: no state of any HelmRelease is said once, and only for that kind
+    interval: 1m
+    input_series:
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="apps",namespace="monitoring",ready="True"}
+        values: 1x60
+      - series: gotk_resource_info{customresource_kind="HelmRelease",exported_namespace="gitea",name="gitea",namespace="monitoring",ready="True"}
+        values: 1x9 stale
+    alert_rule_test:
+      - eval_time: 24m
+        alertname: FluxUnitStateMissing
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: FluxUnitStateMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              customresource_kind: HelmRelease
+            exp_annotations:
+              summary: "Prometheus has no state of any Flux HelmRelease: FluxUnitNotReady cannot fire for them"
+              description: >-
+                For 15 minutes there has been no series gotk_resource_info of the kind HelmRelease. Either
+                kube-state-metrics is down or not scraped, or its customResourceState (kube-prometheus-stack.yaml) no longer
+                matches the kind. See docs/runbooks/flux-units.md.
+
+  - name: no state at all is said for both kinds, and a state of both is silence
+    interval: 1m
+    input_series:
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="apps",namespace="monitoring",ready="True"}
+        values: 1x29 stale
+      - series: gotk_resource_info{customresource_kind="HelmRelease",exported_namespace="gitea",name="gitea",namespace="monitoring",ready="True"}
+        values: 1x29 stale
+    promql_expr_test:
+      - expr: ALERTS{alertname="FluxUnitStateMissing"}
+        eval_time: 29m
+        exp_samples: []
+      - expr: ALERTS{alertname="FluxUnitStateMissing", alertstate="firing"}
+        eval_time: 45m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitStateMissing",alertstate="firing",severity="warning",customresource_kind="Kustomization"}
+            value: 1
+          - labels: ALERTS{alertname="FluxUnitStateMissing",alertstate="firing",severity="warning",customresource_kind="HelmRelease"}
+            value: 1

@@ -224,7 +224,13 @@ class Step(unittest.TestCase):
 
     def test_a_module_that_waits_its_turn_still_runs_after_another_one_failed(self):
         """Every place but one is taken until the last module has run: it can only have the place of the one that failed."""
-        places = int(re.findall(r"xargs -n 1 -P (\d+) ", STEP)[-1])
+        extra, least, most = map(int, re.search(
+            r'places=\$\(\( \$\(nproc\) \+ (\d+) \)\); \[ "\$places" -ge (\d+) \] \|\| places=\2; '
+            r'\[ "\$places" -le (\d+) \] \|\| places=\3\n', STEP).groups())
+        self.assertIn(' | xargs -n 1 -P "$places" ', STEP)
+        self.assertGreater(least, len(named("slow")) + 1, "a place for the one that fails, and one for the rest")
+        cpus = int(subprocess.run(["nproc"], capture_output=True, text=True, check=True).stdout)
+        places = min(max(cpus + extra, least), most)
         for module in (*named("slow"), *(f"test_waits_{number}" for number in range(places - len(named("slow")) - 1))):
             self.module(module, WAITS + "#" * 900)
         self.module("test_red", RED["fails"][0] + "#" * 600)

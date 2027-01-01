@@ -5,18 +5,17 @@
 #     in apps/keycloak/keycloak-secrets.sops.yaml (the llm-router-oidc pattern), and its session and settings keys.
 # The root clusters/ai reconciliation has no SOPS decryption, so they live in their own decrypting Kustomization, as
 # muse-stream-git-auth.yaml and cloudlab-git-auth.yaml do for their deploy keys.
-# The key will be a Gitea DEPLOY key on cchifor/nibe, read-only; rotating it = a new deploy key there + re-encrypt the
-# Secret here + delete the old key there. A deploy key belongs to ONE repository: recreating the repository drops it.
+# The key is a Gitea DEPLOY key on cchifor/nibe, read-only (ed25519, SHA256:9GiFxqTTh8NCoz03xZt/gEHARpVhqHqUu7DdHX7buBo,
+# added 2027-01-01); rotating it = a new deploy key there + re-encrypt the Secret here + delete the old key there. A
+# deploy key belongs to ONE repository: recreating the repository drops it.
 #
-# SUSPENDED until kubernetes/apps/nibe-bootstrap lists the encrypted Secrets (its kustomization.yaml says how).
-# Resuming = drop `suspend: true` in the change that adds them.
+# Resumed in the change that listed both encrypted Secrets in kubernetes/apps/nibe-bootstrap (activation step 1).
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization
 metadata:
   name: nibe-git-auth
   namespace: flux-system
 spec:
-  suspend: true # resume with the encrypted Secrets (see the header)
   interval: 10m
   retryInterval: 1m
   timeout: 5m

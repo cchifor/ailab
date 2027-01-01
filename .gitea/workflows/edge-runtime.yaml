@@ -1,0 +1,47 @@
+# The edge registry, the generated Caddyfile and the pinned Caddy run against echo backends (ADR 0040).
+#
+# FAIL CLOSED, as manifests.yaml: ONE job, no `needs:`, no matrix, no aggregator, no `continue-on-error`, no `if:`,
+# no `|| true`. Moved out of manifests.yaml's one job on 2027-01-01 so that it runs beside that job instead of after
+# it (its header says why). Same triggers: every pull request, with no path filter, and every push to main.
+name: edge-runtime
+
+on:
+  push:
+    branches: [main]
+  # pull_request runs the PR head's own code on a self-hosted runner: the trust note of manifests.yaml (a closed
+  # forge, operator-provisioned accounts only) holds here word for word.
+  pull_request:
+
+permissions:
+  contents: read
+
+# Supersede our own queued runs, as manifests.yaml does.
+concurrency:
+  group: edge-runtime-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  edge:
+    name: Edge registry, Caddyfile and proxy runtime
+    # No hosted runners on this forge; fall back to the real pool label if RUNNER_LABEL is ever unset.
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    # A number to stay under, and no guard: act_runner 0.6.1 ends a job only at its own runner.timeout (see
+    # manifests.yaml). In the 48 h to 2027-01-01 this step took 4.7 min at p50 and 5.3 at p90.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      # Edge ingress (ADR 0040, docs/standards/edge-ingress.md). The registry's schema, its parity
+      # with the frozen cloudflared routing, the Authelia rules it implies and the committed
+      # Caddyfile; then the pinned Caddy itself runs the rendered config against echo backends on
+      # trusted / untrusted / tunnel docker networks (header provenance, private and restricted
+      # paths, the Keycloak guard, the tunnel's CF-Connecting-IP checks, log redaction, the
+      # certificate reloader). Rendered text alone proves none of that; this does. Fail closed:
+      # a stale Caddyfile, a schema error or any runtime case is a non-zero exit.
+      - name: Edge registry, generated Caddyfile and proxy runtime fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/edge/render.py --check
+          python3 -m unittest scripts.tests.test_edge_render scripts.tests.test_edge_gateway scripts.tests.test_estate_provision_matrix
+          python3 scripts/tests/edge_runtime.py

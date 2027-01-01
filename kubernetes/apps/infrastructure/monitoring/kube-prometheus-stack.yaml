@@ -147,6 +147,16 @@ spec:
             # so info in a busy namespace like `monitoring` still reached the phone every 4h (52 pushes/7d).
             - receiver: "null"
               matchers: ['severity = "info"']
+            # Not the phone: ONE message for all Flux units that one cause keeps from Ready (flux-unit-rules.yaml). They
+            # depend on each other and reach their 30 minutes one after the other (four within ten minutes on
+            # 2026-12-23). The root would put them into one group too (the alert has no `namespace`), but with its 30s and 5m
+            # that group is sent again when units join it, and again when they come back. So the first message waits 15
+            # minutes for the others, and later changes, a unit of another cause included, go out at most once an hour.
+            - receiver: ntfy-low
+              matchers: ['alertname = "FluxUnitNotReady"']
+              group_by: ['alertname']
+              group_wait: 15m
+              group_interval: 1h
             # THE PHONE. DevWorkerDiskFilling (<12% free, critical) is the one excluded critical: it was the
             # only noisy one (17 pushes/7d) and disk-guard is already reclaiming at that point. The dev-worker
             # disk emergency still pages, as DevWorkerDiskCritical (<5%, dev-workers-rules.yaml), the same
@@ -154,7 +164,7 @@ spec:
             - receiver: ntfy
               matchers: ['severity = "critical"', 'alertname != "DevWorkerDiskFilling"']
               repeat_interval: 4h
-            # The warnings that page, by name, in four groups. None of them fired in the 7 days to
+            # The warnings that page, by name, in five groups. None of the first four fired in the 7 days to
             # 2026-12-15, so they cost the phone nothing in steady state. A new warning lands on ntfy-low
             # until it is added here, with a case in alertmanager-routes.test.txt (CI runs every case through
             # amtool: scripts/alertmanager-routes-lint.sh). Something down: a node, a control-plane etcd
@@ -178,6 +188,13 @@ spec:
             - receiver: ntfy
               matchers: ['severity = "warning"', 'alertname =~ "VLLMContentProbeMissing|SpecPulseProvisioningSignalMissing|NtfyUpstreamBudgetHigh"']
               repeat_interval: 4h
+            # CI left stopped or red with nobody told (2027-01-01): a runner paused past its resume deadline
+            # (ci-runners-gitea-rules.yaml; its critical, 4 hours later, is on the route above), and the newest
+            # scheduled run of a listed workflow on its default branch red or cancelled (ci-rerun-watchdog-rules.yaml).
+            # A red nightly stays red until the next night's run, so these repeat twice a day, not every 4 hours.
+            - receiver: ntfy
+              matchers: ['severity = "warning"', 'alertname =~ "CIRunnerPausedPastDeadline|CIScheduledRunFailed"']
+              repeat_interval: 12h
             # RelayAgentSourceNotChecked (relay-agent-source-rules.yaml) and RelayAgentControllerStopped
             # (relay-agent-controller-rules.yaml) can wait for the day, so the phone gets them in `daytime`
             # only. Outside its hours a route still takes the alert and sends nothing, so the operators' stream has a route
@@ -435,6 +452,17 @@ spec:
       grafana.ini:
         server:
           root_url: https://grafana.chifor.me
+        # A __Host- session cookie name, so no other chifor.me host can plant or shadow it: browser script on an
+        # App host (<app>.c1.sandbox.chifor.me) can set Domain=chifor.me cookies (workbricks#723). A browser
+        # keeps a __Host- cookie only when it is Secure, Path=/ and has no Domain. In 13.0.2 Grafana never sets
+        # a Domain on a cookie (pkg/middleware/cookies/cookies.go), and the path is root_url's path, "/" when it
+        # has none, so root_url must keep no subpath. Secure follows [security] cookie_secure, which defaults
+        # to false. scripts/tests/test_host_prefix_session_cookies.py holds all three. The rename signs every
+        # browser out once.
+        auth:
+          login_cookie_name: __Host-grafana_session
+        security:
+          cookie_secure: true
         database:
           type: postgres
           host: infra-pg-rw.databases.svc.cluster.local:5432
@@ -511,12 +539,13 @@ spec:
       # SDN plan is ever offered for approval: the notice Job waits until Prometheus says the alert fires.
       # image-state and image-release: what the VM image's ConfigMap says about its build (relay_agent_vm_job.py). The
       # notice Job puts them into its report; without them no replacement of a failed build is ever proposed.
-      # image-ubuntu and image-age: the day of the Ubuntu image in it, and whether that is `fresh`, `old` or `unknown`, for the two
-      # alerts of relay-agent-image-rules.yaml. Without them the one on an unknown age fires.
+      # image-ubuntu and image-age: the day of the Ubuntu image in it, and whether that is `fresh`, `old` or `unknown`.
+      # image-packages and image-packages-age: the same for the state of Ubuntu's archives that its packages were brought to, or
+      # `none`. All four for the alerts of relay-agent-image-rules.yaml. Without them the one on an unknown age fires.
       # r0-passed: the checksum of the record of a passed network probe. The gate of the first release reads it here.
       metricLabelsAllowlist:
         - secrets=[velero.io/exclude-from-backup]
-        - configmaps=[relay-agent-jobs/change-before,relay-agent-jobs/change-after,relay-agent-jobs/image-state,relay-agent-jobs/image-release,relay-agent-jobs/image-ubuntu,relay-agent-jobs/image-age,relay-agent-jobs/r0-passed]
+        - configmaps=[relay-agent-jobs/change-before,relay-agent-jobs/change-after,relay-agent-jobs/image-state,relay-agent-jobs/image-release,relay-agent-jobs/image-ubuntu,relay-agent-jobs/image-age,relay-agent-jobs/image-packages,relay-agent-jobs/image-packages-age,relay-agent-jobs/r0-passed]
       rbac:
         extraRules:
           - apiGroups: ["kustomize.toolkit.fluxcd.io"]

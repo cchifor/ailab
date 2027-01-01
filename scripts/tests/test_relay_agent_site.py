@@ -13,6 +13,7 @@ Held here:
   * the forge's rule over the release tags covers exactly the names a host accepts;
   * nothing is written while a source has a problem.
 """
+import datetime
 import json
 import pathlib
 import re
@@ -41,7 +42,7 @@ INPUTS = {
     "version": 1,
     "proxmox": {"insecure": False},
     "release": {"signing_key": "sample-host-release"},
-    "image": {"url": "https://images.example.com/noble.img", "sha256": "a" * 64, "file_name": "noble.qcow2"},
+    "image": {"url": "https://images.example.com/noble.img", "sha256": "a" * 64, "file_name": "noble.qcow2", "apt_snapshot": "none"},
     "template": {"cores": 4, "memory_mib": 8192, "root_disk_gb": 40, "protection": True},
     "test_vm": {"vmid": 999999902, "workspace_disk_gb": 20, "enabled": True},
     "state_encryption": {"may_generate": True},
@@ -49,6 +50,7 @@ INPUTS = {
     "hub": {"ca_file": "kubernetes/sample/hub-ca.crt"},
     "relay": {"slot_width": 2, "agent_holders_from": 9160, "gate_from": 9180, "gate_holders_from": 9194,
               "gate_site_id": "5c000000-0000-4000-8000-000000000001", "workspace_disk_gb": 50},
+    "agent_site": {"name": "sample-vm-1", "slots": 1, "attempt": 1, "run": 1, "no_token_limit": False, "starts_per_day": 20},
     "runs": {"probe": "r0-1", "gate": site.GATE_RUN_UNSET, "gate_image": site.GATE_IMAGE_UNSET},
 }
 FACTS = {"captured_at": "2026-01-02T11:00:00Z", "proxmox_ca_certificate": CA, "corosync_link_networks": ["192.0.2.0/25"],
@@ -225,7 +227,7 @@ class Generate(Tree):
     def test_a_decided_site_is_written_to_every_copy_from_its_one_source(self):
         self.decide()
         git = FakeGit()
-        # The two controllers follow another change's files (Controllers below), and the guards the workloads.
+        # The two controllers follow another change's files (Controllers below), and the applier's guards the workloads.
         self.assertEqual(sorted(site.render(self.root, git)),
                          sorted(set(site.GENERATED) - set(site.CONTROLLERS) - {site.guards.GUARDS}))
         self.assertEqual(site.stale(self.root, git), ([], []))
@@ -238,7 +240,7 @@ class Generate(Tree):
             "pve_api_cidr": "192.0.2.10/32", "pve_ca_certificate": CA, "node_name": identity["node"], "build_pool_id": identity["pools"]["build"],
             "vm_datastore_id": "store-a", "image_datastore_id": "store-b", "template_vmid": "999999901",
             "test_vm_id": "999999902", "image_url": "https://images.example.com/noble.img", "image_sha256": "a" * 64,
-            "image_file_name": "noble.qcow2", "source_commit": RELEASE,
+            "image_file_name": "noble.qcow2", "apt_snapshot": "none", "source_commit": RELEASE,
             "seed_file_name": f"relay-agent-vm-build-user-data-{TAG}.yaml", "seed_version": TAG, "cores": "4",
             "memory_mib": "8192", "root_disk_gb": "40", "workspace_disk_gb": "20", "protection": "true",
             "test_vm_enabled": "true"})
@@ -280,9 +282,11 @@ class Generate(Tree):
         site.render(self.root, git)
         node = yaml.safe_load((self.root / site.IDENTITY).read_text(encoding="utf-8"))["node"]
         self.edit(site.INVENTORY, lambda doc: self.pve_hosts(doc)[node].update(ansible_host="192.0.2.11", relay_agent_lan_address="192.0.2.11"))
-        # The address reaches the vars of the three workspaces, so the hash of each committed spec moves too.
+        # The address reaches the vars of the three workspaces, so the hash of each committed spec moves too, and the guard of the
+        # VM agent's way to Proxmox.
         self.assertEqual(sorted(site.stale(self.root, git)[0]), sorted(
-            [site.SITE_VALUES, site.PROBE_CONFIG, *site.TERRAFORM_FILES.values(), *site.TEARDOWNS.values(), site.RELAY_SITE]))
+            [site.SITE_VALUES, site.PROBE_CONFIG, *site.TERRAFORM_FILES.values(), *site.TEARDOWNS.values(), site.RELAY_SITE,
+             site.guards.AGENT_GUARDS]))
         site.render(self.root, git)
         self.edit(site.INPUTS, lambda doc: doc["release"].update(signing_key="another-key"))
         self.assertEqual(site.stale(self.root, git)[0], [site.SITE_VALUES, site.RELEASE_VALUES], "no plan depends on it")
@@ -417,14 +421,13 @@ class RelayFiles(Tree):
         self.assertEqual({key: told[key] for key in told if key != "proxmox"}, {
             "version": 1, "kind": "relay-vm-agent-site", "namespace": "relay-vm-agent",
             "hub": {"origin": "https://relay.chifor.me", "guestUrl": "https://relay.chifor.me"},
-            "site": {"release": {"version": 1, "kind": "vm", "minAgent": "0.1.0", "sizeProfiles": [gate["size"]]},
+            "site": {"release": {"sizeProfiles": [gate["size"]]},
                      "egress": gate["egress"], "enrolment": "delivered-secret",
                      "workspace": {"sizeGiB": 50}}})  # an agent's, not the test VM's 20
         # The installer writes these itself. The largest workspace is the site's own, and the size the approval's.
         self.assertNotIn("policy", told)
         self.assertEqual(list(told["proxmox"]["profiles"]), [told["site"]["release"]["sizeProfiles"][0]["profile"]])
         self.assertNotIn("templates", told["proxmox"]["profiles"]["standard"])
-        self.assertLessEqual(tuple(map(int, told["site"]["release"]["minAgent"].split("."))), (0, 1, 0))
 
     def test_the_committed_site_input_is_of_this_estate(self):
         told = json.loads((ROOT / site.RELAY_SITE).read_text(encoding="utf-8"))
@@ -519,7 +522,7 @@ class Refusals(Tree):
     def test_malformed_inputs_are_named(self):
         for section, key, bad in (("proxmox", "insecure", "false"),
                                   ("release", "signing_key", "../sys/raw"), ("release", "signing_key", "Key"),
-                                  ("image", "sha256", "A" * 64), ("template", "cores", True),
+                                  ("image", "sha256", "A" * 64), ("image", "apt_snapshot", "2026-12-24"), ("template", "cores", True),
                                   ("template", "cores", "4"), ("test_vm", "vmid", 1000),
                                   ("hub", "ca_file", "/etc/ssl/ca.crt"), ("hub", "ca_file", "kubernetes/../secrets/ca.crt"),
                                   ("runs", "gate_image", "registry.example.com/cli:latest"),
@@ -529,6 +532,23 @@ class Refusals(Tree):
                 found = self.problems(**{section: {**INPUTS[section], key: bad}})
                 self.assertTrue(any(f"{section}.{key}" in line for line in found), found)
         self.assertEqual(self.problems(bootstrap_login={"open_until": "2028-02-29T01:00:00Z"}), [])
+
+    def test_a_time_of_the_snapshot_archive_is_one_that_was_and_is_later_than_the_ubuntu_image(self):
+        """The archive says nothing of either: it answers a time that is still to come with the newest state."""
+        dated = {**INPUTS["image"], "url": "https://cloud-images.ubuntu.com/releases/noble/release-20260213/noble.img"}
+        form = "%Y%m%dT%H%M%SZ"
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for wrong, word in (("20260213T235959Z", "is not later than the day of the Ubuntu image, 2026-02-13"),
+                            ("20250301T000000Z", "is not later than the day of the Ubuntu image, 2026-02-13"),
+                            ("20260230T000000Z", "is a time that no calendar has"), ("20260214T240000Z", "is a time that no calendar has"),
+                            ((now + datetime.timedelta(hours=1)).strftime(form), "is still to come")):
+            with self.subTest(wrong):
+                (said,) = self.problems(image={**dated, "apt_snapshot": wrong})
+                self.assertIn(f"image.apt_snapshot {word}", said)
+        for right in ("none", "20260214T000000Z", (now - datetime.timedelta(minutes=1)).strftime(form)):
+            with self.subTest(right):
+                self.assertEqual(self.problems(image={**dated, "apt_snapshot": right}), [])
+                self.assertEqual(site.values(self.root, FakeGit())[0]["apt_snapshot"], right)
 
     def test_host_facts_that_are_not_of_their_form_are_refused(self):
         self.decide()
@@ -913,7 +933,7 @@ class RealGit(Tree):
         self.assertEqual(site.behind(self.root, site.Git(self.root)), self.git("rev-parse", "HEAD"))
         self.assertEqual(self.check(), 0)
 
-    def test_another_ubuntu_image_is_asked_for_only_when_its_release_has_the_files_of_the_request(self):
+    def test_another_image_is_asked_for_only_when_its_release_has_the_files_of_the_request(self):
         """The trial takes the role of the request, the build that of the release, and the template is gone before the build begins."""
         real = site.Git(self.root)
 
@@ -923,7 +943,7 @@ class RealGit(Tree):
 
         def refused():
             differ, problems = site.stale(self.root, real)
-            wrong = [line for line in problems if "names another Ubuntu image" in line]
+            wrong = [line for line in problems if "asks for another image" in line]
             self.assertEqual((wrong, self.check()), (problems, 1 if problems or differ else 0))
             return wrong
 
@@ -1015,6 +1035,10 @@ class RealGit(Tree):
         site.render(self.root, real)
         self.assertEqual(refused(), [])
         self.git("checkout", "-q", "--", ".")
+        # Another state of the archives makes another image as well.
+        self.edit(site.INPUTS, lambda doc: doc["image"].update(apt_snapshot="20261224T000000Z"))
+        self.assertEqual(len(refused()), 1)
+        self.git("checkout", "-q", "--", ".")
         self.git("merge", "-q", "--no-ff", "-m", "ask on today's main", asked)
         self.assertEqual(len(refused()), 1)
         # Until the same request names a release with that role.
@@ -1031,7 +1055,7 @@ class RealGit(Tree):
         self.commit("the role moves on again")
         self.assertEqual(refused(), [])
 
-    def test_a_merged_request_for_another_ubuntu_image_can_always_be_taken_back(self):
+    def test_a_merged_request_for_another_image_can_always_be_taken_back(self):
         """Its plan may wait for an approval that nobody gives, with the template's protection off. The role has moved on since."""
         real, role = site.Git(self.root), self.root / "ansible/roles/relay_agent_vm/tasks/main.yml"
 
@@ -1096,7 +1120,7 @@ class RealGit(Tree):
 
         # What main asked for once may be asked for anew, from the release that it was asked for with and from no other one.
         self.assertEqual(ask("newer-a-third-time", second, "sample-host-9"), [])
-        refused = "names another Ubuntu image, and the image is built from sample-host-{} "
+        refused = "asks for another image, and it is built from sample-host-{} "
         self.assertIn(refused.format(9), ask("third-from-9", {"sha256": "c" * 64}, "sample-host-9")[0])
         self.assertIn(refused.format(10), ask("never-asked-for", {"sha256": "d" * 64})[0])
         # A release that main left for a later one of the same Ubuntu image is none to go back to: that is how a failed build is replaced.
@@ -1113,8 +1137,17 @@ class RealGit(Tree):
         self.assertIn(refused.format(11), ask("back-to-the-failed", {"sha256": "e" * 64}, "sample-host-11")[0])
         self.assertEqual(ask("back-to-the-first", first, "sample-host-10"), [])
         self.assertIn(refused.format(11), ask("the-first-from-11", first, "sample-host-11")[0], "its own commit has these lines")
-        self.assertEqual(ask("only-a-release", release="sample-host-12"), [], "and that is no other Ubuntu image")
-        # A record that git cannot read is no other Ubuntu image: without the one of 12 that of 11 would look like one to go back to.
+        self.assertEqual(ask("only-a-release", release="sample-host-12"), [], "and that is no other image")
+        # A state of the archives is taken back like an Ubuntu image, also the first one, and also over a main whose history knows no such
+        # line in site-values.yaml.
+        moves_on("eight", "sample-host-14")
+        self.assertEqual(ask("a-state", {"apt_snapshot": "20261224T000000Z"}, "sample-host-14"), [])
+        state = merged("a-state")
+        moves_on("nine")
+        self.assertIn(refused.format(14), ask("a-later-state", {"apt_snapshot": "20261225T000000Z"})[0])
+        taken_back(state, "a-state-back")
+        self.assertEqual(ask("the-state-again", {"apt_snapshot": "20261224T000000Z"}, "sample-host-14"), [])
+        # A record that git cannot read is no other image: without the one of 12 that of 11 would look like one to go back to.
         blob = self.git("rev-parse", f"{repaired}:{site.SITE_VALUES}")
         (self.root / ".git/objects" / blob[:2] / blob[2:]).unlink()
         self.assertEqual(ask("the-failed-over-a-gap", {"sha256": "e" * 64}, "sample-host-11"),
@@ -1122,6 +1155,39 @@ class RealGit(Tree):
         self.assertEqual(real.text(repaired, "sample/no-such-file"), "", "and a file that was never there is empty")
         with self.assertRaisesRegex(site.Problem, "git cannot read sample/no-such-file at 0000000000"):
             real.has("0" * 40, "sample/no-such-file")  # a commit that is not here is not one without the file
+
+    def test_what_main_asked_for_before_there_was_such_a_line_was_no_state_of_the_archives(self):
+        class Before(site.Git):
+            """A history in which neither file had the line while there was no state."""
+
+            def text(self, commit, rel):
+                return re.sub(r"(?m)^ *apt_snapshot: [\"']?none[\"']?\n", "", super().text(commit, rel))
+
+        real, role = Before(self.root), self.root / "ansible/roles/relay_agent_vm/tasks/main.yml"
+        role.parent.mkdir(parents=True, exist_ok=True)
+        site.render(self.root, real)
+        held = self.commit("the image is built from the first release")
+        for rel in (site.INPUTS, site.SITE_VALUES):
+            self.assertRegex(site.Git(self.root).text(held, rel), r"(?m)^ *apt_snapshot: ")
+            self.assertNotRegex(real.text(held, rel), r"(?m)^ *apt_snapshot: ")
+        role.write_text("of today\n", encoding="utf-8")
+        self.commit("the role moves on")
+        self.git("tag", "sample-host-8")
+        self.assertEqual(site.stale(self.root, real), ([], []), "the line comes with `none`, and that is no other image")
+        self.facts(image_release_tag="sample-host-8")
+        role.write_text("of a branch\n", encoding="utf-8")
+        self.assertEqual(site.stale(self.root, real)[1], [], "nor is it one when another release is named with it")
+        self.git("checkout", "-q", "--", ".")
+        self.edit(site.INPUTS, lambda doc: doc["image"].update(apt_snapshot="20261224T000000Z"))
+        self.assertIn("asks for another image", " ".join(site.stale(self.root, real)[1]))
+        self.facts(image_release_tag="sample-host-8")
+        site.render(self.root, real)
+        self.commit("the first state, from a release with the role of today")
+        role.write_text("of tomorrow\n", encoding="utf-8")
+        self.commit("the role moves on again")
+        self.git("checkout", "-q", "-b", "back")
+        self.git("revert", "--no-edit", "HEAD~1")
+        self.assertEqual(site.stale(self.root, real), ([], []), "and what was asked for before may come back")
 
     def test_a_tag_that_is_missing_or_not_on_main_is_refused(self):
         real = site.Git(self.root)
