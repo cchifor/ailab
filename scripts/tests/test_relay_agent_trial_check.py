@@ -672,11 +672,11 @@ class Judge(unittest.TestCase):
         # Until the site's agent was asked again the hub names a stop that it waits for, also right after the agent is gone.
         self.assertEqual(self.after(lambda run: [seen["installations"][0].update(said_of_the_site(1, 0, ["fleet-limit"], ["pending-settlement"]))
                                                  for seen in run["looks"][13:15]])["remove.slot-free"], PASSED)
-        # It counts from 150 seconds after the removal on, which the look of 780 shows.
-        for at, result in ((929, NOT_READ), (930, FAILED)):
+        # It counts from 150 seconds after the removal on, which the look of 780 shows. A call that began before that can have its answer from before it.
+        for began, result in ((929, NOT_READ), (930, FAILED)):
             def ends(run):
                 run["looks"][14:] = []
-                run["looks"][13].update(installationsAt=T0 + at)
+                run["looks"][13].update(installationsFrom=T0 + began, installationsAt=T0 + 940)
                 after("pending-settlement")(run)
             self.assertEqual(self.after(ends)["remove.slot-free"], result)
         # A slot that was never seen taken is not seen freed, and the limit of agents is no slot.
@@ -1046,7 +1046,7 @@ class Commands(unittest.TestCase):
         agent that is stopped, before "Remove"."""
         looks = [look(0, place=PAUSED), look(1), look(2, place=PAUSED), look(3), look(4, "ready"), look(5, "stopping"), look(6, "stopped"),
                  look(7, "stopped"), look(8, "stopped", id="b"), look(9, "stopped", generation=2), look(9.5, "stopped", generation=2)]
-        self.assertEqual(self.watch(looks, minutes=10), 1)
+        self.assertEqual(self.watch(looks, minutes=7), 1)
         said = self.out.getvalue().splitlines()
         told = [(len([one for one in said[:n] if not one.startswith(" ")]) - 1, line.strip()) for n, line in enumerate(said) if line.startswith(" ")]
 
@@ -1068,6 +1068,20 @@ class Commands(unittest.TestCase):
         self.assertEqual(self.watch(looks), 0)
         self.assertEqual([line.split()[1:3] for line in self.out.getvalue().splitlines() if not line.startswith(" ")], [
             ["agent:", state] for state in ("none", "['ready']", "['stopped']", "['stopped']", "none", "none")])
+
+    def test_the_watch_looks_on_until_the_place_is_free(self):
+        """The approval is between the last look without the agent, at minute 11, and the first one with it. The agent is gone at minute 30. The watch
+        looks on for five minutes at least, and begins no look later than forty minutes after the approval."""
+        waits = said_of_the_site(1, 0, ["fleet-limit"], ["pending-settlement"])
+        for what, free, held, code, last in (("free at once", 30, waits, 0, 36), ("free late", 44, waits, 0, 44), ("never free", 99, waits, 1, 51),
+                                             ("paused, so no word of the place", 99, PAUSED, 1, 51)):
+            looks = [*(look(n) for n in range(12)), *(look(n, "ready") for n in range(12, 30)),
+                     *(look(n, place=REMOVED if n >= free else held, fleet=True) for n in range(30, 70))]
+            with self.subTest(what):
+                self.assertEqual(self.watch(looks), code)
+                written = (self.dir / "w").read_text().splitlines()
+                (self.dir / "w").unlink()
+                self.assertEqual(json.loads(written[-1])["fleetsAt"], T0 + last * 60)
 
     def test_the_limit_of_ready_is_given_before_the_run_begins(self):
         argv = ["watch", "--site", SITE, "--fleet", "trial", "--out", "x"]
@@ -1327,8 +1341,13 @@ class Commands(unittest.TestCase):
         (lines,) = re.findall(r"at least (\w+) lines that say `ready` or `running`", steps[13][3])
         monitor = (ROOT / "kubernetes/apps/infrastructure/monitoring/pve-exporter.yaml").read_text(encoding="utf-8")
         (interval,) = [one["interval"] for doc in yaml.safe_load_all(monitor) if doc and doc["kind"] == "ServiceMonitor" for one in doc["spec"]["endpoints"]]
-        with mock.patch.object(trial, "watch", side_effect=lambda a: a.every):
-            every = trial.main(["watch", "--site", SITE, "--fleet", "trial", "--out", "x"])
+        with mock.patch.object(trial, "watch", side_effect=lambda a: (a.every, a.minutes)):
+            every, minutes = trial.main(["watch", "--site", SITE, "--fleet", "trial", "--out", "x"])
+        # One clock for the whole list, from the approval on: the end of the start, the click on "Stop agent", the VM is gone, the watch ends.
+        self.assertEqual({int(n) for n in re.findall(r"(?i)\bminute (\d+)", section)}, {0, 8, 15, 25, minutes})
+        self.assertIn("**at minute 15 at the latest, whatever is missing by then**", steps[13][5])
+        # Before the approval a look was read that shows no fleet, and it began after the last paused answer.
+        self.assertIn("`agent: none` and `offered`", steps[7][1])
         self.assertRegex(interval, r"^\d+s$")
         self.assertGreaterEqual((["one", "two", "three", "four", "five", "six"].index(lines)) * every, int(interval[:-1]))
         # A line comes after its look. So only the second one after the comparison is of a look that began after it.
@@ -1377,7 +1396,8 @@ class Commands(unittest.TestCase):
         for lines in ([[1], [2]], [1, 2], [self.HEAD, {"fleetsAt": "x"}], [self.HEAD, {}], [self.HEAD, {"fleetsAt": T0, "fleets": []}],
                       change(fleetsFrom="x"), change(fleetsFrom=None), change(fleetsFrom=endless), change(fleetsAt=True), change(fleetsAt=endless),
                       change(fleetsAt=float("nan")), change(fleetsAt=10**400), change(installationsAt="x"), change(installationsAt=None),
-                      change(installationsAt=True), change(installationsAt=endless), change(fleets=7), change(fleets=[1]), change(fleets={}),
+                      change(installationsAt=True), change(installationsAt=endless), change(installationsFrom="x"), change(installationsFrom=None),
+                      change(fleets=7), change(fleets=[1]), change(fleets={}),
                       change(fleets=""), change(installations=[1]), change(installations={}), change(installations=False),
                       change(fleet={"name": 7}), change(fleet={"installationId": None}), change(fleet={"installation": [1]}),
                       change(fleet={"agents": 7}), change(fleet={"agents": None}), change(fleet={"agents": {}}), change(fleet={"agents": [1]}),

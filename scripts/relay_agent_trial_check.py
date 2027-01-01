@@ -4,7 +4,7 @@
 A person clicks in the product. This program reads beside it and writes one record with one line for each row of the run. It changes
 nothing. docs/runbooks/relay-agent-jobs.md, "The run, step by step", has every command with what it is given, and when:
 
-    watch    before the first click until the agent is removed: the hub's fleets, and what it says of the site
+    watch    before the first click until the agent is removed and its place is free: the hub's fleets, and what it says of the site
     image    before the agent's first task: the image of its VM beside the one that was built and the one that was approved
     record   afterwards, as often as needed: reads the logs and the metrics of that time, and judges
 
@@ -20,7 +20,7 @@ or a thing is not confirmed: `not read`. Otherwise: `passed`. The table above `c
 say is not guessed from them: it is `not read`, with the sentence of what a person reads, and the record names a person's word as that
 (`--seen NAME`, `--approval`). Such a word fills what was not read. It changes no `failed`, and the record keeps it all the same.
 
-Exit 0 the run passed (watch: the agent was removed; image: all values are one), 1 it did not, 2 a wrong call or file.
+Exit 0 the run passed (watch: the agent was removed, and its place is free; image: all values are one), 1 it did not, 2 a wrong call or file.
 """
 import argparse
 import datetime
@@ -329,8 +329,8 @@ def agents_of(fleet):
 # one-delete-sent            | a second delete, one that did not end with OK, or one of  | one delete of the VM that ran, in the time of the stop
 #                            | a VM that the exporter did not show beside the one it did |
 # agent-gone                 | missing in a look, and there again in the last one        | the last look does not have it
-# slot-free                  | the last look with a count names what blocks it, from     | the slot was taken before, and the last look with a count
-#                            | `SETTLE_SECONDS` after the removal on                     | after the removal names nothing
+# slot-free                  | the last look with a count names what blocks it, and its  | the slot was taken before, and the last look with a count
+#                            | call began `SETTLE_SECONDS` after the removal or later    | after the removal names nothing
 # no-vm-left                 | a VM, from `SETTLE_SECONDS` after the removal on          | the exporter was read then, and it ran
 # agents-log-has-no-alarm    | any alarm; a second end by a signal; the pod that ended   | the log has lines and was read to the end, and the one end by
 #                            | starts again, or is not the one that the Job deleted      | a signal is not older than the Job's line on that pod, which
@@ -349,7 +349,7 @@ class Run:
         # Every fleet of the installation and every agent of them, whatever their names are: the run has one of each.
         self.fleets = [(at, [fleet for fleet in fleets if fleet["installationId"] == head["site"]]) for _, at, fleets in known]
         self.fleet = next((fleet for _, fleets in self.fleets for fleet in fleets if fleet["id"] == mine and fleet["agents"]), None)
-        self.sites = [(look["installationsAt"], site) for look in looks for site in look.get("installations") or []
+        self.sites = [(look["installationsFrom"], look["installationsAt"], site) for look in looks for site in look.get("installations") or []
                       if site["installationId"] == head["site"]]
         self.agents = [(at, {one: state for fleet in fleets for one, state in agents_of(fleet).items()}) for at, fleets in self.fleets]
         # The first one of the run's fleet is the agent of the run. What is there beside it or after it is another one, and no state of it.
@@ -425,15 +425,15 @@ def no_vm(run, wrong, cover):
 def pause(run):
     # Up to the look that first shows the agent. The word for a pause is also the one for a site that is not ready, so only a whole turn
     # counts: offered, paused and offered again. Without one the first pause is judged, and what it lacks is not read.
-    until = next((at for at, _ in run.sites if run.made and at >= run.made), run.head["until"])
-    said = [(at, PAUSED in site["newFleetBlockers"]) for at, site in run.sites
+    until = next((at for _, at, _ in run.sites if run.made and at >= run.made), run.head["until"])
+    said = [(at, PAUSED in site["newFleetBlockers"]) for _, at, site in run.sites
             if at <= until and (site["availableForNewFleet"] or PAUSED in site["newFleetBlockers"])]
     turns = [(paused, [at for at, _ in group]) for paused, group in itertools.groupby(said, lambda one: one[1])]
     pauses = [(n > 0, n < len(turns) - 1, looks) for n, (paused, looks) in enumerate(turns) if paused]
     pauses = [one for one in pauses if one[0] and one[1]] or pauses[:1]
     shut = [at for *_, looks in pauses for at in looks]
     open_before, open_after = pauses[0][:2] if pauses else (False, False)
-    both = any(PAUSED in site["newFleetBlockers"] and site["availableForNewFleet"] for _, site in run.sites)
+    both = any(PAUSED in site["newFleetBlockers"] and site["availableForNewFleet"] for *_, site in run.sites)
     first, last = (shut[0], shut[-1]) if shut else (None, None)
     made = shut and any(fleets for at, fleets in run.fleets if at <= last)
     # One look asks for the fleets first: only the next look says what the pause left.
@@ -460,7 +460,7 @@ def approval(run):
     if not run.approval:
         return verdict(False)
     said, at = run.approval
-    names = {site["name"] for _, site in run.sites} | ({run.fleet["installation"]} if run.fleet else set())
+    names = {site["name"] for *_, site in run.sites} | ({run.fleet["installation"]} if run.fleet else set())
     wrong = names and said["installation"] not in names or not said["tokenLimit"].startswith(NO_LIMIT)
     return {**verdict(run.before and run.made and run.before - CLOCKS <= at <= run.made + CLOCKS, wrong, said), "source": "a person"}
 
@@ -562,13 +562,16 @@ def one_delete(run):
                    {"ran": sorted(ran), "shown": sorted(shown), "deletes": sent, "clocks": CLOCKS})
 
 
+def holders(site):
+    """What blocks a start, without what says nothing of the slot. None: a site that gives no count says nothing of it either."""
+    return None if site["capacity"] is None else sorted({*site["newFleetBlockers"], *site["firstAgentBlockers"]} - NOT_THE_SLOT)
+
+
 def remove(run):
-    # What blocks a start, without what says nothing of the slot. A site that gives no count says nothing of it either.
-    taken = [(at, sorted({*site["newFleetBlockers"], *site["firstAgentBlockers"]} - NOT_THE_SLOT)) for at, site in run.sites
-             if site["capacity"] is not None]
-    before = [names for at, names in taken if TAKEN in names and run.made and run.made <= at < (run.gone or run.head["until"])]
-    after = [(at, names) for at, names in taken if run.gone and at > run.gone]
-    # Right after the removal the hub can still name a stop that it waits for.
+    taken = [(began, at, holders(site)) for began, at, site in run.sites if holders(site) is not None]
+    before = [names for _, at, names in taken if TAKEN in names and run.made and run.made <= at < (run.gone or run.head["until"])]
+    after = [(began, names) for began, at, names in taken if run.gone and at > run.gone]
+    # Right after the removal the hub can still name a stop that it waits for. So only a call that began later speaks against the slot.
     left = after[-1][1] if after else []
     late = left and after[-1][0] >= run.gone + SETTLE_SECONDS
     # The last look decides. One that still has the agent can be from before the click on "Remove". When it was missing before that, and is there
@@ -647,7 +650,8 @@ def offer(site):
 
 
 def watch(a, look=reading, sleep=time.sleep, now=time.time):
-    end, asked = now() + a.minutes * 60, []
+    since, asked = now(), []
+    end = since + a.minutes * 60
     # Ctrl-C ends the watch after the look. A call that runs gets it too and takes the admin back; it must not be killed.
     for number in (signal.SIGINT, signal.SIGTERM):
         signal.signal(number, lambda *_: asked.append(1))
@@ -682,10 +686,14 @@ def watch(a, look=reading, sleep=time.sleep, now=time.time):
                 ask((one, IMAGE), "No task yet, before the operator's yes. " + by_hand(IMAGE, one))
                 if state == "stopped":
                     ask((one, DISK), by_hand(DISK, one))
-            there = there or bool(mine)
-            # Two looks after the agent is gone, and time for Proxmox's exporter.
+            # With the agent the time begins anew, at the last look without it: the approval came after that one.
+            if mine and not there:
+                there, end = 1, since + a.minutes * 60
+            elif not there and line["fleets"] is not None:
+                since = line["fleetsFrom"]
+            # Two looks after the agent is gone, and time for Proxmox's exporter. Then it looks on until nothing holds the place any more.
             gone = gone or (now() if there and line["fleets"] is not None and not mine else 0)
-            if gone and now() > gone + SETTLE_SECONDS + 5 * STEP:
+            if gone and now() > gone + SETTLE_SECONDS + 5 * STEP and any(holders(site) == [] for site in line["installations"] or []):
                 return 0
             sleep(a.every)
     return 1
@@ -714,8 +722,8 @@ def of_the_watch(head, looks):
         return False
     for look in looks:
         fleets, places = ([] if look.get(key) is None else look[key] for key in ("fleets", "installations"))
-        if not (number(look.get("fleetsFrom")) and number(look.get("fleetsAt")) and number(look.get("installationsAt", 0))
-                and objects(fleets) and objects(places)):
+        if not (number(look.get("fleetsFrom")) and number(look.get("fleetsAt")) and number(look.get("installationsFrom", 0))
+                and number(look.get("installationsAt", 0)) and objects(fleets) and objects(places)):
             return False
         agents = [fleet.get("agents", []) for fleet in fleets]
         if not (all(texts(fleet, "id", "name", "installationId", "installation") for fleet in fleets) and all(map(objects, agents))
@@ -842,7 +850,7 @@ def main(argv=None):
     w.add_argument("--site", required=True, help="the installation's id")
     w.add_argument("--fleet", required=True, help="the name the new fleet will get")
     w.add_argument("--out", required=True)
-    w.add_argument("--minutes", type=int, default=40)
+    w.add_argument("--minutes", type=int, default=40, help="when it ends at the latest: after its start, and with an agent after the approval")
     w.add_argument("--every", type=int, default=20, help="seconds to wait after each look")
     w.add_argument("--ready-seconds", type=int, default=READY_SECONDS, help="seconds from the approval until the agent has to be ready")
     i = sub.add_parser("image")
