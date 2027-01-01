@@ -203,6 +203,5 @@ resource "cloudflare_dns_record" "edge" {
     cloudflare_zero_trust_access_application.openbao,
     cloudflare_zero_trust_access_application.dsh,
     cloudflare_zero_trust_access_application.pi,
-    cloudflare_zero_trust_access_application.nibe,
   ]
 }
