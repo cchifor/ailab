@@ -340,7 +340,8 @@ request, and verifies the signature again with another program.
 **A later policy** is a new `policy-request.json` with a higher epoch, and so is a return to an older one: the old content under a new number.
 The agents go on with the policy they have until the new one is signed and merged. An older signed policy is never put back: its signature is
 still good, and the hub remembers no epoch. The check of a pull request takes a signed policy that main does not have only when it is exactly
-the request that main has at that moment, and has not ended by then. So merge E is refused when its request was taken back or replaced.
+the request that main has at that moment, and has not ended by then. So merge E is refused when its request was taken back or replaced, by a
+check that runs afterwards: an older green one stands until the review job that main's push starts has closed the pull request.
 
 **Another key is an act of its own that does not exist yet.** The check of a pull request refuses to change a committed public half, and
 compares the first one with the half in the cluster's report (`check --with-the-cluster`, which the workflow sets; without that option `check`

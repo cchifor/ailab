@@ -189,8 +189,13 @@ class Compose(Clone):
         self.assertEqual(policy["expiresAt"], fleet.milliseconds(MORNING + shortest * DAY))
         approved, key = {fleet.APPROVALS: self.tree.read(fleet.APPROVALS)}, fleet.key_of(self.tree.read(fleet.PUBLIC))
         self.assertTrue(signer.wanted(policy, approved, [], key, late), "the signer takes it")
+        # With one day less both refuse it, so site.yaml takes no shorter one.
+        shorter = {**policy, "expiresAt": policy["expiresAt"] - 86_400_000}
+        self.assertIn("less than half", "".join(fleet.problems_of_the_dates(shorter, late)))
+        with self.assertRaisesRegex(signer.Refused, "less than half"):
+            signer.wanted(shorter, approved, [], key, late)
         self.tree.limits(starts_for_days=shortest - 1)
-        with self.assertRaisesRegex(tool.Problem, "less than half"):
+        with self.assertRaisesRegex(site_values.Problem, f"starts_for_days must be {shortest} to"):
             self.compose(late)
 
     def test_nothing_is_written_while_the_owner_has_not_said_a_limit(self):
@@ -650,7 +655,7 @@ class TheRequest(Clone):
                 self.assertEqual(self.fake.open_branches(), [tool.REQUEST_BRANCH])
                 code, said = self.main("review", *API, report=given)
                 self.assertEqual((code, (self.fake.pulls, self.git("ls-remote", "origin")), self.fake.comments), (1, before, []), said)
-                self.assertIn("An open request stays as it is", said)
+                self.assertIn("No open request is closed for that", said)
         # Epoch 0 has no digest, and it is an answer: no epoch was taken yet.
         code, said = self.main("review", *API, report=signer.NOTHING)
         self.assertEqual((code, self.fake.open_branches()), (0, []), said)
@@ -683,6 +688,7 @@ class TheRequest(Clone):
             code, said = self.main("review", *API, run=run)
             self.assertEqual((code, self.fake.open_branches(), self.head(tool.REQUEST_BRANCH)), (1, [tool.REQUEST_BRANCH], before), said)
             self.assertIn("did not run", said)
+            self.assertIn("An open request stays as it is", said)
 
     def test_off_means_that_nothing_is_read(self):
         self.tree.sub(pairing.SWITCH, r"(?m)^  suspend: false$", "  suspend: true")
@@ -725,7 +731,7 @@ class WithTheApproval(Clone):
         self.asked.assert_not_called()  # the check compares with main, and the epoch is no part of what the hub's program says
 
     def test_no_policy_is_no_approval(self):
-        for limits, run, report, said in (({"owner": None}, self.program(), signer.NOTHING, "the owner has not said owner"),
+        for limits, run, report, said in (({"owner": None}, self.program(), signer.NOTHING, "does not say agent_policy.owner: the approval comes with the policy"),
                                           ({}, self.program(text=""), signer.NOTHING, "gave no answer for this site"),
                                           ({}, self.program(), report_api.Problem("HTTP 503"), "no policy is proposed while it is not known .*HTTP 503"),
                                           ({}, self.program(), {"version": 1}, "no policy is proposed while it is not known .*does not say it")):
@@ -885,8 +891,7 @@ class TheSignature(Clone):
         for given in (report_api.Problem("HTTP 503"), {"version": 2}, self.report(digest=""), self.report(digest="d" * 63)):
             code, said = self.main("review", *API, report=given)
             self.assertEqual((code, self.fake.open_branches(), self.head(tool.SIGNED_BRANCH)), (1, [tool.SIGNED_BRANCH], before), said)
-            self.assertIn(f"{tool.SIGNED_BRANCH}: no policy is proposed while it is not known which epoch was taken last", said)
-            self.assertEqual(said.count("it is not known which epoch was taken last"), 2, "once for each of the two")
+            self.assertEqual(said.count("no policy is proposed while it is not known which epoch was taken last"), 1, "both need it, and it is said once")
 
     def test_an_open_one_for_another_policy_than_the_merged_one_is_closed(self):
         """Also when the report gives no answer, and when it says an older epoch: nobody may merge it. And also when somebody has taken main into

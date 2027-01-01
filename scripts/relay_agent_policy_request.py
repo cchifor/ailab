@@ -481,20 +481,20 @@ def review(root, forge, where=None, now=None, run=subprocess.run, push=None):
     now, said, failed = now or fleet.now(), [], []
     try:
         report = reading(where)
-    except NoAnswer as problem:  # for the one who needs an answer: `answered`
+    except NoAnswer as problem:  # said here, and raised once more for the one who needs an answer: `answered`
         report = problem
+        failed.append(f"{problem}. No open request is closed for that")
     for branch, one in ((REQUEST_BRANCH, lambda: review_request(root, forge, report, now, run, push)),
                         (SIGNED_BRANCH, lambda: review_signed(root, forge, report, now, push))):
         try:
             said.append(one())
         except NoAnswer as problem:
-            failed.append(f"{branch}: {problem}. An open request stays as it is")
+            if problem is not report:  # Docker
+                failed.append(f"{branch}: {problem}. An open request stays as it is")
         except PROBLEMS as error:
             failed.append(f"{branch}: {error}")
             if forge is not None and not isinstance(error, forge_api.NotMarked):
                 failed.append(_closed(root, forge, branch, "it could not be made again", push))
-    if isinstance(report, NoAnswer) and not any(str(report) in line for line in failed):
-        failed.append(str(report))  # neither of the two needed it, and the next one may
     return said, failed
 
 
