@@ -40,7 +40,7 @@
 #                                             sys/capabilities-self) with which the bootstrap script checks
 #                                             its token BEFORE it creates anything on Proxmox. `read` on the
 #                                             definition of the logins this Job writes (the applier's two, the
-#                                             gate's, the signer's), and on the METADATA
+#                                             gate's, the VM agent's, the signer's), and on the METADATA
 #                                             of the two state passphrases: the script then refuses when a part is
 #                                             missing, and nobody looks it up by hand. It can read no document, not
 #                                             even what it wrote.
