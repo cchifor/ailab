@@ -13,7 +13,7 @@ Offline: no host, no Proxmox, no OpenBao, no forge, no cluster. Pinned here:
   * the offline check itself: run on a scratch tree with a stand-in `python3`/`python` and `tofu` FIRST on PATH,
     it exits 0 when every step passes and non-zero when any ONE validator, test, shell file or format check is
     made to fail, and it names the step that failed. It calls no network tool. Beside script-tests it leaves out
-    what runs there, and nothing else.
+    the modules that it names, none of which needs tofu, and nothing else.
 
 SAFETY: every run of the script first proves that bash resolves python3, python and tofu to the stand-ins, and
 aborts with StubsNotFirst otherwise (the rule of scripts/tests/test_gitea_owner_op.py). The script is only ever
@@ -21,6 +21,7 @@ run on the scratch tree, so this test never starts the repository's own suites a
 
     python3 -m unittest scripts.tests.test_relay_agent_automation_index -v
 """
+import ast
 import os
 import re
 import shutil
@@ -521,6 +522,17 @@ fi
 exit 0
 """
 
+
+def says_tofu(name, texts, seen=()):
+    """Whether TEXTS[NAME], or one of TEXTS that it imports, has the word tofu, other than in tofu-controller. A test that is skipped
+    without the program has to name it, also when it looks for it through a variable. Any other use of the word counts as well."""
+    if re.search(r"\btofu\b(?!-controller)", texts[name]):
+        return True
+    imported = {word for node in ast.walk(ast.parse(texts[name])) if isinstance(node, (ast.Import, ast.ImportFrom))
+                for path in (*(alias.name for alias in node.names), getattr(node, "module", None) or "") for word in path.split(".")}
+    return any(says_tofu(other, texts, (*seen, name)) for other in imported & set(texts) - {*seen, name})
+
+
 VALIDATOR = 'sub = parser.add_subparsers()\nsub.add_parser("check", help="validate the committed file")\n'
 
 REQUIRED_VALIDATORS = ("scripts/edge/agent_pins.py", "scripts/relay_agent_sdn.py",
@@ -604,8 +616,8 @@ class OfflineCheck(unittest.TestCase):
                 calls = [line for line in handle.read().splitlines() if line]
         return run, calls
 
-    def assert_fails(self, needle, **extra):
-        run, _ = self.run_check(**extra)
+    def assert_fails(self, needle, *options, **extra):
+        run, _ = self.run_check(*options, **extra)
         self.assertNotEqual(0, run.returncode, run.stdout + run.stderr)
         self.assertRegex(run.stdout, rf"FAIL .*{re.escape(needle)}")
         self.assertIn("relay-agent-offline-check: FAILED", run.stdout)
@@ -643,67 +655,55 @@ class OfflineCheck(unittest.TestCase):
         self.assertRegex(run.stdout, r"ok +shell test scripts/tests/test-relay-agent-x\.sh")
         self.assertNotIn("left out", run.stdout)
 
-    def test_beside_script_tests_it_leaves_out_what_runs_there_and_names_it(self):
-        started = "scripts/tests/test-relay-agent-y.sh"
-        self.put(started, "#!/usr/bin/env bash\nexit 1\n")
-        self.put("scripts/tests/test_other_thing.py", f'        done = subprocess.run([BASH, "{started}"], cwd=ROOT)\n')
-        self.put("scripts/tests/test_relay_agent_b.py", "TOFU = shutil.which({!r})\n".format("tofu"))
+    def test_beside_script_tests_it_leaves_out_the_modules_that_it_names_and_says_so(self):
+        for name in ("relay_agent_site", "relay_agent_site_b", "script_tests_workflow"):
+            self.put(f"scripts/tests/test_{name}.py", "")
         run, calls = self.run_check("--beside-script-tests")
         self.assertEqual(0, run.returncode, run.stdout + run.stderr)
-        self.assertEqual(["python -m unittest scripts.tests.test_relay_agent_b"], [call for call in calls if "unittest" in call])
-        self.assertEqual(["ok   shell test scripts/tests/test-relay-agent-x.sh"], re.findall(r"(?m)^ok +shell test .*$", run.stdout))
-        self.assertIn("note left out: unit test scripts.tests.test_relay_agent_a (it runs in script-tests)\n", run.stdout)
-        self.assertIn(f"note left out: shell test {started} (it runs in script-tests, started by scripts/tests/test_other_thing.py)\n", run.stdout)
-        self.assertIn("\n2 left out: script-tests runs them on the same commit\n", run.stdout)
-        self.assertRegex(run.stdout, rf"ok +bash -n {re.escape(started)}")
-        # All the other steps are the same. Without the option this one runs too, and it is red.
-        plain, every = self.run_check()
+        here = [call.rpartition(".")[2] for call in calls if "-m unittest" in call]
+        self.assertEqual(["test_relay_agent_a", "test_relay_agent_b", "test_relay_agent_site_b", "test_script_tests_workflow"], here)
+        self.assertEqual(["unit test scripts.tests.test_relay_agent_site (it runs in script-tests)"],
+                         re.findall(r"(?m)^note left out: (.*)$", run.stdout))
+        self.assertIn("\n1 left out: script-tests runs them on the same commit\n", run.stdout)
+        # Every other step is the same. Without the option the module runs here.
+        _, every = self.run_check()
         self.assertEqual([call for call in every if "unittest" not in call], [call for call in calls if "unittest" not in call])
-        self.assertRegex(plain.stdout, rf"FAIL shell test {re.escape(started)}")
+        self.assertIn("python -m unittest scripts.tests.test_relay_agent_site", every)
+        # Without the test that holds script-tests to what this relies on, it is red.
+        os.remove(os.path.join(self.repo, "scripts", "tests", "test_script_tests_workflow.py"))
+        self.assert_fails("unit test scripts.tests.test_script_tests_workflow", "--beside-script-tests",
+                          STUB_FAIL="scripts.tests.test_script_tests_workflow")
 
     def test_an_argument_that_it_does_not_know_stops_it(self):
         for options in (("--beside",), ("",), ("--beside-script-tests", "x")):
             run, calls = self.run_check(*options)
             self.assertEqual((2, []), (run.returncode, calls), run.stdout + run.stderr)
 
-    def test_what_it_leaves_out_of_this_tree_runs_in_script_tests(self):
-        """The script finds it with grep. Here the same is read from the syntax tree: which module looks for tofu, itself or in a helper
-        of this directory, and which shell test a module starts. The modules are the real ones, and the shell tests do nothing."""
-        import ast
-        here = ROOT / "scripts/tests"
-        texts = {path.stem: path.read_text(encoding="utf-8") for path in here.glob("*.py")}
-
-        def calls_of(tree):
-            return [node for node in ast.walk(tree) if isinstance(node, ast.Call) and node.args]
-
-        def looks(name, seen=()):
-            tree = ast.parse(texts[name])
-            if any(ast.unparse(call.func).endswith("which") and ast.unparse(call.args[0]) == "'tofu'" for call in calls_of(tree)):
-                return True
-            named = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names} | {
-                node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
-            return any(looks(helper, (*seen, name)) for helper in named & set(texts) - {*seen, name})
-
-        started = set()
-        for tree in (ast.parse(text) for name, text in texts.items() if name.startswith("test_") and "test-relay-agent-" in text):
-            constants = {ast.unparse(node.targets[0]): node.value for node in tree.body if isinstance(node, ast.Assign)}
-            for call in calls_of(tree):
-                if ast.unparse(call.func) == "subprocess.run" and isinstance(call.args[0], ast.List) and len(call.args[0].elts) == 2:
-                    for node in ast.walk(call.args[0].elts[1]):
-                        started |= set(re.findall(r"test-relay-agent-[\w-]+\.sh", ast.unparse(constants.get(ast.unparse(node), node))))
+    def test_what_it_leaves_out_of_this_tree_needs_no_tofu(self):
+        """script-tests has none, and a test that does not find it is skipped there. The modules that hold script-tests to what this relies
+        on, this one, and every shell test run here."""
+        texts = {path.stem: path.read_text(encoding="utf-8") for path in (ROOT / "scripts/tests").glob("*.py")}
         modules = {name for name in texts if name.startswith("test_relay_agent_")}
-        shells = {path.name for path in here.glob("test-relay-agent-*.sh")}
-        for name, text in texts.items():
-            if name.startswith("test_"):
-                self.put(f"scripts/tests/{name}.py", text)
+        shells = {path.name for path in (ROOT / "scripts/tests").glob("test-relay-agent-*.sh")}
+        for name in (*modules, "test_script_tests_workflow"):
+            self.put(f"scripts/tests/{name}.py", "")
         for name in shells:
             self.put(f"scripts/tests/{name}", "#!/usr/bin/env bash\ntrue\n")
         run, calls = self.run_check("--beside-script-tests")
         self.assertEqual(0, run.returncode, run.stdout + run.stderr)
-        ran = {call.rpartition(".")[2] for call in calls if "-m unittest" in call}
-        self.assertEqual({name for name in modules if looks(name)}, ran)
-        self.assertEqual(shells - started, set(re.findall(r"(?m)^ok +shell test scripts/tests/(.*)$", run.stdout)) & shells)
-        self.assertTrue(ran and shells & started and shells - started, "each of the two rules has something to find")
+        gone = modules - {call.rpartition(".")[2] for call in calls if "-m unittest" in call}
+        self.assertEqual(sorted(gone), re.search(r"(?m)^there=\(\n([^)]*)\n\)$", CHECK.read_text(encoding="utf-8"))[1].split(), "each is a module")
+        self.assertFalse(gone & {"test_relay_agent_ci_workflows", "test_relay_agent_automation_index"})
+        self.assertEqual([], [name for name in sorted(gone) if says_tofu(name, texts)])
+        self.assertLessEqual(shells, set(re.findall(r"(?m)^ok +shell test scripts/tests/(.*)$", run.stdout)))
+
+    def test_a_module_that_needs_tofu_is_found(self):
+        texts = {"a_helper": 'TOFU = shutil.which("tofu")', "the_next": "import a_helper"}
+        for text in ('POSIX = all(shutil.which(name) for name in ("bash", "tofu"))', "HERE = [*map(shutil.which, 'bash tofu'.split())]",
+                     "from scripts.tests import a_helper", "from a_helper import TOFU", "import os, the_next as tools"):
+            self.assertTrue(says_tofu("it", {**texts, "it": text}), text)
+        for text in ('NAME = "tofu-controller"  # OpenTofu runs in it', "import os", "import shutil\nBASH = shutil.which('bash')"):
+            self.assertFalse(says_tofu("it", {**texts, "it": text}), text)
 
     def test_a_script_with_no_check_subcommand_is_named_and_never_run(self):
         run, calls = self.run_check()

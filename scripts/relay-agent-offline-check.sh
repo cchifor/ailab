@@ -6,9 +6,9 @@
 #   bash scripts/relay-agent-offline-check.sh --beside-script-tests
 #
 # The second form is for .gitea/workflows/relay-agent-offline-check.yaml and nobody else. On the same commit
-# .gitea/workflows/script-tests.yaml runs every module of scripts/tests, so steps 2 and 3 name what runs there and
-# leave it out. What stays is found by a rule: a module that looks for tofu, which that workflow does not have,
-# and a shell test that no module starts.
+# .gitea/workflows/script-tests.yaml runs every module of scripts/tests. So the long ones named in `there` below are
+# left out here, each with a line in the log. Everything else runs here too: a new test, one that needs tofu, which
+# that workflow does not have, every shell test, and the tests that hold script-tests to what this relies on.
 #
 # It READS FILES. It makes no call to Proxmox, OpenBao, the forge, the cluster or a host, needs no credential,
 # and changes nothing outside the temporary directories its tests make. It never makes a plan and never
@@ -105,11 +105,19 @@ step() {
   fi
 }
 
-# leave_out LABEL WHERE   says what does not run here, and where it runs on the same commit.
-leave_out() {
-  printf 'note left out: %s (it runs in %s)\n' "$1" "$2"
-  left_out=$((left_out + 1))
-}
+# The unit tests that script-tests runs on the same commit and that take most of the time here: 19 of 24 minutes on a
+# runner (1 January 2027). None of them has the word tofu (test_relay_agent_automation_index.py), and
+# test_relay_agent_ci_workflows.py is never one of them: it holds that script-tests runs for all that starts this check.
+there=(
+  test_relay_agent_guest_units
+  test_relay_agent_host_run
+  test_relay_agent_iac_provision
+  test_relay_agent_owner_bootstrap
+  test_relay_agent_plan_review
+  test_relay_agent_sdn_guard
+  test_relay_agent_site
+  test_relay_agent_vm_job
+)
 
 shopt -s nullglob
 
@@ -161,11 +169,13 @@ if [[ "${#tests[@]}" -eq 0 ]]; then
   fail "no relay-agent unit test was found under scripts/tests"
 fi
 [[ -f scripts/tests/test_gitea_runner_kvm.py ]] && tests+=(scripts/tests/test_gitea_runner_kvm.py)
+# That script-tests runs every module, and is red with one that fails. It must not hang on script-tests alone.
+[[ -n "$beside" ]] && tests+=(scripts/tests/test_script_tests_workflow.py)
 for path in "${tests[@]}"; do
   module="scripts.tests.$(basename "$path" .py)"
-  # script-tests has no tofu, and a test that does not find it there is skipped.
-  if [[ -n "$beside" ]] && ! grep -Eq "which\([\"']tofu[\"']" "$path"; then
-    leave_out "unit test $module" "script-tests"
+  if [[ -n "$beside" && " ${there[*]} " == *" ${module##*.} "* ]]; then
+    printf 'note left out: unit test %s (it runs in script-tests)\n' "$module"
+    left_out=$((left_out + 1))
   else
     step "unit test $module" "$PY" -m unittest "$module"
   fi
@@ -183,17 +193,7 @@ for path in "${shell_files[@]}"; do
   step "bash -n $path" bash -n "$path"
 done
 for path in scripts/tests/test-relay-agent-*.sh; do
-  starter=""
-  if [[ -n "$beside" ]]; then
-    # How a module starts one: run(["bash", ...]), run([BASH, ...]), or the same with SCRIPT = ... at its begin.
-    # One that is started in any other way is not found here, and so it runs here.
-    starter="$(grep -lE "(run\(\[(BASH|\"bash\"), |^SCRIPT = )[^,]*[/\"]$(basename "$path")\"" scripts/tests/test_*.py | head -n 1)"
-  fi
-  if [[ -n "$starter" ]]; then
-    leave_out "shell test $path" "script-tests, started by $starter"
-  else
-    step "shell test $path" bash "$path"
-  fi
+  step "shell test $path" bash "$path"
 done
 
 # 4. The YAML files. Templates (*.j2) are not YAML until rendered and are left to their roles' tests.

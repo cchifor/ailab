@@ -861,8 +861,10 @@ failure, which is what `.gitea/workflows/relay-agent-offline-check.yaml` sets: i
 every pull request and every push to `main` that touches a relay-agent file.
 
 Only that workflow adds `--beside-script-tests`. `script-tests` runs every module of `scripts/tests/` on the same commit, so the
-check then leaves out the unit tests and the shell tests that run there, and its log names each. It still runs a module that looks
-for `tofu`, which `script-tests` does not have, and a shell test that no module starts.
+check then leaves out the eight long unit tests that the script names in `there`, and its log names each. Everything else still runs
+here: a new test, one that needs `tofu`, which `script-tests` does not have, every shell test, and the two modules that hold
+`script-tests` to running every module for every pull request. A module goes into `there` only without the word `tofu` in it, and a
+test holds that.
 
 The `justfile` has no apply recipe for the relay-agent host roles. `just relay-agent-offline-check`
 is the one recipe; `scripts/tests/test_relay_agent_automation_index.py` fails if an apply recipe

@@ -107,12 +107,13 @@ class Workflows(unittest.TestCase):
         for needed in ("kubernetes/apps/relay-agent-*/**", "kubernetes/infra/relay-agent-*/**", "scripts/relay_agent_*.py",
                        "scripts/relay-agent-*", "scripts/tests/test_relay_agent_*.py", "ansible/roles/relay_agent_*/**",
                        ".gitea/workflows/relay-agent-*.yaml", "ansible/site.yml", "justfile",
-                       "inventory/hosts.yml", "scripts/owner-ops/relay-agent-*"):
+                       "inventory/hosts.yml", "scripts/owner-ops/relay-agent-*", ".gitea/workflows/script-tests.yaml"):
             self.assertIn(needed, paths)
 
     def test_script_tests_runs_on_every_commit_on_which_the_offline_check_leaves_its_tests_out(self):
         """Every event of the offline check starts script-tests too, with no filter and under no condition. That script-tests then runs
-        every module, and is red with one that fails, is in test_script_tests_workflow.py."""
+        every module, and is red with one that fails, is in test_script_tests_workflow.py. The offline check runs both, also when
+        nothing but script-tests.yaml changes: there a condition could keep this test itself from running."""
         doc = yaml.safe_load((WORKFLOWS / "script-tests.yaml").read_text(encoding="utf-8"))
         events = doc.get("on", doc.get(True))
         for event, filters in self.triggers("relay-agent-offline-check").items():
@@ -142,7 +143,9 @@ class Workflows(unittest.TestCase):
                                  f"{loads}: measure SECONDS again, or change the number of parts in the workflow")
             self.assertLess(max(loads) / 4, 90 * 60 / 2, "four tests at once: half of the limit is the room for a slow runner")
         paths = self.triggers(PATH_OF_MERGES)["pull_request"]["paths"]
-        self.assertLessEqual(set(self.triggers("relay-agent-offline-check")["pull_request"]["paths"]), set(paths))
+        # All but script-tests.yaml: no merge of the path changes that one, and what holds it runs in the offline check.
+        self.assertLessEqual(set(self.triggers("relay-agent-offline-check")["pull_request"]["paths"]) - {".gitea/workflows/script-tests.yaml"},
+                             set(paths))
         self.assertIn("scripts/tests/relay_*.py", paths)
         for name in path_of_merges.NEIGHBOURS:
             self.assertIn(f"scripts/tests/{name}.py", paths)
