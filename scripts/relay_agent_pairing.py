@@ -359,12 +359,15 @@ def propose_into(tree, request, by, run=subprocess.run):
 
 def record(tree):
     """Write what the site is when it is approved. -> (what is wrong with the tree then, what the merge still waits for). A site that is
-    paired anew has a policy for its key before. The new key is in this proposal and nowhere else, so a policy for it cannot be there
-    earlier: it is the other half of the same merge, and `check` is red until it has come."""
+    paired anew on purpose has a policy for its key before. The new key is in this proposal and nowhere else, so a policy for it cannot be
+    there earlier: it is the other half of the same merge, and `check` is red until it has come. Any other key that does not fit is refused."""
     import relay_agent_runtime as runtime  # it reads this module
     try:
+        before = runtime.json_of(tree, runtime.APPROVED)
         strange = sorted(set(runtime.render(tree)) - {runtime.APPROVED})
         late = runtime.request_of_another_site(tree)
+        if late and not runtime.paired_anew(tree, before):
+            late = []
         return [f"main has a stale file: {rel}" for rel in strange] or [line for line in runtime.check(tree)[0] if line not in late], late
     except runtime.PROBLEMS as error:
         return [str(error)], []

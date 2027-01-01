@@ -733,6 +733,12 @@ class Rendering(unittest.TestCase):
             self.assertEqual(tree.run("guest", "--artifact", directory), (0, ""))
             self.assertEqual(json.loads(tree.read(tool.GUEST_RELEASE)), wanted)
             self.assertEqual({rel: tree.read(rel) for rel in tool.RENDERED}, others)
+            # Of a link git keeps the name that it points to, so CI would compare that and not what was written.
+            path = tree.root / tool.GUEST_RELEASE
+            path.rename(path.with_name("old.json"))
+            path.symlink_to("old.json")
+            code, said = tree.run("guest", "--artifact", directory)
+            self.assertEqual((code, f"{tool.GUEST_RELEASE} is a link" in said), (1, True), said)
 
 
 class TheReleaseThatRuns(unittest.TestCase):
@@ -971,6 +977,13 @@ class TheReleaseThatRuns(unittest.TestCase):
         with Tree() as tree:
             tree.pin(agent=None, installer=None)
             self.assertEqual(tool.next_release(tree.root, IMAGE), (None, "relay v0.29.0 has no VM agent"))
+            # Of a release that has one the same file is what was merged without CI's patch. With a pair that is the release of the agent.
+            tree.write(tool.guest_units.PAIR, tool.guest_units.pair_text({**self.NEWER, "agent_release": "v0.31.3"}))
+            for version in ("v0.29.0", "v0.31.3"):
+                tree.pin(version=version, agent=None, installer=None)
+                for command in ("check", "render"):
+                    code, said = tree.run(command)
+                    self.assertEqual((code, "has no value of relay v0.31.3, and that release has a VM agent" in said), (1, True), said)
 
     def test_a_built_image_that_is_not_of_its_form_is_a_fault(self):
         with Tree() as tree:
@@ -1064,7 +1077,7 @@ class Switches(unittest.TestCase):
             self.assertEqual(self.problems(tree), [])
             rules = tree.read(tool.guards.AGENT_GUARDS)
             tree.write(tool.guards.AGENT_GUARDS, rules.replace("validationActions: [Deny]", "validationActions: [Warn, Audit]", 1))
-            self.refused(tree, "switch `agent` is on", "refuse nothing: relay-agent-guard-agent. Each has its one binding, with `Deny`")
+            self.refused(tree, "switch `agent` is on", "refuse nothing: relay-agent-guard-agent. Each is there once, with one binding and `Deny`")
             unset.agents_rules(tree.root, "Warn, Audit")
             every = "refuse nothing: relay-agent-guard-agent, relay-agent-guard-hub, relay-agent-guard-installer."
             self.refused(tree, every)
@@ -1075,7 +1088,15 @@ class Switches(unittest.TestCase):
                                (f"{rules}---\n{bindings[2].replace('[Deny]', '[Warn, Audit]')}", "hub")):
                 tree.write(tool.guards.AGENT_GUARDS, text)
                 self.refused(tree, f"refuse nothing: relay-agent-guard-{name}. Each")
-            tree.write(tool.guards.AGENT_GUARDS, "".join(part for part in rules.split("---\n") if part not in bindings))
+            # A binding whose rule is gone does nothing, and says nothing of it.
+            alone = [part for part in rules.split("---\n") if "\nkind: ValidatingAdmissionPolicy\n" in part]
+            self.assertEqual(len(alone), 3)
+            for part in alone:
+                name = yaml.safe_load(part)["metadata"]["name"]
+                for text in (rules.replace(part, ""), f"{rules}---\n{part}"):
+                    tree.write(tool.guards.AGENT_GUARDS, text)
+                    self.refused(tree, f"refuse nothing: {name}. Each")
+            tree.write(tool.guards.AGENT_GUARDS, "---\n".join(part for part in rules.split("---\n") if part not in bindings))
             self.refused(tree, every)
             tree.suspend(tool.UNIT, True)
             self.assertNotIn("refuse nothing", "\n".join(self.problems(tree)), "nothing is there that they would hold")
@@ -1406,7 +1427,6 @@ class ThePolicyIsForTheSite(unittest.TestCase):
             (late,) = tree.approve(key="n")
             self.assertIn(f"{tool.REQUEST} is not for the site that", late)
             self.assertIn(tool.installation_of("n" * 43), late)
-            self.assertEqual(pairing.record(tree.root), ([], [late]))
             self.assertEqual(tree.run("check"), (1, f"relay_agent_runtime: {late}\n"))
             tree.sign(epoch=5)
             self.assertEqual(pairing.record(tree.root)[1], [])
@@ -1419,6 +1439,32 @@ class ThePolicyIsForTheSite(unittest.TestCase):
             tree.render()
             code, said = tree.run("check")
             self.assertEqual((code, "waits for its signature" in said), (0, False), said)
+
+    def test_only_a_site_that_is_paired_anew_is_proposed_before_its_policy(self):
+        """A key that nobody asked for, and a merged policy that is not the one of the approval before, stay a refusal."""
+        none = json.dumps({"version": 1, "approvals": []})
+        with Tree() as tree:
+            tree.everything_on()
+            approved, record = tree.read(pairing.APPROVALS), tree.read(tool.APPROVED)
+            (fine,), other = json.loads(tree.read(tool.REQUEST))["installations"], tool.installation_of("o" * 43)
+            for why, attempt, named, main, proposed in (
+                    ("the number is higher", 2, [fine], approved, True), ("the number is the approved one", 1, [fine], approved, False),
+                    ("no list", 2, None, approved, False), ("a list of something else", 2, ["x"], approved, False), ("two", 2, [fine, fine], approved, False),
+                    ("another tenant", 2, [{**fine, "tenantId": other}], approved, False),
+                    ("another site's policy", 2, [{**fine, "installationId": other}], approved, False),
+                    # After `off` or a way back main approves nothing, and the last policy is still there for its epoch.
+                    ("a first key", 1, [fine], none, True), ("a first key, no list", 1, None, none, False),
+                    ("a first key, another tenant", 1, [{**fine, "tenantId": other}], none, False)):
+                with self.subTest(why=why):
+                    tree.sub(tool.site_values.INPUTS, r"(?m)^  attempt: \d+$", f"  attempt: {attempt}")
+                    tree.sign(installations=named)
+                    tree.write(tool.APPROVED, record)
+                    tree.write(pairing.APPROVALS, main)
+                    tree.render()
+                    tree.write(pairing.APPROVALS, approved.replace("k" * 43, "n" * 43))
+                    left, late = pairing.record(tree.root)
+                    self.assertEqual((len(left), len(late)), (0, 1) if proposed else (1, 0), left)
+                    self.assertIn(f"{tool.REQUEST} is not for the site that", *left, *late)
 
     def test_what_is_signed_is_what_was_merged(self):
         with Tree() as tree:
@@ -1490,6 +1536,30 @@ class TheHubIsDown(unittest.TestCase):
             with mock.patch.object(tool, "render", side_effect=tool.Problem("a source is not of its form")):
                 self.assertIn("a source is not of its form", tree.run("off")[1])
             self.assertEqual(self.files(tree), before)
+            # One file cannot be written, and one that was written cannot be written again. The others are what they were.
+            real, wrote = pathlib.Path.write_bytes, []
+
+            def write_bytes(path, data):
+                wrote.append(path.relative_to(tree.root).as_posix())
+                if wrote[-1] == tool.UNIT or wrote.count(pairing.APPROVALS) > 1 and wrote[-1] == pairing.APPROVALS:
+                    raise PermissionError("not this one")
+                return real(path, data)
+            with mock.patch.object(pathlib.Path, "write_bytes", write_bytes):
+                code, said = tree.run("off")
+            self.assertEqual((code, said), (1, f"relay_agent_runtime: not this one. NOT PUT BACK, take it from the commit: {pairing.APPROVALS}\n"))
+            self.assertEqual({rel for rel, data in self.files(tree).items() if data != before[rel]}, {pairing.APPROVALS})
+
+    def test_a_broken_record_of_the_approval_does_not_stop_it(self):
+        with Tree() as tree:
+            tree.everything_on()
+            on = self.files(tree)
+            for broken in (b'{"ailab-vm-1": {}}', b"", b"\xff"):
+                with self.subTest(broken=broken):
+                    for rel, data in {**on, tool.APPROVED: broken}.items():
+                        (tree.root / rel).write_bytes(data)
+                    code, said = tree.run("off")
+                    self.assertEqual((code, tree.read(tool.APPROVED)), (0, "{}\n"), said)
+                    self.assertEqual(tree.run("check"), (0, "relay_agent_runtime: OK (switches on: none)\n"))
 
 
 class R2On(unittest.TestCase):

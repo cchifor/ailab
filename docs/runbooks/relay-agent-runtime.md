@@ -397,7 +397,7 @@ the same pull request raises the number. The pull request `relay-agent/vm-image`
 2. Merge the pull request with the higher number. The installer makes the new key and publishes it.
 3. The automation proposes the approval. It takes the place of the old entry. The site has another installation now, so it also needs a policy
    for the new key, not signed yet, and `check` refuses the one without the other. The text of the proposal names the
-   installation. Start a branch from that proposal, put the new `policy-request.json` there, and merge that pull request. (A commit on
+   installation. (Under the number that is approved already, another key is not proposed: the run of `relay-agent-pairing-review` is red.) Start a branch from that proposal, put the new `policy-request.json` there, and merge that pull request. (A commit on
    the automation's own branch would be gone with its next run.) With the merge the new site is approved, and at the same moment the old one
    is revoked. The automation closes its own proposal, which main then holds.
 4. The signed form of it comes in the next pull request. With it the installer replaces the agent.

@@ -108,7 +108,7 @@ RENDERED = (SITE_FILE, GENERATED, ALERT, POLICY_PATCH, APPROVED)
 # The files a value is read from: the workflow that renders starts on each (test_relay_agent_ci_workflows.py).
 SOURCES = (RELEASE, RELEASE_PART, GUEST_RELEASE, HUB_RELEASE, CLUSTER, AILAB_CA, site_values.RELAY_SITE, REQUEST, f"{POLICY}/policy.json", f"{POLICY}/policy-public-key.pub",
            f"{SITES}/deployment.yaml", f"{RUNTIME}/namespace.yaml", site_values.INPUTS, host_facts.FILE, guest_units.INPUTS, pairing.HUB, pairing.HUB_OVERLAY,
-           pairing.APPROVALS, CHART, guest_units.PAIR, f"{RUNTIME}/kustomization.yaml")
+           pairing.APPROVALS, CHART, guest_units.PAIR, guest_units.SIGNER, f"{RUNTIME}/kustomization.yaml")
 AGENT_OVERLAY = SOURCES[-1]  # the line of run 2
 UNIT = "kubernetes/apps/clusters/ai/relay-agent-runtime.yaml"
 APPLIER_UNIT = "kubernetes/apps/clusters/ai/relay-agent-iac.yaml"
@@ -283,6 +283,9 @@ def pinned_release(root):
         raise Problem(f"{GUEST_RELEASE} is not of the guest artifact {guest_units.INPUTS} pins: "
                       ".gitea/workflows/relay-agent-guest-units.yaml writes it")
     agent, installer = (have[name] and guest_units.reference(name, have[name]) for name in guest_units.AGENT_IMAGES)
+    if agent is None and said["version"] and guest_units.has_agent(root, said["version"]):
+        raise Problem(f"{GUEST_RELEASE} has no value of relay {said['version']}, and that release has a VM agent: the job relay-agent-site-render of "
+                      "a pull request that changes the file prints the patch for it")
     wrong = None if (agent, have["part"]) == (None, None) else guest_units.not_of_the_release(
         have["part"], said["version"] or "", said["commit"], agent, have["turnDriver"])
     if wrong:
@@ -585,15 +588,33 @@ def policy_request(root):
     return document
 
 
+def named_by(request):
+    """[(tenant, installation)] that a merged request names, or None when its list is not of its form."""
+    rows = request.get("installations")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return None
+    return [(row.get("tenantId"), row.get("installationId")) for row in rows]
+
+
 def request_of_another_site(root):
     """[what is wrong] when the merged request names another installation than the key in the approval makes, else []."""
     request, rows = policy_request(root), approvals(root)
-    named, wanted = (request or {}).get("installations"), [(tenant(root), installation_of(row["publicKey"])) for row in rows]
-    if request is None or not rows or isinstance(named, list) and all(isinstance(row, dict) for row in named) \
-            and [(row.get("tenantId"), row.get("installationId")) for row in named] == wanted:
+    wanted = [(tenant(root), installation_of(row["publicKey"])) for row in rows]
+    if request is None or not rows or named_by(request) == wanted:
         return []
     return [f"{REQUEST} is not for the site that {pairing.APPROVALS} approves: with the key in that entry the one installation is "
             f"{', '.join(installation for _, installation in wanted)}, of tenant {tenant(root)}"]
+
+
+def paired_anew(root, before):
+    """Whether a key may be proposed that the merged request is not for. BEFORE is main's record of its approval. The site is paired anew on
+    purpose then: its `attempt` is higher than the approved one, and the request is for that approval. Without an approval on main every key is a
+    first one, and the request of an earlier one stays there for its epoch (docs/runbooks/relay-agent-runtime.md, "Going back")."""
+    named, now = named_by(policy_request(root)) or [], json_of(root, APPROVED)
+    if not before:
+        return [(of, type(installation)) for of, installation in named] == [(tenant(root), str)]
+    return named == [(tenant(root), installation_of(row["publicKey"])) for row in before.values()] \
+        and all(name in before and row["attempt"] > before[name]["attempt"] for name, row in now.items())
 
 
 def problems_of_the_policy(root):
@@ -833,6 +854,8 @@ def guest_text(artifact=None, images=None, part=None, newer=None, named=None):
 
 def guest(root, directory, newer=None):
     """Write vm-guest-release.json for the pinned release, or for the pair that is named for it."""
+    if (root / GUEST_RELEASE).is_symlink():
+        raise Problem(f"{GUEST_RELEASE} is a link: git then compares where it points to, and not what is written there")
     pair = guest_units.pair_of_the_pin(root)
     if guest_units.pinned(root) is None:
         text = guest_text()
@@ -936,10 +959,12 @@ def exceptions(root):
 
 
 def rules_that_refuse_nothing(root):
-    """Those of the three rules over the VM agent that have not exactly one binding, with `Deny`. One that is not there is named too."""
-    bound = [doc["spec"] for doc in yaml.safe_load_all(text_of(root, guards.AGENT_GUARDS)) if doc and doc["kind"].endswith("Binding")]
+    """Those of the three rules over the VM agent that are not there once, with one binding and `Deny`. A binding without its rule does nothing."""
+    docs = [doc for doc in yaml.safe_load_all(text_of(root, guards.AGENT_GUARDS)) if doc]
+    rules = [doc["metadata"]["name"] for doc in docs if doc["kind"] == "ValidatingAdmissionPolicy"]
+    bound = [doc["spec"] for doc in docs if doc["kind"] == "ValidatingAdmissionPolicyBinding"]
     return [name for name in (f"relay-agent-guard-{of}" for of in ("agent", "hub", "installer"))
-            if ["Deny" in spec["validationActions"] for spec in bound if spec["policyName"] == name] != [True]]
+            if rules.count(name) != 1 or ["Deny" in spec["validationActions"] for spec in bound if spec["policyName"] == name] != [True]]
 
 
 def problems_of_the_switches(root, rows):
@@ -982,8 +1007,8 @@ def problems_of_the_switches(root, rows):
     need("agent", on["hub"], "the hub's VM sites are off. Going back, the agent is suspended before the hub's side")
     need("agent", is_on(root, APPLIER_UNIT), f"{APPLIER_UNIT} is suspended: its Job makes the login that reads the Proxmox token")
     idle = rules_that_refuse_nothing(root) if on["agent"] else []
-    need("agent", not idle, f"these rules of {guards.AGENT_GUARDS} refuse nothing: {', '.join(idle)}. Each has its one binding, with `Deny`, before "
-         "the agent is there")
+    need("agent", not idle, f"these rules of {guards.AGENT_GUARDS} refuse nothing: {', '.join(idle)}. Each is there once, with one binding and "
+         "`Deny`, before the agent is")
     hosts = yaml.safe_load(text_of(root, site_values.VNETS))["hosts"]
     dark = sorted(node for node in (v["half"] or {"proxmox": {"scope": {"nodes": {}}}})["proxmox"]["scope"]["nodes"]
                   if not hosts[node]["apply"])
@@ -1018,9 +1043,9 @@ def recovery(text, on):
 
 def written(root, texts, wrong):
     """Write TEXTS and what follows from them. -> the paths written. All of it or nothing: when WRONG names something in the tree of then, or a
-    step fails, every file is what it was."""
-    before = {rel: text_of(root, rel) for rel in {*texts, *RENDERED}}
-    changed = [rel for rel, text in texts.items() if before[rel] != text]
+    step fails, every file is what it was, and one that cannot be put back is named."""
+    before = {rel: (root / rel).read_bytes() for rel in {*texts, *RENDERED}}
+    changed = [rel for rel, text in texts.items() if before[rel] != text.encode("utf-8")]
     try:
         for rel in changed:
             (root / rel).write_bytes(texts[rel].encode("utf-8"))
@@ -1028,9 +1053,16 @@ def written(root, texts, wrong):
         left = wrong()
         if left:
             raise Problem("not yet, and nothing was written: " + "; ".join(left))
-    except BaseException:
-        for rel, text in before.items():
-            (root / rel).write_bytes(text.encode("utf-8"))
+    except BaseException as error:
+        stuck = []
+        for rel, data in before.items():
+            try:
+                if (root / rel).read_bytes() != data:
+                    (root / rel).write_bytes(data)
+            except OSError:
+                stuck.append(rel)
+        if stuck:
+            raise Problem(f"{error}. NOT PUT BACK, take it from the commit: {', '.join(sorted(stuck))}") from error
         raise
     return changed
 
@@ -1064,7 +1096,8 @@ def off(root):
     names = "|".join((*SITE_COMPONENTS, pathlib.PurePosixPath(POLICY).name))
     line = re.compile(rf"(?:^#[^\n]*\n)*^- \.\./\.\./\.\./components/(?:{names})\n", re.MULTILINE)
     texts = {pairing.HUB_OVERLAY: line.sub("", text_of(root, pairing.HUB_OVERLAY)),
-             pairing.APPROVALS: pretty({"version": 1, "approvals": []}), AGENT_OVERLAY: recovery(text_of(root, AGENT_OVERLAY), False)}
+             pairing.APPROVALS: pretty({"version": 1, "approvals": []}), AGENT_OVERLAY: recovery(text_of(root, AGENT_OVERLAY), False),
+             APPROVED: pretty({})}  # not left to `render`, which reads the old record first: a broken one must not stop this
     for unit in (UNIT, pairing.SWITCH):
         texts[unit] = re.sub(r"(?m)^  suspend: false$", "  suspend: true", text_of(root, unit))
     for rel in LOOKING.values():

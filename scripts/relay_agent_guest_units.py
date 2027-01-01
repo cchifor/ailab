@@ -409,7 +409,7 @@ def get(path, limit, repository=REPOSITORY):
     request = urllib.request.Request(f"{REGISTRY}/v2/{repository}/{path}", headers={"Accept": MANIFEST_TYPE + ", */*;q=0.1"})
     try:
         with opener.open(request, timeout=60) as answer:
-            data, more = answer.read(limit + 1), answer.headers.get("Link")
+            data, more = answer.read(limit + 1), any(answer.headers.get_all("Link", []))
     except urllib.error.HTTPError as error:
         kind = Missing if error.code == 404 else Problem
         raise kind(f"the registry {REGISTRY} could not be read: HTTP {error.code} for {repository}/{path}") from None
@@ -916,15 +916,16 @@ def part(root, directory, digest=None):
     try:
         found = json.loads((where / IMAGES).read_bytes())
         agent, installer = (found[name] for name in AGENT_IMAGES)
-        if has != (agent is not None):
+        if set(found) != set(AGENT_IMAGES) or not all(DIGEST.fullmatch(one) if has else one is None for one in found.values()):
             raise ValueError
     except (OSError, ValueError, KeyError, TypeError):
         raise Problem(f"{IMAGES} is not there or not what `images` writes: run it first") from None
     made, said = None, f"relay {artifact.version} has no VM agent"
     if has:
-        # It is run here, and the file beside the artifact is no proof of who made it.
-        if signing_key(root, AGENT_IMAGES[1], installer, artifact.version, artifact.commit) is None:
-            raise Unsigned(f"{IMAGES} names {AGENT_IMAGES[1]}@{installer}, and no signature of it verifies for relay {artifact.version}")
+        # The installer is run here, and it prints the agent's digest as it gets it. The file beside the artifact is no proof of who made them.
+        for name in AGENT_IMAGES:
+            if signing_key(root, name, found[name], artifact.version, artifact.commit) is None:
+                raise Unsigned(f"{IMAGES} names {name}@{found[name]}, and no signature of it verifies for relay {artifact.version}")
         # The Job of the VM site starts the same image with its shell, and that calls kubectl, before the installer itself.
         tried = run([*SEALED, "--entrypoint", "sh", reference(AGENT_IMAGES[1], installer), "-euc", "exec kubectl version --client"])
         if tried.returncode:

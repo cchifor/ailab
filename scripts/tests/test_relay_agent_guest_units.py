@@ -554,6 +554,7 @@ class Registry(http.server.BaseHTTPRequestHandler):
         status, body = self.server.answers.get(self.path.removeprefix("/v2/").removeprefix("relay/vm-guest/"), (404, b"{}"))
         self.send_response(status)
         if self.path in getattr(self.server, "paged", ()):
+            self.send_header("Link", "")  # a header may come more than once, and the first one may say nothing
             self.send_header("Link", f'<{self.path}?last=x>; rel="next"')
         if status in (301, 302, 307):
             self.send_header("Location", body.decode())
@@ -971,11 +972,20 @@ class Images(Served):
         where.unlink()
         with mock.patch.dict(os.environ, {"STUB_KUBECTL": "127"}):
             self.assertIn("does not start kubectl from sh (exit 127): sh: 1: exec: kubectl: not found", self.run_tool(*part)[1])
-        # What the file beside the artifact names is not run before its own signature verifies.
-        (self.tmp / "calls").unlink()
-        (self.tmp / "fetched" / tool.IMAGES).write_text(json.dumps({**self.found(), "relay/vm-agent-install": "sha256:" + "7" * 64}), encoding="utf-8")
-        self.assertIn(f"names relay/vm-agent-install@sha256:{'7' * 64}, and no signature of it verifies for relay v1.2.3", self.run_tool(*part)[1])
-        self.assertEqual({"verify" in json.loads(line) for line in (self.tmp / "calls").read_text(encoding="utf-8").splitlines()}, {True})
+        # What the file beside the artifact names is not run before its own signature verifies, and it names exactly the two.
+        images, found = self.tmp / "fetched" / tool.IMAGES, self.found()
+        for name in tool.AGENT_IMAGES:
+            (self.tmp / "calls").unlink()
+            images.write_text(json.dumps({**found, name: "sha256:" + "7" * 64}), encoding="utf-8")
+            self.assertIn(f"names {name}@sha256:{'7' * 64}, and no signature of it verifies for relay v1.2.3", self.run_tool(*part)[1])
+            self.assertEqual({"verify" in json.loads(line) for line in (self.tmp / "calls").read_text(encoding="utf-8").splitlines()}, {True})
+        for has, over in ((True, {"relay/vm-agent": None}), (True, {"relay/vm-agent-install": "latest"}), (True, {"relay/another": agent}),
+                          (False, {"relay/vm-agent": None})):
+            with self.subTest(has=has, over=over):
+                made.contract(self.root / tool.SIGNER, (1, 2), agent=has)
+                images.write_text(json.dumps({**found, **over}), encoding="utf-8")
+                self.assertIn("run it first", self.run_tool(*part)[1])
+        made.contract(self.root / tool.SIGNER, (1, 2), agent=True)
         self.assertFalse(where.exists())
         self.assertEqual(self.run_tool(*self.args)[0], 0)
         for env, word in (({"STUB_EXIT": "2", "STUB_PART": '{"event": "release_refused"}'}, "release_refused"), ({"STUB_VERSION": "v0.0.1"}, "the hub's release"),
