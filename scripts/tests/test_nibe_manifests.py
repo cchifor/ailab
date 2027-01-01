@@ -2569,9 +2569,9 @@ LEFT_CHECK = ('[ -z "$LEFT" ] || echo "CHECK: a step of the release failed (abov
 # Before any hold of the rollback and of the HelmRelease by hand: the helpers (K among them) and flux, or a STOP.
 PREFLIGHT = ('STOP=; [ -n "$K" ] && type secs held idle flux >/dev/null 2>&1 '
              '|| { echo "STOP: the helpers above (K among them) or flux are missing"; STOP=1; }')
-# With a STOP there, nothing is held and nothing released.
+# With a STOP there, the paste holds nothing and releases nothing.
 STOPPED_BEFORE = ['if [ -n "$STOP" ]; then',
-                  'echo "STOPPED before any hold: nothing is held, and nothing to release"',
+                  'echo "STOPPED before any hold: this paste held nothing and released nothing"',
                   "else"]
 # Each release block's first lines: without the helpers, it releases nothing.
 RELEASE_GUARD = ["LEFT=",
@@ -2585,8 +2585,9 @@ RELEASE_GUARD = ["LEFT=",
 def sequences():
     """Each procedure of the runbook, by its marker's id, line by line and block by block (END ends each block): the
     order is the procedure. Before any hold, step 0 reads all that the procedure needs (the helpers and the tools;
-    for the restore also a Completed backup of a schedule that holds nibe, no restore named nibe-restore-* still
-    running, the HelmRelease's lookup and the restore's name), and a STOP there holds and releases nothing. The
+    for the restore also no earlier hold of nibe-operator or nibe, a Completed backup of a schedule that holds nibe,
+    no restore named nibe-restore-* still running, the HelmRelease's lookup and the restore's name), and a STOP there
+    holds and releases nothing (the restore's leaves R, HR and UNSURE as they were). The
     HelmRelease nibe (when a read finds it; a failed read is a STOP) is held before the unit nibe and the unit nibe
     before nibe-operator (a run of nibe depends on nibe-operator); the HelmRelease is checked again once nibe is idle;
     every hold is read again just before the deletion; a binding is deleted only inside `if [ -z "$STOP" ]`, after
@@ -2599,10 +2600,16 @@ def sequences():
     return {
         "helpers": helpers(nibe_bindings()),
         "restore": [
-            "STOP=; R=; HR=; UNSURE=",
+            "STOP=",
             '[ -n "$K" ] && type secs held idle ended quiet resumed release_restore flux velero timeout awk '
             '>/dev/null 2>&1 '
             '|| { echo "STOP: the helpers above (K among them), flux, velero, timeout or awk are missing"; STOP=1; }',
+            "for u in nibe-operator nibe; do",
+            'got=$($K -n flux-system get kustomization "$u" '
+            "-o jsonpath='{.metadata.annotations.kustomize\\.toolkit\\.fluxcd\\.io/reconcile}') || got=\"(no read)\"",
+            "[ -z \"$got\" ] || { echo \"STOP: kustomization $u reads reconcile '$got': release the earlier hold first\"; "
+            "STOP=1; }",
+            "done",
             "got=$($K -n velero get backups.velero.io \"$BACKUP\" "
             "-o jsonpath='{.status.phase} {.metadata.labels.velero\\.io/schedule-name}') || got=\"(no read)\"",
             'case "$got" in',
@@ -2610,11 +2617,12 @@ def sequences():
             f"*) echo \"STOP: backup '$BACKUP' reads '$got', not Completed of {' or '.join(schedules)}\"; STOP=1 ;;",
             "esac",
             "quiet || STOP=1",
-            "HR=$($K -n nibe get helmrelease nibe --ignore-not-found -o name) "
-            "|| { echo \"STOP: the HelmRelease could not be read\"; STOP=1; HR=; }",
-            'R=nibe-restore-$(date -u +%Y%m%d-%H%M%S) && [ "$R" != nibe-restore- ] '
+            "hr=$($K -n nibe get helmrelease nibe --ignore-not-found -o name) "
+            "|| { echo \"STOP: the HelmRelease could not be read\"; STOP=1; }",
+            'r=nibe-restore-$(date -u +%Y%m%d-%H%M%S) && [ "$r" != nibe-restore- ] '
             '|| { echo "STOP: the clock could not be read"; STOP=1; }',
         ] + STOPPED_BEFORE + [
+            'R=$r; HR=$hr; UNSURE=',
             'if [ -n "$HR" ]; then'] + hr + ["fi"] + hold("flux-system", "kustomization", "nibe", "flux-system") + [
             "now=$($K -n nibe get helmrelease nibe --ignore-not-found -o jsonpath='{.metadata.name} {.spec.suspend}') "
             "|| now=\"(no read)\"",

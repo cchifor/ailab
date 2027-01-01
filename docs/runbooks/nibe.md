@@ -187,7 +187,9 @@ release_restore() {
 `velero-server` is not one of them; `nibe-fence-workloads` also refuses the helper container that Velero adds to a pod
 whose volume it restores. So a restore lifts those three bindings for its duration.
 
-Step 0 reads, before any hold, all that the procedure needs: the helpers and the tools; the backup `BACKUP`, which
+Step 0 reads, before any hold, all that the procedure needs: the helpers and the tools; that neither `nibe-operator`
+nor `nibe` is still held (annotated `reconcile`) by an earlier restore or rollback, whose release comes first; the
+backup `BACKUP`, which
 reads `Completed` and comes from the schedule `velero-daily` or `velero-weekly` (they take every namespace but those
 they exclude, and `nibe` is not one of them; a backup of `velero-specpulse-identity`, for example, holds no `nibe`);
 that every restore named `nibe-restore-*` has ended; the HelmRelease's lookup (only a read that succeeds and finds
@@ -216,11 +218,17 @@ is a STOP for any other. Then:
 
 <!-- procedure: restore -->
 ```sh
-STOP=; R=; HR=; UNSURE=
-# 0. Before any hold: the helpers and the tools; BACKUP, Completed, of a schedule that takes nibe; every restore
-#    named nibe-restore-* ended; the HelmRelease's lookup; the restore's name (a read of the time).
+STOP=
+# 0. Before any hold: the helpers and the tools; no earlier hold of nibe-operator or nibe; BACKUP, Completed, of a
+#    schedule that takes nibe; every restore named nibe-restore-* ended; the HelmRelease's lookup; the restore's name
+#    (a read of the time). A STOP here leaves R, HR and UNSURE as an earlier paste set them.
 [ -n "$K" ] && type secs held idle ended quiet resumed release_restore flux velero timeout awk >/dev/null 2>&1 \
   || { echo "STOP: the helpers above (K among them), flux, velero, timeout or awk are missing"; STOP=1; }
+for u in nibe-operator nibe; do
+  got=$($K -n flux-system get kustomization "$u" \
+    -o jsonpath='{.metadata.annotations.kustomize\.toolkit\.fluxcd\.io/reconcile}') || got="(no read)"
+  [ -z "$got" ] || { echo "STOP: kustomization $u reads reconcile '$got': release the earlier hold first"; STOP=1; }
+done
 got=$($K -n velero get backups.velero.io "$BACKUP" \
   -o jsonpath='{.status.phase} {.metadata.labels.velero\.io/schedule-name}') || got="(no read)"
 case "$got" in
@@ -228,13 +236,14 @@ case "$got" in
   *) echo "STOP: backup '$BACKUP' reads '$got', not Completed of velero-daily or velero-weekly"; STOP=1 ;;
 esac
 quiet || STOP=1
-HR=$($K -n nibe get helmrelease nibe --ignore-not-found -o name) \
-  || { echo "STOP: the HelmRelease could not be read"; STOP=1; HR=; }
-R=nibe-restore-$(date -u +%Y%m%d-%H%M%S) && [ "$R" != nibe-restore- ] \
+hr=$($K -n nibe get helmrelease nibe --ignore-not-found -o name) \
+  || { echo "STOP: the HelmRelease could not be read"; STOP=1; }
+r=nibe-restore-$(date -u +%Y%m%d-%H%M%S) && [ "$r" != nibe-restore- ] \
   || { echo "STOP: the clock could not be read"; STOP=1; }
 if [ -n "$STOP" ]; then
-  echo "STOPPED before any hold: nothing is held, and nothing to release"
+  echo "STOPPED before any hold: this paste held nothing and released nothing"
 else
+  R=$r; HR=$hr; UNSURE=
   # 1. The HelmRelease, if step 0 found it, through its parent, the unit nibe.
   if [ -n "$HR" ]; then
     $K -n nibe annotate --overwrite helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile=disabled || STOP=1
@@ -293,8 +302,9 @@ printed them. Without that line: `R` is the name the block printed before the cr
 the HelmRelease (its annotation `kustomize.toolkit.fluxcd.io/reconcile` reads `disabled`), empty otherwise; and
 `UNSURE=1` unless the create is known to have returned, so that a restore not listed yet is a WAIT (the five-minute
 rule above ends it). Then run only `release_restore`. While any restore named `nibe-restore-*` has not ended, it
-releases nothing (a WAIT), and step 0 of a second paste of the block above is a STOP: that paste holds nothing and
-releases nothing.
+releases nothing (a WAIT). In this shell or a new one, step 0 of a second paste of the block above is a STOP while
+the first paste's holds are in place (its create not yet listed included) or a restore has not ended: that paste
+holds nothing, releases nothing, and leaves `R`, `HR` and `UNSURE` as they were.
 
 If `nibe` reads `true` there after activation (`nibe.yaml` without `suspend`), the release's run of `nibe` fails
 (`LEFT`). Resume `nibe`, then run the HelmRelease's part of the release again:
@@ -325,7 +335,7 @@ deleting the binding alone does not last, and neither does a suspend that `flux-
 STOP=; [ -n "$K" ] && type secs held idle flux >/dev/null 2>&1 \
   || { echo "STOP: the helpers above (K among them) or flux are missing"; STOP=1; }
 if [ -n "$STOP" ]; then
-  echo "STOPPED before any hold: nothing is held, and nothing to release"
+  echo "STOPPED before any hold: this paste held nothing and released nothing"
 else
   $K -n flux-system annotate --overwrite kustomization nibe-operator kustomize.toolkit.fluxcd.io/reconcile=disabled \
     || STOP=1
@@ -369,7 +379,7 @@ anybody but the unit. The unit's next apply takes a hand-set `spec.suspend` back
 STOP=; [ -n "$K" ] && type secs held idle flux >/dev/null 2>&1 \
   || { echo "STOP: the helpers above (K among them) or flux are missing"; STOP=1; }
 if [ -n "$STOP" ]; then
-  echo "STOPPED before any hold: nothing is held, and nothing to release"
+  echo "STOPPED before any hold: this paste held nothing and released nothing"
 else
   $K -n nibe annotate --overwrite helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile=disabled || STOP=1
   flux --context admin@ai suspend helmrelease nibe -n nibe || STOP=1
