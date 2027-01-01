@@ -166,6 +166,17 @@ class Proposal(Case):
         text = (self.root / tool.MODULE).read_text(encoding="utf-8")
         tool.keep_the_file(self.root, {"rootfs": f"sha256:{left}", "version": "v0.30.0"})
         self.assertEqual((self.root / tool.MODULE).read_text(encoding="utf-8"), text, "once is enough")
+        entry = f'    "{left}", # v0.30.0\n'
+        for other, added in ((f"    #{entry[4:]}", entry), (f"    /*\n{entry}    */\n", None), (f"    /* kept */ {entry[4:]}", None),
+                             (f'    "{"0" * 64}", {entry[4:]}', None)):
+            with self.subTest(other):
+                (self.root / tool.MODULE).write_text(text.replace(entry, other), encoding="utf-8")
+                if added is None:
+                    with self.assertRaisesRegex(tool.Problem, "neither one digest nor a `#` comment.*the file of relay v0.30.0"):
+                        tool.keep_the_file(self.root, {"rootfs": f"sha256:{left}", "version": "v0.30.0"})
+                else:
+                    tool.keep_the_file(self.root, {"rootfs": f"sha256:{left}", "version": "v0.30.0"})
+                self.assertEqual((self.root / tool.MODULE).read_text(encoding="utf-8"), text.replace(entry, other + (added or "")))
         (self.root / tool.MODULE).write_text(text.replace("former_rootfs = [", "former = ["), encoding="utf-8")
         self.commit()
         self.publish("v0.32.0", files={units.TURN_DRIVER: b"a third\n"})
@@ -189,17 +200,23 @@ class Proposal(Case):
 
     def test_what_main_has_stays_open_for_a_newer_release(self):
         """As its text says. That it is closed when there is none is in the first test."""
+        def branch():
+            return self.git("ls-remote", "origin", f"refs/heads/{tool.BRANCH}").split()[0]
+
         self.publish("v0.30.0")
         self.run_it()
         self.merge()
+        before = branch()
         self.publish("v0.31.0", signed=False, commit="1" * 40)
         code, out = self.run_it()
         self.assertEqual((code, self.forge.open_branches(), self.forge.pulls[1]["title"].split()[-1]), (0, [tool.BRANCH], "v0.30.0"), out)
         self.assertRegex(out, r"^relay_agent_relay_release: v0\.31\.0-\d+ waits: no signature")
-        self.publish("v0.31.0")
+        self.assertEqual(branch(), before, "and nothing moved")
+        digest = self.publish("v0.31.0")
         code, out = self.run_it()
         self.assertEqual((code, self.forge.open_branches(), self.forge.pulls[1]["title"].split()[-1]), (0, [tool.BRANCH], "v0.31.0"), out)
         self.assertEqual(len(self.forge.pulls), 1)
+        self.assertIn(digest, self.git("show", f"{branch()}:{units.INPUTS}"), "the branch has the release that the title names")
 
     def test_a_check_that_did_not_run_fails_the_run(self):
         self.publish("v0.30.0", signed=False)
