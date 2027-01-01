@@ -8,9 +8,6 @@
   },
   "site": {
     "release": {
-      "version": 1,
-      "kind": "vm",
-      "minAgent": "0.1.0",
       "sizeProfiles": [
         {
           "profile": "standard",

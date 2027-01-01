@@ -1,15 +1,16 @@
 # The NIBE S1155 heat-pump web app (cchifor/nibe, private), served at nibe.chifor.me (kubernetes/edge/hostnames.yaml:
-# public through the tunnel, Cloudflare Access in front, then the app's own Keycloak login, realm nibe on id.chifor.me).
+# public through the tunnel, no Cloudflare Access: the app's own Keycloak login, realm nibe on id.chifor.me, is the
+# sign-in; the edge serves only the app's paths).
 # The qnap-csi pattern (infrastructure/storage/qnap-csi.yaml): THIS repo holds the HelmRelease (kubernetes/apps/nibe),
 # and the app's repository supplies only the chart and its values files, through the GitRepository below. So every Flux
 # object of the app comes from main, as Flux's own controllers apply it: no identity of the app's writes one, and no
 # unit applies a tree of another repository (ADR 0051 R4; scripts/relay_agent_final_cut.py).
 #
-# BOTH OBJECTS ARE SUSPENDED until (1) nibe-git-auth has applied the deploy key and the app's auth Secret, and realm
-# nibe is imported (apps/keycloak/kustomization.yaml), and (2) the app's blocking changes from its review are merged in
-# cchifor/nibe. ref.commit already names a commit of the app's main, the merge of #3 (after #2). Activation = one
-# reviewed PR that drops `suspend: true` from the GitRepository AND the Kustomization, and sets host nibe's smoke
-# entries in kubernetes/edge/hostnames.yaml to the app's answers (200, 303), in place of the edge's 502.
+# ACTIVATED (2027-01-01, the owner's approval) once (1) nibe-git-auth had applied the deploy key and the app's auth
+# Secret, and realm nibe was imported (apps/keycloak/kustomization.yaml), and (2) the app's blocking changes from its
+# review were merged in cchifor/nibe: ref.commit names the merge of #3 (after #2). The activation PR dropped
+# `suspend: true` from the GitRepository AND the Kustomization, and set host nibe's smoke entries in
+# kubernetes/edge/hostnames.yaml to the app's answers (200, 303), in place of the edge's 502.
 #
 # EVERY APP VERSION COMES THROUGH A PR HERE: the GitRepository follows a pinned commit, not the app's branch. This app is
 # the one workload allowed to reach the heat pump (infrastructure/nibe-operator/heat-pump-egress.yaml), so a new commit
@@ -36,14 +37,13 @@ metadata:
   name: nibe
   namespace: flux-system
 spec:
-  suspend: true # until activation: the deploy key does not exist yet, and every fetch would fail (see the header)
   interval: 5m
   url: ssh://git@gitea-ssh.gitea.svc.cluster.local:2222/cchifor/nibe.git
   ref:
     # With both fields set, a commit that is not on `main` cannot be fetched: merged main only. The commit is the merge of
     # cchifor/nibe #3 (after #2, the reviewed chart): values/ailab.yaml pins the image by digest,
-    # registry.chifor.me/nibe/nibe@sha256:b0139e6e... (v0.1.0). It stays suspended until activation. Every later app
-    # version bumps it, with the render step: scripts/tests/test_nibe_manifests.py CHART_RENDERED_AT must name it.
+    # registry.chifor.me/nibe/nibe@sha256:b0139e6e... (v0.1.0). Every later app version bumps it, with the render step:
+    # scripts/tests/test_nibe_manifests.py CHART_RENDERED_AT must name it.
     branch: main
     commit: 5558f3a5767b2e82a9b5940ca08e2572fb4e63e4
   secretRef:
@@ -73,7 +73,6 @@ metadata:
   name: nibe
   namespace: flux-system
 spec:
-  suspend: true # resume when the two conditions in the header hold
   interval: 10m
   retryInterval: 1m
   timeout: 10m

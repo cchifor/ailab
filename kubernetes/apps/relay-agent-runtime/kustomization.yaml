@@ -1,0 +1,56 @@
+# THE AGENT'S SIDE OF THE VM SITE (relay issue 1051; docs/runbooks/relay-agent-runtime.md): the namespace, the installer, the
+# Proxmox token, and who may talk to whom. Reconciled by clusters/ai/relay-agent-runtime.yaml, which ships SUSPENDED.
+#
+#   generated.yaml <- scripts/relay_agent_runtime.py <- site.yaml, identity.yaml, vm-agent-release.yaml, ...
+#     -> Job relay-vm-agent-install: keys -> approval.json -> (a person merges the approval) -> the agent
+#
+# THE CERTIFICATES are Certificates issued by ClusterIssuer ailab-ca, which the site input names: one for the agent's two
+# listeners, which the installer applies here, and one for the hub as their client, which comes with the hub's side
+# (kubernetes/components/relay-vm-sites/client-certificate.yaml). One CA signs both sides, so its public half, already in this
+# repository, is the only trust anchor and nobody copies one.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - networkpolicy.yaml
+  - credentials.yaml
+  - generated.yaml
+  - installer.yaml
+# RUN 2 (docs/runbooks/relay-agent-runtime.md, "Run 2"): the next line is no comment from the start of that run to its end.
+# components: [recovery]
+configMapGenerator:
+  # A byte-identical COPY of scripts/, as in ../relay-agent-release; scripts/tests/test_relay_agent_runtime.py compares.
+  - name: relay-vm-agent-runtime-scripts
+    namespace: relay-vm-agent
+    files:
+      - relay_agent_runtime_input.py
+    options:
+      labels:
+        app.kubernetes.io/part-of: relay
+replacements:
+  - source: { kind: ConfigMap, name: relay-agent-runtime-values, fieldPath: data.installer_image }
+    targets:
+      - select: { kind: Job, name: relay-vm-agent-install }
+        fieldPaths:
+          - spec.template.spec.containers.[name=installer].image
+          - spec.template.spec.initContainers.[name=recovery-generation].image
+  - source: { kind: ConfigMap, name: relay-agent-runtime-values, fieldPath: data.installation_key }
+    targets:
+      - select: { kind: Role, name: relay-vm-agent-install, namespace: relay-vm-agent }
+        fieldPaths:
+          - rules.0.resourceNames.0
+  - source: { kind: ConfigMap, name: relay-agent-runtime-values, fieldPath: data.policy_epoch }
+    targets:
+      - select: { kind: Job, name: relay-vm-agent-install }
+        fieldPaths:
+          - spec.template.spec.containers.[name=installer].args.2
+  - source: { kind: ConfigMap, name: relay-agent-runtime-values, fieldPath: data.site_input }
+    targets:
+      - select: { kind: Job, name: relay-vm-agent-install }
+        fieldPaths:
+          - spec.template.spec.volumes.[name=site-input].configMap.name
+  - source: { kind: ConfigMap, name: relay-agent-runtime-values, fieldPath: data.run }
+    targets:
+      - select: { kind: Job, name: relay-vm-agent-install }
+        fieldPaths:
+          - spec.template.metadata.annotations.relay-agent-runtime/run

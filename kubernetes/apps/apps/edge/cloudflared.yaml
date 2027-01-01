@@ -40,8 +40,8 @@ data:
       # whose Host is not pi.chifor.me (PI_WEB_ALLOWED_HOSTS).
       - hostname: pi.chifor.me
         service: http://pi-web.pi-web.svc.cluster.local:80
-      # nibe: the heat-pump app. GATED by Cloudflare Access (access.tf `nibe`), then by the app's own Keycloak login
-      # (realm nibe on id.chifor.me, below). To the proxy's TUNNEL listener, not to the Service, as for specpulse.ai:
+      # nibe: the heat-pump app. No Access gate: the app's own Keycloak login (realm nibe on id.chifor.me, below), and
+      # the proxy serves only the app's paths. To the proxy's TUNNEL listener, not to the Service, as for specpulse.ai:
       # the proxy holds the host's edge controls, and the nibe pods admit the proxy alone, as defence in depth
       # (infrastructure/nibe-operator/ingress-edge-proxy-only.yaml). A route to nibe.nibe.svc would be refused.
       - hostname: nibe.chifor.me
