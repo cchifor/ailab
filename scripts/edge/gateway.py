@@ -318,21 +318,23 @@ def vip_networks(g) -> list:
     return [others[0], (net, own)]
 
 
-def vip_errors(vip, networks) -> list:
+def vip_errors(vip, networks, what="vip") -> list:
     """What is wrong with the VIP's place; [] when nothing is. It is a host in one of `networks` (vip_networks()), and not
-    the gateway."""
+    the gateway. `what` names the VIP in the messages (the Apps VIP has its own)."""
     for net, own in networks:
         if vip in net:
             taken = vip in (own, net.network_address, net.broadcast_address)
-            return [f"vip {vip} is the gateway's, the network or the broadcast address of {net}"] if taken else []
-    return [f"vip {vip} is not on {' or '.join(str(net) for net, _ in networks)}"]
+            return [f"{what} {vip} is the gateway's, the network or the broadcast address of {net}"] if taken else []
+    return [f"{what} {vip} is not on {' or '.join(str(net) for net, _ in networks)}"]
 
 
-def vip_dhcp(g, vip, rows) -> tuple:
+def vip_dhcp(g, vip, rows, what="vip", stored=False) -> tuple:
     """([errors], [warnings]) on the DHCP range that the controller (`rows`, its networks) serves where the VIP lives, when
     that is vip_network; Home's range is gateway.yaml's own (`lan`). A range that covers the VIP is an error, as in Home:
     a client may be given it. The reconciler does not own this network, so the range is changed on the network's side. A
-    range that was not checked is a warning. No word means: clear of the VIP, or DHCP is off there."""
+    range that was not checked is a warning. No word means: clear of the VIP, or DHCP is off there. With `stored` (the
+    Apps VIP) the range a network keeps while its DHCP is off counts too: turning DHCP on would hand it out, so no
+    static goes in it. `what` names the VIP in the messages."""
     net, own = vip_networks(g)[-1]
     if "vip_network" not in g or vip not in net:
         return [], []
@@ -347,35 +349,41 @@ def vip_dhcp(g, vip, rows) -> tuple:
         known = True
         if (iface.network, iface.ip) != (net, own):
             unchecked.append(f"the controller has {iface} there ({n.get('name')}), not {g['vip_network']}")
-        if n.get("dhcpd_enabled") is False:
+        off = n.get("dhcpd_enabled") is False
+        if off and not stored:
             continue
         try:
             start, stop = (ipaddress.IPv4Address(str(n.get(k))) for k in ("dhcpd_start", "dhcpd_stop"))
         except ValueError:
             start = stop = None
-        if n.get("dhcpd_enabled") is not True or start is None or start > stop or start not in iface.network \
+        if not (off or n.get("dhcpd_enabled") is True) or start is None or start > stop or start not in iface.network \
                 or stop not in iface.network:
             unchecked.append(f"the DHCP settings of {n.get('name')} cannot be read")
         elif start <= vip <= stop:
-            errors.append(f"vip {vip} lies inside the DHCP range {start}-{stop} that the controller serves on {n.get('name')}: "
-                          "change it there first")
+            how = "stores (DHCP off; no static goes in it)" if off else "serves"
+            errors.append(f"{what} {vip} lies inside the DHCP range {start}-{stop} that the controller {how} on "
+                          f"{n.get('name')}: change it there first")
     if not known:
         unchecked.append("the controller has no such network")
-    return errors, [f"the DHCP range of {net} was NOT checked for vip {vip}: {why}" for why in unchecked]
+    return errors, [f"the DHCP range of {net} was NOT checked for {what} {vip}: {why}" for why in unchecked]
 
 
-def guest_record_errors(records, vip_name, networks) -> list:
-    """What is wrong with local_dns.guest_records ({name: IPv4 address}); [] when nothing is. An address must be a
-    host in one of `networks` (guest_networks()), and not the gateway's own."""
+def guest_record_errors(records, vip_names, networks) -> list:
+    """What is wrong with local_dns.guest_records ({name: IPv4 address}); [] when nothing is. A name is not one of
+    `vip_names` (vip_name, apps_vip_name: the VIPs' own records). An address must be a host in one of `networks`
+    (guest_networks()), and not the gateway's own."""
     if not isinstance(records, dict):
         return ["must be a mapping of name: IPv4 address"]
+    if isinstance(vip_names, str):
+        vip_names = (vip_names,)
     allowed = ", ".join(str(net) for net, _ in networks)
     errors = []
     for name, addr in records.items():
         if not isinstance(name, str) or len(name) > NAME_MAX or not GUEST_NAME.fullmatch(name):
             errors.append(f"{name!r} is not one lowercase label of at most 63 characters under .lan")
-        elif name == vip_name:
-            errors.append(f"{name} is vip_name, the edge VIP's own record")
+        elif name in vip_names:
+            errors.append(f"{name} is {'vip_name' if name == vip_names[0] else 'apps_vip_name'}, an edge VIP's own "
+                          "record")
         try:
             ip = ipaddress.IPv4Address(addr) if isinstance(addr, str) else None
         except ValueError:
@@ -404,10 +412,11 @@ def load_gateway(path=GATEWAY) -> dict:
     if not isinstance(g, dict) or set(g) - {"vip_network"} != need or g["version"] != 1 or g["vendor"] != "unifi":
         raise GatewayError(f"{path}: expected exactly {sorted(need)} (and may have vip_network) with version 1, vendor unifi")
     ld = g["local_dns"]
-    if not isinstance(ld, dict) or set(ld) - {"guest_records", "guest_networks"} != {"ttl", "vip_name"} \
-            or not re.fullmatch(LABEL + r"\.lan", str(ld["vip_name"])):
-        raise GatewayError(f"{path}: local_dns needs exactly ttl and vip_name, a single label under .lan "
-                           "(and may have guest_records and guest_networks)")
+    if not isinstance(ld, dict) or set(ld) - {"guest_records", "guest_networks"} != {"ttl", "vip_name", "apps_vip_name"} \
+            or not all(re.fullmatch(LABEL + r"\.lan", str(ld[k])) for k in ("vip_name", "apps_vip_name")) \
+            or ld["vip_name"] == ld["apps_vip_name"]:
+        raise GatewayError(f"{path}: local_dns needs exactly ttl, vip_name and apps_vip_name, two distinct single "
+                           "labels under .lan (and may have guest_records and guest_networks)")
     ld.setdefault("guest_records", {})
     ld.setdefault("guest_networks", [])
     if not isinstance(ld["guest_networks"], list):
@@ -417,7 +426,7 @@ def load_gateway(path=GATEWAY) -> dict:
         vip_networks(g)
     except GatewayError as e:
         raise GatewayError(f"{path}: {e}") from None
-    errors = guest_record_errors(ld["guest_records"], ld["vip_name"], networks)
+    errors = guest_record_errors(ld["guest_records"], (ld["vip_name"], ld["apps_vip_name"]), networks)
     if errors:
         raise GatewayError(f"{path}: local_dns.guest_records: {'; '.join(errors)}")
     return g
@@ -461,26 +470,32 @@ def desired_dns(reg, g) -> dict:
     one A record. A name served locally as an A record only still has its AAAA forwarded upstream, so a
     dual-stack client got Cloudflare's IPv6 (seen 2026-10-27); a CNAME to an A-only name under the
     resolver's own .lan domain answers AAAA with no data. Keys lowercase, as every comparison is. A wildcard host's
-    key is its wildcard name (*.c1.sandbox.chifor.me): one CNAME for every label in that place.
+    key is its wildcard name (*.c1.sandbox.chifor.me): one CNAME for every label in that place. An App host's CNAME
+    points at apps_vip_name, whose A record is the Apps VIP (the apps listener; ADR 0040, amendment 2026-12-26). Each
+    local name has its A record only while some host's CNAME points at it.
 
     Then the guest records (gateway.yaml local_dns.guest_records): per name one A record at the guest's own address,
-    not the VIP. A name that vip_name or a lan_dns host also has is refused (one name, one record), and so is an
-    address at the VIP (a name the proxy serves is a lan_dns host)."""
-    vip_name = g["local_dns"]["vip_name"]
-    hosts = {render.fqdn(reg, n).lower(): ("CNAME", vip_name)
-             for n, h in sorted(reg["hosts"].items()) if h["lan_dns"]}
-    edge = {vip_name: ("A", reg["vip"]), **hosts} if hosts else {}
+    not a VIP. A name that vip_name, apps_vip_name or a lan_dns host also has is refused (one name, one record), and
+    so is an address at the VIP or the Apps VIP (a name the proxy serves is a lan_dns host)."""
+    ld = g["local_dns"]
+    vip_names = (ld["vip_name"], ld["apps_vip_name"])
+    edge = {}
+    for local, addr, apps in ((vip_names[0], reg["vip"], False), (vip_names[1], reg["apps_vip"], True)):
+        hosts = {render.fqdn(reg, n).lower(): ("CNAME", local) for n, h in sorted(reg["hosts"].items())
+                 if h["lan_dns"] and render.app_host(reg, n) == apps}
+        if hosts:
+            edge.update({local: ("A", addr), **hosts})
     guests = {name: ("A", str(ipaddress.IPv4Address(addr)))
-              for name, addr in sorted(g["local_dns"]["guest_records"].items())}
-    taken = sorted(n for n in guests if n in edge or n == vip_name)
+              for name, addr in sorted(ld.get("guest_records", {}).items())}
+    taken = sorted(n for n in guests if n in edge or n in vip_names)
     if taken:
-        raise GatewayError(f"local_dns.guest_records: {taken} also named by vip_name or a lan_dns host; a name has "
-                           "one record")
-    vip = ipaddress.ip_address(str(reg["vip"]))
-    at_vip = sorted(n for n, (_, addr) in guests.items() if ipaddress.IPv4Address(addr) == vip)
+        raise GatewayError(f"local_dns.guest_records: {taken} also named by vip_name, apps_vip_name or a lan_dns "
+                           "host; a name has one record")
+    vips = {ipaddress.ip_address(str(reg["vip"])), ipaddress.ip_address(str(reg["apps_vip"]))}
+    at_vip = sorted(n for n, (_, addr) in guests.items() if ipaddress.IPv4Address(addr) in vips)
     if at_vip:
-        raise GatewayError(f"local_dns.guest_records: {at_vip} point at the edge VIP {reg['vip']}: a name the proxy "
-                           "serves is a lan_dns host")
+        raise GatewayError(f"local_dns.guest_records: {at_vip} point at the edge VIP {reg['vip']} or the Apps VIP "
+                           f"{reg['apps_vip']}: a name the proxy serves is a lan_dns host")
     return {**edge, **guests}
 
 
@@ -609,6 +624,22 @@ def make_plan(g, reg, state, inv, only=None, adopt=(), forget=(), skip_vip_check
         errors.append(f"vip {vip} lies inside the desired DHCP range {start}-{stop}")
     for said, found in zip((errors, warnings), vip_dhcp(g, vip, inv["networkconf"])):
         said.extend(found)
+    # The Apps VIP (ADR 0040, amendment 2026-12-26): a static on a network gateway.yaml knows (Home or vip_network),
+    # outside every DHCP range there, the one a network stores while its DHCP is off included (Infra serves none and
+    # keeps .101-.254 stored: no static goes in it).
+    apps_vip = ipaddress.ip_address(reg["apps_vip"])
+    errors.extend(vip_errors(apps_vip, vip_networks(g), what="the Apps VIP"))
+    if start <= apps_vip <= stop:
+        errors.append(f"the Apps VIP {apps_vip} lies inside the desired DHCP range {start}-{stop}")
+    for said, found in zip((errors, warnings), vip_dhcp(g, apps_vip, inv["networkconf"], what="the Apps VIP",
+                                                         stored=True)):
+        said.extend(found)
+    # The Apps are LAN only: no forward on the controller may target the Apps VIP, ours or not, enabled or not,
+    # whatever this run plans.
+    for f in inv["portforward"]:
+        if str(f.get("fwd", "")).strip() == str(apps_vip):
+            errors.append(f"port forward {f.get('name')} ({f['_id']}) targets the Apps VIP {apps_vip}: the Apps are "
+                          "LAN only; delete it on the controller")
 
     # ---- dhcp: the network named in gateway.yaml, owned through the state file like everything else
     if "dhcp" in only:
