@@ -19,6 +19,9 @@ fake /etc/pve (qemu-server confs and storage.cfg), a fake /proc/self/mountinfo a
     overran its whole limit stays "timed out", and a hang that only the budget ever cut reads "timed out: the wait
     budget ran out first" (the race that flaked test_an_empty_export_is_not_ready under CPU load);
   * the budget is counted by the host's uptime: a correction of the wall clock during the boot does not move it;
+  * "ready at once" means ready on the first check, with no wait between checks. It is read from a fake uptime
+    that only that wait moves (fake_clock), never from a window of real seconds, which a loaded runner stretches
+    ("ready after 3s" on cloud-ci-5 on 2027-01-01, for a run that did not wait);
   * on a timeout it exits 1 with a WARNING (priority warning under systemd) and hands over; ready = exit 0;
   * the drop-in runs the gate as a "-" ExecStartPre with the role's settings, and the role wiring.
 
@@ -181,6 +184,25 @@ class Gate(unittest.TestCase):
         t.start()
         self.addCleanup(t.cancel)
 
+    def fake_clock(self):
+        """run_gate settings for a host up 100 s whose uptime moves only when the gate waits between checks.
+
+        A `sleep` first on PATH adds a whole-second wait (the gate's STEP_S) to the fake uptime at once; a
+        fractional one (a probe's 0.1 s poll, whose limit is counted in polls) really sleeps. So "ready after 0s"
+        is ready on the first check, however long the runner took, and a gate that waits still ends its budget."""
+        uptime = self.tmp / "uptime"
+        uptime.write_text("100.00 1.00\n", encoding="utf-8", newline="\n")
+        bin_dir = self.tmp / "fake-clock-bin"
+        bin_dir.mkdir()
+        stub = bin_dir / "sleep"
+        stub.write_text('#!/usr/bin/env bash\n'
+                        'if [[ "$1" =~ ^[0-9]+$ ]]; then\n'
+                        '  read -r s _ < "$UPTIME"; echo "$(( ${s%%.*} + $1 )).00 1.00" > "$UPTIME"; exit 0\n'
+                        'fi\n'
+                        f'exec {shutil.which("sleep")} "$@"\n', encoding="utf-8", newline="\n")
+        stub.chmod(0o755)
+        return {"UPTIME": uptime.as_posix(), "PATH": f"{bin_dir.as_posix()}{os.pathsep}{os.environ.get('PATH', '')}"}
+
     def mountinfo_fifo(self, content, before_serve):
         """Serve the gate's mountinfo from a FIFO, one read per gate check (each check opens it exactly once, as
         the storage is mounted). before_serve(n) runs before the n-th check gets its copy, i.e. strictly after
@@ -233,9 +255,9 @@ class Gate(unittest.TestCase):
         self.vm(4001, *CP)
         self.image("4001/vm-4001-disk-0.raw")
         self.mount()
-        self.assertEqual(0, self.run_gate(), self.out)
-        self.assertRegex(self.out, r"qnap-nfs ready after [01]s: mounted, writable, serving the disks of VM 4001$")
-        self.assertLess(self.elapsed, 5)
+        self.assertEqual(0, self.run_gate(**self.fake_clock()), self.out)
+        # 0s on the fake clock: ready on the first check, no wait between checks.
+        self.assertRegex(self.out, r"qnap-nfs ready after 0s: mounted, writable, serving the disks of VM 4001$")
         probe = self.qnap / ".pve-nfs-disk-gate" / "ai-node9"
         self.assertTrue(probe.read_text(encoding="utf-8").startswith("ai-node9 "), "the node's probe file")
         self.assertEqual([], self.calls(), "a mounted storage is not activated again")
@@ -268,11 +290,23 @@ class Gate(unittest.TestCase):
         self.vm(4001, *CP)
         self.image("4001/vm-4001-disk-0.raw")
         (self.tmp / "nas-up").write_text(self.mount_line(self.qnap), encoding="utf-8", newline="\n")
-        self.assertEqual(0, self.run_gate(), self.out)
+        self.assertEqual(0, self.run_gate(**self.fake_clock()), self.out)
+        # One activation, and the mount it made is the one the gate found: it was not there before, and the
+        # stub is the only thing that adds it.
         self.assertEqual(["status --storage qnap-nfs"], self.calls())
-        self.assertRegex(self.out, r"qnap-nfs ready after [01]s")
+        self.assertEqual(1, self.mountinfo.read_text(encoding="utf-8").count(f" {self.qnap.as_posix()} "))
+        # Ready on the check that asked PVE (0s on the fake clock: no wait between checks), in the full message.
+        self.assertRegex(self.out, r"qnap-nfs ready after 0s: mounted, writable, serving the disks of VM 4001$")
 
     # ---- the budget's clock: the host's uptime, not the wall clock ----
+    def test_the_fake_clock_moves_only_on_the_wait_between_checks(self):
+        # The helper the "ready at once" tests read their 0s from: a storage that never mounts spends the whole
+        # budget in fake seconds, so a gate that waits reads more than 0s there, and the run still ends.
+        self.vm(4001, *CP)
+        self.assertEqual(1, self.run_gate(wait_s=3, **self.fake_clock()), self.out)
+        self.assertRegex(self.out, r"qnap-nfs not ready after [34]s: not mounted at ")
+        self.assertLess(self.elapsed, 60)
+
     def uptime_moves(self, later, mounts):
         """A host that is up for 100 s, and for `later` once the gate has asked PVE to activate the storage."""
         uptime = self.tmp / "uptime"
@@ -454,11 +488,12 @@ class Gate(unittest.TestCase):
         self.vm(4001, *CP, "scsi1: local-lvm:vm-4001-disk-1,size=8G", "scsi2: gone-nfs:4001/vm-4001-disk-2.raw")
         self.image("4001/vm-4001-disk-0.raw")
         self.mount()
-        self.assertEqual(1, self.run_gate(wait_s=30, GATE_STORAGES="local-lvm gone-nfs qnap-nfs"), self.out)
-        self.assertLess(self.elapsed, 5)
+        self.assertEqual(1, self.run_gate(wait_s=30, GATE_STORAGES="local-lvm gone-nfs qnap-nfs", **self.fake_clock()),
+                         self.out)
         self.assertIn("local-lvm is a lvmthin storage, not NFS or CIFS: not waiting for it (VM 4001)", self.out)
         self.assertIn(f"gone-nfs is not in {self.cfg.as_posix()}: not waiting for it (VM 4001)", self.out)
-        self.assertRegex(self.out, r"qnap-nfs ready after [01]s")
+        # Without waiting: 0s on the fake clock, so no wait between checks for the two it cannot gate.
+        self.assertRegex(self.out, r"qnap-nfs ready after 0s")
 
     def test_a_bad_number_is_refused_at_once(self):
         self.vm(4001, *CP)
