@@ -6,9 +6,9 @@
 # preset, prints the plan and calls neither kubectl nor bao nor the forge.
 #
 #   (nothing)      creates the bot (restricted: it sees only what it is given), then the private repository with Actions
-#                  off and `main` protected, gives the bot write there, and stores a token
-#   --bot-exists   the same after a run that stopped half-way. An account that somebody else made is never taken over:
-#                  say this only when the runbook's check of the account holds
+#                  off and `main` protected, gives the bot write there, and stores a token. The repository must not exist
+#   --bot-exists   the same after a run that stopped half-way, with the account and the repository of that run. Say it only
+#                  when the runbook's check holds: nothing of somebody else's is taken over
 #   --rotate       a new token, checked before the old one is deleted
 #   --revoke       deletes every token of the bot: from that moment nobody can use the account. The stop button, and it
 #                  needs nothing but the database
@@ -18,6 +18,10 @@
 # wants the scope of repositories for each of these, and the one of issues for none (routers/api/v1/api.go, and
 # CheckRepoScopedToken in services/context/permission.go). So the token has that one scope.
 #
+# TWO RUNS AT THE SAME TIME: each reads the version of the document before it makes its token, and stores only over that
+# version. So of two that overlap, the one that stores later stops and takes its own token back. A rotation deletes only
+# tokens that were there before its own. So the token that is stored is never one that another rotation deletes.
+#
 # With --execute it needs the cluster-admin context admin@ai and, but for --revoke, an admin `bao` login in this shell.
 # The token goes from the forge's own command line through this shell into `bao` on stdin: never
 # printed, in no argument, no file and no environment. If it cannot be stored or does not pass, it is deleted again.
@@ -25,6 +29,7 @@
 # Exit: 0 done; 1 a step failed (the message says what is left); 2 wrong use or a state that a person has to look at.
 set -euo pipefail
 set +x; set +a
+unset TOKEN # the caller may have exported one: then the value that this script gives it would be in every program's environment
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # The same names stand in the preset and in two pages (scripts/tests/test_relay_trial_bot.py compares them).
@@ -50,8 +55,8 @@ done
 if [ -z "$EXECUTE" ]; then
   say "DRY RUN. With --execute, on $KCTX:"
   case $MODE in
-    create) say "  create the forge account $BOT (restricted, no password that anybody knows)" ;;
-    bot-exists) say "  go on with the forge account $BOT" ;;
+    create) say "  if there is no $REPO: create the forge account $BOT (restricted, no password that anybody knows)" ;;
+    bot-exists) say "  go on with the forge account $BOT, if it is as this script makes it" ;;
     rotate) say "  mint a new token of $BOT ($SCOPES), check it, store it in OpenBao af/$DOC, delete the old one" ;;
     revoke) say "  delete every token of $BOT" ;;
   esac
@@ -64,16 +69,14 @@ fi
 
 kube() { timeout -k 5 60 kubectl --context "$KCTX" "$@"; }
 pod() { kube -n "$1" get pod -l "$2" --field-selector=status.phase=Running -o name </dev/null | head -1 | sed 's|^pod/||'; }
-sql() { # one statement on stdin, on today's primary
+sql() { # one statement, on today's primary
   local db; db=$(pod databases cnpg.io/cluster=infra-pg,cnpg.io/instanceRole=primary)
   [ -n "$db" ] || { echo "no running primary of the forge's database" >&2; return 1; }
-  kube -n databases exec -i "$db" -c postgres -- psql -U postgres -d gitea -tA -v ON_ERROR_STOP=1 -f - | tr -d '\r'
+  printf '%s;\n' "$1" | kube -n databases exec -i "$db" -c postgres -- psql -U postgres -d gitea -tA -v ON_ERROR_STOP=1 -f - | tr -d '\r'
 }
 TOKENS="uid=(select id from \"user\" where lower_name='$BOT')"
-tokens() { printf 'select name from access_token where %s order by id;\n' "$TOKENS" | sql; }
-drop() { # SQL condition over the bot's tokens
-  printf 'delete from access_token where %s and %s;\n' "$TOKENS" "$1" | sql >/dev/null
-}
+tokens() { sql "select name from access_token where $TOKENS order by id"; }
+drop() { sql "delete from access_token where $TOKENS and $1" >/dev/null; } # SQL condition over the bot's tokens
 
 if [ "$MODE" = revoke ]; then
   drop true || stop 1 "the tokens of $BOT were not deleted"
@@ -90,52 +93,82 @@ for c in python3 python; do
   if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import json' >/dev/null 2>&1; then PY=$c; break; fi
 done
 [ -n "$PY" ] || stop 2 "no working python3 or python"
-stored() { # 0: the document exists, 1: it does not
+
+version() { # the document's current version; 0: it is not there
   local out rc=0
-  out=$(bao kv metadata get -mount=af "$DOC" 2>&1) || rc=$?
-  [ "$rc" -ne 0 ] || return 0
-  if [ "$rc" -eq 2 ] && [[ "$out" == *"No value found"* ]]; then return 1; fi
-  stop 1 "OpenBao does not say whether af/$DOC exists"
+  out=$(bao kv metadata get -mount=af -format=json "$DOC" 2>&1) || rc=$?
+  if [ "$rc" -eq 2 ] && [[ "$out" == *"No value found"* ]]; then echo 0; return; fi
+  [ "$rc" -eq 0 ] && sed -n 's/.*"current_version": *\([0-9][0-9]*\).*/\1/p' <<<"$out"
 }
+# The order from here on is what "TWO RUNS" above rests on: this version, the tokens that are there, the new one, the store.
+VERSION=$(version) && [[ "$VERSION" =~ ^[0-9]+$ ]] || stop 1 "OpenBao does not say whether af/$DOC exists"
 if [ "$MODE" = rotate ]; then
-  stored || stop 2 "af/$DOC does not exist, so there is nothing to rotate. The runbook says how to go on."
-  WRITE=(patch)
-else
-  if stored; then stop 2 "af/$DOC exists already. For a new token use --rotate."; fi
-  WRITE=(put -cas=0)
+  [ "$VERSION" -gt 0 ] || stop 2 "af/$DOC does not exist, so there is nothing to rotate. The runbook says how to go on."
+elif [ "$VERSION" -gt 0 ]; then
+  stop 2 "af/$DOC exists already. For a new token use --rotate."
 fi
 FORGE=$(pod gitea app.kubernetes.io/name=gitea,app.kubernetes.io/instance=gitea) || FORGE=""
 [ -n "$FORGE" ] || stop 1 "no running pod of the forge"
-# The inner limit ends the program in the forge's pod before the outer one cuts kubectl off. Without it a program that
-# nobody waits for any more could still make its token, after that name was deleted here.
+# The inner limit ends the program in the forge's pod before the outer one cuts kubectl off.
 forge() { kube -n gitea exec "$FORGE" -c gitea -- timeout -k 5 30 gitea admin user "$@" </dev/null; }
 
+OURS="select r.id from repository r join \"user\" o on o.id=r.owner_id where o.lower_name='${REPO%/*}' and r.lower_name='${REPO#*/}'"
 if [ "$MODE" = create ]; then
+  # The preset goes on with a repository that is there, and would change one that somebody else made.
+  there=$(sql "select count(*) from repository where id in ($OURS)") || stop 1 "the forge's database does not say whether $REPO exists"
+  [ "$there" = 0 ] || stop 2 "$REPO is there already. Nothing was changed. The runbook says when --bot-exists may go on with it."
   # On stdout it prints the password that it made up: nobody reads it, and the account never signs in with it.
   forge create --username "$BOT" --email "$BOT@noreply.git.chifor.me" --random-password --must-change-password=false \
     --restricted >/dev/null ||
     stop 2 "the forge did not say that it created $BOT. If the account is there, read the runbook before --bot-exists."
   say "created $BOT at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 fi
+
+# Before it gets access or a token: the account has to be what a run of this script makes and leaves, and nothing more.
+found=$(sql "select u.email || ', restricted ' || u.is_restricted || ', admin ' || u.is_admin || ', active ' || u.is_active
+  || ', sign-in refused ' || u.prohibit_login
+  || ', teams ' || (select count(*) from team_user t where t.uid=u.id)
+  || ', ssh keys ' || (select count(*) from public_key k where k.owner_id=u.id)
+  || ', other access ' || (select count(*) from collaboration c where c.user_id=u.id and not (c.mode=2 and c.repo_id in ($OURS)))
+  || ', other tokens ' || (select count(*) from access_token k where k.uid=u.id and k.name not like 'relay-trial-%')
+  || ', older repository ' || (select count(*) from repository s where s.id in ($OURS) and s.created_unix<u.created_unix)
+  from \"user\" u where u.lower_name='$BOT'") || stop 1 "the forge's database does not say how the account $BOT is"
+wanted="$BOT@noreply.git.chifor.me, restricted true, admin false, active true, sign-in refused false, teams 0, ssh keys 0"
+wanted+=", other access 0, other tokens 0, older repository 0"
+[ "$found" = "$wanted" ] || stop 2 "the account $BOT gets nothing, because it is not as this script makes it. The runbook says what to do.
+  is:     ${found:-there is no such account}
+  wanted: $wanted"
+
 if [ "$MODE" != rotate ]; then
   scripts/gitea-owner-op.sh "$PRESET" --execute ||
     stop 1 "the repository is not ready (exit $? of the owner operation; its reason is above). Then run again with --bot-exists."
 fi
 
-NAME="relay-trial-$(date -u +%Y%m%d%H%M%S)-$RANDOM" TOKEN="" KEEP=""
+NAME="relay-trial-$(date -u +%Y%m%d%H%M%S)-$RANDOM$RANDOM" TOKEN="" KEEP="" ASKED="" MINTING=0
+# The newest token that is there; nothing, when one has this name: `undo` would delete that one.
+LAST=$(sql "select case when count(case when name='$NAME' then 1 end)=0 then coalesce(max(id),0) end from access_token where $TOKENS") &&
+  [[ "$LAST" =~ ^[0-9]+$ ]] || stop 1 "the tokens of $BOT could not be read, or one is named $NAME already. Run it again."
 undo() { # a token that is not in use must not stay
-  local rc=$?
+  local rc=$? gone=1 wait=$((MINTING - SECONDS))
   trap '' INT TERM HUP
   TOKEN=""
-  if [ -z "$KEEP" ]; then
-    if drop "name='$NAME'"; then echo "the new token $NAME is deleted again" >&2
-    else echo "DELETE THE TOKEN $NAME of $BOT by hand, or run --revoke --execute" >&2; fi
+  [ -z "$KEEP" ] || exit "$rc"
+  drop "name='$NAME'" || gone=""
+  if [ "$wait" -gt 0 ]; then
+    echo "the program in the forge's pod did not say that it ended, and can still make $NAME. Its time is over in $wait s: waiting, then deleting once more" >&2
+    sleep "$wait"
+    gone=1; drop "name='$NAME'" || gone=""
   fi
+  if [ -n "$gone" ]; then echo "the new token $NAME is deleted again" >&2
+  else echo "DELETE THE TOKEN $NAME of $BOT by hand, or run --revoke --execute" >&2; fi
+  [ -z "$ASKED" ] || echo "but OpenBao af/$DOC can hold it. Unless another run stored one after it: run --rotate --execute" >&2
   exit "$rc"
 }
 trap undo EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+MINTING=$((SECONDS + 40)) # the 35 s of `forge`, and some for its start
 TOKEN=$(forge generate-access-token --username "$BOT" --token-name "$NAME" --scopes "$SCOPES" --raw 2>/dev/null | tr -d '\r\n') ||
-  stop 1 "the forge made no token. If it was only slow, $NAME may still come: the next run lists it"
+  stop 1 "the forge made no token"
+MINTING=0
 [[ "$TOKEN" =~ ^[0-9a-f]{40}$ ]] || stop 1 "the forge answered something that is not a token"
 
 ask() { # PATH KEY...: the status and what the answer says of each key, as the bot sees it. Never the token
@@ -148,23 +181,32 @@ said = json.loads("\n".join(body)) if status == "200" else {}
 said.update(said.get("permissions") or {})
 print(status, *(f"{key}={said.get(key)}" for key in sys.argv[1:]))' "$@" | tr -d '\r'
 }
-expect() { # WANTED PATH KEY...: Gitea answers 200 also for a field that it does not know, so this reads what came of it
-  local wanted=$1 found=""; shift
-  found=$(ask "$@") && [ "$found" = "$wanted" ] || stop 1 "the bot gets '${found:-no answer}' for $1 and not '$wanted'"
+expect() { # PATH STATUS KEY=VALUE...: Gitea answers 200 also for a field that it does not know, so this reads what came of it
+  local path=$1 found=""; shift
+  found=$(ask "$path" $(printf '%s\n' "${@:2}" | cut -d= -f1)) && [ "$found" = "$*" ] ||
+    stop 1 "the bot gets '${found:-no answer}' for $path and not '$*'"
 }
-expect "200 admin=False push=True private=True has_actions=False" "/repos/$REPO" admin push private has_actions
-expect "200 protected=True user_can_push=False user_can_merge=False" "/repos/$REPO/branches/main" protected user_can_push user_can_merge
-expect 404 "/repos/$FOREIGN"
+expect "/repos/$REPO" 200 admin=False push=True private=True has_actions=False allow_merge_commits=False allow_rebase=False \
+  allow_rebase_explicit=False allow_fast_forward_only_merge=False allow_squash_merge=True
+expect "/repos/$REPO/branches/main" 200 protected=True user_can_push=False user_can_merge=False
+expect "/repos/$FOREIGN" 404
 
-# printf is the shell's own: the value is in no process's arguments.
-printf %s "$TOKEN" | bao kv "${WRITE[@]}" -mount=af "$DOC" "$FIELD=-" >/dev/null ||
-  stop 1 "OpenBao did not say that it took the token. If af/$DOC is there afterwards, it can hold this one, which is dead: run --rotate"
+# printf and [ are the shell's own: the value is in no process's arguments. -cas: only over the version that was read above, 0 is none.
+# Whether it is stored is what OpenBao gives back, and not what it answers: an answer can be lost.
+ASKED=1
+printf %s "$TOKEN" | bao kv put -cas="$VERSION" -mount=af "$DOC" "$FIELD=-" >/dev/null ||
+  echo "OpenBao did not say that it took the token. Reading what it holds" >&2
+[ "$(bao kv get -mount=af -field="$FIELD" "$DOC")" = "$TOKEN" ] ||
+  stop 1 "OpenBao does not give back the new token. After an error about check-and-set another run was first, and the token of that one is good"
 KEEP=1
 TOKEN=""
 say "stored in OpenBao af/$DOC, field $FIELD: write in $REPO but not to its main, nothing in $FOREIGN"
 if [ "$MODE" = rotate ]; then
-  drop "name<>'$NAME'" || stop 1 "the new token is in use, but the OLD ONES ARE NOT DELETED: run --rotate again"
+  drop "id<=$LAST" || stop 1 "the new token is in use, but the OLD ONES ARE NOT DELETED: run --rotate again"
 fi
 left=$(tokens) || stop 1 "the tokens of $BOT could not be read back"
-[ "$left" = "$NAME" ] || stop 1 "$BOT has other tokens too: $(echo "$left" | tr '\n' ' '). If nobody can account for them, run --rotate."
+grep -qxF "$NAME" <<<"$left" ||
+  stop 1 "$NAME is deleted already: a --revoke or another --rotate ran beside this one. After a --revoke the bot has no token until the next --rotate."
+[ "$left" = "$NAME" ] ||
+  stop 1 "$BOT has other tokens too: $(echo "$left" | tr '\n' ' '). Another run has one until it ends. If nobody can account for them, run --rotate."
 say "$BOT has this one token, $NAME"

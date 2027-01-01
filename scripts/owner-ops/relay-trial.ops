@@ -1,10 +1,12 @@
 # relay-trial: cchifor/relay-trial, the one repository of the trial of Relay's agents (docs/runbooks/relay-trial.md).
 # Private and empty but for a README, Actions off, `main` closed to everybody but the owner's merge, and write for
-# `relay-trial-bot`. scripts/relay_trial_bot.sh runs it between the bot's creation and its token. Alone, once the bot is there:
+# `relay-trial-bot`. RUN IT THROUGH scripts/relay_trial_bot.sh, between the bot's creation and its token. That script asks
+# first whether a repository of this name is there and who made it. This file alone asks nobody: it goes on with one that
+# exists (409) and CHANGES IT, whoever made it. So alone only on the repository of a run of that script:
 #   scripts/gitea-owner-op.sh scripts/owner-ops/relay-trial.ops             # dry run
 #   scripts/gitea-owner-op.sh scripts/owner-ops/relay-trial.ops --execute
-# It may run again: a repository or a `main` rule that exists (409, 403) is brought to the recorded state by the PATCH
-# after it. The bot gets its write access LAST, so it never holds it over an open `main` or with Actions on.
+# On that one it may run again: the repository or a `main` rule that exists (409, 403) is brought to the recorded state by
+# the PATCH after it. The bot gets its write access LAST, so it never holds it over an open `main` or with Actions on.
 # ACTIONS STAY OFF: a workflow file in an agent's branch would run on the estate's own runners, outside the agent's walls.
 # scopes: write:organization,write:repository
 POST /orgs/cchifor/repos relay-trial-create.json 201,409

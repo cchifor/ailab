@@ -26,47 +26,47 @@ scripts/relay_trial_bot.sh --execute
 
 It is done when the last line says that the bot `has this one token`. Before it stores the token, the script reads with it what
 came of the settings: the bot can write, is no administrator, and gets 404 for `cchifor/ailab`; the repository is private with
-Actions off; `main` takes no push and no merge from the bot.
+Actions off and merges only by squash; `main` takes no push and no merge from the bot. Then it reads the token back from OpenBao.
 
 **When it stops.** It always says why. What is left, and what to do:
 
 | It stopped | What is left | Do |
 | --- | --- | --- |
-| before `created relay-trial-bot` | Nothing, or the account alone, when the forge was slow to answer | Look with the check below. No account: run it again. An account: as in the next line |
+| because `cchifor/relay-trial is there already` | Nothing was changed | Look at the check below. An earlier run made it: `--bot-exists --execute`. Else it is somebody else's: change nothing, tell the owner |
+| before `created relay-trial-bot` | Nothing, or the account alone, when the forge was slow to answer | The check below. No account: run it again. An account of this run: as in the next line |
 | after that, and before `stored in OpenBao` | The account, perhaps the repository. The bot gets its access last, and a token that is not stored is deleted again | The check below, then `--revoke --execute`, then `--bot-exists --execute` |
+| because `OpenBao does not give back the new token`, or with `OpenBao ... can hold it` | The same, and perhaps the document, with a token that is deleted | `--rotate --execute`. It says so when there is no document: then as in the line above |
 | because `af/relay-agents/forge-relay-trial exists already` | A document of an earlier run | `--rotate --execute` |
 | after `stored in OpenBao` | Everything. Perhaps one token too many | `--rotate --execute` |
+
+When it names **exit 5 of the owner operation**, a token of `chifor` may still exist. Delete that first, by the name in the output:
+[owner-credentials.md](owner-credentials.md), the alert `GiteaOwnerTokenStanding`.
 
 The repository's five calls may run again at any time; they bring it back to the recorded state.
 
 ### The check before `--bot-exists`
 
-`--bot-exists` says: this account is ours. Say it only when both hold.
-
-1. **An earlier run of this script made it.** That run printed `created relay-trial-bot at ...`, or stopped in that step. The
-   time below is the time of that run.
-2. **It is as the script makes it.** This reads one line and changes nothing:
+`--bot-exists` says: this account, and the repository if there is one, are of an earlier run of this script. That is for a person to
+know. The run printed `created relay-trial-bot at ...`, or it stopped in that step, and then the times of this read-out are those of the
+run. It changes nothing:
 
 ```bash
 db=$(kubectl --context admin@ai -n databases get pod -l cnpg.io/cluster=infra-pg,cnpg.io/instanceRole=primary -o name)
 kubectl --context admin@ai -n databases exec -i "$db" -c postgres -- psql -U postgres -d gitea -tA -v ON_ERROR_STOP=1 -f - <<'SQL'
-select concat('made ', to_char(to_timestamp(u.created_unix) at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS'), 'Z, ', u.email,
-  ', restricted ', u.is_restricted, ', admin ', u.is_admin, ', active ', u.is_active, ', sign-in refused ', u.prohibit_login,
-  ', teams ', (select count(*) from team_user t where t.uid = u.id),
-  ', ssh keys ', (select count(*) from public_key k where k.owner_id = u.id),
-  ', repositories ', coalesce((select string_agg(concat(r.lower_name, ' mode ', c.mode), ' ') from collaboration c
-      join repository r on r.id = c.repo_id where c.user_id = u.id), 'none'),
-  ', tokens ', coalesce((select string_agg(k.name, ' ') from access_token k where k.uid = u.id), 'none'))
-from "user" u where u.lower_name = 'relay-trial-bot';
+select 'account', u.lower_name, to_timestamp(u.created_unix) at time zone 'UTC' from "user" u where u.lower_name = 'relay-trial-bot'
+union all
+select 'repository', o.lower_name || '/' || r.lower_name, to_timestamp(r.created_unix) at time zone 'UTC'
+from repository r join "user" o on o.id = r.owner_id where o.lower_name = 'cchifor' and r.lower_name = 'relay-trial';
 SQL
 ```
 
-It must say `relay-trial-bot@noreply.git.chifor.me, restricted t, admin f, active t, sign-in refused f, teams 0, ssh keys 0`, then
-`repositories none` or `repositories relay-trial mode 2`, then `tokens none` or only names that begin with `relay-trial-`. No line at
-all means that there is no such account.
+The rest the script looks at itself, here and before each `--rotate`, and it goes on only when all of it holds: the account has the
+address `relay-trial-bot@noreply.git.chifor.me`, is restricted, active and no administrator, is in no team, has no SSH key, no access to
+another repository than `cchifor/relay-trial` and no more than write there, and no token whose name does not begin with `relay-trial-`;
+the repository is not older than the account.
 
-If one of the two does not hold, it can be somebody else's account. Change nothing on it: no access, no token, no deletion. Tell the
-owner. Another name for the bot is a reviewed change of the script, the preset, its test and this page.
+If one of this does not hold, it can be somebody else's. Change nothing on it: no access, no token, no deletion. Tell the owner.
+Another name is a reviewed change of the script, the preset, its test and this page.
 
 ## 2. Make a pull request of a report
 
@@ -75,7 +75,8 @@ holds is written at the top of the program. First without a login; it reads the 
 
 ```bash
 REPORT=$HOME/relay-trial/report.json
-node scripts/report-to-pr.mjs --input "$REPORT" --directory restore-check --title "restore-check, as the agent sent it" --check
+env -u BAO_TOKEN node scripts/report-to-pr.mjs --input "$REPORT" --directory restore-check \
+  --title "restore-check, as the agent sent it" --check
 ```
 
 Then with it. The program wants the login in a file. This one is in memory (`/dev/shm`), only this user can read it, and it is gone
@@ -83,21 +84,21 @@ when the brackets end, also after an error or Ctrl+C:
 
 ```bash
 (
-  set -eu; umask 077
-  login=$(mktemp -p /dev/shm relay-trial.XXXXXX)
+  set -eu; umask 077; login=""
   trap 'rm -f "$login"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+  login=$(mktemp -p /dev/shm relay-trial.XXXXXX)
   bao kv get -mount=af -field=token relay-agents/forge-relay-trial >"$login"
   env -u BAO_TOKEN node scripts/report-to-pr.mjs --input "$REPORT" --directory restore-check \
     --title "restore-check, as the agent sent it" --repository cchifor/relay-trial \
     --api https://git.chifor.me/api/v1 --login-file "$login" --relay https://relay.chifor.me
 )
-ls /dev/shm/relay-trial.* 2>/dev/null   # prints nothing
 ```
-
-Only `kill -9` leaves the file: then delete it by hand. Not in Git Bash on Windows, where `/dev/shm` is a directory on the disk.
 
 Exit 0: the pull request is open, or was there already. 1: the report is refused, with one word for the reason. 2: the forge or git
 did not do it; the same command again goes on where it stopped. The program never merges. `chifor` does, in the web UI.
+
+After a `kill -9`, `ls /dev/shm/relay-trial.*` can still name the file: then delete it by hand. Not in Git Bash on Windows, where
+`/dev/shm` is a directory on the disk.
 
 **Why one scope is enough.** The program reads the repository, its branches and its pull requests, fetches and pushes over HTTPS, and
 opens a pull request. Gitea 28.4.0 wants `repository` for each of these and `issue` for none. A program that also writes comments or
@@ -112,9 +113,10 @@ scripts/relay_trial_bot.sh --rotate             # prints what it would do
 scripts/relay_trial_bot.sh --rotate --execute
 ```
 
-The new one is checked and stored first, then every other one is deleted. Stopped before `stored in OpenBao`: the new one is deleted
-again and the old one is still good. Stopped after it: both are good. When OpenBao did not answer the write, it can hold the new one,
-which is dead. In each of these cases run the same command again.
+The new one is checked, stored and read back first. Then the ones that were there before it are deleted. Stopped before `stored in
+OpenBao`: the new one is deleted again and the old one is still good, but OpenBao can hold the new one when the script says so. Stopped
+after it: the new one is good, and perhaps the old one too. In each of these cases run the same command again. When two run at the same
+time, the one that stores later stops and takes its own token back.
 
 After OpenBao was lost and came back empty, there is nothing to rotate: `--revoke --execute`, then `--bot-exists --execute`.
 
@@ -124,14 +126,15 @@ After OpenBao was lost and came back empty, there is nothing to rotate: `--revok
 scripts/relay_trial_bot.sh --revoke --execute
 ```
 
-It deletes every token of the bot, and its next use of the forge is refused. It needs the cluster and not OpenBao. Branches and pull
-requests stay. `--rotate --execute` gives the bot a new token.
+It deletes every token of the bot, and its next use of the forge is refused. It needs the cluster and not OpenBao. Another run of this
+script that has not ended can still make a token after it: then run it once more when that one has ended. Branches and pull requests
+stay. `--rotate --execute` gives the bot a new token.
 
 ## 5. The way back
 
 1. `scripts/relay_trial_bot.sh --revoke --execute`.
-2. `bao kv metadata delete -mount=af relay-agents/forge-relay-trial`. Not `bao kv delete`: that leaves the document's name, the script
-   takes it for a document that is there, and `--rotate` cannot write to it.
+2. `bao kv metadata delete -mount=af relay-agents/forge-relay-trial`. Not `bao kv delete`: that leaves the document's name, and the
+   script takes it for a document that is there.
 3. Delete the account, which also ends its access to the repository:
 
    ```bash
@@ -140,6 +143,6 @@ requests stay. `--rotate --execute` gives the bot a new token.
    kubectl --context admin@ai -n gitea exec "$forge" -c gitea -- gitea admin user delete --username relay-trial-bot
    ```
 
-4. The repository stays as the record of the trial. Whether it is deleted is a decision of the owner, and there is no ops file for it
-   on purpose.
+4. The repository stays as the record of the trial, so the script does not start again with it. Whether it is deleted is a decision of
+   the owner, and there is no ops file for it on purpose.
 5. Take the two rows out of [owner-credentials.md](owner-credentials.md), and with them the files that this page names.

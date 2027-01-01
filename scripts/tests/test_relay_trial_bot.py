@@ -1,13 +1,15 @@
-"""scripts/relay_trial_bot.sh and the commands of its runbook against fakes: kubectl, bao, curl, node and the owner operation.
-Nothing real is called."""
+"""scripts/relay_trial_bot.sh and the commands of its runbook against fakes: kubectl, bao, curl, node, sleep and the owner operation.
+Nothing real is called. The forge's database is an sqlite one, so the script's own statements run."""
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -18,83 +20,132 @@ CREDENTIALS = ROOT / "docs/runbooks/owner-credentials.md"
 
 # The names stand in the script, in the paths of the preset and in two pages. This is the place that holds them together.
 BOT, REPO, DOC, FIELD, SCOPES = "relay-trial-bot", "cchifor/relay-trial", "relay-agents/forge-relay-trial", "token", "write:repository"
-TOOLS = ("kubectl", "bao", "curl", "node")
+TOOLS = ("kubectl", "bao", "curl", "node", "sleep")
+OLD = "relay-trial-1-1"
+
+# What the script reads of the forge's tables. A boolean is a word, as PostgreSQL writes it. Somebody else has a repository and a
+# token of such a name, both older than everything here. `document` is OpenBao's.
+TABLES = """
+create table "user" (id integer primary key, lower_name text, email text, is_restricted text, is_admin text, is_active text,
+                     prohibit_login text, created_unix integer);
+create table repository (id integer primary key, owner_id integer, lower_name text, created_unix integer);
+create table collaboration (user_id integer, repo_id integer, mode integer);
+create table access_token (id integer primary key autoincrement, uid integer, name text unique, value text);
+create table team_user (uid integer);
+create table public_key (owner_id integer);
+create table document (version integer primary key, value text);
+insert into "user" values (1, 'cchifor', '', 'false', 'false', 'true', 'false', 10), (2, 'another', 'a@example.invalid', 'false', 'false', 'true', 'false', 10);
+insert into repository values (1, 1, 'ailab', 10), (2, 2, 'relay-trial', 10);
+insert into access_token values (1, 2, 'relay-trial-of-another', 'not ours');
+"""
+ACCOUNT = f"insert into \"user\" values (3, '{BOT}', '{BOT}@noreply.git.chifor.me', 'true', 'false', 'true', 'false', 500)"
+REPOSITORY = "insert into repository values (3, 1, 'relay-trial', {})"
+TOKEN = "insert into access_token (uid, name, value) select 3, '{}', printf('%040x', max(id) + 1) from access_token"
 
 FAKE = r'''#!@PYTHON@
-"""One fake for five tools: it does what the scenario says and writes down each call and what came on stdin."""
-import json, os, re, signal, sys
+"""One fake for six tools: it does what the scenario says and writes down each call, and whether what came on stdin is right."""
+import json, os, re, signal, sqlite3, subprocess, sys, time
 tool, args = os.path.basename(sys.argv[0]), sys.argv[1:]
-D = os.environ["FAKE_DIR"]
+D, line, VALUE = os.environ["FAKE_DIR"], " ".join(args), re.compile(r"\b[0-9a-f]{40}\b")
 SC = json.load(open(D + "/scenario.json"))
-state = json.load(open(D + "/state.json"))
-TOKEN = SC["token"]
-def log(*what):
-    with open(D + "/calls", "a") as f: f.write(" ".join(what) + "\n")
-def done(code=0, out=""):
-    json.dump(state, open(D + "/state.json", "w"))
-    sys.stdout.write(out); sys.exit(code)
-line = " ".join(args)
-if TOKEN in line or any(TOKEN in v for v in os.environ.values()): log("LEAK", tool)
+forge = sqlite3.connect(D + "/forge.db", isolation_level=None, timeout=30)
+def rows(statement, *values): return forge.execute(statement, values).fetchall()
+def log(kind, *what):
+    """Before the first call of the kind that the scenario names, another run of the script goes from its begin to its end."""
+    at, *other = SC.get("meanwhile", [None])
+    if kind == at and not os.path.exists(D + "/other"):
+        open(D + "/other", "w").close()
+        ran = subprocess.run(["bash", D + "/root/scripts/relay_trial_bot.sh", *other], env={**os.environ, "OTHER": "1"},
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        with open(D + "/other", "w") as f: json.dump([ran.returncode, ran.stdout + ran.stderr], f)
+    with open(D + "/calls", "a") as f: f.write(" ".join((["other"] if "OTHER" in os.environ else []) + [kind, *what]) + "\n")
+def done(code=0, out="", err=""):
+    sys.stderr.write(err); sys.stdout.write(out); sys.exit(code)
+def held(): return (rows("select version, value from document order by version desc limit 1") or [(0, None)])[0]
+if VALUE.search(line) or any(map(VALUE.search, os.environ.values())): log("LEAK", tool)
 if tool == "gitea-owner-op.sh":
-    log("OPS", line); done(SC.get("ops", 0))
+    log("OPS", line)
+    if "--execute" in args and not SC.get("ops") and not rows("select 1 from repository where id = 3"):
+        rows("insert into repository values (3, 1, 'relay-trial', 600)"); rows("insert into collaboration values (3, 3, 2)")
+    done(SC.get("ops", 0))
+if tool == "sleep":
+    log("SLEEP", line)
+    for _ in range(200 if SC.get("signal") else 0):  # as long as a slow mint takes
+        if rows("select 1 from access_token where uid = 3"): break
+        time.sleep(0.05)
+    done()
 if tool == "bao":
     if args[:2] == ["token", "lookup"]: done(SC.get("login", 0))
     if args[:3] == ["kv", "metadata", "get"]:
-        if SC.get("bao_down"): done(2, "connection refused\n")
-        done(0, "version 1\n") if state["stored"] else done(2, "No value found at af/metadata/x\n")
+        log("VERSION", line)
+        if SC.get("bao_down"): done(2, err="connection refused\n")
+        if not held()[0]: done(2, err="No value found at af/metadata/x\n")
+        done(0, json.dumps({"data": {"cas_required": False, "current_version": held()[0], "versions": {"1": {}}}}, indent=2) + "\n")
     if args[:2] == ["kv", "get"]:
-        log("READ", line); done(0, TOKEN) if state["stored"] else done(2)
-    value = sys.stdin.read()
-    log("STORE", line, "right" if value == TOKEN else "WRONG")
-    if SC.get("store_fails"): done(1)
-    state["stored"] = True; done()
+        log("READ", line)
+        done(2) if SC.get("store") == "unread" or not held()[0] else done(0, held()[1])
+    value, wanted = sys.stdin.read(), re.search(r" -cas=(\d+) ", line)
+    log("STORE", line, "right" if VALUE.fullmatch(value) else "WRONG")
+    if SC.get("store") == "refuses": done(1)
+    if wanted and int(wanted[1]) != held()[0]: done(2, err="check-and-set parameter did not match the current version\n")
+    rows("insert into document values (?, ?)", held()[0] + 1, value[::-1] if SC.get("store") == "other" else value)
+    done(1 if SC.get("store") == "silent" else 0)
 if tool == "curl":
-    head, path = sys.stdin.read(), args[-1].split("/repos/")[1]
-    log("ASK", path, "with" if head == f"Authorization: token {TOKEN}\n" else "WITHOUT")
-    if path == "@REPO@":
-        done(0, SC.get("own", '{"private": true, "has_actions": false, "permissions": {"admin": false, "push": true, "pull": true}}\n200'))
-    if path == "@REPO@/branches/main":
-        done(0, SC.get("main", '{"name": "main", "protected": true, "user_can_push": false, "user_can_merge": false}\n200'))
-    done(0, SC.get("foreign", '{"message": "not found"}\n404'))
+    path, token = args[-1].split("/repos/")[1], re.fullmatch(r"Authorization: token ([0-9a-f]{40})\n", sys.stdin.read())
+    log("ASK", path, "with" if token else "WITHOUT")
+    if not rows("select 1 from access_token where value = ?", token[1]): done(0, '{"message": "no such token"}\n401')
+    done(0, SC.get({"@REPO@": "own", "@REPO@/branches/main": "main"}.get(path, "foreign")) or SC["answers"].get(path, '{}\n404'))
 if tool == "node":
+    alone = "ADMIN" if "BAO_TOKEN" in os.environ else "alone"
+    if "--check" in args:
+        log("CHECK", args[0], alone); done()
     file = args[args.index("--login-file") + 1]
     log("NODE", args[0], args[args.index("--repository") + 1], file, oct(os.stat(file).st_mode & 0o777),
-        "right" if open(file).read() == TOKEN else "WRONG", "ADMIN" if "BAO_TOKEN" in os.environ else "alone")
+        "right" if open(file).read() == held()[1] else "WRONG", alone)
     if SC.get("killed"): os.kill(os.getppid(), signal.SIGTERM)
     done(SC.get("node", 0))
 if " get pod" in " " + line:
     done(0, "pod/db-1\n" if "infra-pg" in line else "pod/forge-1\n")
 if "admin user create" in line:
     log("CREATE", line)
-    print("generated random password is 'nobody-reads-this'")
-    done(1 if SC.get("exists") else 0)
+    if rows("select 1 from \"user\" where id = 3"): done(1, err="user already exists\n")
+    rows("insert into \"user\" values (3, ?, ?, ?, 'false', 'true', 'false', 500)", args[args.index("--username") + 1],
+         args[args.index("--email") + 1], "true" if "--restricted" in args else "false")
+    done(0, "generated random password is 'nobody-reads-this'\n")
 if "generate-access-token" in line:
-    name = args[args.index("--token-name") + 1]
     log("MINT", args[args.index("--username") + 1], args[args.index("--scopes") + 1], line.split(" -- ")[1].split(" gitea ")[0])
-    state["tokens"].append(name)
-    done(SC.get("mint", 0), SC.get("minted", TOKEN) + "\r\n")
+    if SC.get("signal"):  # to the script and not to this one: `timeout` gave it a process group of its own
+        os.killpg(os.getsid(0), signal.SIGTERM); time.sleep(0.5)
+    ((number,),) = rows("insert into access_token (uid, name) values (3, ?) returning id", args[args.index("--token-name") + 1])
+    rows("update access_token set value = ? where id = ?", "%040x" % number, number)
+    if SC.get("signal"): log("MADE")
+    done(SC.get("mint", 0), SC.get("minted", "%040x" % number) + "\r\n")
 if "psql" in line:
-    sql = sys.stdin.read().strip()
-    log("SQL", sql)
-    if sql.startswith("delete"):
-        if SC.get("delete_fails"): done(1)
-        condition = sql.split(" and ", 1)[1]
-        name = (re.search(r"'([^']+)'", condition) or [None, None])[1]
-        state["tokens"] = [t for t in state["tokens"] if condition != "true;" and (t == name) == ("<>" in condition)]
-        done()
-    done(0, "".join(t + "\n" for t in state["tokens"]))
+    statement = " ".join(sys.stdin.read().split())
+    kind = next(kind for word, kind in (("delete ", "DELETE"), ("max(id)", "LAST"), ("is_restricted", "ACCOUNT"), ("from repository where", "THERE"),
+                                        ("select name ", "TOKENS")) if word in statement)
+    log(kind, statement)
+    if kind in SC.get("database_down", ()): done(1)
+    if kind == "LAST" and SC.get("taken"):
+        rows("insert into access_token (uid, name, value) values (3, ?, 'of another run')", re.search(r"name='([^']+)'", statement)[1])
+    done(0, "".join("|".join(map(str, row)) + "\n" for row in rows(statement)))
 log("UNKNOWN", tool, line); done(99)
 '''
 
 
-def own(admin="false", push="true", private="true", actions="false"):
-    return f'{{"private": {private}, "has_actions": {actions}, "permissions": {{"admin": {admin}, "push": {push}, "pull": true}}}}\n200'
+def own(**changes):
+    """What the forge says to the bot of its repository, with CHANGES."""
+    said = {"private": True, "has_actions": False, "allow_merge_commits": False, "allow_rebase": False, "allow_rebase_explicit": False,
+            "allow_fast_forward_only_merge": False, "allow_squash_merge": True, **changes}
+    return json.dumps({**said, "permissions": {"admin": changes.get("admin", False), "push": changes.get("push", True), "pull": True}}) + "\n200"
+
+
+def main(**changes):
+    return json.dumps({"name": "main", "protected": True, "user_can_push": False, "user_can_merge": False, **changes}) + "\n200"
 
 
 @unittest.skipIf(os.name == "nt", "runs in Linux")
 class WithFakes(unittest.TestCase):
-    token = "ab" * 20
-
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -107,24 +158,47 @@ class WithFakes(unittest.TestCase):
             path.write_text(FAKE.replace("@PYTHON@", sys.executable).replace("@REPO@", REPO), encoding="utf-8")
             path.chmod(0o755)
 
-    def start(self, command, stored, tokens, scenario, **more):
-        (self.dir / "scenario.json").write_text(json.dumps({"token": self.token, **scenario}))
-        (self.dir / "state.json").write_text(json.dumps({"stored": stored, "tokens": list(tokens)}))
+    def forge(self, *statements):
+        database = sqlite3.connect(self.dir / "forge.db", isolation_level=None)
+        try:
+            return [database.execute(statement).fetchall() for statement in statements][-1]
+        finally:
+            database.close()
+
+    def start(self, command, *, before=(), stored=False, env=(), **scenario):
+        """Run COMMAND. BEFORE: statements that make the forge as it is found. STORED: OpenBao holds the newest token."""
+        for name in ("forge.db", "other"):
+            (self.dir / name).unlink(missing_ok=True)
+        self.forge(*filter(str.strip, TABLES.split(";")), *before)
+        if stored:
+            self.forge("insert into document select 1, printf('%040x', max(id)) from access_token")
+        answers = {REPO: own(), f"{REPO}/branches/main": main()}
+        (self.dir / "scenario.json").write_text(json.dumps({"answers": answers, **scenario}))
         (self.dir / "calls").write_text("")
-        env = {"PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "FAKE_DIR": str(self.dir), "HOME": str(self.dir), **more}
+        env = {"PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "FAKE_DIR": str(self.dir), "HOME": str(self.dir), **dict(env)}
         found = subprocess.run(["bash", "-c", "command -v " + " ".join(TOOLS)], env=env, capture_output=True, text=True).stdout
         self.assertEqual(found.split(), [str(self.dir / "bin" / name) for name in TOOLS])
-        result = subprocess.run(["bash", *command], env=env, capture_output=True, text=True, timeout=60)
-        self.calls = (self.dir / "calls").read_text().splitlines()
-        self.state = json.loads((self.dir / "state.json").read_text())
-        self.assertNotIn(self.token, result.stdout + result.stderr)
-        self.assertFalse([c for c in self.calls if c.startswith(("LEAK", "UNKNOWN")) or "WITHOUT" in c or "WRONG" in c], self.calls)
+        result = subprocess.run(["bash", *command], env=env, capture_output=True, text=True, timeout=120, start_new_session=True)
+        end = time.monotonic() + 10  # a program that goes on after the script
+        while scenario.get("signal") and "MADE" not in (self.dir / "calls").read_text() and time.monotonic() < end:
+            time.sleep(0.05)
+        every = (self.dir / "calls").read_text().splitlines()
+        self.calls = [call for call in every if not call.startswith("other ")]
+        self.tokens = [name for name, in self.forge("select name from access_token where uid = 3 order by id")]
+        # Whether the forge still knows what OpenBao holds.
+        self.held = bool(self.forge("select 1 from access_token where value = (select value from document order by version desc limit 1)"))
+        self.assertEqual(len(self.forge("select 1 from access_token where uid = 2")), 1, "somebody else's")
+        self.assertNotRegex(result.stdout + result.stderr, r"[0-9a-f]{40}")
+        self.assertFalse([c for c in every if re.search(r"^(other )?(LEAK|UNKNOWN)|WITHOUT$|WRONG", c)], every)
         return result
 
 
 class TrialBot(WithFakes):
-    def run_it(self, *args, stored=False, tokens=(), **scenario):
-        return self.start([str(self.script), *args], stored, tokens, scenario)
+    def run_it(self, *args, account=None, repository=None, tokens=(), also=(), **more):
+        """ACCOUNT: the bot is there, as it is for every way but the first. REPOSITORY: when that was made."""
+        account = bool({"--bot-exists", "--rotate", "--revoke"} & set(args)) if account is None else account
+        before = [ACCOUNT] * account + [REPOSITORY.format(repository)] * (repository is not None) + [TOKEN.format(name) for name in tokens]
+        return self.start([str(self.script), *args], before=[*before, *also], **more)
 
     def kinds(self):
         return [call.split()[0] for call in self.calls]
@@ -144,58 +218,119 @@ class TrialBot(WithFakes):
     def test_the_first_run(self):
         result = self.run_it("--execute")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.kinds(), ["CREATE", "OPS", "MINT", "ASK", "ASK", "ASK", "STORE", "SQL"])
-        self.assertIn("--restricted", self.calls[0])
-        self.assertIn(f"--username {BOT} ", self.calls[0])
-        self.assertEqual(self.calls[1], "OPS scripts/owner-ops/relay-trial.ops --execute")
-        # The program in the forge's pod has its own end, before kubectl's: else it could make the token after its name was deleted.
-        self.assertEqual(self.calls[2], f"MINT {BOT} {SCOPES} timeout -k 5 30")
-        self.assertEqual([call.split()[1] for call in self.calls[3:6]], [REPO, f"{REPO}/branches/main", "cchifor/ailab"])
-        self.assertEqual(self.calls[6], f"STORE kv put -cas=0 -mount=af {DOC} {FIELD}=- right")
-        self.assertEqual(len(self.state["tokens"]), 1)
+        self.assertEqual(self.kinds(), ["VERSION", "THERE", "CREATE", "ACCOUNT", "OPS", "LAST", "MINT", "ASK", "ASK", "ASK", "STORE", "READ", "TOKENS"])
+        self.assertIn("--restricted", self.calls[2])
+        self.assertIn(f"--username {BOT} ", self.calls[2])
+        self.assertEqual(self.calls[4], "OPS scripts/owner-ops/relay-trial.ops --execute")
+        # The program in the forge's pod has its own end, before kubectl's: `undo` waits for that one.
+        self.assertEqual(self.calls[6], f"MINT {BOT} {SCOPES} timeout -k 5 30")
+        self.assertEqual([call.split()[1] for call in self.calls[7:10]], [REPO, f"{REPO}/branches/main", "cchifor/ailab"])
+        self.assertEqual(self.calls[10], f"STORE kv put -cas=0 -mount=af {DOC} {FIELD}=- right")
+        self.assertEqual((len(self.tokens), self.held), (1, True))
         self.assertRegex(result.stdout, rf"(?m)^created {BOT} at \d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertIn(f"{BOT} has this one token, relay-trial-", result.stdout)
         self.assertNotIn("nobody-reads-this", result.stdout + result.stderr)
 
+    def test_a_variable_of_the_caller_does_not_carry_the_token_out(self):
+        """`start` looks at the environment of every program for it."""
+        for args, more in (((), {}), (("--rotate",), {"stored": True, "tokens": [OLD]})):
+            result = self.run_it(*args, "--execute", env={"TOKEN": "of-the-operator", "SHELLOPTS": "allexport"}, **more)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_an_account_that_exists_is_not_taken_over(self):
-        result = self.run_it("--execute", exists=True)
-        self.assertEqual(result.returncode, 2)
-        self.assertEqual(self.kinds(), ["CREATE"])
+        result = self.run_it("--execute", account=True)
+        self.assertEqual((result.returncode, self.kinds()), (2, ["VERSION", "THERE", "CREATE"]), result.stderr)
         self.assertNotIn("nobody-reads-this", result.stdout + result.stderr)
-        result = self.run_it("--bot-exists", "--execute", exists=True)
+        result = self.run_it("--bot-exists", "--execute")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("CREATE", self.kinds())
+
+    def test_an_account_that_is_not_as_the_script_makes_it_gets_nothing(self):
+        change = 'update "user" set {} where id = 3'
+        for strange in (change.format("is_restricted = 'false'"), change.format("is_admin = 'true'"), change.format("is_active = 'false'"),
+                        change.format("prohibit_login = 'true'"), change.format("email = 'somebody@example.invalid'"),
+                        "insert into team_user values (3)", "insert into public_key values (3)",
+                        "insert into collaboration values (3, 1, 2)",  # another repository of ours
+                        "insert into collaboration values (3, 2, 2)",  # one of the same name, and not ours
+                        "insert into collaboration values (3, 3, 3)",  # administrator of the right one
+                        TOKEN.format("whose"), 'delete from "user" where id = 3'):
+            for mode, stored in (("--bot-exists", False), ("--rotate", True)):
+                with self.subTest(strange, mode=mode):
+                    result = self.run_it(mode, "--execute", stored=stored, repository=600, tokens=[OLD], also=[strange])
+                    self.assertEqual((result.returncode, self.kinds()), (2, ["VERSION", "ACCOUNT"]), result.stderr)
+                    self.assertIn(f"the account {BOT} gets nothing", result.stderr)
+        # After the account is made it is read too.
+        self.script.write_text(self.script.read_text().replace("    --restricted >/dev/null", "    >/dev/null"))
+        self.assertEqual((self.run_it("--execute").returncode, self.kinds()), (2, ["VERSION", "THERE", "CREATE", "ACCOUNT"]))
+
+    def test_a_repository_that_this_script_did_not_make_is_not_changed(self):
+        for made in (50, 5000):
+            result = self.run_it("--execute", repository=made)
+            self.assertEqual((result.returncode, self.kinds()), (2, ["VERSION", "THERE"]), result.stderr)
+            self.assertIn(f"{REPO} is there already", result.stderr)
+        # The account is of second 500, and the script makes the repository after it.
+        result = self.run_it("--bot-exists", "--execute", repository=499)
+        self.assertEqual((result.returncode, self.kinds()), (2, ["VERSION", "ACCOUNT"]), result.stderr)
+        self.assertRegex(result.stderr, r"is: .* older repository 1\n")
+        for made in (500, 600):
+            result = self.run_it("--bot-exists", "--execute", repository=made, also=["insert into collaboration values (3, 3, 2)"])
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_token_that_exists_is_not_replaced_by_the_way(self):
         for mode in ((), ("--bot-exists",)):
             self.assertEqual(self.run_it(*mode, "--execute", stored=True).returncode, 2)
-            self.assertEqual(self.calls, [])
+            self.assertEqual(self.kinds(), ["VERSION"])
         self.assertEqual(self.run_it("--rotate", "--execute").returncode, 2)
-        self.assertEqual(self.calls, [])
+        self.assertEqual(self.kinds(), ["VERSION"])
 
     def test_an_answer_that_is_not_clear_stops_it(self):
-        self.assertNotEqual(self.run_it("--execute", bao_down=True).returncode, 0)
-        self.assertEqual(self.calls, [])
-        self.assertEqual(self.run_it("--execute", login=2).returncode, 2)
-        self.assertEqual(self.calls, [])
+        for scenario, code, kinds in (({"login": 2}, 2, []), ({"bao_down": True}, 1, ["VERSION"]),
+                                      ({"database_down": ["THERE"]}, 1, ["VERSION", "THERE"]),
+                                      ({"database_down": ["ACCOUNT"]}, 1, ["VERSION", "THERE", "CREATE", "ACCOUNT"])):
+            self.assertEqual((self.run_it("--execute", **scenario).returncode, self.kinds()), (code, kinds))
+        result = self.run_it("--rotate", "--execute", stored=True, tokens=[OLD], database_down=["LAST"])
+        self.assertEqual((result.returncode, self.kinds()), (1, ["VERSION", "ACCOUNT", "LAST"]))
 
     def test_a_token_that_does_not_pass_is_deleted_and_never_stored(self):
-        main = '{"protected": %s, "user_can_push": %s, "user_can_merge": %s}\n200'
-        for scenario in ({"mint": 1}, {"minted": "Command error"}, {"own": own(admin="true")}, {"own": own(push="false")},
-                         {"own": own(private="false")}, {"own": own(actions="true")}, {"own": "no\n401"}, {"own": "{}\n200"},
-                         {"main": main % ("false", "true", "true")}, {"main": main % ("true", "true", "false")},
-                         {"main": main % ("true", "false", "true")}, {"main": "\n404"}, {"foreign": own(push="false")},
-                         {"foreign": "\n000"}):
+        for scenario in ({"mint": 1}, {"minted": "Command error"}, {"own": own(admin=True)}, {"own": own(push=False)},
+                         {"own": own(private=False)}, {"own": own(has_actions=True)}, {"own": own(allow_merge_commits=True)},
+                         {"own": own(allow_rebase=True)}, {"own": own(allow_rebase_explicit=True)},
+                         {"own": own(allow_fast_forward_only_merge=True)}, {"own": own(allow_squash_merge=False)},
+                         {"own": "no\n401"}, {"own": "{}\n200"}, {"main": main(protected=False)}, {"main": main(user_can_push=True)},
+                         {"main": main(user_can_merge=True)}, {"main": "\n404"}, {"foreign": own(push=False)}, {"foreign": "\n000"}):
             with self.subTest(scenario):
                 result = self.run_it("--execute", **scenario)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertNotIn("STORE", self.kinds())
-                self.assertEqual(self.state["tokens"], [])
+                self.assertEqual(self.tokens, [])
                 self.assertIn("is deleted again", result.stderr)
-        result = self.run_it("--execute", store_fails=True)
-        self.assertEqual((result.returncode, self.state["tokens"]), (1, []))
-        result = self.run_it("--execute", store_fails=True, delete_fails=True)
+        result = self.run_it("--execute", mint=1, database_down=["DELETE"])
         self.assertIn("DELETE THE TOKEN", result.stderr)
+
+    def test_a_signal_while_the_token_is_made(self):
+        """The program in the forge's pod goes on, and makes it after the script has stopped."""
+        result = self.run_it("--execute", signal=True)
+        self.assertEqual((result.returncode, self.tokens), (143, []), result.stderr)
+        self.assertEqual(self.kinds()[-5:], ["MINT", "DELETE", "SLEEP", "MADE", "DELETE"])
+        self.assertRegex(result.stderr, r"can still make relay-trial-\S+\. Its time is over in (3\d|40) s: waiting")
+
+    def test_what_openbao_holds_is_read_before_an_old_token_is_deleted(self):
+        for store in ("refuses", "other", "unread"):
+            with self.subTest(store):
+                result = self.run_it("--rotate", "--execute", stored=True, tokens=[OLD], store=store)
+                self.assertEqual((result.returncode, self.tokens), (1, [OLD]), result.stderr)
+                self.assertIn("OpenBao does not give back the new token", result.stderr)
+                self.assertIn(f"OpenBao af/{DOC} can hold it.", result.stderr)
+
+    def test_an_answer_of_openbao_that_is_lost_changes_nothing(self):
+        for args, more in ((("--execute",), {}), (("--rotate", "--execute"), {"stored": True, "tokens": [OLD]})):
+            result = self.run_it(*args, store="silent", **more)
+            self.assertEqual((result.returncode, len(self.tokens), self.held), (0, 1, True), result.stderr)
+            self.assertIn("did not say that it took the token", result.stderr)
+
+    def test_a_name_that_is_taken_is_left_alone(self):
+        result = self.run_it("--execute", taken=True)
+        self.assertEqual((result.returncode, self.kinds()[-1], len(self.tokens)), (1, "LAST", 1), result.stderr)
 
     def test_a_repository_that_is_not_ready_gets_no_token(self):
         result = self.run_it("--execute", ops=4)
@@ -204,41 +339,69 @@ class TrialBot(WithFakes):
         self.assertNotIn("MINT", self.kinds())
 
     def test_a_rotation_deletes_the_old_tokens_after_the_new_one_is_stored(self):
-        result = self.run_it("--rotate", "--execute", stored=True, tokens=["old", "older"])
+        result = self.run_it("--rotate", "--execute", stored=True, tokens=[OLD, "relay-trial-1-2"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.kinds(), ["MINT", "ASK", "ASK", "ASK", "STORE", "SQL", "SQL"])
-        self.assertEqual(self.calls[4], f"STORE kv patch -mount=af {DOC} {FIELD}=- right")
-        self.assertEqual(len(self.state["tokens"]), 1)
-        self.assertRegex(self.state["tokens"][0], r"^relay-trial-\d{14}-\d+$")
-        result = self.run_it("--rotate", "--execute", stored=True, tokens=["old"], own="no\n401")
-        self.assertEqual((result.returncode, self.state["tokens"]), (1, ["old"]))
+        self.assertEqual(self.kinds(), ["VERSION", "ACCOUNT", "LAST", "MINT", "ASK", "ASK", "ASK", "STORE", "READ", "DELETE", "TOKENS"])
+        self.assertEqual(self.calls[7], f"STORE kv put -cas=1 -mount=af {DOC} {FIELD}=- right")
+        self.assertEqual((len(self.tokens), self.held), (1, True))
+        self.assertRegex(self.tokens[0], r"^relay-trial-\d{14}-\d+$")
+        result = self.run_it("--rotate", "--execute", stored=True, tokens=[OLD], own="no\n401")
+        self.assertEqual((result.returncode, self.tokens, self.held), (1, [OLD], True))
+
+    def test_two_runs_at_the_same_time_leave_one_token_and_openbao_holds_it(self):
+        """The other one goes from its begin to its end before the named call of this one."""
+        rotate = ("--rotate", "--execute")
+        for at, code in (("VERSION", 0), ("ACCOUNT", 1), ("LAST", 1), ("MINT", 1), ("ASK", 1), ("STORE", 1), ("READ", 1), ("DELETE", 1), ("TOKENS", 1)):
+            with self.subTest(at):
+                result = self.run_it(*rotate, stored=True, tokens=[OLD], meanwhile=[at, *rotate])
+                other, said = json.loads((self.dir / "other").read_text())
+                self.assertEqual((other, result.returncode), (0, code), said + result.stderr)
+                self.assertEqual((len(self.tokens), self.held), (1, True))
+        first = ("--bot-exists", "--execute")
+        result = self.run_it(*first, meanwhile=["MINT", *first])
+        self.assertEqual((json.loads((self.dir / "other").read_text())[0], result.returncode, len(self.tokens), self.held), (0, 1, 1, True))
+
+    def test_a_revoke_beside_a_rotation(self):
+        """As the runbook says it: before the other run makes its token, it comes too early."""
+        for at, code, tokens in (("MINT", 0, 1), ("ASK", 1, 0), ("STORE", 1, 0), ("TOKENS", 1, 0)):
+            with self.subTest(at):
+                result = self.run_it("--rotate", "--execute", stored=True, tokens=[OLD], meanwhile=[at, "--revoke", "--execute"])
+                self.assertEqual(json.loads((self.dir / "other").read_text())[0], 0)
+                self.assertEqual((result.returncode, len(self.tokens)), (code, tokens), result.stderr)
+                self.assertEqual("is deleted already" in result.stderr, at in ("STORE", "TOKENS"))
 
     def test_a_first_run_says_so_when_the_bot_has_other_tokens(self):
-        result = self.run_it("--bot-exists", "--execute", tokens=["whose"])
+        result = self.run_it("--bot-exists", "--execute", tokens=[OLD])
         self.assertEqual(result.returncode, 1)
         self.assertIn("other tokens too", result.stderr)
 
     def test_the_stop_button_needs_only_the_database(self):
         result = self.run_it("--revoke", "--execute", stored=True, tokens=["a", "b"], login=2)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.kinds(), self.state["tokens"]), (["SQL", "SQL"], []))
-        self.assertEqual(self.run_it("--revoke", "--execute", tokens=["a"], delete_fails=True).returncode, 1)
+        self.assertEqual((self.kinds(), self.tokens), (["DELETE", "TOKENS"], []))
+        self.assertEqual(self.run_it("--revoke", "--execute", tokens=["a"], database_down=["DELETE"]).returncode, 1)
 
 
 class TheLoginFile(WithFakes):
     """The runbook's own block, as it stands there: from OpenBao into a file for relay's program, and the file is gone afterwards."""
 
+    def test_the_look_without_a_login_has_none(self):
+        block, = re.findall(r"^```bash\nREPORT=.*\n((?:.*\\\n)*.* --check\n)```$", PAGE.read_text(encoding="utf-8"), re.M)
+        self.assertEqual(self.start(["-c", block], env={"REPORT": "/none/report.json", "BAO_TOKEN": "of-the-operator"}).returncode, 0)
+        self.assertEqual(self.calls, ["CHECK scripts/report-to-pr.mjs alone"])
+
     def test_only_the_program_has_it_and_it_is_gone_however_that_ends(self):
         block, = re.findall(r"^```bash\n(\(\n.*?^\)\n)", PAGE.read_text(encoding="utf-8"), re.M | re.S)
         for scenario, status in (({}, 0), ({"node": 1}, 1), ({"killed": True}, 143)):
             with self.subTest(scenario):
-                result = self.start(["-c", block], True, [], scenario, REPORT="/none/report.json", BAO_TOKEN="of-the-operator")
+                result = self.start(["-c", block], before=[ACCOUNT, TOKEN.format(OLD)], stored=True,
+                                    env={"REPORT": "/none/report.json", "BAO_TOKEN": "of-the-operator"}, **scenario)
                 self.assertEqual(result.returncode, status, result.stderr)
                 self.assertEqual(self.calls[0], f"READ kv get -mount=af -field={FIELD} {DOC}")
                 found = re.fullmatch(rf"NODE scripts/report-to-pr\.mjs {REPO} (/dev/shm/relay-trial\.\w+) 0o600 right alone", self.calls[1])
                 self.assertTrue(found, self.calls)
                 self.assertFalse(Path(found[1]).exists())
-        result = self.start(["-c", block], False, [], {}, REPORT="/none/report.json")
+        result = self.start(["-c", block], env={"REPORT": "/none/report.json"})
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual([call.split()[0] for call in self.calls], ["READ"])
         self.assertEqual(list(Path("/dev/shm").glob("relay-trial.*")), [])
@@ -249,7 +412,7 @@ class WhatItMakes(unittest.TestCase):
         script, page, credentials = (path.read_text(encoding="utf-8") for path in (SCRIPT, PAGE, CREDENTIALS))
         self.assertIn(f"\nBOT={BOT} REPO={REPO} DOC={DOC} FIELD={FIELD}\nSCOPES={SCOPES}\n", script)
         for words in (f"| `{BOT}` |", f"| `{REPO}` |", f"the scope `{SCOPES}` and no other. OpenBao `af/{DOC}`, field `{FIELD}`",
-                      f"u.lower_name = '{BOT}'", f"`{BOT}@noreply.git.chifor.me, ", f"--repository {REPO} ",
+                      f"u.lower_name = '{BOT}'", "o.lower_name = '{}' and r.lower_name = '{}'".format(*REPO.split("/")), f"--repository {REPO} ",
                       f"gitea admin user delete --username {BOT}\n", f"bao kv metadata delete -mount=af {DOC}`"):
             self.assertIn(words, page)
         row, = (line for line in credentials.splitlines() if line.startswith(f"| `{BOT}` |"))
@@ -273,10 +436,17 @@ class WhatItMakes(unittest.TestCase):
         self.assertIs(body["settings"]["private"], True)
         # A workflow file in an agent's branch would run on the estate's own runners.
         self.assertIs(body["settings"]["has_actions"], False)
-        self.assertEqual([name for name, value in body["settings"].items() if name.startswith("allow_") and value], ["allow_squash_merge"])
+        merges = {name: value for name, value in body["settings"].items() if name.startswith("allow_")}
+        self.assertEqual([name for name, value in merges.items() if value], ["allow_squash_merge"])
+        # The token reads back what came of each, and of the two others.
+        script = SCRIPT.read_text(encoding="utf-8")
+        for name, value in {**merges, "private": True, "has_actions": False}.items():
+            self.assertRegex(script, rf" {name}={value}\b")
         rule = body["protection"]
         self.assertEqual((rule["rule_name"], rule["enable_push"], rule["enable_force_push"]), ("main", False, False))
         self.assertEqual((rule["enable_merge_whitelist"], rule["merge_whitelist_usernames"]), (True, ["chifor"]))
+        # A PATCH leaves what it does not name as it is (owner-credentials.md, "What the call sends, and what it must not touch").
+        self.assertEqual((rule["merge_whitelist_teams"], rule["unprotected_file_patterns"], rule["enable_bypass_allowlist"]), ([], "", False))
         self.assertEqual(body["collaborator"], {"permission": "write"})
         for path in PRESETS.glob("relay-trial*"):
             self.assertNotIn(b"\r", path.read_bytes(), path)
