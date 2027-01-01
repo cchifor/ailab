@@ -27,6 +27,7 @@ the role's files ([What is fixed, and how it moves](#what-is-fixed-and-how-it-mo
 
 | Part | Source | Task file |
 | --- | --- | --- |
+| The packages of Ubuntu's image, all but the kernel, at one state of Ubuntu's archives. Only when the site names one | `image.apt_snapshot` of `kubernetes/infra/relay-agent-identity/site.yaml`. See [One state of Ubuntu's archives](#one-state-of-ubuntus-archives) | `apt_snapshot.yml` |
 | Base packages, `yq`, `tmux`, `qemu-guest-agent` | the manifest's `packages.yml` tools, less `ufw` and `postgresql-client` | `packages.yml` |
 | The user and group `relay`, uid and gid 2000, no password, no key, no sudo rule | the guest units name them | `user.yml` |
 | zram swap of half of memory (`systemd-zram-generator`, `zram-size = ram / 2`); no disk swap; `virtio_balloon` neither loaded nor blacklisted | plan A4, D13 | `memory.yml` |
@@ -55,12 +56,13 @@ added to the manifest stops the role, and the offline test, until it is put in o
 
 ## What is fixed, and how it moves
 
-Two builds of one commit take the same bytes from everywhere but Ubuntu's archive and the three added apt
-repositories, which are signed and move. Each row is a pull request; the offline test and the role's first tasks refuse
-a version that has none of what the last column names.
+Two builds of one commit take the same bytes from everywhere but the three added apt repositories, which are signed and move, and,
+while `apt_snapshot` is `none`, Ubuntu's archives, which do the same. Each row is a pull request; the offline test and the role's first
+tasks refuse a version that has none of what the last column names.
 
 | What | Fixed by | To move it |
 | --- | --- | --- |
+| Ubuntu's packages | The three lines of Ubuntu's image under `image` of `site.yaml`; and `apt_snapshot` there, a time of Ubuntu's snapshot archive, once it is one | [A new image of the same relay release](#a-new-image-of-the-same-relay-release) |
 | Packages of Docker, NodeSource and Kubernetes | The repository's signing key: `files/apt-keys/<name>.asc`, its fingerprint in `relay_agent_vm_apt_key_fingerprints` | A repository with a new key stops the build at `apt`. Take the file from the manifest's `key_url`, compare the fingerprint with a second source, change both |
 | `yq`, Helm, k9s | The manifest's version and `files/download-digests.json` | With the version in the tool manifest: the sha256 from the release's own checksum file |
 | Rust | `files/rust-toolchain.json`: one release, rustup's installer, and the sha256 of each file. The dev-workers have `stable` | The version, the day in the paths and each `<file>.sha256` of `static.rust-lang.org`; the parts are those of the default profile |
@@ -93,6 +95,7 @@ client or `cred` helper. It also says cloud-init is dead in the image.
   file's content.
 - The check also fails on a Docker daemon with a TCP listener, a build guard left behind, and any part of
   [the image contract](#the-image-contract) that is missing.
+- And on every package that is on hold, by its name, whether the role or the base image holds it: an upgrade would pass over it.
 
 Run it again on a mounted image with `--root <mount point>`.
 
@@ -163,34 +166,97 @@ The role masks them in the image, and the image check fails a build in which one
 with `apt` as before. So security updates reach an agent VM with a new image, and only with one. That holds for an image from a host
 release whose image role has `tasks/own_upgrades.yml`; in one from an earlier release the timers are Ubuntu's own.
 
-**The packages of the Ubuntu image are as old as that image.** A build takes them as they are, and renews one of them when a package that
-it installs asks for a newer one. What the role installs beside them is of the build day, as Ubuntu's archive and the three added
-repositories hold it then. So **the age of an image is the age of the Ubuntu image in it**, and a rebuild for another relay release makes
-it no younger.
+**An image has two ages**, and a rebuild for another relay release changes neither:
 
-- **How old one may get** is the first of the [proposed values](#proposed-values-not-decisions), with the reason, and not decided. The
-  alert goes by `build.max_age_days` of `jobs.json` (`kubernetes/apps/relay-agent-jobs/probe-config.yaml`); a test holds that row to it.
-- **Who sees it.** Two labels on ConfigMap `relay-agent-vm-image`, which the CronJob `relay-agent-vm-image-build` writes:
-  `relay-agent-jobs/image-ubuntu`, the day of the Ubuntu image, and `relay-agent-jobs/image-age`, `fresh`, `old` or `unknown`. The day is
-  the one in the name of the dated directory that the template was built from. It is written once for each template, so a newer image that
-  `main` names and nobody has built yet changes nothing. Each run that ends well compares it with the limit. Two alerts read the labels
-  (`relay-agent-image-rules.yaml`), and both go to the operators' stream and never to the phone:
-  - `RelayAgentVmImageOld`: the image is older than the limit. To do:
-    [a new image of the same relay release](#a-new-image-of-the-same-relay-release). It goes on until there is another image;
+- **The age of the Ubuntu image in it**, by the day in the name of its dated directory. That is the age of its kernel, which no build
+  upgrades.
+- **The age of its packages.** With a time in `apt_snapshot` it counts from that time
+  ([One state of Ubuntu's archives](#one-state-of-ubuntus-archives)). With `none` a build takes the packages of the Ubuntu image as they
+  are, so they are as old as that image, and renews one of them when a package that it installs asks for a newer one. What the role
+  installs beside them is of the build day then, as Ubuntu's archives hold it.
+
+What comes from the three added repositories is of the build day in both cases.
+
+- **How old each may get** is decided, with the reason, [below](#how-old-each-may-get). The alerts go by `build.max_age_days` and
+  `build.max_packages_age_days` of `jobs.json` (`kubernetes/apps/relay-agent-jobs/probe-config.yaml`); a test holds the two rows to them.
+- **Who sees it.** Four labels on ConfigMap `relay-agent-vm-image`, which the CronJob `relay-agent-vm-image-build` writes:
+  `relay-agent-jobs/image-ubuntu`, the day of the Ubuntu image, and `relay-agent-jobs/image-age`, `fresh`, `old` or `unknown`;
+  `relay-agent-jobs/image-packages`, the day of `apt_snapshot`, and `relay-agent-jobs/image-packages-age`, the same words, and both of these
+  are `none` while there is no such time. The days are those that the template was built from. They are written once for each template, so
+  a newer image that `main` asks for and nobody has built yet changes nothing. Each run that ends well compares them with the limits. Three
+  alerts read the labels (`relay-agent-image-rules.yaml`), and all go to the operators' stream and never to the phone:
+  - `RelayAgentVmImageOld`: the Ubuntu image is older than its limit. To do:
+    [a new image of the same relay release](#a-new-image-of-the-same-relay-release), with a newer Ubuntu image. It goes on until there is
+    another image;
+  - `RelayAgentVmImagePackagesOld`: the packages are older than their limit. The same page, with a newer time;
   - `RelayAgentVmImageAgeUnknown`: [nothing says how old the image is](#nothing-says-how-old-the-image-is).
 
-  Both speak of the image that new VMs are made from, and they begin with the first one. The second waits while the build VM is building or
-  has failed. A deleted ConfigMap comes back from Flux without the labels, and a run writes them again when it finds the image that
-  `main` names.
+  All three speak of the image that new VMs are made from, and they begin with the first one. The last one waits while the build VM is
+  building or has failed. A deleted ConfigMap comes back from Flux without the labels, and a run writes them again when it finds the image
+  that `main` asks for.
 - **What builds a new one**: a pull request that pins another relay release, and a host release that contains it
   (`docs/runbooks/relay-agent-jobs.md`, "The image build"). An old image alone leads to none, because the automation compares the relay
   releases and not the days. Then a person asks for it, as below.
 
+### How old each may get
+
+Decided by the owner on 2026-12-31. Another number is a decision too: it changes here and in `jobs.json`, in one request.
+
+| What | At most | Why |
+| --- | --- | --- |
+| How old its packages may get | 30 days from the day of the state that `apt_snapshot` names | Security updates reach an agent VM with a new image only, and there is a newer state on every day. So this number says how often somebody asks for a new image, and each one replaces the template. While `apt_snapshot` is `none`, only the row below counts. |
+| How old an image may get | 60 days from the day of the Ubuntu image in it | The kernel is as old as that image, and while `apt_snapshot` is `none` every package of it. The alert has to come when there is a newer Ubuntu image to take: of the 58 dated releases in Ubuntu's list, read on 2026-12-31, six came more than 30 days after the one before, and the longest gap was 58 days. So the margin is two days: after a gap longer than any so far the alert stands until Ubuntu publishes. |
+
+### One state of Ubuntu's archives
+
+`apt_snapshot` under `image` of `kubernetes/infra/relay-agent-identity/site.yaml` is a UTC time, `20261224T000000Z`, or `none`. Ubuntu keeps
+what its archives held at every moment (`snapshot.ubuntu.com`), and with a time the build takes every package that comes from Ubuntu from
+that state: it upgrades the packages of Ubuntu's image to it and installs the others from it. So a security update comes by moving one
+line, on any day, and two builds of one commit get the same packages from Ubuntu. **With a first time and with every other one a new image
+is built, and the template is replaced.**
+
+- **How it gets there.** The template workspace gives the time to the build VM as the serial of the disk with the relay release (`scsi3`),
+  because the build seed belongs to a host release and the time has to move without one. The seed reads it before cloud-init installs the
+  first package and makes it a setting of apt. The disk goes before the VM becomes the template; the role removes the setting at its end,
+  and the image check fails on an image that still has it. So who installs a package in an agent VM gets it as Ubuntu has it on that day.
+  Without a time there is no such setting: the seed takes away what an earlier boot of the build VM has set. Then the role asks for apt's
+  configuration (`apt-config`) and looks through the sources in `/etc/apt`, and stops when one of the two names a time.
+- **There is no way around it.** When the archive does not answer, or refuses the time, the build ends red and takes nothing from the
+  archives of the day instead; the Job names it (`apt_snapshot_failed`, or `no_guest_agent` when not even the guest agent could be
+  installed). The build says which state it used, and the Job makes no template of another one (`apt_snapshot_differs`):
+  `docs/runbooks/relay-agent-jobs.md`, "The image build".
+- **Which times are taken.** One that is over and later than the day of the Ubuntu image. The archive itself takes a time that is still to
+  come for the newest state, so `scripts/relay_agent_site.py check` and the build refuse one.
+- **Phased updates.** Ubuntu hands some updates out to a part of the machines first, by their machine id. What the build gets never hangs on
+  that id, because its seed sets apt to leave them out: such an update comes with a later time. **With one exception, which is apt's own.**
+  A security update is itself never phased
+  (<https://ubuntu.com/server/docs/explanation/software/about-apt-upgrade-and-phased-updates/>), but a phased version of the same package
+  can lie above it. While the image has neither of the two, apt takes the phased one, on every machine, and the package does not stay
+  behind the security update. How often: counted from the versions of the first day of 24.04, one package of Ubuntu's image lay so at three
+  of seven states from September to December 2026. That is an upper bound, because a newer Ubuntu image has many of those security updates
+  already. Only one of the seven is later than the image of 2026-12-13, that of 30 December, and it has no phased update at all.
+
+  A package that the build installs anew comes in the newest version of the state, phased or not. After the upgrade the build looks again.
+  When a package was left without a version that is there for every machine, the build ends red, and another time is the way on.
+- **The kernel stays the one of the Ubuntu image.** The build VM runs it, and the image gets the modules of the kernel that runs; a second
+  one beside it would be the one that a clone starts. So a security update of the kernel comes with a newer Ubuntu image only. This limit is
+  acceptable because the kernel of an agent VM separates nobody from anybody: the guest's code is root in it already
+  ([Proposed values](#proposed-values-not-decisions), the `docker` group). What separates an agent VM from the rest is its host, whose
+  kernel this image does not touch. When the archives no longer have the modules of that kernel at the time that is asked for, the build
+  ends before it upgrades anything, and says so in its log of the role.
+
 ### A new image of the same relay release
 
-**First look whether there is a newer Ubuntu image**: a directory `release-<day>` in <https://cloud-images.ubuntu.com/releases/noble/>
-with a later day than the alert names. While there is none, there is nothing to ask for: another build of the same Ubuntu image makes it
-no younger, and the alert goes on until Ubuntu publishes and the new one is built.
+**First look what is old, and whether there is something newer.**
+
+- **The packages** (`RelayAgentVmImagePackagesOld`): there is always something newer. The new time is one that is over, for example the end
+  of yesterday, `<yesterday>T235959Z`. Nothing else has to be looked up. A time should be some hours old, because nothing here has shown how
+  soon the archive holds a moment completely. And the next time takes another day than the one before: the labels of the image carry days,
+  so the automation cannot tell two times of one day apart.
+- **The Ubuntu image** (`RelayAgentVmImageOld`): a directory `release-<day>` in <https://cloud-images.ubuntu.com/releases/noble/> with a
+  later day than the alert names. While there is none, there is nothing to ask for: another build of the same Ubuntu image makes its kernel
+  no younger, and the alert goes on until Ubuntu publishes and the new one is built. A new Ubuntu image also needs a new time, a later one
+  than its own day, or `none`.
 
 **Then look which release builds it, before anything is changed.** The image is built from the host release that `image_release_tag` of
 `kubernetes/infra/relay-agent-identity/host-facts.yaml` names, with the image role, the seed and the build program of that release, and
@@ -215,14 +281,15 @@ same request, and the plans are offered, approved and cleared like every other o
    `enabled: false` under `test_vm` when the test VM is there (act 39). Both plans are applied and cleared before step 2: a plan that
    replaces a protected VM fails. From then on the automation offers `relay-agent/template-protection`, which puts the protection back.
    **Leave that request alone until step 3.** While a plan of the template waits or is approved, it closes the request by itself, and it
-   offers it again afterwards; after the plan of step 2 not before a run has written the day of the new image, if the report has a day at
-   all. Until step 3 the template is without its protection. So the plan of step 2 is approved, or step 2 is taken back, and neither is
-   left for later.
-2. **The new image is asked for.** In the same file, under `image`, the three lines `url`, `sha256` and `file_name` name the newest dated
-   release of Ubuntu's cloud image; the comment above them says where the hash comes from and how it is checked. Before the merge run
-   `ansible/roles/relay_agent_vm/tests/base-image-kernel.py`, and start
-   [the build in a virtual machine](#the-build-in-a-virtual-machine) on that commit. The plan replaces the template, and the CronJob
-   builds the new image in the VM that comes.
+   offers it again afterwards; after the plan of step 2 not before a run has written both days of the new image. It does not offer it
+   either while the report lacks one of the two days, and when that lasts, `RelayAgentVmImageAgeUnknown` comes. Until step 3 the template
+   is without its protection. So the plan of step 2 is approved, or step 2 is taken back, and neither is left for later.
+2. **The new image is asked for.** For newer packages, in the same file, the one line `apt_snapshot` under `image`. For a newer Ubuntu
+   image, under `image`, the three lines `url`, `sha256` and `file_name` name the newest dated release of Ubuntu's cloud image; the comment
+   above them says where the hash comes from and how it is checked. Before the merge run
+   `ansible/roles/relay_agent_vm/tests/base-image-kernel.py` when the Ubuntu image is another one, and in both cases start
+   [the build in a virtual machine](#the-build-in-a-virtual-machine) on that commit: it uses the time that the commit names. The plan
+   replaces the template, and the CronJob builds the new image in the VM that comes.
 3. **The protection comes back**, when ConfigMap `relay-agent-vm-image` says `template` again: merge
    `relay-agent/template-protection`. The word on the age changes by itself, with the next run.
 
@@ -237,7 +304,8 @@ and a build of its own, and step 3 after that.
 build failed, going back to them removes the template all the same and makes that build then, from the release they name. The build in a
 virtual machine that counts for it is the one of the first request, and not a new one on today's files.
 
-**The age counts from Ubuntu's day** and not from the merge, so the next image is due earlier than the limit after this one.
+**The ages count from Ubuntu's day and from the time in `apt_snapshot`** and not from the merge, so the next image is due earlier than the
+limit after this one.
 
 Open: **agent VMs that exist while the template is replaced.** They are linked clones of it. `docs/runbooks/relay-agent-jobs.md` says that
 Proxmox refuses to remove a template with clones; Proxmox's source, as it was read for this, says that it does not refuse on thin LVM.
@@ -257,13 +325,14 @@ run (`kubectl -n relay-agent-vm logs -l app.kubernetes.io/name=relay-agent-vm-im
 - **It ends with `build_done`**, and the label `relay-agent-jobs/image-ubuntu` of ConfigMap `relay-agent-vm-image` is `unknown`: the
   address under `image` of `site.yaml` is none of a dated directory, `…/releases/noble/release-<day>/…`. The program takes such an address
   and writes `unknown`. A test in CI is red for one, so look also whether the test or the program's pattern (`UBUNTU_IMAGE`) was changed.
-  The next run after the repair writes the day.
-- **It ends with `build_done`**, and that label is not there: the run could not write it and said `image_state_not_written` before its
-  end. The next run writes it.
-- **It ends with `build_waiting`**, and that label is not there. Either there is no template yet, and then there is nothing whose age could
-  be said. Or there is one, and `main` already names another image than the one that it was built from, and then nobody can say its day.
-  In both cases the build that it waits for brings the day.
-- **It ends with `build_done`**, and both labels say something: kube-state-metrics does not export them. They are in
+  The next run after the repair writes the day. When `relay-agent-jobs/image-packages` is the one that is `unknown`, `apt_snapshot` there is
+  a day that no calendar has; `scripts/relay_agent_site.py check` is red for one.
+- **It ends with `build_done`**, and those labels are not there: the run could not write them and said `image_state_not_written` before its
+  end. The next run writes them.
+- **It ends with `build_waiting`**, and those labels are not there. Either there is no template yet, and then there is nothing whose age
+  could be said. Or there is one, and `main` already asks for another image than the one that it was built from, and then nobody can say its
+  days. In both cases the build that it waits for brings them.
+- **It ends with `build_done`**, and all four labels say something: kube-state-metrics does not export them. They are in
   `metricLabelsAllowlist` of `kubernetes/apps/infrastructure/monitoring/kube-prometheus-stack.yaml`.
 
 ### What else a clone does by itself
@@ -371,7 +440,6 @@ Each is a default in `defaults/main.yml`. None has been agreed with the plan own
 
 | Value | Proposed | Why it needs a decision |
 | --- | --- | --- |
-| How old an image may get | 60 days from the day of the Ubuntu image in it | Security updates reach an agent VM with a new image only ([How old an image gets](#how-old-an-image-gets)). The alert has to come when there is a newer Ubuntu image to take: of the 58 dated releases in Ubuntu's list, read on 2026-12-31, six came more than 30 days after the one before, and the longest gap was 58 days. So the margin is two days: after a gap longer than any so far the alert stands until Ubuntu publishes. |
 | uid and gid of `relay` | 2000 | Files on a workspace volume outlive the instance. Once a volume exists the numbers cannot change. |
 | `relay` in the `docker` group | yes | Compose parity needs the socket. It is root in the guest, which the contract already assumes. The profile for Playwright's Chromium depends on it: with `no` the role stops before that profile (`tasks/sandbox.yml`), because it would then be a real grant and has to be decided again. |
 | `relay` has no sudo rule | none | The contract says guest code is root; whether the harness also gets `sudo` is not stated anywhere. |
@@ -448,6 +516,8 @@ credential. So the root filesystem comes as a **disk**, `scsi3`, the same way as
    their digest with the checkout's own block, and unpacks them. It stops at its `relay` step when the disk is
    missing or holds anything else.
 3. `kubernetes/apps/relay-agent-jobs/relay_agent_vm_job.py` takes the disk off before the VM becomes a template.
+
+The serial of this disk is no name of it: it is the time of [Ubuntu's archives](#one-state-of-ubuntus-archives) that the build uses.
 
 **The order of a new release**: the pull request with the digest, then `plan_commit` for the template module, then the
 release tag that asks for the build. A tag before the module is applied gives a build that stops at `relay`: the
@@ -535,7 +605,7 @@ keeps its data ends the job at once, red. While no runner has the label the job 
 | The pinned cloud image with its kernel, and cloud-init with the build VM's own user-data | The mirror: this repository comes from a git server in the container, by one line more in the build's environment |
 | The build program and the role of the commit, to the sealed image and the power-off | Proxmox: the API, the seal in the VM's description, the drives taken off, the template, a clone |
 | The image-build Job's own code: it reads the verdict through the guest agent, acknowledges it and waits for the seal | The host: its outer filter, its disk limits, its own download of the release |
-| The pinned relay release, its signature verified, as the disk `scsi3` | The size: 6 GiB of memory instead of 8 |
+| The pinned relay release, its signature verified, as the disk `scsi3`, with the commit's `apt_snapshot` as its serial and then Ubuntu's snapshot archive itself | The size: 6 GiB of memory instead of 8 |
 
 The build machine has to switch itself off. That QEMU ended with 0 does not show it, because it also does that for a machine that
 started again. So the kernel's own line, `reboot: Power down`, has to be on the serial console after the Job has read `sealed`.
@@ -604,7 +674,11 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
   - in the image check: it also compares the browser profile with what the role writes, line by line and without the comments;
   - in the role: it loads the two AppArmor profiles on every run, and no longer only when their file changed;
   - in the build in a virtual machine: the kernel's line on the power-off, and the loaded AppArmor profiles of the clone. Its question for
-    20 GiB of free disk (`9d2e2f819`) is newer than run 218356 too.
+    20 GiB of free disk (`9d2e2f819`) is newer than run 218356 too;
+  - [one state of Ubuntu's archives](#one-state-of-ubuntus-archives), all of it: the serial and the seed's first step, the upgrade in the
+    role, and what the build program and the Job make of it. apt's own part was tried in a container of Ubuntu 24.04 against
+    `snapshot.ubuntu.com` on 2026-12-31. That the build VM's network reaches that archive was only read in the hosts' outer filter,
+    which lets it reach public addresses.
 
   What shows them is a start of `.gitea/workflows/relay-agent-vm-build-trial.yaml` on a commit that has them, and nothing starts it by
   itself. Of the role's stop it shows only that today's setting passes.

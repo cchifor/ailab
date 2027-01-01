@@ -21,7 +21,7 @@
 #     use. ansible/roles/relay_agent_vm_build_seed writes it locally on the node;
 #   - create a pool, a user, a token, a role or an ACL: the one-time owner bootstrap.
 #
-# Rebuild = change an image input in Git (image_sha256, source_commit or seed_version): the build VM is
+# Rebuild = change an image input in Git (image_sha256, source_commit, seed_version or apt_snapshot): the build VM is
 # replaced and the Job runs again. With `protection` true that replacement is refused by Proxmox, which
 # is the point of the switch. The relay release is no image input of its own: the build runs from source_commit, and what
 # that commit pins is what the guest demands of the disk, byte for byte. So its pull request goes first, then
@@ -84,11 +84,16 @@ locals {
   relay_rootfs  = local.relay_release.rootfs == null ? {} : { (trimprefix(local.relay_release.rootfs, "sha256:")) = local.relay_release }
 
   # What a rebuild is keyed on. Also written into the build VM's description, so that the image-build Job can
-  # tell which inputs the VM it finds was created for.
+  # tell which inputs the VM it finds was created for (image_inputs_marker in
+  # kubernetes/apps/relay-agent-jobs/relay_agent_vm_job.py makes the same). While there is no time of the snapshot archive
+  # the key is not in it: the number is then the one from before there was such an input, and no template is replaced for it.
   image_inputs = sha256(jsonencode({
-    image_sha256  = var.image_sha256
-    source_commit = var.source_commit
-    seed_version  = var.seed_version
+    for name, value in {
+      image_sha256  = var.image_sha256
+      source_commit = var.source_commit
+      seed_version  = var.seed_version
+      apt_snapshot  = var.apt_snapshot
+    } : name => value if name != "apt_snapshot" || value != "none"
   }))
 }
 
@@ -296,6 +301,11 @@ resource "proxmox_virtual_environment_vm" "build" {
 
   # The relay release (scsi3), for the build alone: the guest reads it as a tar, compares it with its own pin and unpacks it
   # (scripts/relay-agent-vm-build-guest.sh). The image-build Job takes the disk away before the VM becomes the template.
+  # ITS SERIAL IS AN INPUT OF THE BUILD, and no name of the disk: the time of Ubuntu's snapshot archive that the guest brings
+  # its packages to. It has to go in from here, because the seed belongs to a host release and a time has to move without one,
+  # and it goes this way because it needs no further right: the serial is a setting of a disk that this module makes anyway.
+  # The guest reads it before the first install and takes nothing but this form; what it used is in its result, and the Job
+  # makes no template when that is another one. The serial is gone with the disk. Proxmox takes 20 characters, a time has 16.
   dynamic "disk" {
     for_each = proxmox_download_file.relay_release
 
@@ -303,6 +313,7 @@ resource "proxmox_virtual_environment_vm" "build" {
       datastore_id = var.vm_datastore_id
       import_from  = disk.value.id
       interface    = "scsi3"
+      serial       = var.apt_snapshot == "none" ? null : var.apt_snapshot
       size         = ceil(local.relay_release.rootfs_bytes / pow(1024, 3))
       iothread     = true
       discard      = "on"

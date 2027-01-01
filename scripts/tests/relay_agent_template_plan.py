@@ -50,8 +50,8 @@ VARIABLES = {
         **API, "node_name": IDS["node"], "build_pool_id": IDS["pools"]["build"], "template_vmid": IDS["vmid"]["template"],
         "vm_datastore_id": IDS["storage"]["vm_disk"], "image_datastore_id": IDS["storage"]["image"],
         "image_url": "https://images.example.com/noble.img", "image_sha256": "a" * 64, "image_file_name": "noble.qcow2",
-        "source_commit": "b2" * 20, "seed_file_name": "seed.yaml", "seed_version": "sample-1", "cores": 4, "memory_mib": 8192,
-        "root_disk_gb": 40, "protection": True,
+        "apt_snapshot": "none", "source_commit": "b2" * 20, "seed_file_name": "seed.yaml", "seed_version": "sample-1",
+        "cores": 4, "memory_mib": 8192, "root_disk_gb": 40, "protection": True,
     },
     POOL: {
         **API, "node_name": IDS["node"], "pool_id": IDS["pools"]["build"], "vm_datastore_id": IDS["storage"]["vm_disk"],
@@ -75,8 +75,8 @@ def override(kind, target, **values):
     return f"override_{kind} {{\n  target = {target}\n  values = {{\n{indented(assigned(values), '    ')}  }}\n}}\n"
 
 
-def run(name, *asserts, expect_failures=None, variables=None, answers=None):
-    lines = [f'run "{name}" {{', f"  command = {'plan' if expect_failures or variables is not None else 'apply'}"]
+def run(name, *asserts, expect_failures=None, variables=None, answers=None, apply=False):
+    lines = [f'run "{name}" {{', f"  command = {'plan' if expect_failures or variables is not None and not apply else 'apply'}"]
     if variables:
         lines += ["", "  variables {", indented(assigned(variables), "    ").rstrip("\n"), "  }"]
     if answers:
@@ -125,7 +125,14 @@ PINNED = run("the_release_is_downloaded_by_its_digest_and_is_the_disk_scsi3",
              (f'proxmox_download_file.relay_release["{ROOTFS}"].file_name == "relay-vm-guest-{ROOTFS}.raw"', "a file of its own"),
              (f'{disk("import_from", "scsi3")} == [proxmox_download_file.relay_release["{ROOTFS}"].id]', "scsi3 is that download"),
              (f'{disk("import_from", "scsi0")} == [proxmox_download_file.ubuntu_cloud.id]', "the root disk is still the cloud image"),
-             (f"{disk('size', 'scsi3')} == [1]", "the smallest disk that holds it"))
+             (f"{disk('size', 'scsi3')} == [1]", "the smallest disk that holds it"),
+             (f"[for s in {disk('serial', 'scsi3')} : s if try(length(s), 0) > 0] == []", "without a time of the archive it has no serial"))
+# The state of Ubuntu's archives that the guest reads as the serial of that disk.
+SNAPSHOT = "20261224T000000Z"
+AT_A_TIME = run("a_time_of_the_snapshot_archive_is_the_serial_of_that_disk_and_of_no_other",
+                (f'{disk("serial", "scsi3")} == ["{SNAPSHOT}"]', "the time, as it is written"),
+                (f"[for s in {disk('serial', 'scsi0')} : s if try(length(s), 0) > 0] == []", "the root disk has none"),
+                variables={"apt_snapshot": SNAPSHOT}, apply=True)
 MALFORMED = run("a_digest_of_another_form_is_refused", expect_failures="proxmox_download_file.relay_release")
 # The VNet as Proxmox has it, against the reviewed row.
 VNET = [run("a_vnet_without_port_isolation_is_refused", expect_failures="data.proxmox_sdn_vnet.agent", answers=vnet(isolate_ports=False)),
@@ -157,6 +164,8 @@ TEMPLATE_GUARD = [run("the_reviewed_values_pass", variables={})] + refused({
     **BOTH,
     "another_storage_of_the_image": ({"image_datastore_id": "another"}, GUARD),
     "another_pool": ({"build_pool_id": "another"}, GUARD),
+    "a_time_of_another_form": ({"apt_snapshot": "2026-12-24T00:00:00Z"}, "var.apt_snapshot"),
+    "no_time_and_not_the_word_for_it": ({"apt_snapshot": ""}, "var.apt_snapshot"),
 })
 POOL_GUARD = [
     run("the_lowest_vmid_of_the_band_passes", variables={"test_vm_id": BAND["lower"]}),
@@ -185,7 +194,7 @@ class Case(typing.NamedTuple):
 
 CASES = {
     "template: none": Case(TEMPLATE, [*VNET, NONE]),
-    "template: pinned": Case(TEMPLATE, [PINNED], RELEASE, DOWNLOADED),
+    "template: pinned": Case(TEMPLATE, [PINNED, AT_A_TIME], RELEASE, DOWNLOADED),
     "template: malformed": Case(TEMPLATE, [MALFORMED], {**RELEASE, "rootfs": "sha256:" + "D" * 64}),
     "template: guard": Case(TEMPLATE, TEMPLATE_GUARD, guard=True),
     "template: guard, one name for both pools": Case(TEMPLATE, [AGENT_POOL], guard=True, pools=ONE_NAME),
