@@ -16,12 +16,13 @@ request of it with relay's `scripts/report-to-pr.mjs`, and that program acts as 
 
 ## 1. Create all three, once
 
-It needs an up-to-date `main` of this repository, the context `admin@ai`, and an admin login of `bao` in the shell
-([openbao-estate-credentials.md](openbao-estate-credentials.md), "Reading a value").
+It needs an up-to-date `main` of this repository, the context `admin@ai` and, with `--execute`, an admin login of `bao`. That stands in
+front of the one command and is not exported, as in [openbao-estate-credentials.md](openbao-estate-credentials.md), "Reading a value":
+`BAO_TOKEN="$(...)" scripts/relay_trial_bot.sh --execute`. The script hands it to `bao` and to no other program.
 
 ```bash
 scripts/relay_trial_bot.sh             # prints what it would do, and calls nothing
-scripts/relay_trial_bot.sh --execute
+scripts/relay_trial_bot.sh --execute   # with the login in front of it
 ```
 
 It is done when the last line says that the bot `has this one token`. Before it stores the token, the script reads with it what
@@ -32,10 +33,12 @@ Actions off and merges only by squash; `main` takes no push and no merge from th
 
 | It stopped | What is left | Do |
 | --- | --- | --- |
+| with `DELETE THE TOKEN ... by hand` | A token that it could not delete, and perhaps more | `--revoke --execute`, before anything else. Then the line below that fits |
 | because `cchifor/relay-trial is there already` | Nothing was changed | Look at the check below. An earlier run made it: `--bot-exists --execute`. Else it is somebody else's: change nothing, tell the owner |
 | before `created relay-trial-bot` | Nothing, or the account alone, when the forge was slow to answer | The check below. No account: run it again. An account of this run: as in the next line |
-| after that, and before `stored in OpenBao` | The account, perhaps the repository. The bot gets its access last, and a token that is not stored is deleted again | The check below, then `--revoke --execute`, then `--bot-exists --execute` |
+| after that, and before `stored in OpenBao`, and no line below fits | The account, perhaps the repository. The bot gets its access last, and a token that is not stored is deleted again | The check below, then `--revoke --execute`, then `--bot-exists --execute` |
 | because `OpenBao does not give back the new token`, or with `OpenBao ... can hold it` | The same, and perhaps the document, with a token that is deleted | `--rotate --execute`. It says so when there is no document: then as in the line above |
+| because `OpenBao took the new token, but does not give it back` | Everything. Neither this token nor an older one is deleted | `--rotate --execute` |
 | because `af/relay-agents/forge-relay-trial exists already` | A document of an earlier run | `--rotate --execute` |
 | after `stored in OpenBao` | Everything. Perhaps one token too many | `--rotate --execute` |
 
@@ -61,17 +64,17 @@ SQL
 ```
 
 The rest the script looks at itself, here and before each `--rotate`, and it goes on only when all of it holds: the account has the
-address `relay-trial-bot@noreply.git.chifor.me`, is restricted, active and no administrator, is in no team, has no SSH key, no access to
-another repository than `cchifor/relay-trial` and no more than write there, and no token whose name does not begin with `relay-trial-`;
-the repository is not older than the account.
+address `relay-trial-bot@noreply.git.chifor.me`, is restricted, active and no administrator, is in no team, owns no repository, has no SSH
+key, no access to another repository than `cchifor/relay-trial` and no more than write there, and no token whose name does not begin with
+`relay-trial-`; the repository is not older than the account.
 
 If one of this does not hold, it can be somebody else's. Change nothing on it: no access, no token, no deletion. Tell the owner.
 Another name is a reviewed change of the script, the preset, its test and this page.
 
 ## 2. Make a pull request of a report
 
-In a checkout of `cchifor/relay` (`main` from `a9531a93c` on), on Linux, in a shell with the admin login of `bao`. What the input file
-holds is written at the top of the program. First without a login; it reads the patch and stops before the forge:
+In a checkout of `cchifor/relay` (`main` from `a9531a93c` on), on Linux. What the input file holds is written at the top of the program.
+First without a login; it reads the patch and stops before the forge:
 
 ```bash
 REPORT=$HOME/relay-trial/report.json
@@ -80,15 +83,16 @@ env -u BAO_TOKEN node scripts/report-to-pr.mjs --input "$REPORT" --directory res
 ```
 
 Then with it. The program wants the login in a file. This one is in memory (`/dev/shm`), only this user can read it, and it is gone
-when the brackets end, also after an error or Ctrl+C:
+when the brackets end, also after an error or Ctrl+C. The admin login of `bao` stands on a line of its own before them,
+`BAO_TOKEN="$(...)"` without `export`, and `unset BAO_TOKEN` after them:
 
 ```bash
 (
-  set -eu; umask 077; login=""
+  set -eu; umask 077; login=""; export -n BAO_TOKEN   # only `bao` gets it
   trap 'rm -f "$login"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
   login=$(mktemp -p /dev/shm relay-trial.XXXXXX)
-  bao kv get -mount=af -field=token relay-agents/forge-relay-trial >"$login"
-  env -u BAO_TOKEN node scripts/report-to-pr.mjs --input "$REPORT" --directory restore-check \
+  BAO_TOKEN=${BAO_TOKEN-} bao kv get -mount=af -field=token relay-agents/forge-relay-trial >"$login"
+  node scripts/report-to-pr.mjs --input "$REPORT" --directory restore-check \
     --title "restore-check, as the agent sent it" --repository cchifor/relay-trial \
     --api https://git.chifor.me/api/v1 --login-file "$login" --relay https://relay.chifor.me
 )
@@ -104,19 +108,22 @@ After a `kill -9`, `ls /dev/shm/relay-trial.*` can still name the file: then del
 opens a pull request. Gitea 28.4.0 wants `repository` for each of these and `issue` for none. A program that also writes comments or
 labels would need `write:issue`: that is a reviewed change of `SCOPES` in the script, then `--rotate`.
 
+From here on every command is run in the checkout of this repository again, as in section 1, and not in the one of relay.
+
 ## 3. A new token
 
 When the old one may be known to somebody, or at any time:
 
 ```bash
 scripts/relay_trial_bot.sh --rotate             # prints what it would do
-scripts/relay_trial_bot.sh --rotate --execute
+scripts/relay_trial_bot.sh --rotate --execute   # with the login in front of it, as in section 1
 ```
 
 The new one is checked, stored and read back first. Then the ones that were there before it are deleted. Stopped before `stored in
-OpenBao`: the new one is deleted again and the old one is still good, but OpenBao can hold the new one when the script says so. Stopped
-after it: the new one is good, and perhaps the old one too. In each of these cases run the same command again. When two run at the same
-time, the one that stores later stops and takes its own token back.
+OpenBao`: the old one is still good, and the new one is deleted again, unless OpenBao said that it took it. When the script says so,
+OpenBao can hold the new one. Stopped after it: the new one is good, and perhaps the old one too. In each of these cases run the same
+command again, but after `DELETE THE TOKEN ... by hand` run `--revoke --execute` first. When two run at the same time, the one that
+stores later stops and takes its own token back.
 
 After OpenBao was lost and came back empty, there is nothing to rotate: `--revoke --execute`, then `--bot-exists --execute`.
 

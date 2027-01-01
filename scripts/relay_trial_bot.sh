@@ -22,14 +22,16 @@
 # version. So of two that overlap, the one that stores later stops and takes its own token back. A rotation deletes only
 # tokens that were there before its own. So the token that is stored is never one that another rotation deletes.
 #
-# With --execute it needs the cluster-admin context admin@ai and, but for --revoke, an admin `bao` login in this shell.
-# The token goes from the forge's own command line through this shell into `bao` on stdin: never
-# printed, in no argument, no file and no environment. If it cannot be stored or does not pass, it is deleted again.
+# With --execute it needs the cluster-admin context admin@ai and, but for --revoke, an admin login of `bao` (BAO_TOKEN).
+# The token goes from the forge's own command line through this shell into `bao` on stdin: never printed, in no argument,
+# no file and no environment. If it does not pass or is not stored, it is deleted again. Once OpenBao took it, it stays.
 #
 # Exit: 0 done; 1 a step failed (the message says what is left); 2 wrong use or a state that a person has to look at.
 set -euo pipefail
 set +x; set +a
 unset TOKEN # the caller may have exported one: then the value that this script gives it would be in every program's environment
+export -n BAO_TOKEN # the admin login is for `bao` alone. Without it `bao` uses the login that it keeps itself
+[ -z "${BAO_TOKEN-}" ] || bao() { BAO_TOKEN=$BAO_TOKEN command bao "$@"; }
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # The same names stand in the preset and in two pages (scripts/tests/test_relay_trial_bot.py compares them).
@@ -86,7 +88,7 @@ if [ "$MODE" = revoke ]; then
   exit 0
 fi
 
-command -v bao >/dev/null || stop 2 "no bao here"
+type -P bao >/dev/null || stop 2 "no bao here"
 bao token lookup >/dev/null 2>&1 || stop 2 "no login of bao in this shell"
 PY="" # as in gitea-owner-op.sh: on Windows `python3` can be a stub that runs nothing
 for c in python3 python; do
@@ -131,10 +133,11 @@ found=$(sql "select u.email || ', restricted ' || u.is_restricted || ', admin ' 
   || ', ssh keys ' || (select count(*) from public_key k where k.owner_id=u.id)
   || ', other access ' || (select count(*) from collaboration c where c.user_id=u.id and not (c.mode=2 and c.repo_id in ($OURS)))
   || ', other tokens ' || (select count(*) from access_token k where k.uid=u.id and k.name not like 'relay-trial-%')
+  || ', own repositories ' || (select count(*) from repository s where s.owner_id=u.id)
   || ', older repository ' || (select count(*) from repository s where s.id in ($OURS) and s.created_unix<u.created_unix)
   from \"user\" u where u.lower_name='$BOT'") || stop 1 "the forge's database does not say how the account $BOT is"
 wanted="$BOT@noreply.git.chifor.me, restricted true, admin false, active true, sign-in refused false, teams 0, ssh keys 0"
-wanted+=", other access 0, other tokens 0, older repository 0"
+wanted+=", other access 0, other tokens 0, own repositories 0, older repository 0"
 [ "$found" = "$wanted" ] || stop 2 "the account $BOT gets nothing, because it is not as this script makes it. The runbook says what to do.
   is:     ${found:-there is no such account}
   wanted: $wanted"
@@ -144,19 +147,19 @@ if [ "$MODE" != rotate ]; then
     stop 1 "the repository is not ready (exit $? of the owner operation; its reason is above). Then run again with --bot-exists."
 fi
 
-NAME="relay-trial-$(date -u +%Y%m%d%H%M%S)-$RANDOM$RANDOM" TOKEN="" KEEP="" ASKED="" MINTING=0
+NAME="relay-trial-$(date -u +%Y%m%d%H%M%S)-$RANDOM$RANDOM" TOKEN="" KEEP="" ASKED="" MINTING=""
 # The newest token that is there; nothing, when one has this name: `undo` would delete that one.
 LAST=$(sql "select case when count(case when name='$NAME' then 1 end)=0 then coalesce(max(id),0) end from access_token where $TOKENS") &&
   [[ "$LAST" =~ ^[0-9]+$ ]] || stop 1 "the tokens of $BOT could not be read, or one is named $NAME already. Run it again."
 undo() { # a token that is not in use must not stay
-  local rc=$? gone=1 wait=$((MINTING - SECONDS))
+  local rc=$? gone=1
   trap '' INT TERM HUP
   TOKEN=""
   [ -z "$KEEP" ] || exit "$rc"
   drop "name='$NAME'" || gone=""
-  if [ "$wait" -gt 0 ]; then
-    echo "the program in the forge's pod did not say that it ended, and can still make $NAME. Its time is over in $wait s: waiting, then deleting once more" >&2
-    sleep "$wait"
+  if [ -n "$MINTING" ]; then # 30 s and 5 s, as in `forge`, from now: when it began is not known here
+    echo "the program in the forge's pod did not say that it ended, and can still make $NAME. Its time is over in 35 s: waiting, then deleting once more" >&2
+    sleep 35
     gone=1; drop "name='$NAME'" || gone=""
   fi
   if [ -n "$gone" ]; then echo "the new token $NAME is deleted again" >&2
@@ -165,10 +168,10 @@ undo() { # a token that is not in use must not stay
   exit "$rc"
 }
 trap undo EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
-MINTING=$((SECONDS + 40)) # the 35 s of `forge`, and some for its start
+MINTING=1
 TOKEN=$(forge generate-access-token --username "$BOT" --token-name "$NAME" --scopes "$SCOPES" --raw 2>/dev/null | tr -d '\r\n') ||
   stop 1 "the forge made no token"
-MINTING=0
+MINTING=""
 [[ "$TOKEN" =~ ^[0-9a-f]{40}$ ]] || stop 1 "the forge answered something that is not a token"
 
 ask() { # PATH KEY...: the status and what the answer says of each key, as the bot sees it. Never the token
@@ -192,14 +195,15 @@ expect "/repos/$REPO/branches/main" 200 protected=True user_can_push=False user_
 expect "/repos/$FOREIGN" 404
 
 # printf and [ are the shell's own: the value is in no process's arguments. -cas: only over the version that was read above, 0 is none.
-# Whether it is stored is what OpenBao gives back, and not what it answers: an answer can be lost.
+# Once OpenBao said that it took the token, nothing here deletes it. Without that answer, which can be lost, what it gives back decides.
 ASKED=1
-printf %s "$TOKEN" | bao kv put -cas="$VERSION" -mount=af "$DOC" "$FIELD=-" >/dev/null ||
-  echo "OpenBao did not say that it took the token. Reading what it holds" >&2
-[ "$(bao kv get -mount=af -field="$FIELD" "$DOC")" = "$TOKEN" ] ||
+if printf %s "$TOKEN" | bao kv put -cas="$VERSION" -mount=af "$DOC" "$FIELD=-" >/dev/null; then KEEP=1
+else echo "OpenBao did not say that it took the token. Reading what it holds" >&2; fi
+if [ "$(bao kv get -mount=af -field="$FIELD" "$DOC")" != "$TOKEN" ]; then
+  [ -z "$KEEP" ] || stop 1 "OpenBao took the new token, but does not give it back. Nothing is deleted: run --rotate --execute"
   stop 1 "OpenBao does not give back the new token. After an error about check-and-set another run was first, and the token of that one is good"
-KEEP=1
-TOKEN=""
+fi
+KEEP=1 TOKEN=""
 say "stored in OpenBao af/$DOC, field $FIELD: write in $REPO but not to its main, nothing in $FOREIGN"
 if [ "$MODE" = rotate ]; then
   drop "id<=$LAST" || stop 1 "the new token is in use, but the OLD ONES ARE NOT DELETED: run --rotate again"
