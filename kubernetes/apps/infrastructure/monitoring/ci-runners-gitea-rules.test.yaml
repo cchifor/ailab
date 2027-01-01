@@ -50,6 +50,44 @@ tests:
         exp_alerts: []
 
   - interval: 1m
+    name: light-pool registrations count as their VM; a VM whose every slot row is offline is offline
+    input_series:
+      - series: 'up{job="ci-runner-node", instance="192.168.3.15:9100", nodename="ci-runner-2"}'
+        values: 1+0x40
+      - series: 'up{job="ci-runner-node", instance="192.168.3.18:9100", nodename="ci-runner-5"}'
+        values: 1+0x40
+      # ci-runner-2: slot 1 online, and slot 2's row from a stop while idle, offline.
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-2-light-1-20270101120000", runner_id="300"}'
+        values: 1+0x40
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-2-light-2-20270101110000", runner_id="301"}'
+        values: 0+0x40
+      # ci-runner-5 here stands for a light VM whose only row is offline: its slots do not poll.
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-5-light-1-20270101100000", runner_id="302"}'
+        values: 0+0x40
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x40
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CIRunnerOfflineInGitea
+        exp_alerts:
+          - exp_labels:
+              job: ci-runner-node
+              instance: 192.168.3.18:9100
+              nodename: ci-runner-5
+              severity: warning
+            exp_annotations:
+              summary: CI runner ci-runner-5 is up but offline in Gitea
+              description: 'The VM ci-runner-5 (192.168.3.18:9100) answers on :9100, but Gitea has not heard from its act_runner for over 15 minutes, so it takes no job. Check `systemctl status gitea-act-runner` and `journalctl -u gitea-act-runner -n 50` on the VM; docs/runbooks/ci-runners.md.'
+      - eval_time: 40m
+        alertname: CIRunnerNotRegisteredInGitea
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: CIRunnerUnmonitored
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: CIRunnerDuplicateRegistration
+        exp_alerts: []
+  - interval: 1m
     name: a watchdog pod roll does not reset a pending clock (review of #2800)
     input_series:
       - series: 'up{job="ci-runner-node", instance="192.168.0.14:9100", nodename="ci-runner-1"}'

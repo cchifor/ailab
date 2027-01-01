@@ -110,11 +110,13 @@
   # dockerd's "dns" points at the lan_direct_dns stub, so a `-t lan-direct-dns` run must render it too.
   tags: [lan-direct-dns]
 
+# Not on a light-pool VM: gitea_light_runner masks docker there, and the light jobs must find no daemon.
 - name: Enable + start docker
   ansible.builtin.systemd:
     name: docker
     enabled: true
     state: started
+  when: not (gitea_light_runner_enabled | default(false) | bool)
 
 # ── 3. workload toolchain: Node, uv, k6, and the system packages jobs expect ──
 # Playwright runs on the host too: jobs download its browsers into ~runner/.cache/ms-playwright, and

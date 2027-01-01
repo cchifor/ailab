@@ -637,8 +637,12 @@ esac
                 if "${{" not in str(job["runs-on"]):
                     for label in [job["runs-on"]] if isinstance(job["runs-on"], str) else job["runs-on"]:
                         asked.setdefault(label, set()).add(path.name)
-        for path in (ROOT / "ansible").glob("*_vars/**/*.yml"):
-            for labels in re.findall(r"(?m)^gitea_runner_(?:label|extra_labels): *([^#\n]*)", path.read_text(encoding="utf-8")):
+        # The light pool's label stands in its role's defaults. That one file is named: a default of any role would count as a
+        # runner even where no host uses the role.
+        light = ROOT / "ansible/roles/gitea_light_runner/defaults/main.yml"
+        for path in [*(ROOT / "ansible").glob("*_vars/**/*.yml"), light]:
+            for labels in re.findall(r"(?m)^gitea_(?:runner_label|runner_extra_labels|light_label): *([^#\n]*)",
+                                     path.read_text(encoding="utf-8")):
                 given |= set(re.findall(r"[\w.-]+", labels))
         self.assertIn(WORKFLOW.name, asked["vm-boot"])
         self.assertEqual({}, {label: files for label, files in asked.items() if label not in given})

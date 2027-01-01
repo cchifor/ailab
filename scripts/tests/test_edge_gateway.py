@@ -118,6 +118,9 @@ class Base(unittest.TestCase):
         self.reg = render.load()
         # the VIP of that baseline too: these scenarios say nothing about where the committed one lives (VipNetwork does)
         self.reg["vip"] = "192.168.0.51"
+        # and an Apps VIP on that baseline's Home, below its pool (which starts at .52): AppsVip runs the committed one
+        # (192.168.2.53, on Infra; ADR 0040, amendment 2026-12-26)
+        self.reg["apps_vip"] = "192.168.0.50"
         for h in self.reg["hosts"].values():
             h["lan_dns"] = False
         # the committed guest records are not on the 2026-10-27 baseline either; GuestRecords sets its own
@@ -193,18 +196,20 @@ class Planning(Base):
                          [("create", "edge-vip.lan"), ("create", "router.chifor.me")])
 
     def test_a_wildcard_host_gets_one_wildcard_cname(self):
-        # *.c1.sandbox.chifor.me (registry sandbox-c1-apps): one local CNAME keyed by the wildcard name, to the VIP's
-        # local name, after that name's A record; owned, idempotent, and removed like any other
+        # *.c1.sandbox.chifor.me (registry sandbox-c1-apps): one local CNAME keyed by the wildcard name, to the Apps
+        # VIP's local name (an App host), after that name's A record; owned, idempotent, and removed like any other
         self.lan_dns("sandbox-c1-apps")
         self.assertEqual(gateway.desired_dns(self.reg, self.g),
-                         {"edge-vip.lan": ("A", "192.168.0.51"), "*.c1.sandbox.chifor.me": ("CNAME", "edge-vip.lan")})
+                         {"edge-apps-vip.lan": ("A", self.reg["apps_vip"]),
+                          "*.c1.sandbox.chifor.me": ("CNAME", "edge-apps-vip.lan")})
         plan = self.plan()
         self.assertEqual(plan["errors"], [])
         self.assertEqual([(o["action"], o["key"]) for o in plan["ops"]],
-                         [("create", "edge-vip.lan"), ("create", "*.c1.sandbox.chifor.me")])
+                         [("create", "edge-apps-vip.lan"), ("create", "*.c1.sandbox.chifor.me")])
         self.apply(plan)
         rec = {r["key"]: r for r in self.api.inv["static_dns"]}["*.c1.sandbox.chifor.me"]
-        self.assertEqual((rec["record_type"], rec["value"], rec["ttl"], rec["enabled"]), ("CNAME", "edge-vip.lan", 60, True))
+        self.assertEqual((rec["record_type"], rec["value"], rec["ttl"], rec["enabled"]),
+                         ("CNAME", "edge-apps-vip.lan", 60, True))
         self.assertIn("*.c1.sandbox.chifor.me", self.state["static_dns"])
         self.assertEqual(self.plan()["ops"], [])
         # an unowned record on the same wildcard key is a collision, as for any name
@@ -582,6 +587,161 @@ class Forward(Base):
         self.assertFalse(gateway.canary_ok(b"HTTP/1.1 403 Forbidden\r\n\r\nedge-canary ok peer=", marker))
 
 
+class AppsVip(Base):
+    """The Apps VIP (registry apps_vip, 192.168.2.53 on Infra; ADR 0040, amendment 2026-12-26): the App hosts' LAN
+    records are CNAMEs to its own local name, it is a static outside every DHCP range like the VIP (Infra's stored one
+    included, though DHCP is off there), and no port forward may target it: the Apps are LAN only."""
+
+    APPS = "192.168.2.53"
+
+    def committed_lan(self):
+        # the committed pool (.57 up) and Apps VIP, the controller already on that pool, and Infra as it is live: DHCP
+        # off, the range .101-.254 stored (docs/network-plan.md)
+        self.g["lan"]["dhcp_start"] = gateway.load_gateway()["lan"]["dhcp_start"]
+        self.api.inv["networkconf"][0]["dhcpd_start"] = self.g["lan"]["dhcp_start"]
+        self.infra = self.api.inv["networkconf"][1]  # 192.168.2.1/24 on the controller
+        self.infra.update(dhcpd_enabled=False, dhcpd_start="192.168.2.101", dhcpd_stop="192.168.2.254")
+        self.reg["apps_vip"] = render.load()["apps_vip"]
+
+    def test_app_hosts_point_at_the_apps_vip_and_others_at_the_vip(self):
+        self.committed_lan()
+        self.assertEqual(self.reg["apps_vip"], self.APPS)
+        self.lan_dns("sandbox-c1-apps", "router")
+        self.assertEqual(gateway.desired_dns(self.reg, self.g), {
+            "edge-vip.lan": ("A", "192.168.0.51"), "edge-apps-vip.lan": ("A", self.APPS),
+            "router.chifor.me": ("CNAME", "edge-vip.lan"),
+            "*.c1.sandbox.chifor.me": ("CNAME", "edge-apps-vip.lan")})
+        plan = self.plan()
+        self.assertEqual(plan["errors"], [])
+        self.assertFalse([w for w in plan["warnings"] if "Apps VIP" in w], plan["warnings"])
+        # both A records before the CNAMEs that point at them
+        self.assertEqual([(o["action"], o["key"]) for o in plan["ops"]],
+                         [("create", "edge-apps-vip.lan"), ("create", "edge-vip.lan"),
+                          ("create", "*.c1.sandbox.chifor.me"), ("create", "router.chifor.me")])
+        self.apply(plan)
+        self.assertEqual(self.plan()["ops"], [])
+        # with no other host on the LAN resolver, the VIP's own name goes and the Apps VIP's stays
+        self.lan_dns("router", on=False)
+        self.assertEqual(gateway.desired_dns(self.reg, self.g), {
+            "edge-apps-vip.lan": ("A", self.APPS), "*.c1.sandbox.chifor.me": ("CNAME", "edge-apps-vip.lan")})
+        self.assertEqual([(o["action"], o["key"]) for o in self.plan()["ops"]],
+                         [("delete", "router.chifor.me"), ("delete", "edge-vip.lan")])
+
+    def test_an_existing_wildcard_record_to_the_vip_moves_to_the_apps_vip(self):
+        # the record as gateway.yaml had it before the Apps VIP (a CNAME to edge-vip.lan): updated in place to the Apps
+        # VIP's name, after that name's A record exists
+        self.committed_lan()
+        self.lan_dns("sandbox-c1-apps")
+        self.api.inv["static_dns"].append({"_id": "dns-w", "key": "*.c1.sandbox.chifor.me", "value": "edge-vip.lan",
+                                           "record_type": "CNAME", "enabled": True, "ttl": 60})
+        self.state["static_dns"]["*.c1.sandbox.chifor.me"] = "dns-w"
+        plan = self.plan()
+        self.assertEqual(plan["errors"], [])
+        self.assertEqual([(o["action"], o["key"]) for o in plan["ops"]],
+                         [("create", "edge-apps-vip.lan"), ("update", "*.c1.sandbox.chifor.me")])
+        self.apply(plan)
+        rec = {r["key"]: r for r in self.api.inv["static_dns"]}["*.c1.sandbox.chifor.me"]
+        self.assertEqual(rec["value"], "edge-apps-vip.lan")
+
+    def test_no_forward_ever_targets_the_apps_vip(self):
+        # the committed desired state and the state file: the WAN forward's one target is the registry's vip (.51), and
+        # neither file names the Apps VIP, so no reconcile of the forward can point the WAN at it
+        g, reg = gateway.load_gateway(), render.load()
+        self.assertEqual(reg["apps_vip"], self.APPS)
+        self.assertEqual(gateway.forward_fields(g, reg)["fwd"], reg["vip"])
+        self.assertNotEqual(reg["vip"], reg["apps_vip"])
+        self.assertEqual(set(g["port_forward"]), {"enabled", "name", "wan_interface", "wan_port", "target_port", "proto"})
+        for path in (gateway.GATEWAY, gateway.STATE):
+            self.assertNotIn(reg["apps_vip"], path.read_text(encoding="utf-8"), path)
+        state = gateway.load_state(g)
+        self.assertEqual(set(state["port_forward"]), {"id", "name"})
+        self.assertNotIn("edge-apps-vip.lan", state["static_dns"])  # until the apply after the merge
+        # and the plan says so: a forward the controller holds to the Apps VIP, enabled or not, ours or not, stops
+        # every plan, whatever it was asked to plan
+        self.committed_lan()
+        for enabled in (True, False):
+            self.api.inv["portforward"].append({
+                "_id": "pf-apps", "name": "stray", "enabled": enabled, "pfwd_interface": "wan", "src": "any",
+                "dst_port": "8444", "fwd": self.reg["apps_vip"], "fwd_port": "443", "proto": "tcp", "log": False})
+            for only in (None, ["dns"], ["dhcp"], ["forward"]):
+                errors = self.plan(only=only)["errors"]
+                self.assertTrue(any(f"forward stray (pf-apps) targets the Apps VIP {self.APPS}" in e for e in errors),
+                                (enabled, only, errors))
+            self.api.inv["portforward"].pop()
+        self.assertEqual(self.plan()["errors"], [])
+        # the registry refuses one VIP for both, so the forward's own target can never be the Apps VIP
+        reg = render.load()
+        reg["apps_vip"] = reg["vip"]
+        self.assertTrue(any("apps_vip: must not be the vip" in e for e in render.validate(reg)))
+
+    def apps_at(self, addr):
+        self.reg["apps_vip"] = addr
+        plan = self.plan()
+        return ([e for e in plan["errors"] if "Apps VIP" in e], [w for w in plan["warnings"] if "Apps VIP" in w])
+
+    def test_the_apps_vip_is_an_infra_static_outside_every_dhcp_range(self):
+        self.committed_lan()
+        self.assertEqual(self.apps_at(self.APPS), ([], []))
+        # Infra serves no DHCP, and the range it stores is no place for a static: turning DHCP on would hand it out
+        stored = "the DHCP range 192.168.2.101-192.168.2.254 that the controller stores (DHCP off; no static goes in it)"
+        for addr in ("192.168.2.101", "192.168.2.150", "192.168.2.254"):
+            self.assertEqual(self.apps_at(addr), ([f"the Apps VIP {addr} lies inside {stored} on Lab: change it there "
+                                                   "first"], []), addr)
+        self.assertEqual(self.apps_at("192.168.2.100"), ([], []))
+        # a range Infra serves is refused as well
+        self.infra.update(dhcpd_enabled=True, dhcpd_start="192.168.2.6", dhcpd_stop="192.168.2.254")
+        self.assertEqual(self.apps_at(self.APPS), ([f"the Apps VIP {self.APPS} lies inside the DHCP range "
+                                                    "192.168.2.6-192.168.2.254 that the controller serves on Lab: "
+                                                    "change it there first"], []))
+        # a range that could not be read is said, as for the VIP
+        self.api.inv["networkconf"].remove(self.infra)
+        self.assertEqual(self.apps_at(self.APPS), ([], [f"the DHCP range of 192.168.2.0/24 was NOT checked for the "
+                                                        f"Apps VIP {self.APPS}: the controller has no such network"]))
+        # in Home it stays out of the desired pool (Infra's range has nothing to do with a Home address)
+        self.g["lan"]["dhcp_start"] = "192.168.0.52"
+        self.assertEqual(self.apps_at("192.168.0.53")[0],
+                         ["the Apps VIP 192.168.0.53 lies inside the desired DHCP range 192.168.0.52-192.168.1.254"])
+
+    def test_the_apps_vip_lives_on_a_network_gateway_yaml_knows(self):
+        self.committed_lan()
+        both = "192.168.0.0/23 or 192.168.2.0/24"
+        for addr in ("192.168.3.53", "192.168.50.53", "203.0.113.53"):  # a guest network, another VLAN, the WAN
+            self.assertEqual(self.apps_at(addr), ([f"the Apps VIP {addr} is not on {both}"], []), addr)
+        self.assertEqual(self.apps_at("192.168.2.1")[0],
+                         ["the Apps VIP 192.168.2.1 is the gateway's, the network or the broadcast address of "
+                          "192.168.2.0/24"])
+        del self.g["vip_network"]
+        self.assertEqual(self.apps_at(self.APPS)[0], [f"the Apps VIP {self.APPS} is not on 192.168.0.0/23"])
+
+    def test_no_guest_record_takes_the_apps_vip_or_its_name(self):
+        self.g["local_dns"]["guest_records"] = {"dw9.lan": self.reg["apps_vip"]}  # Base's stand-in, in Home
+        with self.assertRaisesRegex(gateway.GatewayError, "point at the edge VIP .* or the Apps VIP"):
+            gateway.desired_dns(self.reg, self.g)
+        self.g["local_dns"]["guest_records"] = {"edge-apps-vip.lan": "192.168.0.8"}
+        with self.assertRaisesRegex(gateway.GatewayError, "also named by vip_name, apps_vip_name"):
+            gateway.desired_dns(self.reg, self.g)
+        errors = gateway.guest_record_errors({"edge-apps-vip.lan": "192.168.0.8"}, ("edge-vip.lan", "edge-apps-vip.lan"),
+                                             gateway.guest_networks(self.g))
+        self.assertEqual(errors, ["edge-apps-vip.lan is apps_vip_name, an edge VIP's own record"])
+
+    def test_the_apps_vip_name_is_its_own_label_under_lan(self):
+        import yaml
+        base = yaml.safe_load(gateway.GATEWAY.read_text(encoding="utf-8"))
+        self.assertEqual(base["local_dns"]["apps_vip_name"], "edge-apps-vip.lan")
+        path = pathlib.Path(self.tmp.name) / "g.yaml"
+        for bad in ("edge-vip.lan", "a.b.lan", "", "edge-apps-vip.chifor.me", None):
+            doc = copy.deepcopy(base)
+            doc["local_dns"]["apps_vip_name"] = bad
+            path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+            with self.assertRaises(gateway.GatewayError, msg=bad):
+                gateway.load_gateway(path)
+        doc = copy.deepcopy(base)
+        del doc["local_dns"]["apps_vip_name"]
+        path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+        with self.assertRaises(gateway.GatewayError):
+            gateway.load_gateway(path)
+
+
 class Dhcp(Base):
     def test_pool_start_change_moves_only_the_dhcp_start(self):
         self.g = gateway.load_gateway()
@@ -841,7 +1001,8 @@ class VipNetwork(Base):
         self.assertIn("'192.168.2.8' is not an IPv4 address in 192.168.0.0/23, 192.168.3.0/24", str(cm.exception))
 
     def test_the_plan_of_a_vip_in_home_does_not_depend_on_the_key(self):
-        self.g, self.reg = gateway.load_gateway(), {**render.load(), "vip": "192.168.0.51"}  # every committed host and record
+        # every committed host and record, both VIPs in Home (the Apps VIP at Base's stand-in)
+        self.g, self.reg = gateway.load_gateway(), {**render.load(), "vip": "192.168.0.51", "apps_vip": "192.168.0.50"}
         self.g["port_forward"]["enabled"] = True
         for kw in ({}, {"adopt": ["Home"]}, {"only": ["dns"]}, {"only": ["forward"], "skip_vip_check": False}):
             with self.subTest(kw):
