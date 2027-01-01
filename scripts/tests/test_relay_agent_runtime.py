@@ -183,6 +183,13 @@ class TheInput(unittest.TestCase):
         self.assertEqual(len(pins), 1, "an agent VM reaches one address of the estate")
         self.assertEqual(site["egress"]["ingress"], "deny-all")
 
+    def test_the_guest_has_no_pin_of_a_ca_for_the_router(self):
+        """A guest refuses a pinned CA file with more than 64 certificates, or with anything beside them, and its turn driver stops then.
+        The file of its image (`hub.ca_file`) is the whole public list. The hub's own release has a pin, which is for its pods."""
+        members = {"deploymentId", "routes", "access", "executionIdentity", "protocol", "selection"}
+        hub = json.loads((ROOT / tool.HUB_RELEASE).read_text(encoding="utf-8"))["router"]
+        self.assertEqual((set(hub), set(self.input["site"]["release"]["router"])), (members | {"caSha256"}, members))
+
     def test_the_recovery_generation_is_never_here(self):
         self.assertIsNone(self.input["fleetBinding"]["issuer"]["recoveryGeneration"])
 
@@ -203,7 +210,7 @@ class OneHome(unittest.TestCase):
     def test_no_written_file_repeats_a_value_of_the_site(self):
         v = {name: value for name, value, _ in tool.sources(ROOT)}
         proxmox = v["half"]["proxmox"]
-        words = {name: str(v[name]) for name in ("name", "cluster_uid", "hub_ca_sha256")}
+        words = {name: str(v[name]) for name in ("name", "cluster_uid")}
         if v["release_part"]:
             words["runtime_digest"] = v["release_part"]["runtimeDigest"]
         words.update({f"control plane {a}": a for a in v["control_planes"]}, edge=tool.edge(v), hub=v["half"]["hub"]["origin"],
