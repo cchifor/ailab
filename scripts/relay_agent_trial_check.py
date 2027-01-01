@@ -16,7 +16,8 @@ which it fetches. No credential, and nothing it writes holds one. A record has t
 
 `passed`, `failed` OR `not read`. A row is as good as its worst check, and the run as its worst row. What was not read did not pass.
 An absence counts only when the same source showed the thing while it was there. What the sources do not say is not guessed from them:
-it is `not read`, with the sentence of what a person reads, and the record names a person's word as that (`--seen NAME`, `--approval`).
+it is `not read`, with the sentence of what a person reads, and the record names a person's word as that (`--seen NAME`, `--approval`). Such
+a word fills what was not read. It changes no `failed`.
 
 Exit 0 the run passed (watch: the agent was removed; image: all values are one), 1 it did not, 2 a wrong call or file.
 """
@@ -24,6 +25,7 @@ import argparse
 import datetime
 import itertools
 import json
+import math
 import pathlib
 import re
 import signal
@@ -52,9 +54,9 @@ GRANTED = "relay-operator: granted admin ("
 # Both, because it keeps the 4 also when the end of its SSO sessions was not confirmed. Whole lines, after the one that gave the admin:
 # what the admin tool printed stands there too.
 LOGOUT_SETTLED = {SETTLED[1], "relay-operator: Keycloak SSO sessions ended"}
-READY_SECONDS = 480  # from minute 2 (the approval) to minute 10. Another limit is given to the watch, so before the run begins
+READY_SECONDS = 480  # from the approval on. Another limit is given to the watch, so before the run begins
 SETTLE_SECONDS = 150  # Proxmox's exporter is read every minute, and Proxmox's own list is behind by some seconds
-STEP = 30
+STEP = 30  # the Router is read this often, and Proxmox's exporter half as often
 CLOCKS = 60  # between this PC, which gives the looks their times, and a time of the host or one that a person wrote down
 LOG_LIMIT = 5000  # Loki gives no more in one answer
 PASSED, FAILED, NOT_READ = "passed", "failed", "not read"
@@ -77,16 +79,25 @@ BUILT = ("kubectl", "--context", "admin@ai", "--request-timeout=20s", "-n", "rel
          "-o", "json")
 APPROVED_INPUT = "kubernetes/components/relay-vm-site-approvals/approved-input.json"
 DIGEST = re.compile(r"[0-9a-f]{64}")
-VOID = "stop the agent at once, run 2 is void"
+# Not before that: an earlier click ends nothing sooner (the list of the run, step 9). The eight minutes are those from the approval.
+VOID = "run 2 is void. No task, and \"Stop agent\" as soon as the page says \"Ready\", at the latest at eight minutes"
 NO_LIMIT = "No token limit"  # how the approval's page begins that line for the local model
 DISK, IMAGE, APPROVAL, RECOVERY = ("disk-on-its-holder", "vm-has-the-approved-image", "approval-names-site-no-limit",
                                    "recovery-of-this-delete")
 # What only a person sees, and the row it belongs to.
 SEEN = {"refused-cluster-not-ready": "pause", "compose-ran-its-test": "task", "answer-holds-the-change": "task",
         "only-the-local-model": "task", DISK: "stop"}
+# What the sources answer. Where they do not, a person's answer counts. It never changes one of theirs.
+ANSWERED = ("no-vm-made", "ready-in-time", "local-model-answered", "agent-pod-replaced-once", "agent-gone", "no-vm-left", "agents-log-has-no-alarm")
 # What a person reads where no source says it, or where what was read does not decide. The record gives the sentence, and for the checks of
-# SEEN also how to tell it what was seen.
+# SEEN and ANSWERED also how to tell it what was seen.
 BY_HAND = {
+    "no-vm-made": "Read the tasks of `ai-node3` in Proxmox: between the first line of the watch with `cluster-not-ready` and the approval, "
+                  "none of them made a VM with a number of the agents.",
+    "ready-in-time": "Read two times in the hub's Activity: \"Approved a fleet change\" of the click on \"Approve fleet and agent\", and the first "
+                     "\"Observed a fleet change\" after it. Its `details` name the same fleet and the state `completed`. Not more than the "
+                     "`limit` of this check may lie between the two.",
+    "no-vm-left": "Look in Proxmox after \"Remove\": no VM with a number of the agents is there.",
     APPROVAL: "Read \"Installation\" and \"Approved token limit\" on the page of the approval. They go into the file for `--approval`, with "
               "who approved and when.",
     IMAGE: "Before the agent {agent} gets its first task: read `imageDigest` in the first line of the description of its VM, on the host, "
@@ -98,15 +109,16 @@ BY_HAND = {
                             "local model. After \"Stop\" the page offers that key no more.",
     "compose-ran-its-test": "Read in the agent's conversation that `docker compose up` and the test of the task ended well.",
     "answer-holds-the-change": "Read in the agent's answer that it holds the change as text.",
-    "agent-pod-replaced-once": "Read which pod the Job's line `deleting` names, and whether it was deleted: exactly one pod of the site's "
-                               "agent with another name has to have started after it.",
+    "agent-pod-replaced-once": "Read the log of the Job and the one of the site's agent: during the stop exactly one pod with another name has to "
+                               "have started, after the pod that the Job's line `deleting` names, or after one that had gone without the Job.",
     "agent-gone": "Look at the fleet's agents on the page Fleet: after \"Remove\" the agent is not among them any more.",
     "agents-log-has-no-alarm": "Read the log of the site's agent and the one of the Job. One `admission_halted` with the code `stopped` is "
-                               "right, from the pod that the Job's line `deleting` names. Another one is an alarm.",
+                               "right, from the one pod that was replaced during the stop. Another one is an alarm.",
     RECOVERY: "Read the hub's event \"Queued an environment lifecycle action\" of the click on \"Stop\", at /api/activity/<number of the "
               "event>. Its `details` name the action `destroy` and an `operationId`: that goes to `--stop-operation`.",
     "one-delete-sent": "Read in Proxmox's list of the deletes (`--tasks`) that one VM of the agents was deleted, and only one, between the "
-                       "last line of the watch that says the agent runs and the first one that says `stopped`.",
+                       "last line of the watch that says the agent runs and the first one that says `stopped`. A list that was saved too late, "
+                       "or on another host, does not have it.",
     DISK: "Before \"Remove\", look in Proxmox: the agent's VM is gone, and the holder whose description has {agent} as `assetId`, and the "
           "number of that VM as `at`, has the disk as `scsi1`."}
 # No row has these, and the record has to say so (relay, docs/plans/2026-12-25-vm-provider/releases.md, "The two runs").
@@ -211,18 +223,23 @@ def where():
     return f"http://{node}:{PROMETHEUS_PORT}", f"http://{node}:{LOKI_PORT}"
 
 
+def samples(series, start, end, get):
+    """(the labels, [time, value] of each sample) of each series. A range selector gives what Prometheus read, with the time at which it read it.
+    `query_range` gives the last value before each step, up to five minutes old, with the time of the step: an old value would stand for a
+    later moment. Nothing is left out of such an answer: for one with too many samples Prometheus gives an error."""
+    rows = get(where()[0], "/api/v1/query", query=f"{series}[{math.ceil(end - start) + 1}s]", time=end)
+    return [(row["metric"], [[float(at), float(n)] for at, n in row["values"]]) for row in rows]
+
+
 def sources(start, end, route, get=get):
     """The log and the metrics from `start` to `end`. What could not be read is None, and is said."""
-    prometheus, _ = where()
     out = {"unread": {}}
     asked = {
-        "vms": lambda: [[row["metric"]["id"], [float(at) for at, _ in row["values"]]] for row in get(
-            prometheus, "/api/v1/query_range", query='pve_guest_info{job="pve-exporter",id=~"qemu/.*"}',
-            start=start, end=end, step=STEP)],
+        "vms": lambda: [[labels["id"], [at for at, _ in row]] for labels, row in samples(
+            'pve_guest_info{job="pve-exporter",id=~"qemu/.*"}', start, end, get)],
         # The counter itself: what it rose from one sample to the next is computed here, so one that fell is seen.
-        "requests": lambda: [[[float(at), float(n)] for at, n in row["values"]] for row in get(
-            prometheus, "/api/v1/query_range", start=start, end=end, step=STEP,
-            query=f'llm_router_requests_total{{job="llm-router",status="complete",route={json.dumps(route)}}}')],
+        "requests": lambda: [row for _, row in samples(
+            f'llm_router_requests_total{{job="llm-router",status="complete",route={json.dumps(route)}}}', start, end, get)],
         "log": lambda: lines_of(AGENT_LOG, start, end, "instances", "volumes", "code", get=get),
         "recovery": lambda: lines_of(RECOVERY_LOG, start, end, "result", "operation", "deleted", "pod", get=get)}
     for name, ask in asked.items():
@@ -411,11 +428,10 @@ def image(run):
 
 
 def task(run):
-    """How far the Router's counter was seen to rise while the agent ran: from one sample to the next, both from that time. The Router is read
-    every 30 seconds, so the first sample that holds nothing older is one step after ready, and the last one is from before the last look at
-    the running agent. A rise after that can be of another key, and a counter that fell says nothing of a request. Without a rise nothing is
-    said: the page of the Router has the requests of the agent's own key."""
-    first, last = (run.ready + STEP, run.running) if run.ready else (1, 0)
+    """How far the Router's counter was seen to rise while the agent ran: from one sample to the next, both read after it was ready and before
+    the last look at the running agent. A rise before or after that can be of another key, and a counter that fell says nothing of a request.
+    Without a rise nothing is said: the page of the Router has the requests of the agent's own key."""
+    first, last = (run.ready, run.running) if run.ready else (1, 0)
     rows = [[n for at, n in row if first <= at <= last] for row in run.read["requests"] or []]
     rose = sum(max(0, b - a) for row in rows for a, b in zip(row, row[1:]))
     return {"local-model-answered": verdict(rose, why={"requests": rose, "of": "every key of this route"})}
@@ -430,13 +446,14 @@ def stop(run):
     until, job = run.gone or run.head["until"], run.recovery()
     begun = [line[:2] for line in run.lines(run.running, until, "starting")] if run.ready else []
     known = run.ready and run.lines(run.head["from"], run.running, "starting", "inventory_reported", "operation_result")
-    # A container that starts again in the pod that the Job named is no replacement. A line that names no pod decides nothing.
-    others = [at for at, pod in begun if pod and job.get("pod") and pod != job["pod"]]
+    # The pods beside the one that the Job named, each with its first start: a container can start again in any of them, and that is no other
+    # pod. A line that names no pod decides nothing.
+    others = {pod: at for at, pod in reversed(begun) if job.get("pod") and pod != job["pod"]}
     named, deleted = all(pod for _, pod in begun), job.get("deleted") is True
     # Nothing started, and the Job does not say that it deleted the pod: that is no failed clean-up, there was none to see.
     out["agent-pod-replaced-once"] = verdict(
-        deleted and len(begun) == len(others) == 1 and others[0] >= job["at"],
-        known and named and (len(begun) > 1 or deleted and not others),
+        deleted and named and len(others) == 1 and min(others.values()) >= job["at"],
+        known and named and (len(others) > 1 or deleted and not others),
         {"started": [pod for _, pod in begun], "insteadOf": job.get("pod"), "deleted": job.get("deleted")})
     # The operation that the click on "Stop" queued, as the hub's event names it, beside the one that the Job says it acted on.
     acted = job.get("operation")
@@ -454,7 +471,7 @@ def stop(run):
 
 def one_delete(run):
     """One VM while the agent ran, and in the whole run one delete: of that VM, between the last look at the running agent and the first one
-    that says stopped."""
+    that says stopped. A list without any is no word: it holds the newest fifty of its host."""
     ran = run.ran()
     if run.tasks is None or len(ran) != 1:
         return verdict(False, why="--tasks" if run.tasks is None else f"Proxmox's exporter showed {len(ran)} VMs while the agent ran")
@@ -462,7 +479,7 @@ def one_delete(run):
             and int(t["id"]) in run.band and run.made <= t["starttime"] <= run.head["until"]]
     right = [one[:2] for one in sent] == [[*ran, "OK"]]
     inside = right and run.stopped and run.running - CLOCKS <= sent[0][2] <= run.stopped + CLOCKS
-    return verdict(inside, not right, {"vms": [*ran], "deletes": sent, "clocks": CLOCKS})
+    return verdict(inside, sent and not right, {"vms": [*ran], "deletes": sent, "clocks": CLOCKS})
 
 
 def remove(run):
@@ -481,16 +498,34 @@ def remove(run):
     return out
 
 
+def end_of_a_pod(line, others, job):
+    """What one `admission_halted` with the code `stopped` is. Every stop by a signal writes it (relay, scripts/vm-agent.ts), and the run has one
+    that is right: the end of the pod that the Job deleted. From the top, the first row that fits:
+
+        the same pod starts after it, or ends once more     failed     it was not the end of that pod
+        the Job names no pod that it deleted                not read   the run can be right (relay-agent-runtime.md, "Run 2")
+        it is from another pod than the one that it names   failed
+        it is from before the Job's line on that pod        not read   nobody says here what ended it
+        it is from that time or later                       passed     the one that is right
+    """
+    at, pod, named = *line[:2], job.get("pod") if job.get("deleted") is not False else None
+    if pod and any(one[1] == pod and one[0] > at for one in others):
+        return FAILED
+    if not pod or not named:
+        return NOT_READ
+    return FAILED if pod != named else PASSED if at >= job["at"] else NOT_READ
+
+
 def whole(run):
-    log, job = run.lines(run.head["from"], run.head["until"], *ALARMS), run.recovery()
-    # The pod that the Job deleted ends once with this line and this code, as every stop by a signal does (relay, scripts/vm-agent.ts).
-    # When the Job named no pod, and does not say that it deleted none, nobody says here whether such an end is the right one.
-    signals = [line for line in log if line[2] == "admission_halted" and line[5] == "stopped"]
-    pod, none = job.get("pod"), job.get("deleted") is False
-    ended, unsaid = [line for line in signals if pod and line[1] == pod and not none][-1:], [] if pod or none else signals
-    alarms = sorted({line[2] for line in log if line not in ended and line not in unsaid})
+    start, until, job = run.head["from"], run.head["until"], run.recovery()
+    log = run.lines(start, until, *ALARMS)
+    ends = [line for line in log if line[2] == "admission_halted" and line[5] == "stopped"]
+    others = ends + run.lines(start, until, "starting")
+    said = [(line, end_of_a_pod(line, others, job) if line in ends else FAILED) for line in log]
+    alarms = sorted({line[2] for line, result in said if result == FAILED})
+    unsaid = [line[1] for line, result in said if result == NOT_READ]
     return {"agents-log-has-no-alarm": verdict(run.read["log"] and not alarms and not unsaid, alarms, alarms or (
-        {"ended": [line[1] for line in unsaid], "means": "the Job's log names no pod, or was not read"} if unsaid else None))}
+        {"ended": unsaid, "means": "the Job's log does not say that it ended this pod, or was not read"} if unsaid else None))}
 
 
 ROWS = (("pause", pause), ("create", create), ("ready", ready), ("image", image), ("task", task), ("stop", stop), ("remove", remove),
@@ -503,6 +538,9 @@ def judge(run):
         checks = ask(run)
         checks.update({said: {**verdict(said in run.seen), "source": "a person"} for said, row in SEEN.items()
                        if row == name and said not in checks})
+        for said, check in checks.items():
+            if said in ANSWERED and said in run.seen and check["result"] == NOT_READ:  # and nothing else: it lifts no `failed`
+                check.update(result=PASSED, source="a person")
         for said in BY_HAND.keys() & checks.keys():
             if checks[said]["result"] == NOT_READ:
                 checks[said]["byHand"] = by_hand(said, run.agent)
@@ -512,7 +550,7 @@ def judge(run):
 
 def by_hand(check, agent):
     """The sentence for the person. `agent`: the key of the agent that it is about, once one was seen."""
-    told = f" Then give `--seen {check}` to the record." if check in SEEN else ""
+    told = f" Then give `--seen {check}` to the record." if check in {*SEEN, *ANSWERED} else ""
     return BY_HAND[check].format(agent=f"`{agent[1]}`" if agent else "of the run") + told
 
 
@@ -747,7 +785,7 @@ def main(argv=None):
     r.add_argument("--image", help="what `image` wrote")
     r.add_argument("--approval", help="a JSON file: approvedBy, approvedAt, installation, tokenLimit")
     r.add_argument("--stop-operation", type=an_operation, help="`operationId` of the hub's event of the click on \"Stop\"")
-    r.add_argument("--seen", action="append", default=[], choices=sorted(SEEN))
+    r.add_argument("--seen", action="append", default=[], choices=sorted({*SEEN, *ANSWERED}))
     a = parser.parse_args(argv)
     try:
         return {"watch": watch, "image": image_look, "record": record}[a.command](a)

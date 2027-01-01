@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from unittest import mock
 
 import yaml
@@ -98,6 +99,17 @@ def sees(minute, state, **more):
         index = next(i for i, seen in enumerate(run["looks"]) if seen["fleetsAt"] == T0 + minute * 60)
         run["looks"][index] = look(minute, state, **more)
     return change
+
+
+def prometheus(raw, path, query, **asked):
+    """What Prometheus answers to either form of the question. `raw`: what it read, {name: [(labels, [[time, value], ...]), ...]}."""
+    name, reach = re.fullmatch(r"(\w+)\{.*\}(?:\[(\d+)s\])?", query).groups()
+    if path == "/api/v1/query":  # a range selector: each sample with its own time
+        found = [(labels, [one for one in row if asked["time"] - int(reach) < one[0] <= asked["time"]]) for labels, row in raw[name]]
+    else:  # at each step the last value of five minutes, with the time of the step
+        steps = [asked["start"] + n * asked["step"] for n in range(int((asked["end"] - asked["start"]) // asked["step"]) + 1)]
+        found = [(labels, [[at, last[-1]] for at in steps if (last := [n for then, n in row if at - 300 < then <= at])]) for labels, row in raw[name]]
+    return [{"metric": labels, "values": [[at, str(n)] for at, n in row]} for labels, row in found if row]
 
 
 def checked(run, limit=trial.READY_SECONDS):
@@ -196,16 +208,16 @@ class Judge(unittest.TestCase):
                 self.assertEqual((check["result"], "byHand" in check), (result, result == NOT_READ))
 
     def test_only_a_rise_that_was_seen_while_the_agent_ran_is_an_answer(self):
-        """The hub says ready at six minutes, and the last look at the running agent is at nine. The counter has no key, and a sample can be 30
-        seconds old. So what rose after 540 seconds can be of another key: the VM is gone at 611, and the hub says stopped at 660."""
+        """The hub says ready at 360 seconds, and the last look at the running agent began at 535. The counter has no key, so both samples of a
+        rise are from between the two. What rose later can be of another key: the VM is gone at 611, and the hub says stopped at 660."""
         def counter(first, *values):
             """From `first` seconds on, one sample every 30 seconds; the last value stays. None: this one was not read."""
             values = [*values, *[values[-1]] * (39 - len(values) - first // 30)]
             return [[float(T0 + first + 30 * i), float(n)] for i, n in enumerate(values) if n is not None]
         for what, rows, result, rose in (
                 ("asked before the agent was ready", [counter(0, *[5] * 11, 8)], NOT_READ, 0),
-                ("between the look that says ready and the first sample that holds nothing older", [counter(0, *[5] * 13, 8)], NOT_READ, 0),
-                ("the same, and once while it ran", [counter(0, *[5] * 13, 8, 9)], PASSED, 1),
+                ("up to the first sample of the agent that is ready", [counter(0, *[5] * 12, 8)], NOT_READ, 0),
+                ("the same, and once while it ran", [counter(0, *[5] * 12, 8, 9)], PASSED, 1),
                 ("up to the last look at the running agent", [counter(0, *[5] * 17, 6)], PASSED, 1),
                 ("first seen when that look ended", [counter(0, *[5] * 18, 6)], NOT_READ, 0),
                 ("between the last sample with a VM and the look that says stopped", [counter(0, *[5] * 22, 6)], NOT_READ, 0),
@@ -224,6 +236,31 @@ class Judge(unittest.TestCase):
                 check = checked(run)["task.local-model-answered"]
                 self.assertEqual((check["result"], check["why"]["requests"]), (result, rose))
 
+    def test_what_prometheus_read_counts_from_the_time_at_which_it_was_read(self):
+        """From what it read to the verdict. Asked for a value at each step, it gives the last one before that with the time of the step."""
+        def series(start, *values):
+            """Read every 60 seconds from `start` on, and the last value stays."""
+            return [[float(T0 + at), values[min(n, len(values) - 1)]] for n, at in enumerate(range(start, 1140, 60))]
+        looks = [look(0), look(46 / 60, place=PAUSED), look(76 / 60, place=PAUSED), look(122 / 60)]  # paused in the answers of 66 and of 96
+        guests, router = series(-26, 1), [[T0 + at, n] for at, n in ((320.0, 5), (350.0, 5), (410.0, 6), (440.0, 6), (470.0, 6), (500.0, 6), (530.0, 6))]
+        for what, name, vms, requests, result in (
+                # The counter rose at 355, before the agent was ready at 360, and was not read between 350 and 410.
+                ("a request from before the agent", "task.local-model-answered", guests, router, NOT_READ),
+                ("one while it ran", "task.local-model-answered", guests, [*router[:-1], [T0 + 530.0, 7]], PASSED),
+                # The last look without the agent began at 117. Proxmox was read at 34, and at 94 with the VM.
+                ("a VM during the pause", "pause.no-vm-made", guests, router, FAILED),
+                ("the VM is there only after it", "pause.no-vm-made", None, router, PASSED),
+                ("Proxmox was not read during the pause", "pause.no-vm-made", [one for one in guests if one[0] != T0 + 94], router, NOT_READ)):
+            run = right()
+            run["looks"][:3] = looks
+            others = vms or guests
+            mine = [one for one in others if T0 + (94 if vms else 120) <= one[0] <= T0 + 610]
+            raw = {"pve_guest_info": [({"id": "qemu/9000"}, others), ({"id": VM}, mine)], "llm_router_requests_total": [({}, requests)]}
+            read = trial.sources(T0 - 60, T0 + 1160, "local", lambda base, path, **query: prometheus(raw, path, **query) if "{job=" in query["query"] else [])
+            run["read"].update(vms=read["vms"], requests=read["requests"])
+            with self.subTest(what):
+                self.assertEqual((read["unread"], judged(run)[name]), ({}, result))
+
     def test_one_vm_was_deleted_once_and_in_the_stop(self):
         """The last look at the running agent began at 535 seconds, the first one that says stopped ended at 660, and a minute is for the
         clocks."""
@@ -235,7 +272,9 @@ class Judge(unittest.TestCase):
             at(605)(run)
             run["tasks"].append({**run["tasks"][0], "id": "9102"})
         for what, change, result in (
-                ("none was sent", at(), FAILED), ("it did not end well", at(605, status="WARNINGS: 1"), FAILED), ("two", at(605, 1100), FAILED),
+                # The list holds the newest fifty of its host, so one without this delete was saved too late, or somewhere else.
+                ("it is not in the list", at(), NOT_READ), ("only older ones are", at(-9000), NOT_READ),
+                ("it did not end well", at(605, status="WARNINGS: 1"), FAILED), ("two", at(605, 1100), FAILED),
                 ("it was of another VM", at(605, id="9102"), FAILED), ("one before the agent ran", at(200, 605), FAILED),
                 ("the first second", at(475), PASSED), ("before it", at(474), NOT_READ), ("the last second", at(720), PASSED), ("after it", at(721), NOT_READ),
                 ("two VMs ran, and each was deleted once", two, NOT_READ)):
@@ -287,6 +326,39 @@ class Judge(unittest.TestCase):
         self.assertEqual({short for short, sentence in told.items() if sentence.endswith(f" Then give `--seen {short}` to the record.")},
                          set(trial.SEEN))
 
+    def test_a_persons_answer_fills_what_was_not_read_and_lifts_no_failure(self):
+        def waits(*minutes):
+            return lambda run: run.update(looks=[look(0), look(1, place=PAUSED), look(2), look(3, "starting"),
+                                                 *(look(m, "starting") for m in minutes[:-1]), look(minutes[-1], "ready")])
+        cases = {  # one change after which the sources say nothing, and one after which they speak against it
+            "pause.no-vm-made": (lambda run: run["read"].update(vms=None), lambda run: run["read"]["vms"].append(["qemu/9102", [T0 + 90.0]])),
+            "remove.no-vm-left": (lambda run: run["read"].update(vms=None), lambda run: run["read"]["vms"][2][1].append(T0 + 13 * 60 + 200.0)),
+            "ready.ready-in-time": (waits(9, 11), waits(11.5, 12)),
+            "task.local-model-answered": (lambda run: run["read"].update(requests=None), None),  # this source never speaks against it
+            "stop.agent-pod-replaced-once": (lambda run: run["read"].update(log=None), lambda run: without(run, "starting")),
+            "remove.agent-gone": (lambda run: run["looks"].__delitem__(slice(13, None)), sees(19, "stopped")),
+            "whole-run.agents-log-has-no-alarm": (lambda run: run["read"].update(log=[]), adds([T0 + 800, "pod-2", "receipt_refused", None, None, None])),
+        }
+        self.assertEqual({name.split(".")[1] for name in cases}, {*trial.ANSWERED})
+        for name, (unread, wrong) in cases.items():
+            short = name.split(".")[1]
+            for change, seen, result in ((unread, [], NOT_READ), (unread, [short], PASSED), (wrong, [], FAILED), (wrong, [short], FAILED)):
+                if change is None:
+                    continue
+                run = right()
+                change(run)
+                run["seen"] += seen
+                check = checked(run)[name]
+                with self.subTest(name, seen=seen, result=result):
+                    self.assertEqual((check["result"], check.get("source"), check.get("byHand", "").endswith(f"give `--seen {short}` to the record.")),
+                                     (result, "a person" if result == PASSED else None, result == NOT_READ))
+        # What the sources show stays their word, and an answer is for its own check alone.
+        run = right()
+        run["seen"] += trial.ANSWERED
+        self.assertEqual([name for name in cases if "source" in checked(run)[name]], [])
+        run["looks"].pop(0)
+        self.assertEqual(judged(run)["pause.offered-before"], NOT_READ)
+
     def test_silence_of_a_source_that_never_showed_the_vm_is_no_absence(self):
         got = self.after(lambda run: run["read"]["vms"].pop())
         self.assertEqual({got[name] for name in ("pause.no-vm-made", "remove.no-vm-left", "stop.one-delete-sent",
@@ -317,7 +389,8 @@ class Judge(unittest.TestCase):
             with self.subTest(limit):
                 run = right()
                 looks(9, 11)(run)
-                self.assertEqual(checked(run, limit)["ready.ready-in-time"], {"result": result, "why": {"seconds": [355, 545], "limit": limit}})
+                check = checked(run, limit)["ready.ready-in-time"]
+                self.assertEqual((check["result"], check["why"]), (result, {"seconds": [355, 545], "limit": limit}))
 
     def test_the_time_that_a_call_takes_belongs_to_the_wait(self):
         """The hub answered at 119 that there is no agent, and the call ended at 125. The approval came at 120 and the agent was ready at 601, so
@@ -325,7 +398,8 @@ class Judge(unittest.TestCase):
         run = right()
         run["looks"] = [look(0), look(1, place=PAUSED), {**look(125 / 60), "fleetsFrom": T0 + 119}, look(4, "starting"),
                         {**look(604 / 60, "ready"), "fleetsFrom": T0 + 598}]
-        self.assertEqual(checked(run)["ready.ready-in-time"], {"result": NOT_READ, "why": {"seconds": [0, 485], "limit": 480}})
+        check = checked(run)["ready.ready-in-time"]
+        self.assertEqual((check["result"], check["why"]), (NOT_READ, {"seconds": [0, 485], "limit": 480}))
 
     def test_a_site_whose_agent_is_replaced_is_no_paused_one(self):
         self.assertEqual(self.after(lambda run: run["looks"][1]["installations"][0].update(REPLACED))["pause.not-offered-while-paused"], NOT_READ)
@@ -403,10 +477,13 @@ class Judge(unittest.TestCase):
                 ("the container starts again in the same pod, which the Job deleted", starts((600, "pod-1")), FAILED),
                 ("the same, and the Job does not say that it deleted it", lambda run: starts((600, "pod-1"))(run) or run["read"]["recovery"].pop(), NOT_READ),
                 ("another pod that was there before the deletion", starts((598, "pod-2")), NOT_READ),
-                ("the old container starts again before it", starts((560, "pod-1"), (600, "pod-2")), FAILED),
+                ("the old container starts again before it", starts((560, "pod-1"), (600, "pod-2")), PASSED),
                 ("a line that names no pod", starts((600, None)), NOT_READ), ("one more beside it", starts((600, "pod-2"), (620, None)), NOT_READ),
                 ("two of them", starts((600, "pod-2"), (620, "pod-3")), FAILED),
-                ("the new one starts twice", starts((600, "pod-2"), (620, "pod-2")), FAILED)):
+                # Pods are counted, and not the starts of their containers.
+                ("the new one starts twice", starts((600, "pod-2"), (620, "pod-2")), PASSED),
+                ("it was there before the deletion, and starts again after it", starts((598, "pod-2"), (620, "pod-2")), NOT_READ),
+                ("two of them, and one starts twice", starts((600, "pod-2"), (610, "pod-2"), (620, "pod-3")), FAILED)):
             with self.subTest(what):
                 self.assertEqual(self.after(change)["stop.agent-pod-replaced-once"], result)
 
@@ -435,8 +512,11 @@ class Judge(unittest.TestCase):
         """From the lines as they are written to the verdict. Relay v0.31.5 ends at a signal with `admission_halted` and the code `stopped`."""
         def halted(pod, code, at=599):
             return {"stream": {"pod": pod}, "values": [[str(int((T0 + at) * 1e9)), json.dumps({"event": "admission_halted", "code": code})]]}
+
+        def began(pod, at):
+            return {"stream": {"pod": pod}, "values": [[str(int((T0 + at) * 1e9)), json.dumps({"event": "starting"})]]}
         the_end, job = halted("pod-1", "stopped"), right()["read"]["recovery"]
-        fault = [[T0 + 599, "job", "refused", None, None, None, None]]
+        fault, missed = [[T0 + 599, "job", "refused", None, None, None, None]], [[T0 + 601, "job", "recovery", "missed", STOP, False, "pod-1"]]
         for what, streams, said, result in (
                 # Without the Job's word on a pod, such an end can be the right one. Every other alarm is one without it.
                 ("the Job's log was not read", [the_end], None, NOT_READ), ("nothing is in it", [the_end], [], NOT_READ),
@@ -448,8 +528,20 @@ class Judge(unittest.TestCase):
                 ("no such line", [], job, PASSED), ("another code", [halted("pod-1", "leadership_lost")], job, FAILED),
                 ("another pod", [halted("pod-2", "stopped", 800)], job, FAILED), ("both", [the_end, halted("pod-2", "stopped", 800)], job, FAILED),
                 ("that pod ended once before", [halted("pod-1", "stopped", 300), the_end], job, FAILED),
-                ("the Job deleted none", [the_end], [[T0 + 601, "job", "recovery", "missed", STOP, False, "pod-1"]], FAILED),
-                ("the Job names none", [the_end], [[T0 + 601, "job", "recovery", "no line", None, False, None]], FAILED)):
+                # The Job names the pod at 598.5. What ended it before that was not the Job.
+                ("it ended before that, and started again", [halted("pod-1", "stopped", 300), began("pod-1", 310)], job, FAILED),
+                ("the same, and the Job's log was not read", [halted("pod-1", "stopped", 300), began("pod-1", 310)], None, FAILED),
+                ("it ended before that, and nothing says what came then", [halted("pod-1", "stopped", 300)], job, NOT_READ),
+                ("a little before that", [halted("pod-1", "stopped", 598)], job, NOT_READ),
+                ("at that moment", [halted("pod-1", "stopped", 598.5)], job, PASSED),
+                ("another pod starts after it, as it has to", [the_end, began("pod-2", 620)], job, PASSED),
+                ("the line names no pod", [halted(None, "stopped")], job, NOT_READ),
+                # A run in which the Job came too late, or saw no line, can be right (relay-agent-runtime.md, "Run 2").
+                ("the Job deleted none", [the_end], missed, NOT_READ),
+                ("and another alarm beside it", [the_end, halted("pod-2", "leadership_lost", 800)], missed, FAILED),
+                ("the Job was about to, and then the pod had gone without it", [the_end], [job[0], *missed], NOT_READ),
+                ("the Job names none", [the_end], [[T0 + 601, "job", "recovery", "no line", None, False, None]], NOT_READ),
+                ("the Job deleted none, and no such line", [], missed, PASSED)):
             def change(run):
                 without(run, "admission_halted")
                 adds(*trial.log_lines(streams, "instances", "volumes", "code"))(run)
@@ -576,6 +668,8 @@ class Reading(unittest.TestCase):
         def get(base, path, **query):
             if base == trial.where()[1]:
                 raise OSError("down")
+            # All that was read from 0 to 9, each sample with its own time. Such a selector leaves out its first moment.
+            self.assertEqual((path, query["time"], query["query"].partition("}")[2]), ("/api/v1/query", 9, "[10s]"))
             if "pve_guest_info" in query["query"]:
                 return [{"metric": {"id": VM}, "values": [[1, "1"]]}]
             self.assertIn('route="local \\"x\\""', query["query"])
@@ -583,6 +677,18 @@ class Reading(unittest.TestCase):
         got = trial.sources(0, 9, 'local "x"', get)
         self.assertEqual(got, {"unread": {"log": "OSError", "recovery": "OSError"}, "log": None, "recovery": None, "vms": [[VM, [1.0]]],
                                "requests": [[[1.0, 4.0]]]})
+
+    def test_an_answer_that_is_refused_is_not_read(self):
+        """Prometheus shortens nothing. A question with too many samples ends with HTTP 422."""
+        def too_many(*_, **__):
+            raise urllib.error.HTTPError("x", 422, "x", {}, None)
+
+        def no_success(*_, **__):
+            return contextlib.nullcontext(io.BytesIO(b'{"status": "error", "data": {"result": []}}'))
+        for answer, name in ((too_many, "HTTPError"), (no_success, "ValueError")):
+            with self.subTest(name), mock.patch.object(trial.urllib.request, "urlopen", answer):
+                got = trial.sources(0, 9, "local")
+                self.assertEqual((got["vms"], got["requests"], got["unread"]["vms"], got["unread"]["requests"]), (None, None, name, name))
 
     def test_each_log_is_asked_for_by_its_own_name_and_keeps_its_own_fields(self):
         logs = {'{namespace="relay-vm-agent",app="relay-vm-agent"}': {
@@ -703,6 +809,15 @@ class Commands(unittest.TestCase):
             self.assertEqual([trial.main(argv), trial.main([*argv, "--ready-seconds", "600"])], [480, 600])
         with self.assertRaises(SystemExit):
             trial.main(["record", "--in", "x", "--out", "y", "--route", "local", "--ready-seconds", "600"])
+
+    def test_the_record_takes_a_persons_answer_by_these_names_and_no_other(self):
+        argv = ["record", "--in", "x", "--out", "y", "--route", "local"]
+        names = [*trial.SEEN, *trial.ANSWERED]
+        with mock.patch.object(trial, "record", side_effect=lambda a: a.seen):
+            self.assertEqual(trial.main([*argv, *(part for name in names for part in ("--seen", name))]), names)
+            for name in ("one-delete-sent", "offered-before", "x"):
+                with self.subTest(name), self.assertRaises(SystemExit):
+                    trial.main([*argv, "--seen", name])
 
     def test_the_watch_ends_some_minutes_after_the_agent_is_gone_and_its_file_is_judged(self):
         run = right()
@@ -852,17 +967,16 @@ class Commands(unittest.TestCase):
         job = [stream("recovery-1", (652.2, "deleting", {"pod": "agent-1", "uid": OTHER, "operation": STOP}),
                       (654, "recovery", {"result": "hit", "deleted": True, "pod": "agent-1", "uid": OTHER, "operation": STOP, "whole_log": True}))]
 
-        def every(first, last, value=lambda second: 1):
-            return [[float(T0 + second), str(value(second))] for second in range(-30, 1200, 30) if first <= second <= last]
+        def every(step, first, last, value=lambda second: 1):
+            return [[float(T0 + second), value(second)] for second in range(-30, 1200, step) if first <= second <= last]
+        raw = {"pve_guest_info": [({"id": "qemu/9000"}, every(60, -30, 1200)), ({"id": VM}, every(60, 240, 660)), ({"id": "qemu/9160"}, every(60, 240, 1200))],
+               "llm_router_requests_total": [({}, every(30, -30, 1200, lambda second: 5 + sum(second >= asked for asked in (470, 500, 540, 590))))]}
 
-        def get(base, path, query, start, end, **_):
+        def get(base, path, query, **asked):
             if query in (trial.AGENT_LOG, trial.RECOVERY_LOG):
-                return [{**one, "values": [line for line in one["values"] if start <= int(line[0]) <= end]}
+                return [{**one, "values": [line for line in one["values"] if asked["start"] <= int(line[0]) <= asked["end"]]}
                         for one in (agent if query == trial.AGENT_LOG else job)]
-            rows = {"pve_guest_info": [("qemu/9000", every(-30, 1200)), (VM, every(240, 660)), ("qemu/9160", every(240, 1200))],
-                    "llm_router_requests_total": [("x", every(-30, 1200, lambda second: 5 + sum(second >= asked for asked in (470, 500, 540, 590))))]}
-            return [{"metric": {"id": name}, "values": [value for value in values if start <= value[0] <= end]}
-                    for name, values in next(rows[name] for name in rows if query.startswith(name))]
+            return prometheus(raw, path, query, **asked)
         self.assertEqual(self.watch([at(second) for second in range(0, 1200, 20)]), 0)
         with mock.patch.object(trial, "images", return_value={"built": BUILT, "approved": BUILT, "main": MAIN}), \
                 mock.patch.object(trial.image_look, "__defaults__", (None, lambda: T0 + 430)):
@@ -884,7 +998,8 @@ class Commands(unittest.TestCase):
     def test_the_list_of_the_runbook_has_every_moment_of_a_person(self):
         """One table, in order, with nothing missing: who, what, where, how long, and what if it does not fit."""
         section = RUNBOOK.split("\n### The run, step by step\n")[1].split("\n## ")[0]
-        rows = [[cell.strip() for cell in line.strip("|").split(" | ")] for line in section.splitlines() if line.startswith("|")]
+        table, _, names = section.partition("| Name for `--seen` |")
+        rows = [[cell.strip() for cell in line.strip("|").split(" | ")] for line in table.splitlines() if line.startswith("|")]
         self.assertEqual(rows[0], ["No.", "When", "Who", "What exactly", "Where", "How long", "If it does not fit"])
         steps = rows[2:]
         self.assertEqual([row[0] for row in steps], [str(n + 1) for n in range(len(steps))])
@@ -896,9 +1011,9 @@ class Commands(unittest.TestCase):
         self.assertLess(where["vm-has-the-approved-image"][0], where["compose-ran-its-test"][0])  # first compared, then the task
         # Every command in it is one that this program takes, and every name one that it knows.
         parser = section.replace("\\\n", " ")
-        for name in set(re.findall(r"--seen ([\w-]+)", parser)):
-            self.assertIn(name, trial.SEEN)
-        self.assertEqual(set(trial.SEEN) - set(re.findall(r"--seen ([\w-]+)", parser)), set())
+        # The names of `--seen` stand in a table of their own. A command that has them filled in says what nobody saw.
+        self.assertEqual(re.findall(r"--seen [\w-]+", parser), [])
+        self.assertEqual(re.findall(r"(?m)^\| `([\w-]+)` \|", names.split("\n\n")[0]), [*trial.SEEN, *trial.ANSWERED])
         for option in ("--in", "--out", "--vm ", "--vm-image", "--route", "--tasks", "--image", "--approval", "--stop-operation", "--site", "--fleet"):
             self.assertIn(option, parser)
         self.assertNotRegex(RUNBOOK, "approval-names-site-image-no-limit")
