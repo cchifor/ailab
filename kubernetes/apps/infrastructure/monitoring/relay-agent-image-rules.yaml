@@ -23,6 +23,26 @@
 # main names.
 #
 # WHERE THEY GO (the routes are in kube-prometheus-stack.yaml): the operators' stream, and never the phone.
+#
+# AND A FOURTH ONE, FOR ONE IMAGE ONLY: RelayAgentVmTemplateNotReplaced. The request relay-vm/image-7-a-way-free takes the protection off the
+# template, so that the next image can replace it, and relay-vm/image-7-d-image puts it back with that image. This alert comes when
+# 24 hours after it was loaded the template of before is still the one that is there. A merge does not end it and neither does an
+# approval, only the new image.
+#   - It goes by the day of the packages: `none` for the template of before, a day for every one after it, because the next image is the
+#     first with a state of Ubuntu's archives. The label stays at `none` while the new image is built and when its build has failed. The
+#     driver makes the day with strptime and writes `unknown` for what is no date (relay_agent_vm_job.py, image_days), so the form of a day
+#     is enough here.
+#   - No word is not "replaced", and neither is a word that is no day: without the label, without the ConfigMap or without
+#     kube-state-metrics the hours run on. So when the new image is there and its label is gone for 24 hours, the alert comes as well. That
+#     is known, and its text then names the CronJob whose last run to read.
+#   - It goes by the image alone. So it also comes when the protection was not off at all, and it goes on when the protection came back
+#     without a new image.
+#   - What holds the 24 hours: the state of `for`, which Prometheus keeps on its own volume (`storageSpec` in kube-prometheus-stack.yaml).
+#     It takes it up again after a stop of up to one hour; that is its default, and nothing here changes it. After a longer stop, or when
+#     the group or the alert gets another name, the hours begin again. So the time of the merge is on the operator's sheet too: this alert
+#     is the second hold and not the only one.
+# After the trial on the new image an ordinary request of relay#1051 takes it out again: the second group, its fixtures, its case in
+# alertmanager-routes.test.txt, its test, and the words on it here, in kustomization.yaml and in the runbook.
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -76,3 +96,17 @@ spec:
           annotations:
             summary: "Nothing says how old the image is that new agent VMs are made from. Nothing to do at night. By day: read the last run of the image's CronJob."
             description: "There may be an image, but there is no valid word on its age: the day of its Ubuntu image or that of its packages cannot be read, or no run of the CronJob {{ $labels.cronjob }} has ended well for a day. It may be older than it may get. To do: `kubectl -n {{ $labels.namespace }} logs -l app.kubernetes.io/name={{ $labels.cronjob }} --tail=50`, and what the last line means is in docs/runbooks/relay-agent-vm-image.md \"Nothing says how old the image is\"."
+    # For one image only, see the head of this file.
+    - name: relay-agent-template-not-replaced
+      rules:
+        - alert: RelayAgentVmTemplateNotReplaced
+          expr: |
+            absent(
+              kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_packages=~"20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"}
+            )
+          for: 24h
+          labels:
+            severity: warning
+          annotations:
+            summary: "The agent VMs' template may be without its protection: after 24 hours the new image that it was taken off for is not there. Nothing to do at night. By day: bring the protection back."
+            description: "For 24 hours ConfigMap {{ $labels.configmap }} has not named a new image, or nothing says what it names. When the request relay-vm/image-7-a-way-free was merged and its plan applied, the template is without its protection. To do then: a pull request that sets `protection` under `template` of kubernetes/infra/relay-agent-identity/site.yaml back to true, and then the approval of its plan, as in docs/runbooks/relay-agent-vm-image.md \"A new image of the same relay release\". When that plan was not applied, there is nothing to bring back: where the line says false, an ordinary pull request sets it back to true. When that line says true already, the approval is missing, or the build of the new image has not ended: read the plan that waits and the last run of the CronJob relay-agent-vm-image-build. This alert goes by the image alone: when the protection is back without a new image, take the alert out."

@@ -55,7 +55,7 @@ BASE="${BASE_CERTIFICATE:-edge-wildcard}"
 STAGED="${STAGED_DIR:-/certs-staged}"
 WORK="$STAGED/.work" # outside sites/: Caddy imports nothing from here
 VET_TLS="${VET_TLS_ADDRESS:-127.0.0.1:2443}"   # names_ok's throwaway Caddy, localhost only: no port the pod's
-VET_HTTP="${VET_HTTP_ADDRESS:-127.0.0.1:2080}" # Caddy listens on (8443, 8080-8082, 9180, 2019)
+VET_HTTP="${VET_HTTP_ADDRESS:-127.0.0.1:2080}" # Caddy listens on (8443, 8444, 8080-8082, 9180, 2019)
 OUT_DIR=/config/reloader
 mkdir -p "$OUT_DIR" "$STAGED/sites" "$WORK"
 
@@ -97,13 +97,14 @@ base_names() {
 }
 
 # site_names <certificate>: the names the zone's site serves, from its address line, which render.py writes as
-# `https://<name>:8443, https://<name>:8443 {` (scripts/tests/test_edge_render.py holds it to that); nothing when
+# `https://<name>:8443, https://<name>:8443 {`, or :8444 for an App zone's site (the apps listener;
+# scripts/tests/test_edge_render.py holds it to that); nothing when
 # the site file is missing. A wildcard site's name is the wildcard itself (*.c1.sandbox.chifor.me), so names_ok asks
 # for exactly that name: only a certificate carrying that wildcard covers it, not one for a single label under it.
 site_names() {
 	[ -f "$SITES_SRC/site-$1.caddy" ] || return 0
 	sed -n '/^https:\/\/.* {$/{s/ {$//;s/,/ /g;p;q;}' "$SITES_SRC/site-$1.caddy" | tr ' ' '\n' |
-		sed -n 's#^https://\([^:/]*\):8443$#\1#p'
+		sed -n 's#^https://\([^:/]*\):844[34]$#\1#p'
 }
 
 # names_ok <pem> <names>: does the pair's certificate cover EVERY one of the names? Checked the way a

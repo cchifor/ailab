@@ -1,0 +1,17 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# gitea-light-release N: runs as root after every stop of slot N (ExecStopPost=+), also after a failed start.
+# After a job Gitea has already deleted the registration; after a stop while idle the row stays offline in
+# Gitea with no token left on the VM (docs/runbooks/ci-runners.md, "Light pool": orphan rows).
+set -euo pipefail
+n="${1:-}"
+case "$n" in '' | *[!0-9]*) echo "gitea-light-release: slot number expected, got '$n'" >&2; exit 2 ;; esac
+rm -f -- "/var/lib/gitea-light/$n/.runner"
+# The back-off. The unit restarts one second after a stop, which is right after a job (act_runner exits 0).
+# After a failure (a refused prepare, a daemon that exits non-zero or crashes) wait first, so a slot that
+# fails after registering does not register a new runner every second. systemd sets SERVICE_RESULT; a stop
+# by systemctl is "success". The wait stays inside the unit's TimeoutStopSec.
+if [ "${SERVICE_RESULT:-success}" != success ]; then
+	echo "gitea-light-release $n: the slot ended with ${SERVICE_RESULT} (${EXIT_CODE:-}/${EXIT_STATUS:-}); next start in {{ gitea_light_failure_backoff }} s" >&2
+	sleep {{ gitea_light_failure_backoff }}
+fi

@@ -18,6 +18,16 @@
       See docs/runbooks/ci-runners.md.
   no_log: true
 
+# A VM of the light pool (gitea_light_runner) runs only light jobs: a heavy instance there would put trusted
+# push jobs on the same kernel as the light slots. docs/runbooks/ci-runners.md, "Light pool".
+- name: Assert this VM is not a light-pool VM
+  ansible.builtin.assert:
+    that:
+      - not (gitea_light_runner_enabled | default(false) | bool)
+    fail_msg: >-
+      {{ inventory_hostname }} has gitea_light_runner_enabled: true, so the heavy act_runner must not run here.
+      Set gitea_runner_enabled: false in its host_vars, or take it out of the light pool first (the runbook's rollback).
+
 - name: Assert the shutdown drain budget is a positive whole number of minutes
   ansible.builtin.assert:
     that:

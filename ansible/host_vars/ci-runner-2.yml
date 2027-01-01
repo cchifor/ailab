@@ -10,3 +10,11 @@ gitea_runner_fstrim_window_end: "01:45"
 # was a cold ~34 GiB Rust target rebuild). Why and the rollout order: docs/runbooks/ci-runners.md,
 # "workbricks push runners". Every other job keeps running on self-hosted-hv here.
 gitea_runner_extra_labels: [workbricks-pr]
+
+# The light runner pool has this VM to itself (docs/runbooks/ci-runners.md, "Light pool"): the heavy role is
+# off here, and gitea_light_runner (the second play of gitea-runners.yml) converts what it left. The conversion
+# runs only from `just gitea-light-runners` (after the drain; the role refuses while the heavy act_runner has a
+# job): until then any other run, a plain `just gitea-runners` too, leaves this VM as it is. The heavy settings
+# above stay for the trim window, which keeps running, and for a way back (the runbook's rollback).
+gitea_runner_enabled: false
+gitea_light_runner_enabled: true

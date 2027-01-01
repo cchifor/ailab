@@ -144,8 +144,19 @@ the branch, commits and pushes, so the copies are reviewed in the same diff as t
 python3 scripts/relay_agent_site.py patch job.log | git apply --index
 ```
 
-The job names the number of rows and the sum of the patch. When the log has lost a row, the command says `NOT WHOLE` and gives nothing, so
-nothing is applied. Then the job runs again.
+The job names the number of rows and the sum of the patch, and below the patch it says `The log is whole up to here.` When the log has lost a
+row, the command says `NOT WHOLE` and gives nothing, so nothing is applied. Then whoever holds the branch:
+
+1. starts the job `relay-agent-site-render` again, on the page of its run in the forge;
+2. saves the new log, and runs the command again.
+
+When it is not whole a second time, or when the job itself says that it prints no patch, it is not chance. Then the files come from the
+programs that write them, on a clean checkout of the branch. **The steps of the job are the one place that says which programs, and in which
+order:** the job `relay-agent-site-render` in `.gitea/workflows/relay-agent-site-render.yaml`, with its `env`. They write the lock files of the
+modules, the packet-filter table, what follows from the pinned relay release, and last the site files. Each step says when it has nothing to
+do, so none is left out. The one of the relay release fetches the signed guest artifact and verifies its signature before it writes, and no
+other program writes what it does. Of the last step only the `render` commands are needed. All of it goes into one commit, and the next run
+of the job compares it. The pull request says that it was so.
 
 The job can only read, and pushes nothing. So no head changes under an approval, a held pull request keeps its label, and
 the checks start by themselves with that push. The patch also has the provider lock files of the modules, the outer-filter table

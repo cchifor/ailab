@@ -1,0 +1,6 @@
+# relay-trial-create: makes cchifor/relay-trial, private and empty but for a README (docs/runbooks/relay-trial.md). Only that:
+# relay-trial.ops brings it to its recorded state. RUN BOTH THROUGH scripts/relay_trial_bot.sh, after it has created the bot.
+#   scripts/gitea-owner-op.sh scripts/owner-ops/relay-trial-create.ops   # dry run
+# It takes 201 and nothing else. A 409 says that a repository of this name is there: somebody made it, and it stays as it is.
+# scopes: write:organization,write:repository
+POST /orgs/cchifor/repos relay-trial-create.json 201
