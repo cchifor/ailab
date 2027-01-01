@@ -18,8 +18,16 @@ kind: Kustomization
 #                               backend/app/config.py at the pinned commit). All three keys are required. Its metadata
 #                               carries the label velero.io/exclude-from-backup: "true", so Velero leaves it out of every
 #                               backup.
-# Rotating one: generate the new value off the workstation and re-encrypt the file (NIBE_OIDC_CLIENT_SECRET together
-# with Keycloak's copy, as docs/runbooks/keycloak.md "Client-secret rotation" orders it).
+# The namespace nibe is not declared here: its one owner is the live unit nibe-operator
+# (infrastructure/nibe-operator/namespace.yaml), which nibe-git-auth dependsOn.
+# Both files, and keycloak-secrets' new key, were written by stock sops 3.13 (`sops encrypt`; `sops set --value-stdin`),
+# so their sops blocks have the layout of the other 3.13 files under kubernetes/apps; each decrypts with its MAC verified
+# (sops 3.9.4 and 3.13.1). test_nibe_manifests checks the namespace chain and the layout.
+# Rotating: generate the new value off the workstation and re-encrypt the file. NIBE_OIDC_CLIENT_SECRET changes together
+# with Keycloak's copy, in the order docs/runbooks/keycloak.md "Client-secret rotation" gives. NIBE_SETTINGS_ENCRYPTION_KEY
+# is not a credential to rotate on a schedule: it decrypts the heat-pump credential the app keeps on its volume, so after
+# a new key that credential cannot be read, and the owner enters it again in the app's settings (docs/runbooks/nibe.md,
+# "After a restore"). Change it only together with that step.
 #
 # THE LABEL GOES INTO nibe-auth.sops.yaml ITSELF, in the Secret's own metadata, not into a kustomize patch or `labels`
 # here: the label belongs with the Secret's own definition, so no patch can drop it.

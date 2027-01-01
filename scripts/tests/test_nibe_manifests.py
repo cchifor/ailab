@@ -726,6 +726,42 @@ class FluxUnit(unittest.TestCase):
         self.assertEqual(auth["decryption"], {"provider": "sops", "secretRef": {"name": "sops-age"}})
         self.assertEqual(auth["dependsOn"], [{"name": "nibe-operator"}])  # nibe-auth lands in the nibe namespace
 
+    def test_the_namespace_is_there_before_the_bootstrap(self):
+        # nibe-auth is applied into namespace nibe by nibe-git-auth. The namespace has one owner, the live unit
+        # nibe-operator (namespace.yaml), which nibe-git-auth waits for; the bootstrap declares no Namespace.
+        op = one(CLUSTER / "nibe-operator.yaml", "Kustomization")["spec"]
+        self.assertFalse(suspended(op))
+        self.assertEqual(op["path"], "./kubernetes/apps/infrastructure/nibe-operator")
+        self.assertIn("namespace.yaml", yaml.safe_load((OPS / "kustomization.yaml").read_text(encoding="utf-8"))["resources"])
+        self.assertEqual(one(OPS / "namespace.yaml", "Namespace")["metadata"]["name"], "nibe")
+        self.assertIn({"name": "nibe-operator"}, one(CLUSTER / "nibe-git-auth.yaml", "Kustomization")["spec"]["dependsOn"])
+        for path in sorted(bootstrap_listed()):
+            with self.subTest(path):
+                self.assertEqual([d for d in docs(BOOTSTRAP / path) if d.get("kind") == "Namespace"], [])
+        for path, d in nibe_auth_declarations(BOOTSTRAP):
+            self.assertEqual(d["metadata"].get("namespace"), "nibe", path)
+
+    def test_the_sops_blocks_have_the_layout_flux_decrypts(self):
+        # The sops block of each bootstrap file and of keycloak-secrets has the key set that sops 3.10 and later writes,
+        # which every other file those versions wrote under kubernetes/apps has (Flux decrypts them): age,
+        # encrypted_regex, lastmodified, mac, version. encrypted_regex is .sops.yaml's rule for *.sops.yaml.
+        def block(path):
+            return [d.get("sops") for d in docs(path) if isinstance(d, dict) and d.get("sops")][0]
+
+        def newer(v):
+            return tuple(int(x) for x in str(v).split(".")[:2]) >= (3, 10)
+
+        others = {frozenset(block(p)) for p in (ROOT / "kubernetes/apps").rglob("*.sops.yaml")
+                  if p.parent not in (BOOTSTRAP, KEYCLOAK) and newer(block(p).get("version", "0"))}
+        self.assertEqual(others, {frozenset({"age", "encrypted_regex", "lastmodified", "mac", "version"})})
+        for path in [BOOTSTRAP / p for p in sorted(bootstrap_listed())] + [KEYCLOAK / "keycloak-secrets.sops.yaml"]:
+            with self.subTest(path.name):
+                b = block(path)
+                self.assertIn(frozenset(b), others)
+                self.assertEqual(b["encrypted_regex"], "^(data|stringData)$")
+                for entry in b["age"]:
+                    self.assertEqual(set(entry), {"recipient", "enc"})
+
     def test_the_suspends_follow_the_activation(self):
         # PR #3034, Order: step 3 lists nibe-auth and the deploy key, lists realm-nibe.json with its secret, and resumes
         # nibe-git-auth; step 5 resumes the GitRepository nibe and the Kustomization nibe together, with the smoke

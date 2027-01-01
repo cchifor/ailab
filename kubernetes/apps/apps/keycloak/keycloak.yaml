@@ -39,7 +39,7 @@ spec:
           args: ["start", "--import-realm"]
           envFrom:
             - secretRef:
-                name: keycloak-secrets # KC_BOOTSTRAP_ADMIN_*, KC_DB_PASSWORD, RELAY_OIDC_CLIENT_SECRET, LLM_ROUTER_OIDC_CLIENT_SECRET
+                name: keycloak-secrets # KC_BOOTSTRAP_ADMIN_*, KC_DB_PASSWORD, RELAY_/LLM_ROUTER_/NIBE_OIDC_CLIENT_SECRET
           env:
             # realm-nibe.json's ${NIBE_OIDC_CLIENT_SECRET}, by a REQUIRED reference (no `optional`): without the key
             # the pod does not start, so the import never stores the literal placeholder as the client secret.
