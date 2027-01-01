@@ -2,11 +2,13 @@
 # site by a commit"). Path and picture: kubernetes/apps/relay-agent-pairing.
 #
 # SHIPPED SUSPENDED, AND THIS LINE IS THE SWITCH of the whole path: while it says true the review workflow reads nothing and
-# proposes nothing. The change that turns it on (R2) comes after the agent's namespace exists, gives the approver in
-# kubernetes/apps/relay-agent-pairing/approver.yaml and includes kubernetes/components/relay-vm-site-approvals in the hub's
-# overlay; `scripts/relay_agent_pairing.py check` refuses one without the others.
+# proposes nothing. The change that turns it on (R2) comes after the agent's namespace exists, and it needs an approver, whom
+# the owner names with `scripts/relay_agent_pairing.py approver`, and kubernetes/components/relay-vm-site-approvals in the hub's
+# overlay; the script's `check` refuses one without the others.
 #
-# dependsOn relay-agent-release: its namespace, its default-deny policy and the report that serves the result.
+# dependsOn:
+#   relay-agent-release   its namespace, its default-deny policy and the report that serves the result
+#   relay-agent-runtime   the agent's namespace, in which the collector's Role is. One merge turns the two on
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization
 metadata:
@@ -18,6 +20,7 @@ spec:
   timeout: 5m
   dependsOn:
     - name: relay-agent-release
+    - name: relay-agent-runtime
   sourceRef:
     kind: GitRepository
     name: relay-agent-verified # signed by the forge: relay-agent-source.yaml
