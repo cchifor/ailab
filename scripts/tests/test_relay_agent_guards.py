@@ -398,8 +398,10 @@ class TheAgent(Policies):
         self.assertLessEqual({client, given["origin"].split("/")[2].split(":")[0]}, named)
         self.assertNotIn(client + "-client", named, "the hub's certificate comes with its component, and not from the installer")
         self.assertEqual(guards.AGENT["namespace"], runtime.manifests(REPO)["agent_namespace"])
-        # The Proxmox token is written by External Secrets, and it is mounted in the agent's own pod.
-        self.assertEqual(self.rules.count(runtime.REFERENCES["proxmoxTokenSecret"]), 2)
+        # The Proxmox token has one writer, External Secrets, and it is mounted in the agent's own pod.
+        token = runtime.REFERENCES["proxmoxTokenSecret"]
+        self.assertEqual(self.rules.count(token), 1)
+        self.assertIn(f"proxmox-token secret {token}", guards.AGENT["volumes"])
 
     def test_the_agents_ways_are_those_of_the_installers_input(self):
         """What the installer makes the agent's network policies of is what the guard admits. What the API server makes of the rules: the
