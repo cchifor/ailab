@@ -41,15 +41,20 @@ length or an HTTP status is shown.
    new dated name, with the same four scopes: `gitea admin user generate-access-token --username workstation-bot
    --token-name ws-<YYYYMMDD> --scopes write:repository,write:issue,read:organization,read:user --raw`. Check
    that `GET /api/v1/user` answers 200 with it.
-2. Store it in the workstation's git credential helper with `git credential approve`. Check that
-   `git credential fill` returns the new value (compare it, do not print it) and that
-   `scripts/gitea-api.sh GET /user` answers 200 as `workstation-bot`.
-3. If a check in step 1 or 2 fails, put the old token back with `git credential approve` and stop. The old token
-   is still valid; delete the new one as in step 4.
+2. First keep the old token: read it with `git credential fill` into a shell variable (not printed), and check that
+   it is not empty and that `GET /api/v1/user` answers 200 with it. `git credential approve` replaces the stored
+   entry for the host and user, and Gitea never shows a token again, so this variable is the only copy for steps 3
+   and 4. Then store the new token with `git credential approve`. Check that `git credential fill` returns the new
+   value (compare it, do not print it) and that `scripts/gitea-api.sh GET /user` answers 200 as `workstation-bot`.
+3. If a check in step 1 fails, nothing was stored: delete the new token as in step 4 and stop. If a check in step 2
+   fails, put the old token back from the variable with `git credential approve`, check that
+   `scripts/gitea-api.sh GET /user` answers 200 again, delete the new one as in step 4, `unset` the variable and stop:
+   the old token is still valid.
 4. Only then delete the old token by its id and name on the infra-pg primary, database `gitea`: select it first
    (`select id, name from access_token where uid=90 and name='<old name>'`), then
-   `delete from access_token where id=<id> and name='<old name>'`. Check that its next use answers 401. Gitea
-   re-reads a token's row on every use, so the delete takes effect at once.
+   `delete from access_token where id=<id> and name='<old name>'`. Check with the variable that the old token's next
+   use answers 401, then `unset` the variable. Gitea re-reads a token's row on every use, so the delete takes effect
+   at once.
 5. Change the name in the `workstation-bot` row. Other runbooks point at that row and do not name the token.
 
 The read-only `ws-converge-*` token of the WSL converge clone is separate and not part of this. The last rotation:
