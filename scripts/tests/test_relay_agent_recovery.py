@@ -35,8 +35,9 @@ def result(outcome, operation=DELETE, **more):
 
 
 EXPIRED = result("unknown", code="offer-expired")
-# What the agent writes when its pod is deleted while it waits for the end of a delete: the stop signal ends the wait (relay,
-# packages/vm-agent/daemon.ts, `sleep`; tests/vm-agent-daemon.test.ts has the same for a create).
+# What the agent can write when its pod is deleted while it waits for the end of a delete: the stop signal ends the pause between two reads
+# (relay, packages/vm-agent/daemon.ts, `sleep`; tests/vm-agent-daemon.test.ts has the same for a create). The last two lines are shortened:
+# Relay's have `ts` too, and the first of them the `incarnationId`. The Job reads neither.
 STOPPED = (result("unknown", code="executor-fault"), '{"event":"admission_halted","code":"stopped"}', '{"event":"exited","code":"stopped"}')
 # Ends of a delete that do not say that the VM is gone, at least one of each such outcome (relay, packages/vm-agent/executor.ts).
 OTHER_ENDS = (EXPIRED, STOPPED[0], result("unknown", code="operation-unresolved"), result("failed", code="operation-failed"),
