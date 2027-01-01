@@ -60,7 +60,7 @@ variable "image_datastore_id" {
   type        = string
 }
 
-# ---- the image inputs (a change of image_sha256, source_commit or seed_version replaces the build VM) ----------
+# ---- the image inputs (a change of image_sha256, source_commit, seed_version or apt_snapshot replaces the build VM) ----
 
 variable "image_url" {
   description = "The Ubuntu 24.04 cloud image, at a dated release URL (not a `current` alias, whose content changes)."
@@ -89,6 +89,16 @@ variable "image_file_name" {
   validation {
     condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9._-]*\\.qcow2$", var.image_file_name))
     error_message = "image_file_name must be a plain file name ending in .qcow2."
+  }
+}
+
+variable "apt_snapshot" {
+  description = "The state of Ubuntu's archives that the build brings the packages of the image to: a UTC time of snapshot.ubuntu.com, for example 20261224T000000Z, or `none` for the packages that the Ubuntu image has. A change replaces the build VM."
+  type        = string
+
+  validation {
+    condition     = can(regex("^(none|[0-9]{8}T[0-9]{6}Z)$", var.apt_snapshot))
+    error_message = "apt_snapshot must be `none` or a UTC time in the form 20261224T000000Z."
   }
 }
 

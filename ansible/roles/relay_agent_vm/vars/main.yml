@@ -137,6 +137,12 @@ relay_agent_vm_units_off:
   - apt-daily-upgrade.service
   - unattended-upgrades.service
 
+# ---- the state of Ubuntu's archives during the build ----
+# The setting of apt that the build's seed writes before the first install (roles/relay_agent_vm_build_seed has the same path). It holds
+# apt to one state of the archives, and to that state for good: so tasks/checks.yml takes it away, and the image check fails on an
+# image that still has it. An agent that installs a package takes it from Ubuntu's archives as they are on that day.
+relay_agent_vm_apt_setting: /etc/apt/apt.conf.d/50relay-agent-vm-build
+
 # ---- operating-system packages that are not manifest tools ----
 # python3-debian: ansible's deb822_repository needs it on the target. apparmor: apparmor_parser, which checks and
 # loads the bwrap profile (the cloud image has it; a bare container does not).
@@ -473,7 +479,8 @@ relay_agent_vm_excluded_commands:
 #   * the sudo rule and the home of the user that cloud-init makes (relay_agent_vm_excluded_users below);
 #   * disk swap: the plan allows zram only. The role removes neither a swap file nor an fstab line; like a user
 #     key, one in a build machine means the base was wrong, and the image check fails;
-#   * an OpenBao agent's or server's configuration directory.
+#   * an OpenBao agent's or server's configuration directory;
+#   * the build's setting of apt (relay_agent_vm_apt_setting).
 relay_agent_vm_absent_paths:
   - /etc/netplan/50-cloud-init.yaml
   - /etc/ssh/sshd_config.d/50-cloud-init.conf
@@ -487,6 +494,7 @@ relay_agent_vm_absent_paths:
   - /etc/openbao-agent
   - /etc/openbao
   - /etc/vault.d
+  - /etc/apt/apt.conf.d/50relay-agent-vm-build
 # What tasks/exclusions.yml removes of the list above: cloud-init's leftovers only. The home goes with its user.
 relay_agent_vm_cloud_init_leftovers:
   - /etc/netplan/50-cloud-init.yaml

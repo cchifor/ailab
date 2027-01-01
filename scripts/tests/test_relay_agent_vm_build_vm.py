@@ -10,7 +10,7 @@ No QEMU, no Docker and no image here. Pinned:
   * a machine that was killed or that started again after the seal is not one that switched itself off;
   * a failure of any kind says in one start all that there is to know;
   * the build gets the commit from the job's shallow checkout, with real git;
-  * the machine has its disks where the build program looks for them;
+  * the machine has its disks where the build program looks for them, and the time of Ubuntu's archives on the one that has it on Proxmox;
   * each thing that is asked of the second start can fail, and that machine has a network card of its own;
   * what a killed run left is removed by the next one.
 
@@ -209,8 +209,8 @@ class Build(Over):
         super().setUp()
         self.guest.files.update({RESULT: verdict("running", "role", role_rc=-1), "/etc/machine-id": "f" * 32 + "\n"})
 
-    def attend(self):
-        return self.call(trial.build, job, SETTINGS, COMMIT, [], self.here / "seed.iso", self.here / "root.qcow2")
+    def attend(self, snapshot="none"):
+        return self.call(trial.build, job, SETTINGS, COMMIT, snapshot, [], self.here / "seed.iso", self.here / "root.qcow2")
 
     OFF, AGAIN = "[  512.345678] reboot: Power down\r\n", "[  512.345678] reboot: Restarting system\r\n"
     PANIC = "[  512.345678] Kernel panic - not syncing: why\r\n[  512.345679] Rebooting in 10 seconds..\r\n"
@@ -283,6 +283,24 @@ class Build(Over):
         self.assertIn("role: FAIL  no user key or credential file: /root/x\n", said, "also when the end of the log does not show it")
         self.assertIsNotNone(self.process.poll(), "no machine is left")
 
+    def test_an_image_with_the_packages_of_another_time_is_a_failure(self):
+        """The guest says which state of Ubuntu's archives it used. Here it read none from its disk, and the commit names one."""
+        self.guest.files[RESULT] = verdict("done", "wait-ack", apt_snapshot="none")
+        # Where it is taken the machine goes off, so that nobody waits for its seal.
+        self.guest.written = lambda path: path == ACK and setattr(self.process, "code", 1)
+        (good, _), said = self.attend("20261224T000000Z")
+        self.assertFalse(good)
+        self.assertIn('FAIL: apt_snapshot_differs {"used": "none", "wanted": "20261224T000000Z"}\n', said)
+        self.assertNotIn(ACK, self.guest.files)
+
+    def test_an_archive_that_does_not_answer_is_told_with_its_log(self):
+        self.guest.files[RESULT] = verdict("failed", "apt-snapshot")
+        self.guest.files[trial.LOGS + "apt-snapshot.log"] = "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/\n"
+        (good, _), said = self.attend("20261224T000000Z")
+        self.assertFalse(good)
+        self.assertIn('FAIL: apt_snapshot_failed {"apt_snapshot": "20261224T000000Z"}\n', said)
+        self.assertIn("---- apt-snapshot.log ----\nE: Failed to fetch https://snapshot.ubuntu.com/ubuntu/\n", said)
+
     def test_one_failure_says_all_that_there_is_to_know(self):
         """The role's last task whole and not the ones before it, what the guest answers, QEMU's own words and the console."""
         self.guest.files[RESULT] = verdict("failed", "role", role_rc=2)
@@ -314,7 +332,7 @@ class Build(Over):
         self.process.code = 1
         (good, _), said = self.attend()
         self.assertFalse(good)
-        for line in ("FAIL: vm_powered_off {}", "---- QEMU, which ended with 1 ----\nqemu: Property 'x' not found"):
+        for line in ('FAIL: no_guest_agent {"apt_snapshot": "none"}', "---- QEMU, which ended with 1 ----\nqemu: Property 'x' not found"):
             self.assertIn(line + "\n", said)
         with mock.patch.object(job, "attend_build", side_effect=ValueError("a fault")):
             (good, _), said = self.attend()
@@ -495,6 +513,21 @@ class TheMachine(unittest.TestCase):
         self.assertIn("-no-reboot", argv)
         self.assertIn("pc,accel=kvm", argv)
         self.assertNotIn("hostfwd", " ".join(argv), "nothing of the machine can be reached from outside")
+
+    def test_the_time_of_ubuntus_archives_is_the_serial_of_the_disk_with_the_release(self):
+        """As the template workspace gives it. The name of the disk stays, because it comes from `device_id`."""
+        for disk, serial in (((3, "release", "raw"), None), ((3, "release", "raw", None), None), ((3, "release", "raw", "20261224T000000Z"), "20261224T000000Z")):
+            argv = " ".join(map(str, trial.command("build", "root", {"disks": [disk], "seed": "seed.iso"})))
+            self.assertEqual([serial] if serial else [], re.findall(r"\bserial=([^, ]+)", argv))
+            self.assertRegex(argv, r"scsi-hd,bus=virtioscsi3\.0,channel=0,scsi-id=0,lun=3,drive=drive-scsi3,id=scsi3,device_id=drive-scsi3" +
+                             (f",serial={serial} " if serial else " "))
+        module = (ROOT / "kubernetes/infra/relay-agent-template/main.tf").read_text(encoding="utf-8")
+        self.assertRegex(module, r'interface    = "scsi3"\n +serial       = var\.apt_snapshot == "none" \? null : var\.apt_snapshot\n')
+        # What the trial gives, and what it expects back, are the commit's own site.yaml.
+        code = TRIAL.read_text(encoding="utf-8")
+        self.assertIn('snapshot = site["image"].get("apt_snapshot", job.NO_SNAPSHOT)\n', code)
+        self.assertIn('disk = (3, release, "raw", None if snapshot == job.NO_SNAPSHOT else snapshot)\n', code)
+        self.assertIn("build(job, settings, commit, snapshot, [disk], seed(commit), root)\n", code)
 
     def test_the_seed_is_the_roles_own_and_has_one_line_more(self):
         seed = loaded("relay_agent_vm_render_seed", TESTS / "render-seed.py")

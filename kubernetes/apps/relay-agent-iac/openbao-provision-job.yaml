@@ -101,6 +101,11 @@
 # heredoc, set *_DESIRED to the new normalised form, and set *_BASELINE to the OUTGOING *_DESIRED. A
 # change of the signing key's NAME is the same rule through a variable: set
 # RELAY_AGENT_HOST_SIGNING_KEY_PREVIOUS to the outgoing name in the same commit.
+#
+# THE WAY BACK of such a change is one plain revert, when a commit BEFORE it named the new form as *_LATER and
+# gave it to `guard` as the fourth argument. Without that the Job that the revert brings back refuses the form.
+# The commit that makes that form *_DESIRED drops *_LATER and the argument. So does the one that gives the change
+# up: a form that nobody is going to write is not accepted any longer.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -356,6 +361,9 @@ data:
     BOOTSTRAP_BASELINE='path"af/data/relay-agent-iac/pve-sdn"{capabilities=["create","update"]}path"af/data/relay-agent-iac/pve-vm"{capabilities=["create","update"]}path"af/data/relay-agent-vm/provider-test"{capabilities=["create","update"]}path"af/data/relay-agent-vm/provider"{capabilities=["create","update"]}path"af/data/relay-agent-iac/host-facts"{capabilities=["create","update"]}path"auth/token/lookup-self"{capabilities=["read"]}path"sys/capabilities-self"{capabilities=["update"]}path"auth/token/roles/relay-agent-iac-bootstrap"{capabilities=["read"]}path"auth/kubernetes/role/af-app-relay-agent-iac-sdn"{capabilities=["read"]}path"auth/kubernetes/role/af-app-relay-agent-iac-vm"{capabilities=["read"]}path"auth/kubernetes/role/af-app-relay-agent-vm-gate"{capabilities=["read"]}path"auth/kubernetes/role/relay-agent-host-signer"{capabilities=["read"]}path"af/metadata/relay-agent-iac/state-encryption-sdn"{capabilities=["read"]}path"af/metadata/relay-agent-iac/state-encryption-vm"{capabilities=["read"]}path"auth/token/revoke-self"{capabilities=["update"]}'
     # The outgoing form also read the definition of the token role that is no more.
     BOOTSTRAP_DESIRED="$(printf '%s' "$BOOTSTRAP_BASELINE" | sed 's|path"auth/token/roles/relay-agent-iac-bootstrap"{capabilities=\["read"\]}||')"
+    # The form of the change that comes next: it also reads the definition of the VM agent's login. After a revert of that
+    # change it is what stands in the vault, and this run takes that right back.
+    BOOTSTRAP_LATER="$(printf '%s' "$BOOTSTRAP_DESIRED" | sed 's|path"auth/kubernetes/role/relay-agent-host-signer"|path"auth/kubernetes/role/af-app-relay-vm-agent"{capabilities=["read"]}&|')"
     GATE_BASELINE='path"af/data/relay-agent-vm/provider-test"{capabilities=["read"]}'
     GATE_DESIRED="$GATE_BASELINE"
     signer_form() { # <key name>
@@ -375,7 +383,7 @@ data:
       echo "cannot list policies; aborting rather than writing blind" >&2
       exit 1
     }
-    guard() { # <policy> <baseline> <desired>
+    guard() { # <policy> <baseline> <desired> [<the form of a later change>]
       if echo "$POLICY_LIST" | grep -q "\"$1\""; then
         prev="$(bao policy read "$1")" || {
           echo "policy $1 exists but could not be read; aborting rather than writing blind" >&2
@@ -385,7 +393,9 @@ data:
         echo "$prev"
         echo "--- end existing policy ---"
         prev_norm="$(printf '%s\n' "$prev" | normalise)"
-        if [ "$prev_norm" != "$2" ] && [ "$prev_norm" != "$3" ]; then
+        if [ "$prev_norm" = "${4:-$3}" ] && [ "$prev_norm" != "$3" ]; then
+          echo "LATER FORM: policy $1 has the form that this Job names as a later one; this run writes the form of this commit"
+        elif [ "$prev_norm" != "$2" ] && [ "$prev_norm" != "$3" ]; then
           echo "REFUSING: policy $1 does not match the reviewed baseline or the desired" >&2
           echo "document. Something changed it outside git. Reconcile" >&2
           echo "kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml with the policy printed above" >&2
@@ -400,7 +410,7 @@ data:
     guard "$SDN_POLICY" "$SDN_BASELINE" "$SDN_DESIRED"
     guard "$VM_POLICY" "$VM_BASELINE" "$VM_DESIRED"
     guard "$GATE_POLICY" "$GATE_BASELINE" "$GATE_DESIRED"
-    guard "$BOOTSTRAP_POLICY" "$BOOTSTRAP_BASELINE" "$BOOTSTRAP_DESIRED"
+    guard "$BOOTSTRAP_POLICY" "$BOOTSTRAP_BASELINE" "$BOOTSTRAP_DESIRED" "$BOOTSTRAP_LATER"
     guard "$SIGNER_POLICY" "$SIGNER_BASELINE" "$SIGNER_DESIRED"
     guard "$KEY_POLICY" "$KEY_BASELINE" "$KEY_DESIRED"
 

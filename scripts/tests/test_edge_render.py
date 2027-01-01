@@ -48,6 +48,15 @@ INTENDED = {
     "sandbox-c1-apps": "new",
     # new (2026-12-30): Tracerig's demo console, private LAN admin tier behind Authelia; never in the tunnel.
     "tracerig": "new",
+    # new (2026-12-31, owner decisions): the NIBE heat-pump app, Access-gated in the tunnel like proxmox, with its own
+    # Keycloak login; cloudflared routes it to the proxy's tunnel listener. Not in the October fixture.
+    "nibe": "new",
+}
+# Path routes added to a frozen host after the frozen routing, each with its reason. cloudflared.yaml carries the same
+# rules today (Parity.test_id_routes_match_todays_connector).
+ROUTES_ADDED = {
+    # 2026-12-31: realm nibe (apps/keycloak/realm-nibe.json), the NIBE heat-pump app's own login.
+    "id": [("^/realms/nibe(/|$)", "http://keycloak.keycloak.svc.cluster.local:80")],
 }
 # Backends renumbered after the frozen routing: C1 (2026-12-30) moves dev-worker-1..4 to the Lab VLAN 3 at the same
 # host number, one batch at a time, so each dw terminal's backend is its frozen Home address until its worker moves,
@@ -1748,16 +1757,32 @@ class Parity(unittest.TestCase):
                 frozen_routes.append((r["path"], r["service"]))
             ours = [(rt["match"]["path_regexp"], h["backend"]["url"] if rt["to"] == "default" else rt["to"])
                     for rt in h.get("routes") or []]
-            # the SAME routes in the SAME order: an extra route (say ^/admin/ on id) is a failure
-            self.assertEqual(ours, frozen_routes, f"{host}: path routes differ from cloudflared's")
+            # the SAME routes in the SAME order: an extra route (say ^/admin/ on id) is a failure, unless ROUTES_ADDED
+            # lists it
+            added = ROUTES_ADDED.get(name, [])
+            for r in added:
+                self.assertIn(r, ours, f"{host}: ROUTES_ADDED names {r}, which the registry does not route")
+            self.assertEqual([r for r in ours if r not in added], frozen_routes, f"{host}: path routes differ from cloudflared's")
             if not origin.get("httpHostHeader") and "originServerName" not in origin:
                 self.assertNotIn("host_header", h["backend"], f"{host}: Host override not in cloudflared")
                 if INTENDED.get(name) != "host-sni":
                     self.assertNotIn("tls_server_name", h["backend"], f"{host}: SNI override not in cloudflared")
 
+    def test_id_routes_match_todays_connector(self):
+        """id.chifor.me's realm allowlist is the same on both paths: the registry's routes (the proxy's listeners) and
+        today's cloudflared rules, path by path in the same order, each to Keycloak, the catch-all 404 after them."""
+        h = self.reg["hosts"]["id"]
+        ours = [(rt["match"]["path_regexp"], h["backend"]["url"]) for rt in h["routes"] if rt["to"] == "default"]
+        self.assertEqual(len(ours), len(h["routes"]), "id: a route that is not to the backend")
+        rules = [r for r in cloudflared_ingress() if r.get("hostname") == "id.chifor.me"]
+        allow = [(r["path"], r["service"]) for r in rules if "path" in r and not r["service"].startswith("http_status")]
+        self.assertEqual(allow, ours)
+        self.assertEqual(rules[-1], {"hostname": "id.chifor.me", "service": "http_status:404"})
+        self.assertEqual(h["routes_default"], "404")
+
     def test_access_gated_set(self):
         """The hosts Cloudflare Access gates today (access.tf) are exactly the access_gated ones."""
-        gated = {"dw1", "dw2", "dw3", "dw4", "k8s", "hubble", "dsh", "pi", "proxmox", "qnap", "prometheus",
+        gated = {"dw1", "dw2", "dw3", "dw4", "k8s", "hubble", "dsh", "pi", "nibe", "proxmox", "qnap", "prometheus",
                  "alertmanager", "openbao"}
         ours = {n for n, h in self.reg["hosts"].items() if h["access_gated"]}
         self.assertEqual(ours, gated)

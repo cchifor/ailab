@@ -96,10 +96,19 @@ REFUSE = [
      "a mapping key where a `- ` list item is expected"),
 ]
 
+# The route that puts all units of one cause into one message, as it must stand. amtool shows no grouping, and without this route
+# the alert would still reach ntfy-low, by the root.
+FLUX_ROUTE = ("            - receiver: ntfy-low\n"
+              "              matchers: ['alertname = \"FluxUnitNotReady\"']\n"
+              "              group_by: ['alertname']\n"
+              "              group_wait: 15m\n"
+              "              group_interval: 1h\n")
+
 # (name, [(old, new)...], lines the cut config must contain exactly). Every case must also summarise the three
 # receivers.
 ACCEPT = [
     ("the file as it is", [], []),
+    ("the route of FluxUnitNotReady, as one block", [(FLUX_ROUTE, FLUX_ROUTE)], []),  # its anchor is the check
     ("a header comment, then a leading `---`",
      [("apiVersion: helm.toolkit", "# yaml-language-server: $schema=https://example.test/s.json\n---\n"
                                    "apiVersion: helm.toolkit")], []),

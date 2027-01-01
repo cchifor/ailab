@@ -1,18 +1,24 @@
-# The image that new Relay agent VMs are made from (relay#1051): the Ubuntu image in it is older than it may get, or nothing says how old
-# it is. Every VM that is made from the image starts with the packages of the Ubuntu image in it, so the day of that one says when a newer
-# image is due.
+# The image that new Relay agent VMs are made from (relay#1051): the Ubuntu image in it is older than it may get, its packages are, or
+# nothing says how old they are. The build brings the packages of Ubuntu's image to one state of Ubuntu's archives, the one that
+# `apt_snapshot` of site.yaml names; with `none` they are those of the Ubuntu image. The kernel is always the one of the Ubuntu image. Every
+# VM that is made from the image starts with both, so the two days say when a newer image is due.
 # What to do: docs/runbooks/relay-agent-vm-image.md, "How old an image gets". Fixtures: relay-agent-image-rules.test.yaml.
 #
-# WHO COUNTS THE DAYS. Not this file. The CronJob that builds the image runs every 5 minutes. When the image is there it writes the day of
-# the Ubuntu image that the template was built from on ConfigMap relay-agent-vm-image, once. Every run that ends well compares that day
-# with `build.max_age_days` of jobs.json (kubernetes/apps/relay-agent-jobs/probe-config.yaml) and writes one word beside it: `fresh`,
-# `old` or `unknown`. kube-state-metrics exports both. So the limit is a number in one place, and here is no arithmetic with it.
+# WHO COUNTS THE DAYS. Not this file. The CronJob that builds the image runs every 5 minutes. When the image is there it writes two days on
+# ConfigMap relay-agent-vm-image, once: that of the Ubuntu image that the template was built from, and that of the state its packages were
+# brought to. Every run that ends well compares them with `build.max_age_days` and `build.max_packages_age_days` of jobs.json
+# (kubernetes/apps/relay-agent-jobs/probe-config.yaml) and writes one word beside each: `fresh`, `old` or `unknown`; for the packages
+# `none` when they are those of the Ubuntu image. kube-state-metrics exports all four. So each limit is a number in one place, and here is
+# no arithmetic with it.
 #
-# NO WORD IS NOT "FRESH". The second alert comes unless the word is `fresh` or `old` AND a run ended well within the last day: a word
-# that nobody renews says nothing about today.
+# TWO ALERTS ON AGE, because each has an act of its own. A newer state of the archives is there on any day; a newer Ubuntu image, and with
+# it another kernel, only when Ubuntu publishes one.
 #
-# WHEN THEY BEGIN: with the first image. Before that there is no CronJob or no image-state, and nothing can be old. The second one also
-# waits while the build VM is building or has failed. The word on the last image stays through a new build, so the first one goes on until
+# NO WORD IS NOT "FRESH". The third alert comes unless both words are an answer AND a run ended well within the last day: a word that
+# nobody renews says nothing about today.
+#
+# WHEN THEY BEGIN: with the first image. Before that there is no CronJob or no image-state, and nothing can be old. The third one also
+# waits while the build VM is building or has failed. The words on the last image stay through a new build, so the first two go on until
 # there is another. A deleted ConfigMap comes back from Flux without the labels, and a run writes them again when it finds the image that
 # main names.
 #
@@ -38,8 +44,19 @@ spec:
             severity: warning
           annotations:
             summary: "New agent VMs are made from an image with the Ubuntu image of {{ $labels.label_relay_agent_jobs_image_ubuntu }}, and that is older than it may get. Nothing to do at night. By day: look whether Ubuntu has a newer one, and ask for a new image."
-            description: "The Ubuntu image in the template is of {{ $labels.label_relay_agent_jobs_image_ubuntu }}, and every VM made from it starts with the packages of that day. Look first at https://cloud-images.ubuntu.com/releases/noble/ : while it has no release-<day> after that day, there is nothing to do but to wait for one. To do: a pull request that names the newest, the three lines url, sha256 and file_name of `image` in kubernetes/infra/relay-agent-identity/site.yaml. What goes before it and after it: docs/runbooks/relay-agent-vm-image.md \"A new image of the same relay release\"."
-        # The CronJob is there; unless its word is there and a run ended well within the last day; unless there is no image.
+            description: "The Ubuntu image in the template is of {{ $labels.label_relay_agent_jobs_image_ubuntu }}, and every VM made from it starts with the kernel of that day, and with its packages too while `apt_snapshot` is `none`. Look first at https://cloud-images.ubuntu.com/releases/noble/ : while it has no release-<day> after that day, there is nothing to do but to wait for one. To do: a pull request that names the newest, the three lines url, sha256 and file_name of `image` in kubernetes/infra/relay-agent-identity/site.yaml. What goes before it and after it: docs/runbooks/relay-agent-vm-image.md \"A new image of the same relay release\"."
+        - alert: RelayAgentVmImagePackagesOld
+          expr: |
+            max by (namespace, configmap, label_relay_agent_jobs_image_packages) (
+              kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_packages_age="old"}
+            )
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "New agent VMs are made from an image whose packages are Ubuntu's of {{ $labels.label_relay_agent_jobs_image_packages }}, and that is older than it may get. Nothing to do at night. By day: name a newer time in `apt_snapshot`, and ask for a new image."
+            description: "The packages in the template are those that Ubuntu's archives held on {{ $labels.label_relay_agent_jobs_image_packages }}, and every VM made from it starts with them. To do: a pull request that moves `apt_snapshot` of `image` in kubernetes/infra/relay-agent-identity/site.yaml to a newer time, for example the end of yesterday; Ubuntu's snapshot archive has every one. What goes before it and after it: docs/runbooks/relay-agent-vm-image.md \"A new image of the same relay release\"."
+        # The CronJob is there; unless its words are there and a run ended well within the last day; unless there is no image.
         - alert: RelayAgentVmImageAgeUnknown
           expr: |
             max by (namespace, cronjob) (
@@ -47,7 +64,7 @@ spec:
             )
               unless on (namespace)
             (
-              kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_age=~"fresh|old"}
+              kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_age=~"fresh|old", label_relay_agent_jobs_image_packages_age=~"fresh|old|none"}
                 and on (namespace)
               (time() - kube_cronjob_status_last_successful_time{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"} < 86400)
             )
@@ -58,4 +75,4 @@ spec:
             severity: warning
           annotations:
             summary: "Nothing says how old the image is that new agent VMs are made from. Nothing to do at night. By day: read the last run of the image's CronJob."
-            description: "There may be an image, but there is no valid word on its age: its Ubuntu image has no readable day, or no run of the CronJob {{ $labels.cronjob }} has ended well for a day. It may be older than it may get. To do: `kubectl -n {{ $labels.namespace }} logs -l app.kubernetes.io/name={{ $labels.cronjob }} --tail=50`, and what the last line means is in docs/runbooks/relay-agent-vm-image.md \"Nothing says how old the image is\"."
+            description: "There may be an image, but there is no valid word on its age: the day of its Ubuntu image or that of its packages cannot be read, or no run of the CronJob {{ $labels.cronjob }} has ended well for a day. It may be older than it may get. To do: `kubectl -n {{ $labels.namespace }} logs -l app.kubernetes.io/name={{ $labels.cronjob }} --tail=50`, and what the last line means is in docs/runbooks/relay-agent-vm-image.md \"Nothing says how old the image is\"."

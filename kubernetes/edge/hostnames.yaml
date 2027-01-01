@@ -248,14 +248,16 @@ hosts:
   id:
     exposure: public
     edge: default
-    auth: native # Keycloak; only the relay and llm-router realms and the static resources
+    auth: native # Keycloak; only the relay, llm-router and nibe realms and the static resources
     access_gated: false
     lan_dns: true
     backend: { url: "http://keycloak.keycloak.svc.cluster.local:80" }
     uri_guard: true
+    # The same allowlist, in the same order, as cloudflared's id.chifor.me rules (apps/edge/cloudflared.yaml).
     routes:
       - { match: { path_regexp: "^/realms/relay(/|$)" }, to: default }
       - { match: { path_regexp: "^/realms/llm-router(/|$)" }, to: default }
+      - { match: { path_regexp: "^/realms/nibe(/|$)" }, to: default }
       - { match: { path_regexp: "^/resources/" }, to: default }
     routes_default: "404"
     smoke: { status: 404 }
@@ -342,6 +344,27 @@ hosts:
     # No Host override: pi-web refuses API requests whose Host is not in PI_WEB_ALLOWED_HOSTS (pi.chifor.me).
     backend: { url: "http://pi-web.pi-web.svc.cluster.local:80" }
     smoke: { status: 302, location_contains: "sso.chifor.me" }
+  # The NIBE S1155 heat-pump web app (cchifor/nibe; clusters/ai/nibe.yaml). Owner decisions 2026-12-31: public behind
+  # Cloudflare, and its OWN login: Keycloak OIDC at id.chifor.me/realms/nibe (roles admin and viewer, Authorization Code
+  # + PKCE, HttpOnly sessions; apps/keycloak/realm-nibe.json), no Authelia. Access (access.tf `nibe`) stays in front,
+  # as for proxmox. cloudflared sends it to this proxy's TUNNEL listener, not to the Service, and the nibe pods admit
+  # the proxy alone (infrastructure/nibe-operator/ingress-edge-proxy-only.yaml), as defence in depth. Anonymous `/` is
+  # the app's SPA with its login page; /auth/login redirects to the realm.
+  nibe:
+    exposure: public
+    edge: tunnel
+    auth: native # the app's own Keycloak login (realm nibe)
+    access_gated: true
+    lan_dns: false
+    backend: { url: "http://nibe.nibe.svc.cluster.local:80" }
+    # 502 is the edge's own answer while the app's release is suspended (clusters/ai/nibe.yaml): no Service exists yet.
+    # The activation PR (the one that resumes the Kustomization nibe) sets the app's answers instead:
+    #   - { path: /, status: 200 }
+    #   - { path: /auth/login, status: 303, location_contains: "https://id.chifor.me/realms/nibe/protocol/openid-connect/auth" }
+    # scripts/tests/test_nibe_manifests.py (Edge) holds this list to the Kustomization's suspend.
+    smoke:
+      - { path: /, status: 502 }
+      - { path: /auth/login, status: 502 }
   k8s:
     exposure: public
     edge: tunnel

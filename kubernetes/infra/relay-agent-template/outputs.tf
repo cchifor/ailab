@@ -11,7 +11,7 @@ output "build_vm" {
 }
 
 output "image_inputs_sha256" {
-  description = "SHA-256 over image_sha256, source_commit and seed_version. The build VM's description carries it as `relay-image-inputs=<hex>` until the Job writes the image digest."
+  description = "SHA-256 over image_sha256, source_commit, seed_version and, unless it is `none`, apt_snapshot. The build VM's description carries it as `relay-image-inputs=<hex>` until the Job writes the image digest."
   value       = local.image_inputs
 }
 

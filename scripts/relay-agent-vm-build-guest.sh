@@ -5,6 +5,7 @@
 # SSH server and cloud-init, so a local connection is the only transport that survives to the checks.
 #
 # Order, and each step is named in result.json while it runs:
+#   apt-snapshot   the state of Ubuntu's archives that this VM was given, or `none`; the archive answers for it
 #   checkout       this repository at exactly RELAY_AGENT_BUILD_AILAB_COMMIT; the running script must be the
 #                  file of that commit
 #   inputs         the inputs file of that commit: a relay release is pinned by its digest
@@ -36,7 +37,14 @@
 #   RELAY_AGENT_BUILD_RELEASE_DEVICE the disk with the relay release (the VM's scsi3)
 #   RELAY_AGENT_BUILD_ACK_SECONDS    how long to wait for the ack (3600)
 #   RELAY_AGENT_BUILD_LINGER_SECONDS how long the last verdict can be read before the VM powers off (180)
+#   RELAY_AGENT_BUILD_APT_SECONDS    how long between two questions to Ubuntu's snapshot archive, of five (30)
 #   RELAY_AGENT_BUILD_ROOT           a directory to treat as /, for the offline test only
+#
+# THE STATE OF UBUNTU'S ARCHIVES. `apt_snapshot` of the site names a UTC time, and every package that this build takes from Ubuntu is of
+# the state that the archives had then (snapshot.ubuntu.com). The time is the serial of the disk with the relay release; the build seed
+# has read it before cloud-init installed the first package, has made it a setting of apt and has left it in a file for this script. When
+# that archive does not answer or does not know the time, the build ends here: with that setting apt takes nothing from the archives of
+# today, also when their lists are on the disk. `none` is a build without: packages as they are in Ubuntu's image, and installs of the day.
 #
 # THE RELAY RELEASE. The inputs file pins one relay release by the digest of its guest artifact, and CI has written
 # beside it (relay_agent_vm_relay_release) the digest and the size of the root filesystem in it, a tar. That tar is the
@@ -58,6 +66,7 @@ ACK="$RUN/ack"
 INPUTS_PATH="${RELAY_AGENT_BUILD_INPUTS:-ansible/relay-agent-vm-image-inputs.yml}"
 ACK_SECONDS="${RELAY_AGENT_BUILD_ACK_SECONDS:-3600}"
 LINGER_SECONDS="${RELAY_AGENT_BUILD_LINGER_SECONDS:-180}"
+APT_SECONDS="${RELAY_AGENT_BUILD_APT_SECONDS:-30}"
 CACHE_DEVICE="${RELAY_AGENT_BUILD_CACHE_DEVICE:-$R/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi2}"
 CACHE_LABEL=relay-cache # relay_agent_vm_cache_label of the image role
 RELEASE_DEVICE="${RELAY_AGENT_BUILD_RELEASE_DEVICE:-$R/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi3}"
@@ -65,6 +74,7 @@ PINS="$WORK/ailab/scripts/relay_agent_guest_units.py"
 
 STEP=start
 STATE=running
+APT_SNAPSHOT=""
 SOURCE_COMMIT=""
 RELAY_COMMIT=""
 INPUTS_SHA256=""
@@ -88,6 +98,7 @@ write_result() {
     printf '{"version":1,"state":"%s","step":"%s"' "$STATE" "$STEP"
     printf ',"started_at":"%s"' "$STARTED_AT"
     [ -z "$FINISHED_AT" ] || printf ',"finished_at":"%s"' "$FINISHED_AT"
+    [ -z "$APT_SNAPSHOT" ] || printf ',"apt_snapshot":"%s"' "$APT_SNAPSHOT"
     [ -z "$SOURCE_COMMIT" ] || printf ',"source_commit":"%s"' "$SOURCE_COMMIT"
     [ -z "$RELAY_COMMIT" ] || printf ',"relay_commit":"%s"' "$RELAY_COMMIT"
     [ -z "$INPUTS_SHA256" ] || printf ',"inputs_sha256":"%s"' "$INPUTS_SHA256"
@@ -219,6 +230,27 @@ chmod 0755 "$RUN"
 rm -f "$ACK"
 write_result
 
+# ---- the state of Ubuntu's archives ----
+# First of all, because the next step needs git, which cloud-init has installed from that very state.
+step apt-snapshot
+GIVEN="$(cat "$RUN/apt-snapshot")"
+[[ "$GIVEN" =~ ^(none|[0-9]{8}T[0-9]{6}Z)$ ]]
+APT_SNAPSHOT=$GIVEN
+if [ "$APT_SNAPSHOT" != none ]; then
+  # A time that the calendar has and that is over: the archive takes one that is still to come for the newest state.
+  GIVEN_SECONDS="$(date -u -d "${GIVEN:0:4}-${GIVEN:4:2}-${GIVEN:6:2}T${GIVEN:9:2}:${GIVEN:11:2}:${GIVEN:13:2}Z" +%s)"
+  [ "$GIVEN_SECONDS" -le "$(date -u +%s)" ]
+  # apt goes by it.
+  [ "$(apt-config dump --format '%v' APT::Snapshot)" = "$APT_SNAPSHOT" ]
+  # And the archive has it. Five times, because Ubuntu's own timer may hold the lock on the lists just now.
+  tries=1
+  until apt-get update > "$LOG/apt-snapshot.log" 2>&1; do
+    [ "$tries" -lt 5 ]
+    tries=$((tries + 1))
+    sleep "$APT_SECONDS"
+  done
+fi
+
 # ---- this repository at the verified commit ----
 step checkout
 AILAB_URL="${RELAY_AGENT_BUILD_AILAB_URL:?the build seed must set RELAY_AGENT_BUILD_AILAB_URL}"
@@ -259,6 +291,8 @@ step relay
 RELAY_PIN="$(sed -n 1p "$WORK/plan")"
 RELAY_VERSION="$(sed -n 2p "$WORK/plan")"
 RELAY_ARTIFACT="$(sed -n 3p "$WORK/plan")"
+# Proxmox names its disks to the guest from QEMU's machine version 10.0 on. Before that a disk with a serial has the serial for a name.
+[ -e "$RELEASE_DEVICE" ] || RELEASE_DEVICE="$R/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_$APT_SNAPSHOT"
 [ -e "$RELEASE_DEVICE" ]
 rm -rf "$WORK/relay"
 python3 -B "$PINS" unpack --from "$RELEASE_DEVICE" --into "$WORK/relay" > "$LOG/relay.log" 2>&1
@@ -288,7 +322,7 @@ ROLE_RC=0
   cd "$WORK/ailab/ansible"
   ANSIBLE_NOCOLOR=1 ANSIBLE_ROLES_PATH="$WORK/ailab/ansible/roles" ansible-playbook \
     -i "$WORK/inventory" relay-agent-vm-image.yml \
-    -e "relay_agent_vm_release_dir=$WORK/relay"
+    -e "relay_agent_vm_release_dir=$WORK/relay" -e "relay_agent_vm_apt_snapshot=$APT_SNAPSHOT"
 ) > "$LOG/role.log" 2>&1 || ROLE_RC=$?
 write_result
 [ "$ROLE_RC" -eq 0 ]
@@ -313,8 +347,8 @@ write_result
 step manifest
 mkdir -p "$(dirname "$MANIFEST")"
 PACKAGES_SHA256="$(dpkg-query -W -f '${Package} ${Version} ${Architecture}\n' | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"
-printf '{"version":1,"source_commit":"%s","relay_commit":"%s","relay_release":"%s","relay_artifact":"%s","inputs_sha256":"%s","packages_sha256":"%s","image_check_summary":"%s","tools_parity_summary":"%s"}\n' \
-  "$SOURCE_COMMIT" "$RELAY_COMMIT" "$RELAY_VERSION" "$RELAY_ARTIFACT" "$INPUTS_SHA256" "$PACKAGES_SHA256" \
+printf '{"version":1,"source_commit":"%s","relay_commit":"%s","relay_release":"%s","relay_artifact":"%s","apt_snapshot":"%s","inputs_sha256":"%s","packages_sha256":"%s","image_check_summary":"%s","tools_parity_summary":"%s"}\n' \
+  "$SOURCE_COMMIT" "$RELAY_COMMIT" "$RELAY_VERSION" "$RELAY_ARTIFACT" "$APT_SNAPSHOT" "$INPUTS_SHA256" "$PACKAGES_SHA256" \
   "$IMAGE_CHECK_SUMMARY" "$TOOLS_PARITY_SUMMARY" > "$MANIFEST"
 chmod 0644 "$MANIFEST"
 MANIFEST_SHA256="$(sha256_of "$MANIFEST")"

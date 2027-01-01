@@ -1118,17 +1118,22 @@ Installation approval (I3) stays a human admin's step too. The one approval the 
 `approve-host`, for a host that an owner decision names (below; none now): a host's approval is a state of the
 host itself, and Relay does not look at its approver again.
 
-**Approving a host an owner decision names (2026-12-31).** It was done once. On 2026-12-31 the owner decided that this tool
-may approve `dev-worker-5` and `dev-worker-6`, and it approved the two waiting requests at 20:11 and 20:12 UTC. Both calls
-ended with 0, both hosts read `approved` at revision 2, and their connectors were connected. The decision,
-`2026-12-31-dev-workers-5-6`, was then taken out of `relay-admin-call.py`; its words are in the history of that file.
+**Approving a host an owner decision names (2026-12-31).** It was done twice, and each decision was then taken out of
+`relay-admin-call.py`; their words are in the history of that file.
+
+- `2026-12-31-dev-workers-5-6`: on 2026-12-31 the owner decided that this tool may approve `dev-worker-5` and
+  `dev-worker-6`, and it approved the two waiting requests at 20:11 and 20:12 UTC. Both calls ended with 0, both hosts read
+  `approved` at revision 2, and their connectors were connected.
+- `2027-01-01-dev-operator`: `dev-operator`, whose connector runs in the account `relay-connector`. The decision was the
+  owner's approval of the request that brought the entry to main, ailab#3053. The time of the approval is in
+  [relay-connectors.md](relay-connectors.md#current-inventory).
 
 **Now it approves no host.** `APPROVE_DECISIONS` in `relay-admin-call.py` is empty, and `approve-host` says so and refuses
 before it logs in at Relay. A host that asks for access is approved in Fleet by an administrator. Another use needs
-another decision of the owner and an entry for it, in a request of its own: `KEY`, the owner's words, the exact names, the
-account their connectors run as, `granted: True`, and a `notAfter` some days ahead. Any other name or account is refused
-before a request is sent. So is every name when `granted` is not `True`, from `notAfter` on, and when that time is missing
-or cannot be read. The entry is taken out once its hosts are approved.
+another decision of the owner and an entry for it, in a request that the owner approves: `KEY`, the owner's words or the act
+that it rests on, the exact names, the account their connectors run as, `granted: True`, and a `notAfter` some days ahead.
+Any other name or account is refused before a request is sent. So is every name when `granted` is not `True`, from
+`notAfter` on, and when that time is missing or cannot be read. The entry is taken out once its hosts are approved.
 
 What follows is how it works with an entry. It is Fleet's Approve of a waiting host (`POST /api/connectors/:id/authorize`
 with the request's `revision`, admin only, `decideHost` in Relay's `server/host-decisions.ts`).
@@ -1150,9 +1155,9 @@ python scripts/relay-operator.py call approve-host <host-uuid> --expect-name <NA
   refuses, and so does a malformed row of any host. A refusal prints what the hub showed of the host, or which row is
   malformed. Any change of a request raises its revision, and the hub approves only the revision that was sent.
 - **One host for each name.** It also refuses when another host with this name is approved already, and says its ID. The
-  old entry of a machine that was set up anew still reads `approved`, also offline, until an administrator uses Block on
-  it in Fleet; then run the call again. Waiting, expired and blocked hosts with the name are listed under `sameName`
-  with their state and refuse nothing.
+  old entry of a machine that was set up anew still reads `approved`, also offline, until an administrator uses
+  "Revoke…" on it in Fleet; then run the call again. Waiting, expired and blocked hosts with the name are listed under
+  `sameName` with their state and refuse nothing.
 - **One approval, read back.** It sends one `POST` and never repeats it, also not without an answer. Then it lists the
   hosts again. Exit 0 only when the host reads `approved`, not revoked, at revision N+1, with everything else above but
   the expiry as before, and every other host is still listed with its name, state, owner and (outside Relay environments)
@@ -1167,8 +1172,10 @@ python scripts/relay-operator.py call approve-host <host-uuid> --expect-name <NA
   Lease was not surely its own). Then `sent` in the report says whether the approval went out; without a report, read the
   host with `list-hosts --match ID` before anything else.
 - **The way back, at once and without a browser:** stop and disable the connector's unit on the machine, in a login shell
-  of the account the connector runs as. It is a user unit named after the ID
-  (`ansible/roles/relay_connector/templates/connector.service.j2`; `relay-connector service install` writes the same):
+  of the account the connector runs as. On `dev-operator` that account has no login: use the shell that step 2 of
+  [relay-connectors.md, "The operator VM"](relay-connectors.md#the-operator-vm) opens. The connector is a user unit named
+  after the ID (`ansible/roles/relay_connector/templates/connector.service.j2`; `relay-connector service install` writes
+  the same):
 
   ```bash
   systemctl --user show relay-connector-<host-uuid>.service -p KillMode   # KillMode=mixed
@@ -1176,8 +1183,8 @@ python scripts/relay-operator.py call approve-host <host-uuid> --expect-name <NA
   ```
 
   With `KillMode=mixed` (a connector from 0.31.3 on) the stop signals the connector alone: the tmux server and its
-  sessions go on. The host then reads offline in Fleet, and its approval stays until an administrator uses Block on it
-  there. A converge of `ansible/relay-connectors.yml` with `relay_connector_manage_service: true` starts the unit again.
+  sessions go on. The host then reads offline in Fleet, and its approval stays until an administrator uses "Revoke…" on
+  it there. A converge of `ansible/relay-connectors.yml` with `relay_connector_manage_service: true` starts the unit again.
   `delete-host` refuses every dev-worker name.
 
 **Enrollment tokens.** The reissue route answers 200 (approve answers 201). The token is in the first

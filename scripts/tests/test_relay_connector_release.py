@@ -18,10 +18,10 @@ RUNBOOK = (REPO / "docs/runbooks/relay-connectors.md").read_text(encoding="utf-8
 # From the heading to the next release: the workers' release, and then the one to go back to.
 CURRENT, PREVIOUS = re.split(r"(?m)^\*\*Relay v", RUNBOOK.split("## Release and inventory", 1)[1])[1:3]
 # The release to go back to, value by value, as the defaults pinned it until this release. The next pin moves this one there.
-ROLLBACK = {"version": "0.10.11",
-            "Source": "12ea8d52cda75fe67519ffd700c5e43ea9116ef0",
-            "Linux amd64 SHA-256": "a2a0b34104440a421781b43affbadee91db0a514c500fac429282b1269870a48",
-            "Linux arm64 SHA-256": "13e9e4da9b4e5f6ea713d8933ad97d134b7c9b41c9ec078b8a7bc401bfa70d55"}
+ROLLBACK = {"version": "0.31.3",
+            "Source": "45ff4081d1155bf2960bd1c3cb9d2a5a13a3eda9",
+            "Linux amd64 SHA-256": "6f7f0da26391b4ecae25202c05c3b0085989730d65a41258b0a77e951fcaf256",
+            "Linux arm64 SHA-256": "a7ef337109c72efae4c674884a3d285bded950a714d7fbba1457b6b9ca58d596"}
 
 
 def table(text):

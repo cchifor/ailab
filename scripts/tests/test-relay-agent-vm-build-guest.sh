@@ -4,8 +4,8 @@
 #   bash scripts/tests/test-relay-agent-vm-build-guest.sh
 #
 # Runs the wrapper in a scratch root with stubs for every command that would touch a machine or the network:
-# git, curl, ansible-playbook, mkfs.ext4, blkid, systemctl, poweroff, runuser and dpkg-query. The test ABORTS
-# unless each stub is the first of its name on PATH. Nothing is fetched, formatted, sealed or powered off.
+# git, curl, ansible-playbook, mkfs.ext4, blkid, systemctl, poweroff, runuser, dpkg-query, apt-config and apt-get. The test
+# ABORTS unless each stub is the first of its name on PATH. Nothing is fetched, formatted, sealed or powered off.
 # Needs bash, python3 with PyYAML, sha256sum. Exit 1 if any case fails, 2 if the test could not be set up.
 set -u
 
@@ -13,7 +13,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WRAPPER="$HERE/../relay-agent-vm-build-guest.sh"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
-STUBS="git curl ansible-playbook mkfs.ext4 blkid systemctl poweroff runuser dpkg-query"
+STUBS="git curl ansible-playbook mkfs.ext4 blkid systemctl poweroff runuser dpkg-query apt-config apt-get"
+STAMP=20261224T000000Z
 COMMIT=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 RELAY_COMMIT=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 NOISE="NOISE-command-output-that-must-not-leave-the-vm"
@@ -134,6 +135,16 @@ EOF
 stub dpkg-query << 'EOF'
 printf 'bash 5.2 amd64\napt 2.8 amd64\n'
 EOF
+# What apt goes by, and whether the archive answers: not to the first STUB_APT_SILENT questions.
+stub apt-config << 'EOF'
+[ "$*" = "dump --format %v APT::Snapshot" ] || exit 9
+printf '%s' "${STUB_APT_SNAPSHOT:-}"
+EOF
+stub apt-get << 'EOF'
+echo "$STUB_NOISE"
+[ "$*" = update ] || exit 9
+[ "$(grep -c '^apt-get update$' "$STUB_CALLS")" -gt "${STUB_APT_SILENT:-0}" ] || exit 100
+EOF
 
 export PATH="$T/bin:$PATH"
 for name in $STUBS; do
@@ -188,10 +199,31 @@ setup() { # <case name>
   INPUTS_FILE="$tree/ansible/relay-agent-vm-image-inputs.yml"
   ARTIFACT="$(made_release "$tree" "$DISK")"
   : > "$CALLS.given"
+  GIVEN="$ROOT/run/relay-agent-vm-build/apt-snapshot" # as the seed leaves it
+  mkdir -p "$(dirname "$GIVEN")"
+  echo none > "$GIVEN"
   export STUB_CALLS="$CALLS" STUB_ROOT="$ROOT" STUB_AILAB_TREE="$tree" STUB_NOISE="$NOISE"
   export RELAY_AGENT_BUILD_ROOT="$ROOT" RELAY_AGENT_BUILD_AILAB_URL=https://mirror.invalid/ailab.git
   export RELAY_AGENT_BUILD_AILAB_COMMIT="$COMMIT" RELAY_AGENT_BUILD_LINGER_SECONDS=0 RELAY_AGENT_BUILD_ACK_SECONDS=20
+  export RELAY_AGENT_BUILD_APT_SECONDS=0
   unset STUB_GIT_HEAD STUB_ROLE_RC STUB_IMAGE_FAILED STUB_PARITY_LINE STUB_SEALED_RC STUB_BLKID_RC STUB_ROLE_SAYS STUB_NAMES STUB_PARITY_ROWS
+  unset STUB_APT_SNAPSHOT STUB_APT_SILENT
+}
+# What the driver of the Job says of result.json, when the site asks for this state of Ubuntu's archives: ok, or its code and its detail.
+job_says() { # <state>
+  python3 - "$ROOT/run/relay-agent-vm-build/result.json" "$COMMIT" "$1" "$HERE/../../kubernetes/apps/relay-agent-jobs" << 'PY'
+import json, sys
+sys.path.insert(0, sys.argv[4])
+import relay_agent_vm_job as job
+try:
+    job.check_build_result(json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]); print("ok")
+except job.Failure as failure:
+    print(failure.code, json.dumps(failure.detail, sort_keys=True))
+PY
+}
+manifest_says() { # <member of the image's manifest>
+  python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], "<absent>"))' \
+    "$ROOT/usr/local/share/relay-agent-vm-image/manifest.json" "$1"
 }
 field() { # <member of result.json>
   python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], "<absent>"))' \
@@ -263,7 +295,10 @@ eq "happy: checkout, role, checks, guest agent, seal, sealed check, power off, i
 eq "happy: eight ordered steps were all seen" 8 "$(echo "$order" | wc -w | tr -d ' ')"
 grep -q -- "fetch -q --depth 1 https://mirror.invalid/ailab.git $COMMIT" "$CALLS" && ok "happy: this repository fetched at the exact commit" || bad "ailab not fetched at the commit"
 eq "happy: nothing else is fetched or downloaded" "1 0" "$(called 'git -C .* fetch') $(called curl)"
-grep -q -- "relay-agent-vm-image.yml -e relay_agent_vm_release_dir=[^ ]*/relay\$" "$CALLS" && ok "happy: the role ran with the release's directory and nothing else" || bad "ansible-playbook arguments"
+grep -q -- "relay-agent-vm-image.yml -e relay_agent_vm_release_dir=[^ ]*/relay -e relay_agent_vm_apt_snapshot=none\$" "$CALLS" \
+  && ok "happy: the role ran with the release's directory, the state of the archives and nothing else" || bad "ansible-playbook arguments"
+eq "happy: without a state of the archives nothing is asked of apt" "0 0 none none" \
+  "$(called apt-config) $(called apt-get) $(field apt_snapshot) $(manifest_says apt_snapshot)"
 eq "happy: the role was given every file of the release, its list and nothing else" "$(
   python3 -B - "$HERE" << 'PY' | tr -d '\r'
 import sys
@@ -280,7 +315,7 @@ import json, re, sys
 r = json.load(open(sys.argv[1]))
 keys = {"version", "state", "step", "source_commit", "relay_commit", "inputs_sha256", "manifest_sha256", "role_rc",
         "image_check_rc", "image_check_summary", "tools_parity_rc", "tools_parity_summary", "cache_disk",
-        "started_at", "finished_at"}
+        "started_at", "finished_at", "apt_snapshot"}
 problems = []
 if set(r) != keys: problems.append("keys %s" % sorted(set(r) ^ keys))
 if r["version"] != 1 or r["source_commit"] != sys.argv[2] or r["relay_commit"] != sys.argv[3]: problems.append("pins")
@@ -296,17 +331,71 @@ eq "happy: result.json has exactly the agreed members" ok "$schema"
 if grep -q "$NOISE" "$ROOT/run/relay-agent-vm-build/result.json"; then bad "command output reached result.json"; else ok "happy: no command output in result.json"; fi
 
 # The driver of the Job accepts exactly this document.
-accepts="$(python3 - "$ROOT/run/relay-agent-vm-build/result.json" "$COMMIT" "$HERE/../../kubernetes/apps/relay-agent-jobs" << 'PY'
-import json, sys
-sys.path.insert(0, sys.argv[3])
-import relay_agent_vm_job as job
-try:
-    job.check_build_result(json.load(open(sys.argv[1])), sys.argv[2]); print("ok")
-except job.Failure as failure:
-    print(failure.code, failure.detail)
-PY
-)"
-eq "happy: kubernetes/apps/relay-agent-jobs/relay_agent_vm_job.py accepts the wrapper's result" ok "$accepts"
+eq "happy: kubernetes/apps/relay-agent-jobs/relay_agent_vm_job.py accepts the wrapper's result" ok "$(job_says none)"
+
+# ---- the state of Ubuntu's archives ----
+setup stamp
+echo "$STAMP" > "$GIVEN"
+export STUB_APT_SNAPSHOT=$STAMP STUB_APT_SILENT=2
+run_with_ack good_ack
+RC=$?
+eq "a state of the archives: exit status" 0 "$RC"
+eq "a state of the archives: asked until the archive answers" 3 "$(called 'apt-get update$')"
+eq "a state of the archives: the result and the manifest name it" "$STAMP $STAMP" "$(field apt_snapshot) $(manifest_says apt_snapshot)"
+grep -q -- " -e relay_agent_vm_apt_snapshot=$STAMP\$" "$CALLS" && ok "a state of the archives: the role gets it" || bad "the role did not get the state of the archives"
+[ "$(line_of 'apt-get update$')" -lt "$(line_of git)" ] && ok "a state of the archives: asked before anything is fetched" || bad "git before the archive was asked"
+if grep -q "$NOISE" "$ROOT/run/relay-agent-vm-build/result.json"; then bad "apt's output reached result.json"; else ok "a state of the archives: no command output in result.json"; fi
+eq "a state of the archives: the driver of the Job accepts that one" ok "$(job_says "$STAMP")"
+eq "a state of the archives: and no other one" "apt_snapshot_differs {\"used\": \"$STAMP\", \"wanted\": \"20261225T000000Z\"}" "$(job_says 20261225T000000Z)"
+eq "a state of the archives: nor none" "apt_snapshot_differs {\"used\": \"$STAMP\", \"wanted\": \"none\"}" "$(job_says none)"
+
+# The archive does not answer, or does not know that time. The build does not go on with the archives of today.
+setup silent
+echo "$STAMP" > "$GIVEN"
+export STUB_APT_SNAPSHOT=$STAMP STUB_APT_SILENT=99
+run
+RC=$?
+failed_before_the_role "an archive that does not answer" apt-snapshot
+eq "an archive that does not answer: asked five times" 5 "$(called 'apt-get update$')"
+eq "an archive that does not answer: nothing is fetched, no commit is claimed" "0 <absent>" "$(called git) $(field source_commit)"
+eq "an archive that does not answer: a code of its own" "apt_snapshot_failed {\"apt_snapshot\": \"$STAMP\"}" "$(job_says "$STAMP")"
+
+# What the seed left is taken in its exact form only: none of these is asked for, and none reaches the result.
+for given in 20261224 2026-12-24T00:00:00Z 20261224T000000 "$STAMP " "$STAMP\"" 'none","state":"done' NONE "" 20260230T000000Z 20261224T250000Z 29991231T235959Z; do
+  setup "given-$(printf %s "$given" | sha256sum | cut -c1-8)"
+  printf '%s\n' "$given" > "$GIVEN"
+  export STUB_APT_SNAPSHOT=$given
+  run
+  RC=$?
+  eq "'$given' is no state of the archives" "1 failed apt-snapshot 0 0" "$RC $(field state) $(field step) $(called apt-get) $(called ansible-playbook)"
+done
+setup not-given
+rm -f "$GIVEN"
+run
+RC=$?
+failed_before_the_role "a seed that left no word" apt-snapshot
+setup not-set
+echo "$STAMP" > "$GIVEN"
+export STUB_APT_SNAPSHOT=""
+run
+RC=$?
+failed_before_the_role "apt does not go by it" apt-snapshot
+eq "apt does not go by it: the archive is not asked" 0 "$(called apt-get)"
+
+# Before QEMU's machine version 10.0 a disk with a serial has the serial for a name.
+setup named-by-serial
+echo "$STAMP" > "$GIVEN"
+export STUB_APT_SNAPSHOT=$STAMP
+mv "$DISK" "${DISK%drive-scsi3}$STAMP"
+run_with_ack good_ack
+eq "the disk with the release under the name of its serial" "0 sealed" "$? $(field step)"
+setup named-by-another
+echo "$STAMP" > "$GIVEN"
+export STUB_APT_SNAPSHOT=$STAMP
+mv "$DISK" "${DISK%drive-scsi3}20261225T000000Z"
+run
+RC=$?
+failed_before_the_role "a disk under another serial" relay
 
 # ---- the disk does not hold the pinned release ----
 setup sha256
@@ -409,7 +498,7 @@ import json, sys
 sys.path.insert(0, sys.argv[3])
 import relay_agent_vm_job as job
 try:
-    job.check_build_result(json.load(open(sys.argv[1])), sys.argv[2])
+    job.check_build_result(json.load(open(sys.argv[1])), sys.argv[2], "none")
 except job.Failure as failure:
     print(failure.code, failure.detail["step"], failure.detail["task"], len(failure.detail["checks"]), sep=";")
 PY

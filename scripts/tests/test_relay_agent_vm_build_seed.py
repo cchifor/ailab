@@ -5,6 +5,8 @@ Offline: no host, no Proxmox, no Ansible. Pinned here:
 
   * the template renders with sample values to valid cloud-config YAML; it installs git and ansible-core, embeds the
     build wrapper byte for byte, names the exact commit, and starts the wrapper as a detached transient unit;
+  * its boot command, run in a scratch root by the shell: it reads the state of Ubuntu's archives from the serial of one disk, writes
+    it down for the wrapper, and makes a setting of apt of nothing but the exact form;
   * the wrapper's inventory, the only one, has one host, in the group relay_agent_vm_image alone;
   * the rendered file holds no key, no password, no token and no address, and an unset input does not render;
   * the role is off by default, names no storage, refuses undecided image inputs, never changes a
@@ -16,8 +18,12 @@ Offline: no host, no Proxmox, no Ansible. Pinned here:
     python3 -m unittest scripts.tests.test_relay_agent_vm_build_seed -v
 """
 import base64
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -61,6 +67,7 @@ def render(**changes):
         "relay_agent_vm_build_seed_commit": COMMIT,
         "relay_agent_vm_build_seed_inputs_path": defaults()["relay_agent_vm_build_seed_inputs_path"],
         "relay_agent_vm_build_seed_wrapper_b64": base64.b64encode(WRAPPER).decode(),
+        "relay_agent_vm_build_seed_apt_setting": defaults()["relay_agent_vm_build_seed_apt_setting"],
     }
     values.update(changes)
     for key in [key for key, value in values.items() if value is None]:
@@ -79,7 +86,7 @@ class Template(unittest.TestCase):
         self.assertTrue(self.text.startswith("#cloud-config\n"))
         self.assertIsInstance(self.document, dict)
         self.assertEqual({"ssh_pwauth", "disable_root", "package_update", "package_upgrade", "packages",
-                          "write_files", "runcmd"}, set(self.document))
+                          "write_files", "runcmd", "bootcmd"}, set(self.document))
         self.assertIs(False, self.document["ssh_pwauth"])
         self.assertIs(True, self.document["disable_root"])
 
@@ -137,8 +144,70 @@ class Template(unittest.TestCase):
         text = self.text.replace(base64.b64encode(WRAPPER).decode(), "")
         for what, pattern in FORBIDDEN.items():
             self.assertIsNone(pattern.search(text), f"the seed holds {what}: {pattern.search(text)}")
-        for key in ("users", "chpasswd", "ssh_authorized_keys", "password", "ca_certs", "bootcmd"):
+        for key in ("users", "chpasswd", "ssh_authorized_keys", "password", "ca_certs"):
             self.assertNotIn(key, self.document)
+
+    @unittest.skipUnless(os.name == "posix", "needs a shell, and file names with a colon")
+    def test_the_boot_command_makes_the_serial_of_one_disk_the_state_of_ubuntus_archives(self):
+        """What cloud-init runs before it installs a package, in a scratch root. The disk is the one with the relay release, scsi3, and its
+        serial is all that is read of it. The wrapper judges what is written down; apt gets the exact form or nothing."""
+        (shell, option, script), = self.document["bootcmd"]
+        self.assertEqual((shell, option), ("sh", "-c"))
+        self.assertLess(self.text.index("\nbootcmd:"), self.text.index("\npackages:"))  # cloud-init's own order, and the reader's
+
+        def boot(*serials, disk="2:0:0:3"):
+            """The boots of one machine, one after the other, each with that serial; DISK is where the disk is at the last one. -> of the
+            last one: what is written down, the setting of apt or None, how many seconds it waited for the disk."""
+            with tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                setting = root / defaults()["relay_agent_vm_build_seed_apt_setting"].lstrip("/")
+                setting.parent.mkdir(parents=True)
+                (root / "bin").mkdir()
+                (root / "bin/sleep").write_text(f'#!/bin/sh\necho "$1" >> "{root}/slept"\n', encoding="utf-8")
+                (root / "bin/sleep").chmod(0o755)
+                for left, serial in zip(range(len(serials) - 1, -1, -1), serials):
+                    shutil.rmtree(root / "sys", ignore_errors=True)
+                    # Another disk with a serial of the same form: it is not the one that is asked.
+                    for address, text in (("0:0:0:0", "20200101T000000Z"), ("2:0:0:3" if left else disk, serial)):
+                        device = root / f"sys/class/scsi_disk/{address}/device"
+                        device.mkdir(parents=True)
+                        if text is not None:
+                            (device / "vpd_pg80").write_bytes(b"\0\x80\0" + bytes([len(text)]) + text.encode())
+                    ran = subprocess.run([shell, option, script], capture_output=True, text=True, timeout=60, env={
+                        "PATH": f"{root}/bin:{os.environ['PATH']}", "RELAY_AGENT_BUILD_ROOT": str(root)})
+                    self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (0, "", ""))
+                slept = (root / "slept").read_text(encoding="utf-8").split() if (root / "slept").exists() else []
+                return ((root / "run/relay-agent-vm-build/apt-snapshot").read_text(encoding="utf-8"),
+                        setting.read_text(encoding="utf-8") if setting.exists() else None, sum(map(int, slept)))
+
+        state, earlier = "20261224T000000Z", "20261130T000000Z"
+        self.assertEqual(boot(state), (
+            "20261224T000000Z\n", 'APT::Snapshot "20261224T000000Z";\nAPT::Get::Never-Include-Phased-Updates "true";\n'
+            'APT::Update::Error-Mode "any";\n', 0))
+        self.assertEqual(boot("  20261224T000000Z  ")[1], boot(state)[1], "a serial may be padded")
+        # What a boot before this one told apt is gone in every case: with a time there is another one, and without a time none.
+        self.assertEqual(boot(earlier, state), boot(state))
+        self.assertIn(earlier, boot(state, earlier)[1])
+        for before in ((), (earlier,)):
+            self.assertEqual(boot(*before, None), ("none\n", None, 0), "a disk without a serial has no page 0x80")
+            for other in ("drive-scsi3", "20261224", "20261224T000000", "20261224T000000ZZ", "x20261224T000000Z", "2026-12-24", '1";x "', "../../x"):
+                with self.subTest(serial=other, before=before):
+                    self.assertEqual(boot(*before, other), (re.sub("[^A-Za-z0-9._-]", "", other) + "\n", None, 0))
+            self.assertEqual(boot(*before, state, disk="2:0:0:2"), ("none\n", None, 30), "scsi3 is not there")
+
+    def test_the_state_of_the_archives_goes_where_the_wrapper_and_the_image_role_look_for_it(self):
+        script = self.document["bootcmd"][0][2]
+        wrapper = (ROOT / "scripts/relay-agent-vm-build-guest.sh").read_text(encoding="utf-8")
+        self.assertIn('RUN="$R/run/relay-agent-vm-build"\n', wrapper)
+        self.assertIn('GIVEN="$(cat "$RUN/apt-snapshot")"\n', wrapper)
+        self.assertIn('> "$root/run/relay-agent-vm-build/apt-snapshot"\n', script)
+        role = yaml.safe_load((ROOT / "ansible/roles/relay_agent_vm/vars/main.yml").read_text(encoding="utf-8"))
+        self.assertEqual(defaults()["relay_agent_vm_build_seed_apt_setting"], role["relay_agent_vm_apt_setting"])
+        self.assertIn(role["relay_agent_vm_apt_setting"], role["relay_agent_vm_absent_paths"], "no image keeps it")
+        # The disk is the one that the template workspace gives the serial to.
+        module = (ROOT / "kubernetes/infra/relay-agent-template/main.tf").read_text(encoding="utf-8")
+        given, = re.findall(r'interface +=\s*"scsi(\d)"\n +serial +=', module)
+        self.assertEqual(re.findall(r"scsi_disk/\*:0:0:(\d)", script), [given] * 2)
 
     def test_the_check_for_secrets_can_fail(self):
         samples = {"an IPv4 address": "server 192.0.2.7", "a private key": "-----BEGIN OPENSSH PRIVATE KEY-----",
@@ -152,7 +221,7 @@ class Template(unittest.TestCase):
     def test_an_unset_input_does_not_render(self):
         for key in ("relay_agent_vm_build_seed_repo_url_effective", "relay_agent_vm_build_seed_commit",
                     "relay_agent_vm_build_seed_wrapper_b64", "relay_agent_vm_build_seed_packages",
-                    "relay_agent_vm_build_seed_inputs_path"):
+                    "relay_agent_vm_build_seed_inputs_path", "relay_agent_vm_build_seed_apt_setting"):
             with self.assertRaises(jinja2.UndefinedError, msg=key):
                 render(**{key: None})
 

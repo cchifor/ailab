@@ -1,0 +1,108 @@
+---
+# The packages of Ubuntu's image are brought to ONE STATE OF UBUNTU'S ARCHIVES, the one that relay_agent_vm_apt_snapshot names, and every
+# install after this file takes its packages from the same state. While it is `none` nothing is upgraded: the image then has the packages of
+# Ubuntu's image as they are, and what the role installs is of the day of the build. For that apt must go by no state, and the role stops
+# when it does: the packages would be of a state that the build does not name.
+#
+# WHO TELLS APT. Not this role: a setting of apt that the build's seed writes before the first package is installed
+# (roles/relay_agent_vm_build_seed, `bootcmd`). So no step of the role names a state or a source of its own for Ubuntu's archives.
+# THE KERNEL STAYS THE ONE OF THE IMAGE. The build machine runs it, and tasks/memory.yml installs the modules of the kernel that runs; a
+# second one beside it would be the one that a clone starts. So its metapackages are held while the rest is upgraded, and a newer kernel
+# comes with a newer Ubuntu image. docs/runbooks/relay-agent-vm-image.md, "How old an image gets".
+- name: Check the form of the state of Ubuntu's archives
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_apt_snapshot is string
+      - relay_agent_vm_apt_snapshot is match('^(none|[0-9]{8}T[0-9]{6}Z)$')
+    fail_msg: >-
+      relay_agent_vm_apt_snapshot must be `none` or a UTC time in the form 20261224T000000Z: `image.apt_snapshot` of
+      kubernetes/infra/relay-agent-identity/site.yaml.
+    quiet: true
+
+- name: See to it that without a state apt goes by none
+  when: relay_agent_vm_apt_snapshot == 'none'
+  block:
+    # Its configuration, whichever file sets it. Nothing on stdout: no state.
+    - name: Ask apt which state it goes by
+      ansible.builtin.command:
+        argv: [apt-config, dump, --format, "%v", APT::Snapshot]
+      register: relay_agent_vm_apt_state
+      changed_when: false
+      check_mode: false
+
+    # A source may name one too, as an option of its own or in its address, and apt-config does not say that. Exit status 1: none does.
+    - name: Look for a state in apt's sources
+      ansible.builtin.command:
+        argv:
+          - grep
+          - --recursive
+          - --files-with-matches
+          - --ignore-case
+          - --extended-regexp
+          - '^[^#]*snapshot(:[[:space:]]*|=|\.ubuntu\.com/ubuntu/)[0-9]{8}T[0-9]{6}Z'
+          - /etc/apt
+      register: relay_agent_vm_apt_sources
+      changed_when: false
+      check_mode: false
+      failed_when: relay_agent_vm_apt_sources.rc not in [0, 1]
+
+    - name: Look for the build's setting of apt
+      ansible.builtin.stat:
+        path: "{{ relay_agent_vm_apt_setting }}"
+      register: relay_agent_vm_apt_setting_file
+
+    - name: Stop when apt goes by a state that nobody asked for
+      ansible.builtin.assert:
+        that:
+          - relay_agent_vm_apt_state.stdout == ''
+          - relay_agent_vm_apt_sources.rc == 1
+          - not relay_agent_vm_apt_setting_file.stat.exists
+        fail_msg: >-
+          relay_agent_vm_apt_snapshot is none, but apt goes by a state of the archives. Its configuration says
+          '{{ relay_agent_vm_apt_state.stdout }}'; sources that name one: '{{ relay_agent_vm_apt_sources.stdout_lines | join(' ') }}';
+          {{ relay_agent_vm_apt_setting }} is {{ 'there' if relay_agent_vm_apt_setting_file.stat.exists else 'not there' }}, and the boot
+          command of the build VM should have taken it away.
+        quiet: true
+
+- name: Bring the packages of Ubuntu's image to that state
+  when: relay_agent_vm_apt_snapshot != 'none'
+  block:
+    - name: Read the package lists of that state
+      ansible.builtin.apt:
+        update_cache: true
+      changed_when: false
+
+    # Its output: the packages that hold the kernel back, one on a line.
+    - name: Check that every list is of that state, and that it has the modules of the kernel that runs
+      ansible.builtin.script:
+        cmd: >-
+          relay-agent-vm-apt-snapshot.py before {{ relay_agent_vm_apt_snapshot
+          }}{{ ' --kernel ' ~ ansible_facts['kernel'] if relay_agent_vm_kernel_checks | bool else '' }}
+        executable: /usr/bin/python3
+      register: relay_agent_vm_kernel_packages
+      changed_when: false
+
+    - name: Hold the kernel
+      ansible.builtin.command:
+        argv: "{{ ['apt-mark', 'hold'] + relay_agent_vm_kernel_packages.stdout_lines }}"
+      when: relay_agent_vm_kernel_packages.stdout_lines | length > 0
+      changed_when: false
+
+    - name: Upgrade everything else
+      ansible.builtin.apt:
+        upgrade: safe
+        force_apt_get: true
+
+    - name: Check that nothing but the kernel was left behind, and that nothing is newer than that state
+      ansible.builtin.script:
+        cmd: "relay-agent-vm-apt-snapshot.py after {{ relay_agent_vm_apt_snapshot }}"
+        executable: /usr/bin/python3
+      changed_when: false
+
+    # The hold was for this upgrade. Whoever upgrades an agent VM by hand gets what Ubuntu has. A build that failed before this line keeps
+    # it, and its machine is thrown away: the last task in the log has to stay the one that failed.
+    - name: Hold the kernel no longer
+      ansible.builtin.command:
+        argv: "{{ ['apt-mark', 'unhold'] + relay_agent_vm_kernel_packages.stdout_lines }}"
+      when: relay_agent_vm_kernel_packages.stdout_lines | length > 0
+      changed_when: false

@@ -71,12 +71,12 @@ THE TWO VALUES THAT COME FROM GIT, so that nobody copies a commit id:
 AND ONE RULE THAT READS THE HISTORY (ADR 0052): `state_encryption.may_generate` of site.yaml goes to false FOR GOOD. Once
 a commit behind HEAD has said false, true is refused, also when it comes back by a revert: the provision Job would
 answer a wiped vault with a new passphrase, over the last copy of the old one.
-AND ONE THAT COMPARES A REQUEST WITH THE RELEASE IT BUILDS FROM: a branch that names another Ubuntu image (`image` of site.yaml)
-is refused while the release of `image_release_tag` differs from the branch in what makes the image (BUILD_FILES). The trial
-build takes those files from the branch and the real build takes them from the release, and the plan removes the template before
-the build begins. docs/runbooks/relay-agent-vm-image.md, "A new image of the same relay release". Not asked of main itself:
-there the role may be ahead of the release that the image is from. Nor of the way back: what main asked for right before it went
-over to another image may come back, whatever the role is by then.
+AND ONE THAT COMPARES A REQUEST WITH THE RELEASE IT BUILDS FROM: a branch that names another Ubuntu image, or another state of the
+archives that its packages are brought to (`image` of site.yaml), is refused while the release of `image_release_tag` differs from
+the branch in what makes the image (BUILD_FILES). The trial build takes those files from the branch and the real build takes them
+from the release, and the plan removes the template before the build begins. docs/runbooks/relay-agent-vm-image.md, "A new image of
+the same relay release". Not asked of main itself: there the role may be ahead of the release that the image is from. Nor of the way
+back: what main asked for right before it went over to another image may come back, whatever the role is by then.
 They need the full history: in a shallow clone `check` FAILS (it cannot know), and `--no-git` checks everything
 else and takes those two as committed. Only the unit tests of a shallow CI job use `--no-git`; the render
 workflow never does.
@@ -199,6 +199,7 @@ INPUT_SHAPES = {
         "url": (str, re.compile(r"https://[^/@\s]+/\S+")),
         "sha256": (str, re.compile(r"[0-9a-f]{64}")),
         "file_name": (str, re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.qcow2")),
+        "apt_snapshot": (str, job.APT_SNAPSHOT),
     },
     "template": {
         "cores": (int, (1, 99)),
@@ -260,6 +261,8 @@ SITE_KEYS = (
     ("image_url", "site.yaml image.url"),
     ("image_sha256", "site.yaml image.sha256"),
     ("image_file_name", "site.yaml image.file_name"),
+    ("apt_snapshot", "site.yaml image.apt_snapshot: the state of Ubuntu's archives that the build brings the packages to, or\n"
+     "`none`. A change replaces the build VM."),
     ("source_commit", "git: the commit of the release tag host-facts.yaml names (image_release_tag): the ailab commit\n"
      "the build VM builds from, which the host tier verified when it wrote the seed."),
     ("seed_file_name", "the seed of that release, one file per release: the seed role's snippet prefix (the node's\n"
@@ -533,7 +536,26 @@ def _inputs(root, problems):
         except ValueError:
             problems.append(f"{INPUTS}: bootstrap_login.open_until is a day that no calendar has")
             doc["bootstrap_login"]["open_until"] = None
+    if None not in (doc["image"]["url"], doc["image"]["apt_snapshot"]):
+        problems += [f"{INPUTS}: image.apt_snapshot {problem}" for problem in _apt_snapshot(doc["image"])]
     return doc
+
+
+def _apt_snapshot(image):
+    """What is wrong with the time of the snapshot archive, beside its form. The archive itself does not say it: apt takes a time
+    that is still to come for the newest state, and from an older state than the Ubuntu image's nothing is upgraded."""
+    if image["apt_snapshot"] == job.NO_SNAPSHOT:
+        return []
+    try:
+        then = datetime.datetime.strptime(image["apt_snapshot"], job.STARTED_FORMAT)
+    except ValueError:
+        return ["is a time that no calendar has"]
+    if then > datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None):
+        return ["is still to come: it would be another state of the archives with every build"]
+    day = job.image_days({"image_url": image["url"], "apt_snapshot": job.NO_SNAPSHOT})[job.IMAGE_UBUNTU]
+    if day != "unknown" and then.strftime("%Y-%m-%d") <= day:
+        return [f"is not later than the day of the Ubuntu image, {day}: the image may have newer packages than that state"]
+    return []
 
 
 def _group(root, name):
@@ -762,10 +784,11 @@ def the_way_back(git, image, commit):
     """Whether main asked for these lines of `image`, built from that COMMIT, right before it went over to other ones. A pair that main
     left for another release of the same lines does not count: that is what happens after a failed build, and its merge is taken back
     without this. Whether an image was ever built from a pair, git does not say."""
-    after = None
+    after, names = None, {key: "apt_snapshot" if key == "apt_snapshot" else f"image_{key}" for key in image}
     for at in git.pins((SITE_VALUES,)):  # the newest first
         held = (yaml.load(git.text(at, SITE_VALUES), Loader=approval.LOADER) or {}).get("data") or {}
-        lines = {key: held.get(f"image_{key}") for key in image}
+        held = {"apt_snapshot": job.NO_SNAPSHOT, **held}  # what main asked for before there was such a line
+        lines = {key: held.get(name) for key, name in names.items()}
         if lines == image and lines != after and held.get("source_commit") == commit:
             return True
         after = lines
@@ -796,8 +819,8 @@ def another_build(git, inputs, tag, commit):
     def said(where, rel=INPUTS):
         return yaml.load(git.text(where, rel), Loader=approval.LOADER) or {}
 
-    if said(git.base()[0]).get("image") == inputs["image"]:
-        return []  # no other Ubuntu image is asked for
+    if {"apt_snapshot": job.NO_SNAPSHOT, **(said(git.base()[0]).get("image") or {})} == inputs["image"]:
+        return []  # no other image is asked for: neither another Ubuntu image nor another state of its packages
     files = git.differ(commit, (*BUILD_FILES, inputs["hub"]["ca_file"], *NOT_BUILT))
     if said(commit).get("hub") != inputs["hub"]:
         files.append(f"{INPUTS} (hub)")
@@ -807,7 +830,7 @@ def another_build(git, inputs, tag, commit):
     if not files or the_way_back(git, inputs["image"], commit):
         return []
     more = f" and {len(files) - 5} more" if len(files) > 5 else ""
-    return [f"{INPUTS}: `image` names another Ubuntu image, and the image is built from {tag} (image_release_tag of {HOST_FACTS}), "
+    return [f"{INPUTS}: `image` asks for another image, and it is built from {tag} (image_release_tag of {HOST_FACTS}), "
             f"which differs from this branch in {', '.join(files[:5])}{more}. A trial of this branch would show nothing about that "
             "build, and the template is gone before it begins. Name a host release with the same files, one that the host with "
             "the build seed has applied (docs/runbooks/relay-agent-vm-image.md, \"A new image of the same relay release\")"]
@@ -903,6 +926,7 @@ def values(root=ROOT, git=None):
         "image_url": _text(image["url"]),
         "image_sha256": _text(image["sha256"]),
         "image_file_name": _text(image["file_name"]),
+        "apt_snapshot": _text(image["apt_snapshot"]),
         "source_commit": source_commit,
         "seed_file_name": _seed_file_name(root, node, storage.get("image"), seed_version, problems),
         "seed_version": seed_version,

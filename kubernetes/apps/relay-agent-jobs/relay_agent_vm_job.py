@@ -75,6 +75,9 @@ NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$")
 NODE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
 POOL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SEED_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# The state of Ubuntu's archives that a build brings the packages to (`image.apt_snapshot` of site.yaml), or that there is none.
+NO_SNAPSHOT = "none"
+APT_SNAPSHOT = re.compile(r"^(?:none|[0-9]{8}T[0-9]{6}Z)$")
 GUEST_PATH = re.compile(r"^/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+$")
 RUN_ID = re.compile(r"^[a-z0-9][a-z0-9.-]{0,62}$")
 SUMMARY = re.compile(r"^[A-Za-z0-9 .:,_()/-]{1,200}$")
@@ -107,7 +110,7 @@ NOT_THERE_YET = ("vm_not_there", "vm_not_in_pool", "marker_missing", EARLIER_REL
 BUILD_RESULT_KEYS = {
     "version", "state", "step", "source_commit", "relay_commit", "inputs_sha256", "manifest_sha256", "role_rc",
     "image_check_rc", "image_check_summary", "tools_parity_rc", "tools_parity_summary", "cache_disk",
-    "started_at", "finished_at", "failed_task", "failed_checks",
+    "started_at", "finished_at", "failed_task", "failed_checks", "apt_snapshot",
 }
 
 
@@ -222,9 +225,13 @@ SITE_VARS = {
     "image_sha256": ("template", "image_sha256"),
     "source_commit": ("template", "source_commit"),
     "seed_version": ("template", "seed_version"),
+    "apt_snapshot": ("template", "apt_snapshot"),
     "protection": ("template", "protection"),
     "test_vmid": ("pool", "test_vm_id"),
 }
+# What an object says that has no such variable: it is from before there was one. The Jobs and the Terraform objects are applied by two
+# units of Flux, so for a while the program can be newer than the object. A variable that is there and empty refuses the run as any other.
+SITE_BEFORE = {"apt_snapshot": NO_SNAPSHOT}
 
 
 NO_OBJECT = "terraform_not_there"
@@ -267,7 +274,7 @@ def site_values(config, *wanted):
                 raise Failure(NO_OBJECT, name=config["terraform"][which]["name"])
             rows = (document.get("spec") or {}).get("vars")
             objects[which] = {row.get("name"): row.get("value") for row in rows or [] if isinstance(row, dict)}
-        value = objects[which].get(variable)
+        value = objects[which].get(variable, SITE_BEFORE.get(key))
         if value is None or isinstance(value, bool) or str(value).strip() in ("", "UNSET"):
             unset.append(f"{config['terraform'][which]['name']}.{variable}")
             continue
@@ -280,7 +287,8 @@ def site_values(config, *wanted):
                 raise Refusal("site_invalid", variable=SITE_VARS[key][1])
             out[key] = int(out[key])
     for key, pattern in (("node", NODE), ("pool", POOL), ("image_sha256", SHA256), ("source_commit", COMMIT),
-                         ("seed_version", SEED_VERSION), ("protection", re.compile(r"^(?:true|false)$"))):
+                         ("seed_version", SEED_VERSION), ("apt_snapshot", APT_SNAPSHOT),
+                         ("protection", re.compile(r"^(?:true|false)$"))):
         if key in out and not pattern.match(out[key]):
             raise Refusal("site_invalid", variable=SITE_VARS[key][1])
     if "node" in out and out["node"] not in host_heat.NODES:
@@ -775,11 +783,17 @@ def read_configmap(config, name, namespace=None):
 # release of the hosts has to be proposed, and whether the template's protection stands in the way.
 IMAGE_STATE = "relay-agent-jobs/image-state"  # building | failed | template; without it no build was started
 IMAGE_RELEASE = "relay-agent-jobs/image-release"  # the host release (seed_version) that is said of
-# How old it is, as two more, for the alerts (relay-agent-image-rules.yaml). Its age is that of the Ubuntu image in it: the packages of
-# that image are of its day, whenever the build was. The day is written once for each template; every run that ends well compares it
-# with `build.max_age_days` and says the word. While another build is awaited, runs or has failed, both stay those of the last image.
+# How old it is, as four more, for the alerts (relay-agent-image-rules.yaml): two days, and a word on each. The day of the Ubuntu image
+# in it is the age of its kernel, which no build upgrades. The day of the snapshot archive's state is the age of its other packages; an
+# image without one has the packages of its Ubuntu image, whenever its build was. The days are written once for each template; every
+# run that ends well compares them with the two limits of `build` and says the words. While another build is awaited, runs or has
+# failed, all four stay those of the last image.
 IMAGE_UBUNTU = "relay-agent-jobs/image-ubuntu"  # the day of the Ubuntu image in the template, 2026-12-13, or `unknown`
 IMAGE_AGE = "relay-agent-jobs/image-age"  # fresh | old | unknown
+IMAGE_PACKAGES = "relay-agent-jobs/image-packages"  # the day of the state its packages were brought to, or `none`
+IMAGE_PACKAGES_AGE = "relay-agent-jobs/image-packages-age"  # fresh | old | unknown | none
+# day -> (the word on it, the limit of jobs.json that it goes by)
+IMAGE_AGES = {IMAGE_UBUNTU: (IMAGE_AGE, "max_age_days"), IMAGE_PACKAGES: (IMAGE_PACKAGES_AGE, "max_packages_age_days")}
 UBUNTU_IMAGE = re.compile(r"https://cloud-images\.ubuntu\.com/releases/[a-z]+/release-([0-9]{8})(?:\.[0-9]+)?/[A-Za-z0-9._-]+\.img")
 
 
@@ -798,22 +812,30 @@ def exported(label):
     return "label_" + re.sub(r"[^a-zA-Z0-9_]", "_", label)
 
 
-def image_labels(state, release, ubuntu=None):
-    return {IMAGE_STATE: state, IMAGE_RELEASE: release, **({IMAGE_UBUNTU: ubuntu} if ubuntu else {})}
+def image_labels(state, release, days=None):
+    return {IMAGE_STATE: state, IMAGE_RELEASE: release, **(days or {})}
 
 
-def image_day(site):
-    """WHICH DAY COUNTS: the one from which the age of an image is counted that was built from these values. It is the day of its Ubuntu
-    image, by the name of the dated directory; `unknown` when that is no date."""
-    found = UBUNTU_IMAGE.fullmatch(site["image_url"])
-    try:
-        return time.strftime("%Y-%m-%d", time.strptime(found[1], "%Y%m%d"))
-    except (TypeError, ValueError):
-        return "unknown"
+def image_days(site):
+    """WHICH DAYS COUNT: the ones from which the age of an image is counted that was built from these values, as the labels that say
+    them. The Ubuntu image's is in the name of the dated directory; the packages' is that of the snapshot archive's state, or `none`.
+    What is no date is `unknown`."""
+    def day(text, form):
+        try:
+            return time.strftime("%Y-%m-%d", time.strptime(text, form))
+        except (TypeError, ValueError):
+            return "unknown"
+
+    found, snapshot = UBUNTU_IMAGE.fullmatch(site["image_url"]), site["apt_snapshot"]
+    return {IMAGE_UBUNTU: day(found and found[1], "%Y%m%d"),
+            IMAGE_PACKAGES: snapshot if snapshot == NO_SNAPSHOT else day(snapshot, STARTED_FORMAT)}
 
 
 def image_age(day, max_age_days):
-    """The word on an image whose Ubuntu image is of that DAY. One that is no day or is still to come is `unknown`, never `fresh`."""
+    """The word on what is of that DAY. One that is no day or is still to come is `unknown`, never `fresh`. `none` stays `none`: the
+    packages are then those of the Ubuntu image, and the word on that one is the word on them."""
+    if day == NO_SNAPSHOT:
+        return NO_SNAPSHOT
     try:
         since = time.time() - calendar.timegm(time.strptime(day, "%Y-%m-%d"))
     except (TypeError, ValueError):
@@ -821,26 +843,26 @@ def image_age(day, max_age_days):
     return "unknown" if since < 0 else "old" if since > max_age_days * 86400 else "fresh"
 
 
-def say_age(config, name, max_age_days):
-    """Writes that word when it changes. Every run that ends well does it, also one that only waits: a new Ubuntu image that main
-    names and nobody has built yet makes the image that is there no younger. While no run has said the day there is no word either, and
-    the run ends well: the alert goes by the state then. A run that has the day and cannot say the word ends red, because the alert
-    counts the runs that ended well."""
+def say_age(config, name, limits):
+    """Writes those words when one changes. Every run that ends well does it, also one that only waits: a new image that main asks for
+    and nobody has built yet makes the image that is there no younger. While no run has said a day there is no word on it either, and the
+    run ends well: the alert goes by the state then. A run that has a day and cannot say the word on it ends red, because the alert
+    counts the runs that ended well. LIMITS: the days of each limit of IMAGE_AGES."""
     try:
         labels = read_object(config, name)["metadata"].get("labels") or {}
-        if IMAGE_UBUNTU not in labels:
-            return  # no image yet, or one of which no run has said the day; only the second one is `template`, and the alert comes
-        word = image_age(labels[IMAGE_UBUNTU], max_age_days)
-        done = labels.get(IMAGE_AGE) == word or patch_configmap(config, name, {"metadata": {"labels": {IMAGE_AGE: word}}})
+        # Without a day: no image yet, or one of which no run has said it; only the second one is `template`, and the alert comes.
+        words = {word: image_age(labels[day], limits[limit]) for day, (word, limit) in IMAGE_AGES.items() if day in labels}
+        done = (all(labels.get(key) == word for key, word in words.items())
+                or patch_configmap(config, name, {"metadata": {"labels": words}}))
     except Failure:
         done = False
     if not done:
         raise Failure("image_age_not_written", name=name)
 
 
-def say_image(config, name, state, release, ubuntu=None):
+def say_image(config, name, state, release, days=None):
     """Written when it is news. It is said about a build and never ends one: the next scheduled run says it again."""
-    wanted = image_labels(state, release, ubuntu)
+    wanted = image_labels(state, release, days)
     try:
         have = read_object(config, name)["metadata"].get("labels") or {}
         done = (all(have.get(key) == value for key, value in wanted.items())
@@ -1184,8 +1206,9 @@ STARTED_FORMAT = "%Y%m%dT%H%M%SZ"
 START_SECONDS = 120  # longer than Proxmox lets the task of a start be at work: the VM's lock, the cloud-init drive, QEMU (verify)
 NAMED_CHECKS = 9  # of the failed checks of a build: eight names and "and N more" (scripts/relay-agent-vm-build-guest.sh)
 # How a build ends for good. The VM is powered off and says `failed`; new image inputs make another one.
-BUILD_ENDS = frozenset(("result_invalid", "build_failed", "source_commit_mismatch", "check_failed", "seal_failed",
-                        "digest_mismatch", "vm_powered_off", "timeout"))
+BUILD_ENDS = frozenset(("result_invalid", "build_failed", "source_commit_mismatch", "check_failed", "seal_failed", "digest_mismatch",
+                        "vm_powered_off", "timeout", "apt_snapshot_failed", "apt_snapshot_differs", "no_guest_agent"))
+SNAPSHOT_STEP = "apt-snapshot"  # the step of the build program that asks the snapshot archive for the state it was given
 
 
 def where_it_failed(result):
@@ -1200,17 +1223,24 @@ def where_it_failed(result):
     return {key: value for key, value in said.items() if value or key == "step"}
 
 
-def check_build_result(result, expected_commit):
-    """The guest's verdict, checked field by field. It is guest-written data: nothing is taken on trust."""
+def check_build_result(result, expected_commit, snapshot):
+    """The guest's verdict, checked field by field. It is guest-written data: nothing is taken on trust. SNAPSHOT is the state of
+    Ubuntu's archives that the site asks for. A build program from before there was one says nothing of it, and used none."""
     if set(result) - BUILD_RESULT_KEYS or result.get("version") != 1:
         raise Failure("result_invalid")
     if result.get("state") != "done":
+        if result.get("step") == SNAPSHOT_STEP:  # the archive does not answer, or not for this time; the build used no other one instead
+            raise Failure("apt_snapshot_failed", apt_snapshot=snapshot)
         raise Failure("build_failed", **where_it_failed(result))
     for key in ("failed_task", "failed_checks"):  # of a build that did not fail
         if key in result:
             raise Failure("result_invalid", field=key)
     if result.get("source_commit") != expected_commit:
         raise Failure("source_commit_mismatch")
+    used = result.get("apt_snapshot", NO_SNAPSHOT)
+    if used != snapshot:
+        raise Failure("apt_snapshot_differs", wanted=snapshot,
+                      used=used if isinstance(used, str) and APT_SNAPSHOT.fullmatch(used) else "invalid")
     for key in ("role_rc", "image_check_rc", "tools_parity_rc"):
         if result.get(key) != 0 or isinstance(result.get(key), bool):
             raise Failure("check_failed", check=key)
@@ -1295,11 +1325,14 @@ def patiently(clock, what, call, busy=False):
         clock.wait(what)
 
 
-def image_inputs_marker(image_sha256, source_commit, seed_version):
+def image_inputs_marker(image_sha256, source_commit, seed_version, snapshot):
     """`relay-image-inputs=<hex>` as kubernetes/infra/relay-agent-template computes it:
-    sha256(jsonencode({image_sha256, seed_version, source_commit})), keys in order, no spaces."""
-    document = json.dumps({"image_sha256": image_sha256, "seed_version": seed_version,
-                           "source_commit": source_commit}, sort_keys=True, separators=(",", ":"))
+    sha256(jsonencode({apt_snapshot, image_sha256, seed_version, source_commit})), keys in order, no spaces. Without a state of the
+    snapshot archive the first key is not there, so the number of a template from before there was one stays."""
+    inputs = {"image_sha256": image_sha256, "seed_version": seed_version, "source_commit": source_commit}
+    if snapshot != NO_SNAPSHOT:
+        inputs["apt_snapshot"] = snapshot
+    document = json.dumps(inputs, sort_keys=True, separators=(",", ":"))
     return "relay-image-inputs=" + hashlib.sha256(document.encode("ascii")).hexdigest()
 
 
@@ -1353,9 +1386,10 @@ def wait_for_vm(pve, pool, vmid, marker, emit_as, seconds, poll):
 
 def build(config):
     """One run: the build as far as it is, and then how old the image is that is there."""
-    (max_age,) = numbers(config["build"], "build", "max_age_days")
+    names = [limit for _, limit in IMAGE_AGES.values()]
+    limits = dict(zip(names, numbers(config["build"], "build", *names)))
     code = build_or_wait(config)
-    say_age(config, config["build"]["configmap"], max_age)
+    say_age(config, config["build"]["configmap"], limits)
     return code
 
 
@@ -1371,14 +1405,14 @@ def build_or_wait(config):
     scheduled = section.get("scheduled") is True
     try:
         site = site_values(config, "origin", "node", "pool", "build_vmid", "image_url", "image_sha256", "source_commit",
-                           "seed_version", "protection")
+                           "seed_version", "apt_snapshot", "protection")
     except Failure as failure:
         if scheduled and failure.code == NO_OBJECT:
             emit("build_waiting", reason=failure.code)
             return 0
         raise
     vmid, commit = site["build_vmid"], site["source_commit"]
-    marker = image_inputs_marker(site["image_sha256"], commit, site["seed_version"])
+    marker = image_inputs_marker(site["image_sha256"], commit, site["seed_version"], site["apt_snapshot"])
     # The template's name is the image reference a site pins: it names the inputs it was built from.
     template_name = f"{prefix}-{marker.split('=')[1][:12]}"
     pve = Pve(site["origin"], config["proxmox"]["ca_file"], token_file, site["node"], {vmid})
@@ -1405,15 +1439,14 @@ def build_or_wait(config):
                   "source_commit": commit, "relay_commit": relay_commit}
         stored = read_object(config, configmap)
         known = all(stored["data"].get(key) == value for key, value in wanted.items())
-        # The day of this template's Ubuntu image, once it is written, stays. Where it is missing it follows from the address that the
-        # applier applies: this template was built from that very image, because its marker has the hash (`marker` above).
-        ubuntu = (stored["metadata"].get("labels") or {}).get(IMAGE_UBUNTU, "unknown") if known else "unknown"
-        if ubuntu == "unknown":
-            ubuntu = image_day(site)
+        # The days of this template, once they are written, stay. Where one is missing it follows from the values that the applier
+        # applies: this template was built from those very values, because its marker has the hash of them (`marker` above).
+        said = (stored["metadata"].get("labels") or {}) if known else {}
+        days = {label: said[label] if said.get(label, "unknown") != "unknown" else day for label, day in image_days(site).items()}
         if not known:
             store_configmap(config, configmap, {**wanted, "build_result": json.dumps({"recovered": True})},
-                            labels=image_labels("template", site["seed_version"], ubuntu))
-        say_image(config, configmap, "template", site["seed_version"], ubuntu)
+                            labels=image_labels("template", site["seed_version"], days))
+        say_image(config, configmap, "template", site["seed_version"], days)
         emit("build_done", already_template=True, image_digest=digest)
         return 0
 
@@ -1463,7 +1496,7 @@ def build_under_lease(config, section, site, pve, marker, template_name, lease):
     result = None
     if up or word != SEALED:
         try:
-            result = attend_build(config, section, pve, vmid, vm_config, heat, commit, word, rest, up,
+            result = attend_build(config, section, pve, vmid, vm_config, heat, commit, site["apt_snapshot"], word, rest, up,
                                   lambda: say_image(config, section["configmap"], "building", site["seed_version"]))
         except Failure as failure:
             if failure.code in BUILD_ENDS:
@@ -1479,7 +1512,7 @@ def build_under_lease(config, section, site, pve, marker, template_name, lease):
         "template_vmid": vmid, "template_name": template_name, "image_digest": digest, "source_commit": commit,
         "relay_commit": relay_commit,
         "build_result": json.dumps(result if result is not None else {"recovered": True}, sort_keys=True),
-    }, labels=image_labels("template", site["seed_version"], image_day(site)))
+    }, labels=image_labels("template", site["seed_version"], image_days(site)))
     emit("build_done", image_digest=digest, api_calls=pve.calls)
     return 0
 
@@ -1539,7 +1572,7 @@ def start_taken_back(pve, vmid, vm_config, heat, step, failure):
     return False
 
 
-def attend_build(config, section, pve, vmid, vm_config, heat, commit, word, rest, up, say_it_runs):
+def attend_build(config, section, pve, vmid, vm_config, heat, commit, snapshot, word, rest, up, say_it_runs):
     """From a build VM that may start, or that runs already, to one that is sealed and off. The result it reported, or
     None when an earlier run read it.
 
@@ -1587,7 +1620,14 @@ def attend_build(config, section, pve, vmid, vm_config, heat, commit, word, rest
         wait_powered_off(pve, vmid, clock)
         return None
 
-    wait_agent(pve, vmid, clock)
+    try:
+        wait_agent(pve, vmid, clock)
+    except Failure as failure:
+        if failure.code != "vm_powered_off" or up:
+            raise  # `up`: the agent may have answered the run that this one took over from, and nothing keeps that
+        # cloud-init installs the agent from Ubuntu's archives, in the state that the site names. When they do not answer or refuse that
+        # state there is no agent, the build program finds no git and switches the VM off, and nothing in it can say why.
+        raise Failure("no_guest_agent", apt_snapshot=snapshot) from None
     emit("guest_agent_up")
 
     def verdict(wanted, what):
@@ -1604,7 +1644,7 @@ def attend_build(config, section, pve, vmid, vm_config, heat, commit, word, rest
             raise Failure("seal_failed", **where_it_failed(seen))
         return seen.get("state") == "done" and seen.get("step") == SEALED
 
-    result = check_build_result(verdict(lambda seen: seen.get("state") in ("done", "failed"), "build_result"), commit)
+    result = check_build_result(verdict(lambda seen: seen.get("state") in ("done", "failed"), "build_result"), commit, snapshot)
     digest = result["manifest_sha256"]
     emit("build_result_accepted", image_digest=digest, image_check=result["image_check_summary"],
          tools_parity=result["tools_parity_summary"])
@@ -1613,7 +1653,7 @@ def attend_build(config, section, pve, vmid, vm_config, heat, commit, word, rest
                          sort_keys=True) + "\n"
         patiently(clock, "ack", lambda: write_guest(pve, vmid, section["ack_file"], ack.encode("ascii")))
         emit("ack_written")
-        result = check_build_result(verdict(sealed, "seal"), commit)
+        result = check_build_result(verdict(sealed, "seal"), commit, snapshot)
         if result["manifest_sha256"] != digest:
             raise Failure("digest_mismatch")
     # Without this word the VM, which goes off in a moment, is no image.
@@ -3163,16 +3203,18 @@ def guard_count(result):
 
 
 def image_reading(section):
-    """What the review has to know about the image: {"state", "release", "ubuntu", "applied_sequence"}. `state` is `none` while no
-    build was started, and None when it cannot be read; `ubuntu` is the day of the Ubuntu image in the last template, None while no
-    run has said it; `applied_sequence` is the release that the host which writes the build seed has applied, or None."""
-    out = {"state": None, "release": None, "ubuntu": None, "applied_sequence": None}
+    """What the review has to know about the image: {"state", "release", "ubuntu", "packages", "applied_sequence"}. `state` is `none`
+    while no build was started, and None when it cannot be read; `ubuntu` and `packages` are the two days of the last template
+    (image_days), None while no run has said them; `applied_sequence` is the release that the host which writes the build seed has
+    applied, or None."""
+    out = {"state": None, "release": None, "ubuntu": None, "packages": None, "applied_sequence": None}
     rows = prometheus(section, section["image_query"])
     try:
         if rows is not None and len(rows) == 1:
             said = {key: rows[0]["metric"].get(exported(key)) or None
-                    for key in (IMAGE_STATE, IMAGE_RELEASE, IMAGE_UBUNTU)}
-            out["state"], out["release"], out["ubuntu"] = said[IMAGE_STATE] or "none", said[IMAGE_RELEASE], said[IMAGE_UBUNTU]
+                    for key in (IMAGE_STATE, IMAGE_RELEASE, IMAGE_UBUNTU, IMAGE_PACKAGES)}
+            out.update(state=said[IMAGE_STATE] or "none", release=said[IMAGE_RELEASE], ubuntu=said[IMAGE_UBUNTU],
+                       packages=said[IMAGE_PACKAGES])
         rows = prometheus(section, section["applied_query"])
         if rows is not None and len(rows) == 1 and float(rows[0]["value"][1]) >= 1:
             out["applied_sequence"] = int(float(rows[0]["value"][1]))
