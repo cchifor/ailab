@@ -6,3 +6,97 @@
   gather_facts: false
   roles:
     - role: relay_connector
+
+# The operator VM's connector runs in a Linux account of its own (docs/runbooks/relay-connectors.md, "The operator
+# VM"). The play makes the account, also before there is an identity to adopt: without a pin in host_vars the role does
+# nothing. The account's name is written out in every task: another name there would change that other account.
+- name: Reconcile the operator VM's Relay connector in its own account
+  hosts: operators
+  become: true
+  gather_facts: false
+  vars:
+    relay_connector_user: relay-connector
+  pre_tasks:
+    - name: Create the connector's account (no password, no login shell, no other group)
+      ansible.builtin.user:
+        name: relay-connector
+        system: true
+        home: /var/lib/relay-connector
+        create_home: false # /etc/skel is for people
+        shell: /usr/sbin/nologin
+        password_lock: true
+        groups: []
+
+    - name: Create the account's private home
+      ansible.builtin.file:
+        path: /var/lib/relay-connector
+        state: directory
+        owner: relay-connector
+        group: relay-connector
+        mode: "0700"
+
+    # Check mode makes no account, and an ACL entry needs one. With the account there, check mode shows a missing entry and
+    # runs the check below too.
+    - name: Ask whether the account is there
+      ansible.builtin.command: getent passwd relay-connector
+      check_mode: false
+      changed_when: false
+      failed_when: relay_connector_account.rc not in [0, 2] # 2: there is none
+      register: relay_connector_account
+
+    # The package acl comes with the tool list (roles/dev_worker/tasks/packages.yml, files/tool-manifest.json there).
+    - name: Give the account no entry to the interactive user's home and to /workspace
+      ansible.posix.acl:
+        path: "{{ item }}"
+        entity: relay-connector
+        etype: user
+        permissions: "---"
+        recalculate_mask: no_mask # a new mask would give others back what the mask that is there takes from them
+        state: present
+      loop:
+        - "/home/{{ dev_worker_admin_user }}"
+        - /workspace
+      when: relay_connector_account.rc == 0 or not ansible_check_mode
+
+    - name: Keep the account's user manager running without a login
+      ansible.builtin.command:
+        cmd: loginctl enable-linger relay-connector
+        creates: /var/lib/systemd/linger/relay-connector
+
+    # A process keeps the groups it was started with: the user manager, and the connector under it, still have a group that
+    # the account has lost since. The play restarts nothing for that. It fails and says what to restart. Not when the
+    # account's own groups are wrong: a restart would give the connector those. Then it prints them and ends.
+    # tmux keeps its sockets in a folder of the interactive user with mode 0700.
+    - name: Check as the account that it is in its own group only and has no entry there or to the tmux folder, when it is there
+      ansible.builtin.shell: |
+        bad=0 uid=$(id -u) gid=$(id -g)
+        [ "$(id -Gn)" = relay-connector ] || { echo "groups: $(id -Gn)"; exit 1; }
+        for process in /proc/[0-9]*; do
+          name='' owners='' groups='' mine='' others=''
+          while read -r field values; do
+            case $field in
+              Name:) name=$values ;;
+              Uid:) owners=$values ;;
+              Gid: | Groups:) groups="$groups $values" ;;
+            esac
+          done 2>/dev/null <"$process/status" || continue # it has ended
+          for id in $owners; do [ "$id" != "$uid" ] || mine=yes; done
+          for id in $groups; do [ "$id" = "$gid" ] || others="$others $id"; done
+          if [ -n "$mine" ] && [ -n "$others" ]; then
+            echo "process ${process##*/} ($name) still has group$others: as root, systemctl restart user@$uid.service"; bad=1
+          fi
+        done
+        for place in "/home/$person" /workspace "/tmp/tmux-$(id -u "$person")"; do
+          if [ -r "$place" ] || [ -w "$place" ] || [ -x "$place" ]; then echo "has entry to $place"; bad=1; fi
+        done
+        exit "$bad"
+      args:
+        chdir: /
+      environment:
+        person: "{{ dev_worker_admin_user }}"
+      become_user: relay-connector
+      check_mode: false # it only reads
+      changed_when: false
+      when: relay_connector_account.rc == 0 or not ansible_check_mode
+  roles:
+    - role: relay_connector
