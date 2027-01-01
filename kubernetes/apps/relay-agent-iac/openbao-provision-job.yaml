@@ -737,7 +737,8 @@ spec:
               printf '%s\n' "$SCRIPT_HASH" | grep -qxE '[0-9a-f]{12}' || refuse "the Job's annotation has no hash of its script: '$SCRIPT_HASH'"
               script="$(cat /scripts/provision.sh && echo .)" || refuse "the script cannot be read"
               script="${script%.}" # with the newline at its end, which the recipe of the hash counts
-              have="$(printf '%s\n' "$script" | sha256sum | cut -c1-12)"
+              sum="$(printf '%s\n' "$script" | sha256sum)" || refuse "the sum of the script cannot be made"
+              have="$(printf '%.12s' "$sum")"
               [ "$have" = "$SCRIPT_HASH" ] || refuse "this pod was given the script '$have', and its Job is for '$SCRIPT_HASH'"
               exec /bin/sh -c "$script"
           env:

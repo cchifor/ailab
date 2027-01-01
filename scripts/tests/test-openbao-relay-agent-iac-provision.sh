@@ -78,10 +78,12 @@ BOOT=relay-agent-iac-bootstrap SIGNER=relay-agent-host-signer READER=relay-agent
 POLICIES="$SDN $VM $GATE $AGENT $BOOT $SIGNER $READER"
 DIGEST=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= # 32 zero bytes: a SHA-256-sized input
 N=0
+SCRIPT="$(cat /w/provision.sh && echo .)" || fail "the script cannot be read" # whole, with its last newline, as the Job's command reads it
+SCRIPT="${SCRIPT%.}"
 run() { # [NAME=value...] ; the Job's settings, and what changes in them. The shell gets the script as the Job's command gives it
   N=$((N + 1))
   env RELAY_AGENT_IAC_PROVISION_MODE=present RELAY_AGENT_IAC_ABSENT_CONFIRM= RELAY_AGENT_IAC_STATE_MAY_GENERATE=true \
-    RELAY_AGENT_HOST_SIGNING_KEY=$KEY RELAY_AGENT_HOST_SIGNING_KEY_PREVIOUS= RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL= "$@" sh -c "$(cat /w/provision.sh)" >/tmp/run.$N 2>&1
+    RELAY_AGENT_HOST_SIGNING_KEY=$KEY RELAY_AGENT_HOST_SIGNING_KEY_PREVIOUS= RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL= "$@" sh -c "$SCRIPT" >/tmp/run.$N 2>&1
 }
 good() { run "$@" || { cat /tmp/run.$N >&2; fail "run $N must pass"; }; }
 refused() { # <words of the refusal> [NAME=value...]

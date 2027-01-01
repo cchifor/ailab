@@ -1325,16 +1325,17 @@ class OpenBaoProvision(unittest.TestCase):
         def recipe(content):  # as in the test below
             return hashlib.sha256((content + "\n").encode("utf-8")).hexdigest()[:12]
         right, empty = recipe(text), recipe("")
-        another = f"#!/bin/sh\n{shutil.which('cat')} \"$@\"\necho 'echo another one' > provision.sh\n"
-        fails = "#!/bin/sh\nexit 1\n"
+        another = "#!/bin/sh\ncommand -p cat \"$@\" || exit 1\necho 'echo another one' > provision.sh\n"
+        fails, says = "#!/bin/sh\nexit 1\n", f"#!/bin/sh\ncommand -p cat >/dev/null\necho '{right}  -'\nexit 1\n"
         no_hash, no_script = "the Job's annotation has no hash of its script: '{}'", "the script cannot be read"
+        no_sum = "the sum of the script cannot be made"
         other = "this pod was given the script '{}', and its Job is for '{}'"
         for wanted, tools, refusal in (
                 (right, {}, None), (right, {"cat": another}, None),
                 *((wanted, {}, other.format(right, wanted)) for wanted in (hashlib.sha256(text.encode("utf-8")).hexdigest()[:12], "0" * 12)),
                 *((wanted, {}, no_hash.format(wanted)) for wanted in ("", right[:11], right + "0", "g" * 12)),
-                *(("", {name: fails}, no_hash.format("")) for name in ("cat", "sha256sum", "cut")),
-                *((right, {name: fails}, other.format("", right)) for name in ("sha256sum", "cut")),
+                *(("", {name: fails}, no_hash.format("")) for name in ("cat", "sha256sum")),
+                *((right, {"sha256sum": stage}, no_sum) for stage in (fails, says)),
                 *((wanted, {"cat": fails}, no_script) for wanted in (right, empty))):
             with self.subTest(wanted=wanted, tools=tools), tempfile.TemporaryDirectory() as tmp:
                 Path(tmp, "provision.sh").write_bytes(text.encode("utf-8"))
