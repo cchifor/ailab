@@ -10,18 +10,19 @@
 # container has NO NETWORK, so no other vault can be reached whatever the environment says.
 #
 #   0. no kubernetes/ auth mount, no transit/, af/ as a KV of version 1: REFUSED, nothing written.
-#   1. first run: the key, the seven policies, the five roles, no login of the bootstrap, two different passphrases of 64 hex
+#   1. first run: the two keys, the eight policies, the six roles, no login of the bootstrap, two different passphrases of 64 hex
 #      characters, no document of Proxmox, no token, and no passphrase in the log.
 #   2. second run, and one with generation closed: the key and the passphrases are the same ones.
 #   3. the two logins of the bootstrap, opened for four hours: a ServiceAccount's token logs in (the API server's word on it,
 #      a TokenReview, is a stand-in's), another account's does not; what each login may do and may not do, judged by the
 #      server, and that one of them is good for one request; then the two applier logins, the gate's, the VM agent's, the
-#      signer's. With a time that is past, too far away or no time the two roles are gone, and nobody logs in.
+#      signer's, and the policy signer's, whose signature over the bytes of a policy the server verifies, and whose token is good
+#      for two requests. With a time that is past, too far away or no time the two roles are gone, and nobody logs in.
 #   4. role drift is cleared; a policy changed by hand is REFUSED before anything is rewritten, and closes the bootstrap.
 #   5. a passphrase that is gone: with generation closed REFUSED and not made anew; one that is only soft-deleted is not
 #      overwritten, also while generation is open.
-#   6. absent: refused without the confirm value; then every login and document is gone and the key stays; the second
-#      value removes the key too, and the next run with it says that the key is gone.
+#   6. absent: refused without the confirm value; then every login and document is gone and the keys stay; the second
+#      value removes the key of the releases too, never the one of the agents' policy, and the next run with it says that it is gone.
 #   A. the applier's own provision Job (kubernetes/apps/tofu-controller-proof/openbao-provision-job.yaml, ADR 0052's change),
 #      as soon as it is in the tree: created once, the same afterwards, never made anew once generation is closed.
 #
@@ -75,7 +76,8 @@ done
 KEY=sample-host-release
 SDN=af-app-relay-agent-iac-sdn VM=af-app-relay-agent-iac-vm GATE=af-app-relay-agent-vm-gate AGENT=af-app-relay-vm-agent
 BOOT=relay-agent-iac-bootstrap SIGNER=relay-agent-host-signer READER=relay-agent-release-key-read
-POLICIES="$SDN $VM $GATE $AGENT $BOOT $SIGNER $READER"
+FLEET=relay-agent-policy-signer FLEET_KEY=relay-fleet-policy
+POLICIES="$SDN $VM $GATE $AGENT $BOOT $SIGNER $READER $FLEET"
 DIGEST=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= # 32 zero bytes: a SHA-256-sized input
 N=0
 SCRIPT="$(cat /w/provision.sh && echo .)" || fail "the script cannot be read" # whole, with its last newline, as the Job's command reads it
@@ -106,7 +108,7 @@ no_bootstrap() { # neither login and no token role, by the server's lists
 in_seconds() { date -u -d "@$(($(date +%s) + $1))" +%Y-%m-%dT%H:%M:%SZ; }
 passphrase() { bao kv get -mount=af -field=passphrase relay-agent-iac/state-encryption-$1; }
 version() { bao kv metadata get -mount=af -format=json relay-agent-iac/state-encryption-$1 | flat | sed -n 's/.*"current_version":\([0-9]*\).*/\1/p'; }
-public() { bao read -format=json transit/keys/$KEY | grep public_key; }
+public() { bao read -format=json transit/keys/$KEY | grep public_key; bao read -format=json transit/keys/$FLEET_KEY | grep public_key; }
 
 # ---- 0. the mounts that are not this Job's
 refused "the kubernetes/ auth mount is absent"
@@ -129,11 +131,26 @@ tokens() { bao list -format=json auth/token/accessors | flat | tr ',' '\n' | gre
 before="$(tokens)"
 good
 [ "$(tokens)" = "$before" ] || fail "the run minted a token"
+short_login() { # <role> <namespace> <audience> <requests> ; a login of ten minutes, as the server says it
+  j="$(bao read -format=json auth/kubernetes/role/$1 | flat)"
+  for want in "\"bound_service_account_names\":\[\"$1\"\]" "\"bound_service_account_namespaces\":\[\"$2\"\]" "\"audience\":\"$3\"" \
+    '"bound_service_account_namespace_selector":""' "\"token_policies\":\[\"$1\"\]" '"token_ttl":600[,}]' '"token_max_ttl":600[,}]' \
+    '"token_explicit_max_ttl":600[,}]' '"token_no_default_policy":true' '"token_period":0[,}]' "\"token_num_uses\":$4[,}]" \
+    '"token_type":"service"' '"token_bound_cidrs":\[\]' '"alias_name_source":"serviceaccount_uid"'; do
+    echo "$j" | grep -q "$want" || fail "login $1: want $want in $j"
+  done
+}
 check_vault() {
   j="$(bao read -format=json transit/keys/$KEY | flat)"
   for want in '"type":"ecdsa-p256"' '"exportable":false' '"allow_plaintext_backup":false' '"deletion_allowed":false'; do
     echo "$j" | grep -q "$want" || fail "the key: want $want"
   done
+  j="$(bao read -format=json transit/keys/$FLEET_KEY | flat)"
+  for want in '"type":"ed25519"' '"exportable":false' '"allow_plaintext_backup":false' '"deletion_allowed":false' '"imported_key":false' \
+    '"latest_version":1[,}]'; do
+    echo "$j" | grep -q "$want" || fail "the key of the agents' policy: want $want"
+  done
+  short_login $FLEET relay-agent-release openbao-relay-fleet-policy 2
   for p in $POLICIES; do there $p || fail "policy $p is not there"; done
   for row in "$SDN relay-agent-iac-sdn-eso relay-agent-sdn" "$VM relay-agent-iac-vm-eso relay-agent-vm" \
     "$GATE relay-agent-gate-eso relay-agent-gate" "$AGENT relay-vm-agent-eso relay-vm-agent openbao-relay-vm-agent" \
@@ -164,7 +181,7 @@ done
 [ "$P_SDN" != "$P_VM" ] || fail "the two passphrases are the same"
 [ "$(bao kv list -mount=af -format=json relay-agent-iac | flat)" = '["state-encryption-sdn","state-encryption-vm"]' ] || fail "another document was written"
 if bao kv list -mount=af relay-agent-vm >/dev/null 2>&1; then fail "a provider document was written"; fi
-echo "1: key, policies, roles and two passphrases; no login of the bootstrap, no Proxmox document, no token, nothing secret in the log"
+echo "1: keys, policies, roles and two passphrases; no login of the bootstrap, no Proxmox document, no token, nothing secret in the log"
 
 # ---- 2. again, and with generation closed
 unchanged() { [ "$(passphrase sdn)" = "$P_SDN" ] && [ "$(passphrase vm)" = "$P_VM" ] && [ "$(version sdn)" = 1 ] && [ "$(public)" = "$PUB" ] || fail "$1 changed a passphrase or the key"; }
@@ -212,18 +229,10 @@ UNTIL="$(in_seconds 14400)"
 bao write auth/token/roles/$BOOT allowed_policies="$BOOT" >/dev/null # of the earlier form of the Job
 good RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL="$UNTIL"
 if bao list -format=json auth/token/roles 2>/dev/null | grep -q '"'; then fail "the token role of the earlier form is still there"; fi
-[ "$(bao list -format=json auth/kubernetes/role | flat)" = "[\"$SDN\",\"$VM\",\"$GATE\",\"$AGENT\",\"$SIGNER\",\"$BOOT\",\"$READER\"]" ] || fail "the roles are not the seven: $(bao list -format=json auth/kubernetes/role | flat)"
+[ "$(bao list -format=json auth/kubernetes/role | flat)" = "[\"$SDN\",\"$VM\",\"$GATE\",\"$AGENT\",\"$SIGNER\",\"$BOOT\",\"$FLEET\",\"$READER\"]" ] || fail "the roles are not the eight: $(bao list -format=json auth/kubernetes/role | flat)"
 check_vault
-for row in "$BOOT 0" "$READER 1"; do
-  set -- $row
-  j="$(bao read -format=json auth/kubernetes/role/$1 | flat)"
-  for want in "\"bound_service_account_names\":\[\"$1\"\]" '"bound_service_account_namespaces":\["relay-agent-bootstrap"\]' '"audience":"relay-agent-bootstrap"' \
-    '"bound_service_account_namespace_selector":""' "\"token_policies\":\[\"$1\"\]" '"token_ttl":600[,}]' '"token_max_ttl":600[,}]' \
-    '"token_explicit_max_ttl":600[,}]' '"token_no_default_policy":true' '"token_period":0[,}]' "\"token_num_uses\":$2[,}]" \
-    '"token_type":"service"' '"token_bound_cidrs":\[\]' '"alias_name_source":"serviceaccount_uid"'; do
-    echo "$j" | grep -q "$want" || fail "login $1: want $want in $j"
-  done
-done
+short_login $BOOT relay-agent-bootstrap relay-agent-bootstrap 0
+short_login $READER relay-agent-bootstrap relay-agent-bootstrap 1
 no_login "service account name not authorized" $BOOT $READER
 no_login "service account name not authorized" $READER $BOOT
 no_login "service account name not authorized" $BOOT $SIGNER
@@ -296,6 +305,42 @@ denied "rotate the key" bao write -f transit/keys/$KEY/rotate
 denied "read another key" bao read transit/keys/another
 denied "mint a token" bao token create -ttl=1m
 denied "renew itself" bao write -f auth/token/renew-self
+# The login that signs the policy of Relay's agents: its own audience, one policy, two requests.
+no_login "audience" $FLEET $FLEET relay-agent-release
+AUD=openbao-relay-fleet-policy
+no_login "service account name not authorized" $FLEET $SIGNER relay-agent-release
+no_login "namespace not authorized" $FLEET $FLEET relay-agent-vm
+sa_login $FLEET $FLEET relay-agent-release || { cat /tmp/login.err >&2; fail "the policy signer's own account did not log in"; }
+AUD=relay-agent-bootstrap
+WHO="the login that signs the policy"
+look="$(bao token lookup -format=json "$T" | flat)"
+echo "$look" | grep -q '"orphan":true' && echo "$look" | grep -q "\"policies\":\[\"$FLEET\"\]" && echo "$look" | grep -q '"num_uses":2[,}]' || fail "$WHO is not orphan, with that policy alone and two uses: $look"
+# The bytes of a policy, as the signer sends them: the schema, a zero byte, the policy.
+BYTES="$(printf 'relay.standard-fleets/v1\000{"schema":"relay.standard-fleets/v1"}' | base64 | tr -d '\n')"
+half="$(BAO_TOKEN="$T" bao read -format=json transit/keys/$FLEET_KEY | flat | sed -n 's/.*"public_key":"\([^"]*\)".*/\1/p')"
+[ "$(printf '%s' "$half" | base64 -d | wc -c)" -eq 32 ] || fail "the public half is not 32 bytes in base64"
+signed="$(BAO_TOKEN="$T" bao write -field=signature transit/sign/$FLEET_KEY input="$BYTES")" || fail "$WHO may not sign"
+case "$signed" in vault:v1:*) ;; *) fail "the signature begins with $(printf '%.10s' "$signed")" ;; esac
+[ "$(printf '%s' "${signed#vault:v1:}" | base64 -d | wc -c)" -eq 64 ] || fail "the signature is not 64 bytes in base64"
+bao write -format=json transit/verify/$FLEET_KEY input="$BYTES" signature="$signed" | flat | grep -q '"valid":true' || fail "the server does not verify the signature"
+[ "$(bao write -field=signature transit/sign/$FLEET_KEY input="$BYTES")" = "$signed" ] || fail "a second signature over the same bytes is another one"
+denied "sign a third time with one login" bao write transit/sign/$FLEET_KEY input="$BYTES"
+if bao token lookup -accessor "$ACCESSOR" >/dev/null 2>&1; then fail "$WHO survived its two requests"; fi
+login $FLEET # the policy alone, with more than two requests to ask with
+may "read the public half" bao read transit/keys/$FLEET_KEY
+may "sign" bao write transit/sign/$FLEET_KEY input="$BYTES"
+reads_only ""
+denied "sign with the key of the host releases" bao write transit/sign/$KEY/sha2-256 input=$DIGEST prehashed=true
+denied "read the key of the host releases" bao read transit/keys/$KEY
+denied "sign on a path of another hash" bao write transit/sign/$FLEET_KEY/sha2-256 input="$BYTES"
+denied "export the key" bao read transit/export/signing-key/$FLEET_KEY
+denied "back the key up" bao read transit/backup/$FLEET_KEY
+denied "rotate the key" bao write -f transit/keys/$FLEET_KEY/rotate
+denied "allow the key's deletion" bao write transit/keys/$FLEET_KEY/config deletion_allowed=true
+denied "mint a token" bao token create -ttl=1m
+denied "renew itself" bao write -f auth/token/renew-self
+login $SIGNER
+denied "sign the policy" bao write transit/sign/$FLEET_KEY input="$BYTES"
 # Closed again: by the word, by a time that is past (the same value, later), and by one that no run accepts.
 good RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL=closed
 no_bootstrap "closed"
@@ -354,14 +399,16 @@ refused "absent mode deletes the state passphrases" RELAY_AGENT_IAC_PROVISION_MO
 [ "$(passphrase sdn)" = "$P_SDN" ] || fail "the refusal removed something"
 good RELAY_AGENT_IAC_PROVISION_MODE=absent RELAY_AGENT_IAC_ABSENT_CONFIRM=workspaces-destroyed
 nothing_written 6
-for role in $SDN $VM $GATE $AGENT $SIGNER; do if bao read auth/kubernetes/role/$role >/dev/null 2>&1; then fail "role $role is still there"; fi; done
+for role in $SDN $VM $GATE $AGENT $SIGNER $FLEET; do if bao read auth/kubernetes/role/$role >/dev/null 2>&1; then fail "role $role is still there"; fi; done
 [ "$(bao kv list -mount=af -format=json | flat)" = '["estate/"]' ] || fail "a document is still there"
-[ "$(public)" = "$PUB" ] || fail "the signing key went with the first confirm value"
+[ "$(public)" = "$PUB" ] || fail "a signing key went with the first confirm value"
+before="$(bao read -format=json transit/keys/$FLEET_KEY | grep -v request_id)"
 good RELAY_AGENT_IAC_PROVISION_MODE=absent RELAY_AGENT_IAC_ABSENT_CONFIRM=workspaces-destroyed-and-signing-key
-if bao read transit/keys/$KEY >/dev/null 2>&1; then fail "the signing key is still there"; fi
+if bao read transit/keys/$KEY >/dev/null 2>&1; then fail "the signing key $KEY is still there"; fi
 good RELAY_AGENT_IAC_PROVISION_MODE=absent RELAY_AGENT_IAC_ABSENT_CONFIRM=workspaces-destroyed-and-signing-key # the Job's next run
-grep -q "transit key $KEY is already gone" /tmp/run.$N || { cat /tmp/run.$N >&2; fail "run $N does not say that the key is gone"; }
-echo "6: absent removes every login and document, and the key only when the confirm value names it; the next run finds it gone"
+grep -q "transit key $KEY is already gone" /tmp/run.$N || { cat /tmp/run.$N >&2; fail "run $N does not say that $KEY is gone"; }
+[ "$(bao read -format=json transit/keys/$FLEET_KEY | grep -v request_id)" = "$before" ] || fail "the key of the agents' policy was touched"
+echo "6: absent removes every login and document, and the key of the releases only when the confirm value names it; the next run finds it gone; the key of the agents' policy stays as it is"
 
 # ---- A. the applier's own Job
 if [ -f /w/proof.sh ]; then

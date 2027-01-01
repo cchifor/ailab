@@ -1110,15 +1110,19 @@ class OpenBaoProvision(unittest.TestCase):
             self.assertNotRegex(field, r"[,*]", "one name, never a list or a glob")
         self.assertEqual(len({c[0] for c in calls}), 5)
         self.assertEqual(len({c[1] for c in calls}), 5, "one ServiceAccount per role")
-        # Every k8s-auth role write in the script goes through write_role, which pins every binding field, or through open_login,
-        # which does the same for the two of the bootstrap: the account has the role's name.
+        # Every k8s-auth role write in the script goes through write_role, which pins every binding field, or through short_login,
+        # which does the same for the policy signer's and the two of the bootstrap: the account has the role's name.
         self.assertEqual(len(re.findall(r'bao write "\$role"', self.script)), 2)
         self.assertNotRegex(self.script, r"bao write\s+\"?auth/kubernetes/role")
-        body = self.script[self.script.index("open_login() {") :]
+        body = self.script[self.script.index("short_login() {") :]
         body = body[: body.index("\n}\n")]
-        for pinned in ('bound_service_account_names="$1"', 'bound_service_account_namespaces="$LOGIN_NAMESPACE"',
-                       'bound_service_account_namespace_selector=""', 'token_bound_cidrs=""', 'token_policies="$1"'):
+        for pinned in ('bound_service_account_names="$1"', 'bound_service_account_namespaces="$2"',
+                       'bound_service_account_namespace_selector=""', 'audience="$3"', 'token_bound_cidrs=""', 'token_policies="$1"',
+                       "token_no_default_policy=true", "token_ttl=10m", "token_max_ttl=10m", "token_explicit_max_ttl=10m", "token_period=0",
+                       'token_num_uses="$4"'):
             self.assertIn(pinned, body)
+        self.assertEqual(re.findall(r"(?m)^ *short_login (.+?) \|\|", self.script),
+                         ['"$FLEET_POLICY" relay-agent-release openbao-relay-fleet-policy 2', '"$1" "$LOGIN_NAMESPACE" "$LOGIN_AUDIENCE" "$2"'])
         body = self.script[self.script.index("write_role() {") :]
         for pinned in (
             'bound_service_account_names="$2"',
@@ -1162,7 +1166,8 @@ class OpenBaoProvision(unittest.TestCase):
 
     def test_the_policies_grant_what_the_design_says_and_nothing_wider(self):
         p = self.policies()
-        self.assertEqual(sorted(p), ["AGENT_POLICY", "BOOTSTRAP_POLICY", "GATE_POLICY", "KEY_POLICY", "SDN_POLICY", "SIGNER_POLICY", "VM_POLICY"])
+        self.assertEqual(sorted(p), ["AGENT_POLICY", "BOOTSTRAP_POLICY", "FLEET_POLICY", "GATE_POLICY", "KEY_POLICY", "SDN_POLICY", "SIGNER_POLICY",
+                                     "VM_POLICY"])
         paths = {k: re.findall(r'path "([^"]+)" \{ capabilities = \[([^\]]*)\] \}', v) for k, v in p.items()}
         self.assertIn("\nFACTS=host-facts\nFACTS_PATH=relay-agent-iac/$FACTS\n", self.script)
         for name, body in p.items():
@@ -1219,12 +1224,25 @@ class OpenBaoProvision(unittest.TestCase):
             self.assertNotIn("relay-agent-vm/", p[name])
         self.assertNotIn("relay-agent-iac/", p["GATE_POLICY"])
 
+    def test_the_signer_of_the_agents_policy_may_sign_and_read_and_nothing_else(self):
+        """Word for word: no export, no backup, no setting, no turn of the key, no other key and no list."""
+        self.assertEqual(self.policies()["FLEET_POLICY"], 'path "transit/sign/relay-fleet-policy" { capabilities = ["update"] }\n'
+                                                          'path "transit/keys/relay-fleet-policy" { capabilities = ["read"] }\n')
+        self.assertIn("\nFLEET_KEY=relay-fleet-policy\nFLEET_POLICY=relay-agent-policy-signer\n", self.script)
+        # What may be written to the keys, in the teardown too: that one gets its creation, while the list says that it is not there.
+        writes = [line.strip() for line in re.findall(r"(?m)^ *bao (?:write|delete)[^\n]*/keys/[^\n]*$", self.script)]
+        made = 'bao write -f "${TRANSIT}/keys/${FLEET_KEY}" type=ed25519 exportable=false allow_plaintext_backup=false >/dev/null'
+        self.assertEqual(writes, [
+            'bao write "${TRANSIT}/keys/${KEY}/config" deletion_allowed=true >/dev/null', 'bao delete "${TRANSIT}/keys/${KEY}" >/dev/null',
+            'bao write -f "${TRANSIT}/keys/${KEY}" type=ecdsa-p256 exportable=false allow_plaintext_backup=false >/dev/null', made])
+        self.assertIn(f'\nif not_in "${{TRANSIT}}/keys" "$FLEET_KEY"; then\n  {made}\nfi\n', self.script)
+
     def test_the_signer_is_a_serviceaccount_and_no_token_of_it_exists(self):
         """The login is the CronJob's own ServiceAccount: nothing that signs is stored, in the forge least of all."""
         self.assertNotIn("auth/token/roles/$SIGNER_POLICY", self.script)
         self.assertNotRegex(self.script, r"bao token create|auth/token/create", "the Job mints no token")
         release = load(sorted((APPS / "relay-agent-release").glob("*.yaml")))
-        (cron,) = [d for d in of_kind(release, "CronJob")]
+        (cron,) = [d for d in of_kind(release, "CronJob") if d["metadata"]["name"] == "relay-agent-host-signer"]
         pod = cron["spec"]["jobTemplate"]["spec"]["template"]["spec"]
         env = {e["name"]: e["value"] for e in pod["containers"][0]["env"]}
         self.assertIn(f"\nwrite_role {env['OPENBAO_ROLE']} {pod['serviceAccountName']} {cron['metadata']['namespace']}\n",

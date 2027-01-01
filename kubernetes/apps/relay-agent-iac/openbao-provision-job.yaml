@@ -63,6 +63,16 @@
 #                                             each Proxmox host and compares the key this repository pins with it. A
 #                                             token of it is good for ONE request. The bootstrap login above stays on
 #                                             one host.
+#   * transit key `relay-fleet-policy`        ed25519, not exportable, no plaintext backup, no deletion, not imported: the key the
+#                                             policy of Relay's agents is signed with (docs/runbooks/relay-agent-automation.md,
+#                                             "Secret names"). Its public half comes into Git by a merge. The name is fixed here,
+#                                             and the same in the signer. A key of that name with another setting is REFUSED,
+#                                             with the name of the setting: this Job never changes it, and never turns it.
+#   * policy + k8s auth role `relay-agent-policy-signer`  `update` on transit/sign/relay-fleet-policy and `read` on
+#                                             transit/keys/relay-fleet-policy, and nothing else: no export, backup,
+#                                             config or rotate. Bound to ServiceAccount relay-agent-policy-signer in
+#                                             namespace relay-agent-release, whose token has an audience of its own. A
+#                                             token of it ends after ten minutes or two requests.
 #   * documents af/relay-agent-iac/state-encryption-sdn and -vm, field `passphrase`: 32 random bytes as 64
 #                                             hex characters each, GENERATED INSIDE OpenBao (sys/tools/random)
 #                                             and created once (-cas=0), while site.yaml
@@ -95,11 +105,12 @@
 #
 # MODES (ConfigMap openbao-relay-agent-iac-provision-config):
 #   RELAY_AGENT_IAC_PROVISION_MODE=present   the default and the only value the draft carries.
-#   RELAY_AGENT_IAC_PROVISION_MODE=absent    removes the seven k8s-auth roles, the seven policies
+#   RELAY_AGENT_IAC_PROVISION_MODE=absent    removes the eight k8s-auth roles, the eight policies
 #       and the documents under af/relay-agent-iac/ and af/relay-agent-vm/{provider-test,provider}. It
 #       refuses unless RELAY_AGENT_IAC_ABSENT_CONFIRM is exactly `workspaces-destroyed`: deleting the state
 #       passphrase while a workspace still has state makes that state unreadable, and this Job cannot see
-#       the cluster. The signing key stays unless the value is `workspaces-destroyed-and-signing-key`. The two logins
+#       the cluster. The signing key of the releases stays unless the value is `workspaces-destroyed-and-signing-key`.
+#       `relay-fleet-policy` stays always, and nobody can log in for it (runbook, "Teardown"). The two logins
 #       of the bootstrap go in this mode also when it refuses the value.
 #
 # THE MAINTENANCE RULE for a policy change (relay-budget-provision-job.yaml has the reasoning): edit the
@@ -172,6 +183,9 @@ data:
     GATE_POLICY=af-app-relay-agent-vm-gate
     AGENT_POLICY=af-app-relay-vm-agent
     KEY_POLICY=relay-agent-release-key-read
+    # The policy of Relay's agents: its key, and the one login that signs with it (role, policy and ServiceAccount).
+    FLEET_KEY=relay-fleet-policy
+    FLEET_POLICY=relay-agent-policy-signer
     STATE_PATHS="relay-agent-iac/state-encryption-sdn relay-agent-iac/state-encryption-vm"
     FACTS=host-facts
     FACTS_PATH=relay-agent-iac/$FACTS
@@ -204,6 +218,10 @@ data:
     valid_key_name "$KEY" || {
       echo "REFUSING: RELAY_AGENT_HOST_SIGNING_KEY is not a valid transit key name (lowercase letters," >&2
       echo "digits and hyphens, 3 to 63 characters, starting with a letter, not ending with a hyphen)" >&2
+      exit 1
+    }
+    [ "$KEY" != "$FLEET_KEY" ] || {
+      echo "REFUSING: RELAY_AGENT_HOST_SIGNING_KEY is $FLEET_KEY, the key of the policy of Relay's agents" >&2
       exit 1
     }
     if [ -n "$KEY_PREVIOUS" ]; then
@@ -278,10 +296,11 @@ data:
       bao delete "auth/kubernetes/role/$GATE_POLICY" >/dev/null
       bao delete "auth/kubernetes/role/$AGENT_POLICY" >/dev/null
       bao delete "auth/kubernetes/role/$SIGNER_POLICY" >/dev/null
-      for p in "$SDN_POLICY" "$VM_POLICY" "$GATE_POLICY" "$AGENT_POLICY" "$BOOTSTRAP_POLICY" "$SIGNER_POLICY" "$KEY_POLICY"; do
+      bao delete "auth/kubernetes/role/$FLEET_POLICY" >/dev/null
+      for p in "$SDN_POLICY" "$VM_POLICY" "$GATE_POLICY" "$AGENT_POLICY" "$BOOTSTRAP_POLICY" "$SIGNER_POLICY" "$KEY_POLICY" "$FLEET_POLICY"; do
         bao policy delete "$p" >/dev/null
       done
-      echo "the seven k8s-auth roles and the seven policies removed"
+      echo "the eight k8s-auth roles and the eight policies removed"
       for doc in relay-agent-iac/pve-sdn relay-agent-iac/pve-vm \
         relay-agent-vm/provider-test relay-agent-vm/provider "$FACTS_PATH" $STATE_PATHS; do
         bao kv metadata delete -mount="$KV" "$doc" >/dev/null
@@ -299,8 +318,9 @@ data:
       else
         echo "transit key $KEY left in place (confirm value did not name it)"
       fi
-      echo "absent: done. A login of the bootstrap lives at most ten minutes, one of the other five k8s-auth roles"
-      echo "at most one hour; with its policy gone neither can do anything."
+      echo "transit key $FLEET_KEY: not touched; the one login that signed with it is gone"
+      echo "absent: done. A login of the bootstrap or of the policy signer lives at most ten minutes, one of the other"
+      echo "five k8s-auth roles at most one hour; with its policy gone none can do anything."
       exit 0
     fi
 
@@ -355,10 +375,10 @@ data:
     }
     echo "kubernetes/ auth mount, ${TRANSIT}/ (transit) and ${KV}/ (kv v2) present"
 
-    # ---- 2. Drift guard for ALL SEVEN policies, BEFORE replacing anything ------------------------
+    # ---- 2. Drift guard for ALL EIGHT policies, BEFORE replacing anything ------------------------
     # Whole-document comparison after stripping full-line comments, then every whitespace character.
     # An unreadable policy must NOT look like an absent one: absence is established from the policy
-    # LIST, and once a policy is known to exist its read must succeed or the Job stops. All seven are
+    # LIST, and once a policy is known to exist its read must succeed or the Job stops. All eight are
     # checked before any is written, so a refusal leaves the policies as they were. The two logins of the
     # bootstrap are closed then: that came first.
     normalise() {
@@ -387,6 +407,8 @@ data:
     KEY_DESIRED="$(key_form "$KEY")"
     KEY_BASELINE="$KEY_DESIRED"
     [ -z "$KEY_PREVIOUS" ] || KEY_BASELINE="$(key_form "$KEY_PREVIOUS")"
+    FLEET_BASELINE='path"transit/sign/relay-fleet-policy"{capabilities=["update"]}path"transit/keys/relay-fleet-policy"{capabilities=["read"]}'
+    FLEET_DESIRED="$FLEET_BASELINE"
 
     POLICY_LIST="$(bao policy list -format=json)" || {
       echo "cannot list policies; aborting rather than writing blind" >&2
@@ -423,6 +445,7 @@ data:
     guard "$BOOTSTRAP_POLICY" "$BOOTSTRAP_BASELINE" "$BOOTSTRAP_DESIRED"
     guard "$SIGNER_POLICY" "$SIGNER_BASELINE" "$SIGNER_DESIRED"
     guard "$KEY_POLICY" "$KEY_BASELINE" "$KEY_DESIRED"
+    guard "$FLEET_POLICY" "$FLEET_BASELINE" "$FLEET_DESIRED"
 
     # ---- 3. The signing key: created if absent, then verified, never changed ---------------------
     # Creating an existing key is a no-op, so the Job always creates, then READS BACK and refuses
@@ -445,14 +468,63 @@ data:
       exit 1
     fi
 
+    # The key of the policy of Relay's agents. A key that is there gets no write at all, only this look at it.
+    if not_in "${TRANSIT}/keys" "$FLEET_KEY"; then
+      bao write -f "${TRANSIT}/keys/${FLEET_KEY}" type=ed25519 exportable=false allow_plaintext_backup=false >/dev/null
+    fi
+    kj="$(bao read -format=json "${TRANSIT}/keys/${FLEET_KEY}")" || {
+      echo "transit key $FLEET_KEY could not be read back; aborting" >&2
+      exit 1
+    }
+    other=
+    key_has "$kj" type '"ed25519"' || other="$other type"
+    # OpenBao says `imported_key` of every key, and `false` of one that it made itself.
+    for setting in exportable allow_plaintext_backup deletion_allowed imported_key; do
+      key_has "$kj" "$setting" false || other="$other $setting"
+    done
+    [ -z "$other" ] || {
+      echo "REFUSING: transit key $FLEET_KEY exists with another setting than ed25519 / exportable=false /" >&2
+      echo "allow_plaintext_backup=false / deletion_allowed=false / imported_key=false. Not as it is written here:$other." >&2
+      echo "This Job does not change it: the owner must decide." >&2
+      exit 1
+    }
+    # Its public half and a signature have the form that the signer and Relay read: 32 bytes and 64 bytes in base64, the second
+    # behind `vault:v<version>:`. The text that is signed for it is not a policy: one begins with its schema and a zero byte.
+    # Neither is a secret, and still a refusal names the form alone, by its length and its first characters.
+    bytes_of() { # <base64> ; the number of bytes, or `none` when it is no base64
+      case "$1" in '' | *[!A-Za-z0-9+/=]*) echo none; return 0 ;; esac
+      printf '%s' "$1" | base64 -d 2>/dev/null | wc -c | tr -d ' '
+    }
+    half="$(printf '%s' "$kj" | tr -d '[:space:]' | sed -n 's/.*"public_key":"\([^"]*\)".*/\1/p')"
+    [ "$(bytes_of "$half")" = 32 ] || {
+      echo "REFUSING: the public half of $FLEET_KEY is not 32 bytes in base64: ${#half} characters that begin with" >&2
+      echo "'$(printf '%.10s' "$half")', $(bytes_of "$half") bytes. The signer could not read it." >&2
+      exit 1
+    }
+    sample="$(printf 'relay-fleet-policy: the form of a signature' | base64 | tr -d '\n')"
+    sig="$(bao write -field=signature "${TRANSIT}/sign/${FLEET_KEY}" input="$sample")" || {
+      echo "$FLEET_KEY does not sign; aborting" >&2
+      exit 1
+    }
+    version="${sig#vault:v}"
+    version="${version%%:*}"
+    case "$version" in '' | *[!0-9]*) version=none ;; esac
+    [ "$sig" = "vault:v$version:${sig##*:}" ] && [ "$(bytes_of "${sig##*:}")" = 64 ] || {
+      echo "REFUSING: a signature of $FLEET_KEY is not vault:v<version>: and 64 bytes in base64: ${#sig} characters that" >&2
+      echo "begin with '$(printf '%.10s' "$sig")', $(bytes_of "${sig##*:}") bytes behind the last colon. The signer could not read it." >&2
+      exit 1
+    }
+    echo "transit key $FLEET_KEY: ed25519, not exportable, no plaintext backup, deletion not allowed; a public half of 32 bytes, a signature of 64"
+
     # ---- 4. The policies -------------------------------------------------------------------------
     # `read` on the DATA endpoints only: ESO's `data[].remoteRef` reads KV-v2 data and never
     # enumerates or fetches metadata. Each applier namespace reads its OWN Proxmox token and its OWN
     # state passphrase, and nothing of the other's. The gate reads the provider's TEST
     # token and nothing else, and the VM agent's login the provider's real one and nothing else. The bootstrap policy writes documents and cannot read one; lookup-self
     # and capabilities-self tell a token about ITSELF only. The signer signs one key on one path,
-    # and reads its public half and the public facts of the hosts. The last one reads that public half
-    # and nothing else, not even about its own token.
+    # and reads its public half and the public facts of the hosts. The one after it reads that public half
+    # and nothing else, not even about its own token. The last one signs with the other key, on the path of a
+    # key that hashes by itself, and reads its public half.
     bao policy write "$SDN_POLICY" - <<'EOF'
     path "af/data/relay-agent-iac/pve-sdn" { capabilities = ["read"] }
     path "af/data/relay-agent-iac/state-encryption-sdn" { capabilities = ["read"] }
@@ -494,6 +566,10 @@ data:
     bao policy write "$KEY_POLICY" - <<EOF
     path "transit/keys/${KEY}" { capabilities = ["read"] }
     EOF
+    bao policy write "$FLEET_POLICY" - <<'EOF'
+    path "transit/sign/relay-fleet-policy" { capabilities = ["update"] }
+    path "transit/keys/relay-fleet-policy" { capabilities = ["read"] }
+    EOF
     verify_policy() { # <policy> <desired>
       [ "$(bao policy read "$1" | normalise)" = "$2" ] || {
         echo "policy $1 is not the desired document after writing; aborting" >&2
@@ -507,7 +583,8 @@ data:
     verify_policy "$BOOTSTRAP_POLICY" "$BOOTSTRAP_DESIRED"
     verify_policy "$SIGNER_POLICY" "$SIGNER_DESIRED"
     verify_policy "$KEY_POLICY" "$KEY_DESIRED"
-    echo "policies $SDN_POLICY, $VM_POLICY, $GATE_POLICY, $AGENT_POLICY, $BOOTSTRAP_POLICY, $SIGNER_POLICY and $KEY_POLICY written and verified"
+    verify_policy "$FLEET_POLICY" "$FLEET_DESIRED"
+    echo "policies $SDN_POLICY, $VM_POLICY, $GATE_POLICY, $AGENT_POLICY, $BOOTSTRAP_POLICY, $SIGNER_POLICY, $KEY_POLICY and $FLEET_POLICY written and verified"
 
     # ---- 5. The k8s-auth roles, WRITTEN and OWNED WHOLE ------------------------------------------
     # ONE ServiceAccount and ONE namespace per role. Every field that decides WHO may log in is
@@ -575,6 +652,47 @@ data:
     write_role af-app-relay-vm-agent relay-vm-agent-eso relay-vm-agent openbao-relay-vm-agent
     write_role relay-agent-host-signer relay-agent-host-signer relay-agent-release
 
+    # A login of ten minutes that cannot be renewed past them, for the cluster's token of one audience: a role, a policy and a
+    # ServiceAccount of one name. The policy signer's, here; the two of the bootstrap, in section 8.
+    short_login() { # <policy = role = ServiceAccount> <namespace> <audience> <requests a token is good for, 0 = any number>
+      role="auth/kubernetes/role/$1"
+      bao write "$role" \
+        bound_service_account_names="$1" \
+        bound_service_account_namespaces="$2" \
+        bound_service_account_namespace_selector="" \
+        audience="$3" \
+        alias_name_source=serviceaccount_uid \
+        token_policies="$1" \
+        token_no_default_policy=true \
+        token_type=service \
+        token_ttl=10m \
+        token_max_ttl=10m \
+        token_explicit_max_ttl=10m \
+        token_period=0 \
+        token_num_uses="$4" \
+        token_bound_cidrs="" \
+        token_strictly_bind_ip=false >/dev/null || return 1
+      rj="$(bao read -format=json "$role")" || return 1
+      rj="$(printf '%s' "$rj" | tr -d '[:space:]')"
+      for want in "\"bound_service_account_names\":\[\"$1\"\]" \
+        "\"bound_service_account_namespaces\":\[\"$2\"\]" \
+        '"bound_service_account_namespace_selector":""' '"alias_name_source":"serviceaccount_uid"' \
+        "\"audience\":\"$3\"" "\"token_policies\":\[\"$1\"\]" '"token_no_default_policy":true' '"token_type":"service"' \
+        '"token_ttl":600[,}]' '"token_max_ttl":600[,}]' '"token_explicit_max_ttl":600[,}]' \
+        '"token_period":0[,}]' "\"token_num_uses\":$4[,}]" '"token_bound_cidrs":\[\]'; do
+        printf '%s' "$rj" | grep -q "$want" || {
+          echo "$role does not read back $want after writing" >&2
+          return 1
+        }
+      done
+    }
+    # It reads the key and signs once: two requests.
+    short_login "$FLEET_POLICY" relay-agent-release openbao-relay-fleet-policy 2 || {
+      echo "auth/kubernetes/role/$FLEET_POLICY is not the login that is written here; aborting" >&2
+      exit 1
+    }
+    echo "auth/kubernetes/role/$FLEET_POLICY written: $FLEET_POLICY@relay-agent-release carries $FLEET_POLICY for ten minutes"
+
     # ---- 6. The state passphrases: created ONCE each, inside the vault ---------------------------
     # -cas=0 writes only when no version history exists; once the document exists every later run
     # skips it. A SOFT-DELETED current version is not an absent one and `bao kv get` does not tell
@@ -633,37 +751,8 @@ data:
     # gives an OpenBao token with one policy, that ends after ten minutes and cannot be renewed past them. OpenBao knows no
     # time of day: what closes a role is a run of this Job. WHEN is in docs/runbooks/relay-agent-bootstrap.md, "The two logins".
     open_login() { # <policy = role = ServiceAccount> <requests a token is good for, 0 = any number>
-      role="auth/kubernetes/role/$1"
-      bao write "$role" \
-        bound_service_account_names="$1" \
-        bound_service_account_namespaces="$LOGIN_NAMESPACE" \
-        bound_service_account_namespace_selector="" \
-        audience="$LOGIN_AUDIENCE" \
-        alias_name_source=serviceaccount_uid \
-        token_policies="$1" \
-        token_no_default_policy=true \
-        token_type=service \
-        token_ttl=10m \
-        token_max_ttl=10m \
-        token_explicit_max_ttl=10m \
-        token_period=0 \
-        token_num_uses="$2" \
-        token_bound_cidrs="" \
-        token_strictly_bind_ip=false >/dev/null || return 1
-      rj="$(bao read -format=json "$role")" || return 1
-      rj="$(printf '%s' "$rj" | tr -d '[:space:]')"
-      for want in "\"bound_service_account_names\":\[\"$1\"\]" \
-        "\"bound_service_account_namespaces\":\[\"$LOGIN_NAMESPACE\"\]" \
-        '"bound_service_account_namespace_selector":""' '"alias_name_source":"serviceaccount_uid"' \
-        "\"audience\":\"$LOGIN_AUDIENCE\"" "\"token_policies\":\[\"$1\"\]" '"token_no_default_policy":true' '"token_type":"service"' \
-        '"token_ttl":600[,}]' '"token_max_ttl":600[,}]' '"token_explicit_max_ttl":600[,}]' \
-        '"token_period":0[,}]' "\"token_num_uses\":$2[,}]" '"token_bound_cidrs":\[\]'; do
-        printf '%s' "$rj" | grep -q "$want" || {
-          echo "$role does not read back $want after writing" >&2
-          return 1
-        }
-      done
-      echo "$role OPEN until $OPEN_UNTIL: $1@$LOGIN_NAMESPACE carries $1 for ten minutes"
+      short_login "$1" "$LOGIN_NAMESPACE" "$LOGIN_AUDIENCE" "$2" || return 1
+      echo "auth/kubernetes/role/$1 OPEN until $OPEN_UNTIL: $1@$LOGIN_NAMESPACE carries $1 for ten minutes"
     }
     [ "$WINDOW" = open ] || exit 0
     [ "$(login_window)" = open ] || { echo "bootstrap logins: closed ($OPEN_UNTIL passed during this run)"; exit 0; }
@@ -698,7 +787,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/provision-script: "6741ef9ade17"
+        checksum/provision-script: "2e7185033472"
         relay-agent-iac/provision-key: ""
         relay-agent-iac/provision-key-previous: ""
         relay-agent-iac/provision-mode: ""

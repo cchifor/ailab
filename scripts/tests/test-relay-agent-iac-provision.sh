@@ -17,8 +17,8 @@
 # Scenarios:
 #   0. an empty key name, a malformed key name, an unknown mode: REFUSED before `bao` is called at all.
 #   1. no transit engine, another engine at transit/, no kubernetes auth mount: REFUSED, nothing written.
-#   2. first run: the seven policies BYTE FOR BYTE, the five k8s-auth roles bound to exactly one
-#      ServiceAccount and one namespace, no login of the bootstrap and no token role, the key, one passphrase per namespace created once,
+#   2. first run: the eight policies BYTE FOR BYTE, the six k8s-auth roles bound to exactly one
+#      ServiceAccount and one namespace, no login of the bootstrap and no token role, the two keys, one passphrase per namespace created once,
 #      NO Proxmox token document; the passphrase is in no argv and in no output.
 #   3. second run: everything re-asserted; the key and the passphrase unchanged.
 #   4. role drift (a second ServiceAccount, a namespace selector, a second policy) is cleared by the next run.
@@ -26,11 +26,13 @@
 #   5b. the outgoing form of the bootstrap's policy: known, and this commit's written. One with a line more is REFUSED, and so
 #      is that form under another policy's name. Only present mode is asked: absent mode ends before the guard and compares no
 #      policy.
-#   6. an exportable key: REFUSED before a policy or a role is written.
+#   6. an exportable key: REFUSED before a policy or a role is written. The key of the agents' policy with any other setting:
+#      REFUSED with the name of the setting, and never written to. A public half or a signature of another form: REFUSED,
+#      with its length and its first characters and not the whole of it.
 #   7. a key rename: refused without the previous name, accepted with it.
 #   8. absent mode: refused without the confirm value, with the two logins of the bootstrap closed and nothing else
-#      changed; with it, removes roles, policies and documents and keeps the key; the second confirm value removes the key too,
-#      and the next run with it says that the key is gone.
+#      changed; with it, removes roles, policies and documents and keeps the two keys; the second confirm value removes the key
+#      of the releases too, never the one of the agents' policy, and the next run with it says that the key is gone.
 #   9. generation closed (site.yaml, state_encryption.may_generate: false): a present passphrase is left alone; a
 #      missing one is REFUSED, and none is written.
 #  10. the two logins of the bootstrap (site.yaml, bootstrap_login.open_until): no time, a time that is past, one that is
@@ -73,7 +75,7 @@ stubs="$work/stubs"
 mkdir -p "$stubs"
 cat >"$work/bao_stub.py" <<'PY'
 """A stand-in for the `bao` CLI: one JSON file is the vault. Exit codes follow the CLI (2 = error)."""
-import json, os, re, secrets, sys
+import base64, json, os, re, secrets, sys
 
 sys.stdout.reconfigure(newline="\n")  # byte-exact answers on every platform
 STATE = os.environ["STUB_BAO_STATE"]
@@ -233,9 +235,17 @@ elif cmd == "write":
                 "exportable": pairs.get("exportable") == "true",
                 "allow_plaintext_backup": pairs.get("allow_plaintext_backup") == "true",
                 "deletion_allowed": False,
+                "imported_key": False,
                 "public_key": secrets.token_hex(8),
             }
+            if pairs.get("type") == "ed25519":  # 32 bytes in base64
+                S["transit_keys"][name]["public_key"] = os.environ.get("STUB_BAO_HALF") or base64.b64encode(secrets.token_bytes(32)).decode()
             save()
+    elif re.fullmatch(r"transit/sign/[^/]+", path):
+        if S["transit_keys"].get(path.split("/")[2], {}).get("type") != "ed25519" or field != "signature":
+            die("stub: only the ed25519 key signs on this path, and -field=signature is expected")
+        base64.b64decode(pairs["input"], validate=True)
+        out(os.environ.get("STUB_BAO_SIGNATURE") or "vault:v1:" + base64.b64encode(secrets.token_bytes(64)).decode())
     else:
         die("stub: unexpected write to " + path)
 elif cmd == "list":
@@ -468,11 +478,15 @@ P
   want_policy relay-agent-release-key-read <<P
 path "transit/keys/$1" { capabilities = ["read"] }
 P
-  [ "$(state 'sorted(s["policies"])')" = "['af-app-relay-agent-iac-sdn', 'af-app-relay-agent-iac-vm', 'af-app-relay-agent-vm-gate', 'af-app-relay-vm-agent', 'default', 'relay-agent-host-signer', 'relay-agent-iac-bootstrap', 'relay-agent-release-key-read', 'root']" ] ||
+  want_policy relay-agent-policy-signer <<'P'
+path "transit/sign/relay-fleet-policy" { capabilities = ["update"] }
+path "transit/keys/relay-fleet-policy" { capabilities = ["read"] }
+P
+  [ "$(state 'sorted(s["policies"])')" = "['af-app-relay-agent-iac-sdn', 'af-app-relay-agent-iac-vm', 'af-app-relay-agent-vm-gate', 'af-app-relay-vm-agent', 'default', 'relay-agent-host-signer', 'relay-agent-iac-bootstrap', 'relay-agent-policy-signer', 'relay-agent-release-key-read', 'root']" ] ||
     fail "the run wrote a policy it does not own: $(state 'sorted(s["policies"])')"
 }
 check_roles() {
-  [ "$(state 'sorted(s["k8s_roles"])')" = "['af-app-relay-agent-iac-sdn', 'af-app-relay-agent-iac-vm', 'af-app-relay-agent-vm-gate', 'af-app-relay-vm-agent', 'relay-agent-host-signer']" ] || fail "k8s-auth roles: $(state 'sorted(s["k8s_roles"])')"
+  [ "$(state 'sorted(s["k8s_roles"])')" = "['af-app-relay-agent-iac-sdn', 'af-app-relay-agent-iac-vm', 'af-app-relay-agent-vm-gate', 'af-app-relay-vm-agent', 'relay-agent-host-signer', 'relay-agent-policy-signer']" ] || fail "k8s-auth roles: $(state 'sorted(s["k8s_roles"])')"
   local role sa ns aud
   for row in "af-app-relay-agent-iac-sdn relay-agent-iac-sdn-eso relay-agent-sdn" "af-app-relay-agent-iac-vm relay-agent-iac-vm-eso relay-agent-vm" \
     "af-app-relay-agent-vm-gate relay-agent-gate-eso relay-agent-gate" \
@@ -491,9 +505,23 @@ check_roles() {
     [ "$(state "s['k8s_roles']['$role'].get('token_max_ttl')") $(state "s['k8s_roles']['$role'].get('token_explicit_max_ttl')")" = "$ends" ] ||
       fail "$role: when its token ends for good"
   done
+  short_login_is relay-agent-policy-signer relay-agent-release openbao-relay-fleet-policy 2
+}
+short_login_is() { # <role> <namespace> <audience> <requests> ; every field of a login of ten minutes
+  [ "$(state "json.dumps(s['k8s_roles'].get('$1'), sort_keys=True)")" = "$("$PY" - "$@" <<'PY' | tr -d '\r'
+import json, sys
+name, namespace, audience, uses = sys.argv[1:5]
+print(json.dumps({
+    "bound_service_account_names": [name], "bound_service_account_namespaces": [namespace],
+    "bound_service_account_namespace_selector": "", "audience": audience, "alias_name_source": "serviceaccount_uid",
+    "token_policies": [name], "token_no_default_policy": "true", "token_type": "service", "token_ttl": "10m",
+    "token_max_ttl": "10m", "token_explicit_max_ttl": "10m", "token_period": "0", "token_bound_cidrs": [],
+    "token_num_uses": uses, "token_strictly_bind_ip": "false"}, sort_keys=True))
+PY
+)" ] || fail "the login $1 is not the reviewed one: $(state "s['k8s_roles'].get('$1')")"
 }
 LOGINS="relay-agent-iac-bootstrap relay-agent-release-key-read"
-check_closed() { # neither login, and no token role: the four roles are check_roles'
+check_closed() { # neither login, and no token role: the six roles are check_roles'
   [ "$(state 's["token_roles"]')" = "{}" ] || fail "token roles: $(state 'sorted(s["token_roles"])')"
   local role
   for role in $LOGINS; do
@@ -512,7 +540,7 @@ json.dump(s, open(p, "w", encoding="utf-8", newline="\n"), indent=1, sort_keys=T
 PY
 }
 check_key() { # <key name>
-  [ "$(state "s['transit_keys']['$1']['type']")" = "ecdsa-p256" ] || fail "key type"
+  [ "$(state "s['transit_keys']['$1']['type']")" = "${2:-ecdsa-p256}" ] || fail "key type of $1"
   [ "$(state "(s['transit_keys']['$1']['exportable'], s['transit_keys']['$1']['allow_plaintext_backup'], s['transit_keys']['$1']['deletion_allowed'])")" = "(False, False, False)" ] || fail "key settings"
 }
 check_kv() {
@@ -530,6 +558,8 @@ check_policies "$KEYNAME"
 check_roles
 check_closed "the first run"
 check_key "$KEYNAME"
+check_key relay-fleet-policy ed25519
+[ "$(state 'len(s["transit_keys"])')" = 2 ] || fail "another key was made"
 check_kv
 for unit in sdn vm; do
   passphrase="$(state "s['kv']['relay-agent-iac/state-encryption-$unit']['passphrase']")"
@@ -539,7 +569,7 @@ for unit in sdn vm; do
   done
 done
 if grep -q 'pve-sdn\|pve-vm\|provider' "$work/argv.log"; then fail "present mode addressed a Proxmox token document"; fi
-echo "2: seven policies byte for byte, five single-binding k8s-auth roles, no login of the bootstrap, key, passphrase once; no token document; passphrase in no argv or output"
+echo "2: eight policies byte for byte, six single-binding k8s-auth roles, no login of the bootstrap, two keys, passphrase once; no token document; passphrase in no argv or output"
 
 # ---- 3. second run -------------------------------------------------------------------------------------
 before="$(snapshot)"
@@ -567,6 +597,8 @@ u = s["k8s_roles"]["relay-agent-host-signer"]
 u["bound_service_account_names"] += ["default"]
 u["bound_service_account_namespaces"] += ["relay-agent-vm"]
 s["k8s_roles"]["af-app-relay-vm-agent"]["audience"] = ""
+s["k8s_roles"]["relay-agent-policy-signer"].update(audience="", token_policies=["relay-agent-policy-signer", "default"], token_ttl="24h",
+                                                   token_num_uses="0", token_period="24h", bound_service_account_namespaces=["*"])
 s["k8s_roles"]["af-app-relay-agent-iac-sdn"]["audience"] = "somebody-elses"
 json.dump(s, open(p, "w", encoding="utf-8", newline="\n"), indent=1, sort_keys=True)
 PY
@@ -642,7 +674,50 @@ before="$(snapshot)"
 if present; then fail "an exportable key must be refused"; fi
 expect "REFUSING: transit key $KEYNAME exists with settings other than"
 unchanged_since "$before" 6
-echo "6: exportable key -> refused, no policy and no role written"
+# The key of the agents' policy, with one setting that is not the reviewed one: the refusal names it, and the key gets no write.
+for setting in type exportable allow_plaintext_backup deletion_allowed imported_key; do
+  fresh_vault
+  "$PY" - "$STUB_BAO_STATE" "$setting" <<'PY'
+import json, sys
+p, setting = sys.argv[1:3]
+s = json.load(open(p, encoding="utf-8"))
+key = {"type": "ed25519", "exportable": False, "allow_plaintext_backup": False, "deletion_allowed": False, "imported_key": False, "public_key": "x"}
+key[setting] = "ecdsa-p256" if setting == "type" else True
+s["transit_keys"]["relay-fleet-policy"] = key
+json.dump(s, open(p, "w", encoding="utf-8", newline="\n"), indent=1, sort_keys=True)
+PY
+  before="$(state "s['transit_keys']['relay-fleet-policy'], s['policies'], s['k8s_roles']")"
+  if present; then fail "the key of the agents' policy with another $setting must be refused"; fi
+  expect "REFUSING: transit key relay-fleet-policy exists with another setting"
+  expect "Not as it is written here: $setting\."
+  [ "$(state "s['transit_keys']['relay-fleet-policy'], s['policies'], s['k8s_roles']")" = "$before" ] || fail "6: a refused run changed the key, or wrote a policy or a role"
+  if grep -q '"write".*transit/[a-z]*/relay-fleet-policy' "$work/argv.log"; then fail "6: a key that is there got a write"; fi
+done
+# The two forms. What is refused is named by its length and its first characters.
+b64() { "$PY" -c 'import base64,sys; print(base64.b64encode(bytes(int(sys.argv[1]))).decode())' "$1" | tr -d '\r'; }
+form_refused() { # <what the refusal says> <the value that must not be in it whole> NAME=value
+  fresh_vault
+  if present "$3"; then fail "6: a wrong form must be refused: $1"; fi
+  expect "$1"
+  if grep -qF -- "$2" "$work/run.$N"; then fail "6: the refusal prints the value"; fi
+  [ "$(state '(sorted(s["policies"]), s["k8s_roles"])')" = "(['default', 'root'], {})" ] || fail "6: a policy or a role was written"
+}
+for bytes in 31 33 91; do
+  form_refused "the public half of relay-fleet-policy is not 32 bytes in base64: .* characters" "$(b64 $bytes)" STUB_BAO_HALF="$(b64 $bytes)"
+  expect "'AAAAAAAAAA', $bytes bytes"
+done
+form_refused "is not 32 bytes in base64: 26 characters" "-----BEGIN-PUBLIC-KEY-----" STUB_BAO_HALF="-----BEGIN-PUBLIC-KEY-----"
+expect "'-----BEGIN', none bytes"
+form_refused "a signature of relay-fleet-policy is not vault:v<version>: and 64 bytes" "vault:v1:$(b64 63)" STUB_BAO_SIGNATURE="vault:v1:$(b64 63)"
+expect "begin with 'vault:v1:A', 63 bytes"
+for prefix in bao:v1: vault:v: vault:v1:v2: vault:1: ""; do
+  form_refused "a signature of relay-fleet-policy is not vault:v<version>: and 64 bytes" "$prefix$(b64 64)" STUB_BAO_SIGNATURE="$prefix$(b64 64)"
+done
+fresh_vault
+if run RELAY_AGENT_IAC_PROVISION_MODE=present RELAY_AGENT_HOST_SIGNING_KEY=relay-fleet-policy; then fail "6: one name for both keys must be refused"; fi
+expect "REFUSING: RELAY_AGENT_HOST_SIGNING_KEY is relay-fleet-policy"
+[ ! -s "$work/argv.log" ] || fail "6: bao was called for it"
+echo "6: exportable key -> refused, no policy and no role written; the key of the agents' policy: every other setting refused by its name, never changed, and the two forms are checked"
 
 # ---- 7. a key rename -------------------------------------------------------------------------------------
 fresh_vault
@@ -656,6 +731,7 @@ run RELAY_AGENT_IAC_PROVISION_MODE=present RELAY_AGENT_HOST_SIGNING_KEY=relay-ag
 check_policies relay-agent-host-release-2
 check_key relay-agent-host-release-2
 check_key "$KEYNAME" # the outgoing key is left alone: hosts may still pin it
+check_key relay-fleet-policy ed25519
 echo "7: key rename -> refused without the previous name, accepted with it; the outgoing key is kept"
 
 # ---- 8. absent mode --------------------------------------------------------------------------------------
@@ -685,19 +761,22 @@ run RELAY_AGENT_IAC_PROVISION_MODE=absent RELAY_AGENT_HOST_SIGNING_KEY="$KEYNAME
 [ "$(state '(s["k8s_roles"], s["token_roles"])')" = "({}, {})" ] || fail "absent left a role"
 [ "$(state 'sorted(s["kv"])')" = "['estate/registry']" ] || fail "absent left or removed the wrong documents: $(state 'sorted(s["kv"])')"
 check_key "$KEYNAME"
+check_key relay-fleet-policy ed25519
 run RELAY_AGENT_IAC_PROVISION_MODE=absent RELAY_AGENT_HOST_SIGNING_KEY="$KEYNAME" RELAY_AGENT_IAC_ABSENT_CONFIRM=workspaces-destroyed ||
   { cat "$work/run.$N" >&2; fail "absent is not idempotent"; }
 run RELAY_AGENT_IAC_PROVISION_MODE=absent RELAY_AGENT_HOST_SIGNING_KEY="$KEYNAME" RELAY_AGENT_IAC_ABSENT_CONFIRM=workspaces-destroyed-and-signing-key ||
   { cat "$work/run.$N" >&2; fail "absent with the key"; }
-[ "$(state 's["transit_keys"]')" = "{}" ] || fail "the signing key survived the confirm value that names it"
+[ "$(state 'sorted(s["transit_keys"])')" = "['relay-fleet-policy']" ] || fail "8: the key of the releases goes with that value, and it alone: $(state 'sorted(s["transit_keys"])')"
+check_key relay-fleet-policy ed25519
 # The Job's next run, with the same value. A list that cannot be read does not say that the key is gone.
 run RELAY_AGENT_IAC_PROVISION_MODE=absent RELAY_AGENT_HOST_SIGNING_KEY="$KEYNAME" RELAY_AGENT_IAC_ABSENT_CONFIRM=workspaces-destroyed-and-signing-key ||
   { cat "$work/run.$N" >&2; fail "absent with the key is not idempotent"; }
 expect "transit key $KEYNAME is already gone"
+expect "transit key relay-fleet-policy: not touched"
 if STUB_BAO_FAIL="list -format=json transit/keys" run RELAY_AGENT_IAC_PROVISION_MODE=absent RELAY_AGENT_HOST_SIGNING_KEY="$KEYNAME" \
   RELAY_AGENT_IAC_ABSENT_CONFIRM=workspaces-destroyed-and-signing-key; then fail "8: a list of the keys that cannot be read proves nothing"; fi
 if grep -q "already gone" "$work/run.$N"; then fail "8: the key was called gone without a list"; fi
-echo "8: absent -> refused without the confirm value, with both logins of the bootstrap closed and nothing else changed; removes roles, policies, documents; the key only when named; idempotent, with the key too"
+echo "8: absent -> refused without the confirm value, with both logins of the bootstrap closed and nothing else changed; removes roles, policies, documents; the key of the releases only when named, the other never; idempotent, with the key too"
 
 # ---- 9. generation closed --------------------------------------------------------------------------------
 fresh_vault
@@ -747,20 +826,8 @@ for time in open yes "$(in_hours 12.1)" 2999-01-01T00:00:00Z 2026-12-27 "2026-12
 done
 check_open() {
   [ "$(state 's["token_roles"]')" = "{}" ] || fail "10: a token role is there"
-  local role
-  for role in $LOGINS; do
-    [ "$(state "json.dumps(s['k8s_roles'].get('$role'), sort_keys=True)")" = "$("$PY" - "$role" <<'PY' | tr -d '\r'
-import json, sys
-name = sys.argv[1]
-print(json.dumps({
-    "bound_service_account_names": [name], "bound_service_account_namespaces": ["relay-agent-bootstrap"],
-    "bound_service_account_namespace_selector": "", "audience": "relay-agent-bootstrap", "alias_name_source": "serviceaccount_uid",
-    "token_policies": [name], "token_no_default_policy": "true", "token_type": "service", "token_ttl": "10m",
-    "token_max_ttl": "10m", "token_explicit_max_ttl": "10m", "token_period": "0", "token_bound_cidrs": [],
-    "token_num_uses": "1" if name.endswith("key-read") else "0", "token_strictly_bind_ip": "false"}, sort_keys=True))
-PY
-)" ] || fail "10: the login $role is not the reviewed one: $(state "s['k8s_roles'].get('$role')")"
-  done
+  short_login_is relay-agent-iac-bootstrap relay-agent-bootstrap relay-agent-bootstrap 0
+  short_login_is relay-agent-release-key-read relay-agent-bootstrap relay-agent-bootstrap 1
 }
 seed_logins # with a second policy and 24 hours: what is written is whole, and not what was there
 soon="$(in_hours 11.9)"
@@ -769,7 +836,7 @@ check_open
 expect "auth/kubernetes/role/relay-agent-iac-bootstrap OPEN until $soon"
 # What the runbook tells the reader to look for after the closing is said by a closing run, and not by this one.
 if grep -qF "$closed_says" "$work/run.$N"; then fail "10: the run that opens says what the runbook reads as closed"; fi
-[ "$(state 'len(s["k8s_roles"])')" = 7 ] || fail "10: another role was written"
+[ "$(state 'len(s["k8s_roles"])')" = 8 ] || fail "10: another role was written"
 present RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL="$soon" || { cat "$work/run.$N" >&2; fail "10: the same open time again"; }
 check_open
 # A day later the Job runs again with the value that is still in git.
@@ -791,7 +858,7 @@ for gone in $LOGINS; do
   present RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL="$soon" || fail "10: open again"
   if STUB_BAO_FAIL="delete auth/kubernetes/role/$gone" present RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL=closed; then fail "10: a login that is still there must make the Job red"; fi
   expect "THE BOOTSTRAP IS NOT CLOSED. Still there, or not to be looked for: auth/kubernetes/role/$gone\$"
-  [ "$(state 'sorted(s["k8s_roles"])[-1:] + [len(s["k8s_roles"])]')" = "['$gone', 6]" ] || [ "$(state "('$gone' in s['k8s_roles'], len(s['k8s_roles']))")" = "(True, 6)" ] ||
+  [ "$(state 'sorted(s["k8s_roles"])[-1:] + [len(s["k8s_roles"])]')" = "['$gone', 7]" ] || [ "$(state "('$gone' in s['k8s_roles'], len(s['k8s_roles']))")" = "(True, 7)" ] ||
     fail "10: the other login must be gone: $(state 'sorted(s["k8s_roles"])')"
   present RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL=closed || { cat "$work/run.$N" >&2; fail "10: closing when one is gone already"; }
   check_closed "the run after an interruption"

@@ -199,9 +199,9 @@ later pull request (act 27), in this order:
   `kubernetes/apps/clusters/ai/relay-agent-iac-vm.yaml`: the three workspaces of step 5, which plan from
   the same public mirror at one commit of `main` (`kubernetes/apps/relay-agent-iac/source/source.yaml`).
 
-`kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml` creates, in OpenBao: the five
+`kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml` creates, in OpenBao: the six
 Kubernetes-auth roles with their policies (the applier's two, the R1 gate's read of the provider's
-test token, the VM agent's read of the runtime token, the signer's), the transit signing key, the two policies of the bootstrap and the two state
+test token, the VM agent's read of the runtime token, the two signers'), the two transit signing keys, the two policies of the bootstrap and the two state
 passphrases. The two logins that go with those policies it makes for the hours of the bootstrap only:
 `bootstrap_login.open_until` of `site.yaml` opens them, and `closed` there, or the first run of the Job after that time, takes
 them away (act 11). It runs again by itself when one of its inputs changes. Once the owner has recorded that
@@ -784,12 +784,14 @@ Names only. A value never appears in an argument list, a log, a file or this rep
 | `af/relay-agent-vm/provider-test`, `api_token` | The Relay provider's test token | The bootstrap script | The R1 gate Job, through Kubernetes-auth role `af-app-relay-agent-vm-gate` (ServiceAccount `relay-agent-gate-eso`, namespace `relay-agent-gate`, where no module runner is), which reads this path only. Not readable by the applier roles |
 | `af/relay-agent-vm/provider`, `api_token` | The Relay provider's runtime token | The bootstrap script | The VM agent, at R2, through Kubernetes-auth role `af-app-relay-vm-agent` (ServiceAccount `relay-vm-agent-eso`, namespace `relay-vm-agent`), which reads this path only. Not readable by the applier roles |
 
-### OpenBao transit, signer role and the two logins of the bootstrap
+### OpenBao transit, the signers' roles and the two logins of the bootstrap
 
 | Name | What |
 | --- | --- |
 | Transit key, named by `release.signing_key` of `site.yaml` | ECDSA P-256, not exportable, created by the provision Job. An empty name refuses. Its public key is committed under `docs/keys/` and pinned on each host |
 | Kubernetes-auth role and policy `relay-agent-host-signer` | Bound to ServiceAccount `relay-agent-host-signer` of namespace `relay-agent-release` and to nothing else. Update on the key's `sign` path with SHA-256, read on the key, read on the public host facts, nothing more |
+| Transit key `relay-fleet-policy` | Ed25519, not exportable, no plaintext backup, no deletion, created by the provision Job while there is none. A key of that name with another setting is refused by the setting's name, and never changed. It signs the policy of Relay's agents, as soon as its signer is there |
+| Kubernetes-auth role and policy `relay-agent-policy-signer` | Bound to ServiceAccount `relay-agent-policy-signer` of namespace `relay-agent-release` and to an audience of its own. Ten minutes, not renewed, two requests: update on that key's `sign` path, read on the key, nothing more |
 | Kubernetes-auth role and policy `relay-agent-iac-bootstrap` | The one bootstrap credential, and the role is there only for the hours of the bootstrap: `bootstrap_login.open_until` of `site.yaml` opens it, and the first run of the provision Job after that time, or after `closed`, takes it away. Bound to the ServiceAccount of that name in `relay-agent-bootstrap` and to an audience of its own. Ten minutes, create and update on the four token paths and the host facts, read on the definitions it checks before it starts (never on a document), asking about itself and ending itself, nothing else |
 | Kubernetes-auth role and policy `relay-agent-release-key-read` | Read on the signing key's public half, nothing else, for one request. The same hours, the same way to a token, a ServiceAccount of its own: for `host` of the bootstrap script on the three hosts |
 
@@ -906,8 +908,9 @@ Without stage 4, removing the Flux files leaves the three namespaces, the Terraf
 
 Left in place on purpose: the CRD `terraforms.infra.contrib.fluxcd.io`, which Helm never deletes and
 which holds no object by then; the packages on the hosts (`dnsmasq-base`, `git`, `ansible-core`), which
-another use of a host may depend on; the signing key unless the absent mode's confirm value names
-it; the committed public key under `docs/keys/`; and the forge's tag rule.
+another use of a host may depend on; the signing key of the releases unless the absent mode's confirm value names
+it; the key of the agents' policy, which the operator removes
+([relay-agent-applier.md](relay-agent-applier.md#teardown), step 6); the committed public key under `docs/keys/`; and the forge's tag rule.
 
 ## Rotation
 

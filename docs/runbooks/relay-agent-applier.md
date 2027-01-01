@@ -573,6 +573,7 @@ of the guards, and that is the owner's decision.
 | OpenBao policy, and Kubernetes-auth role for the hours of the bootstrap, until the provision Job takes it away | `relay-agent-iac-bootstrap` | the ten-minute login that writes the four tokens and the host facts | provision Job | ServiceAccount of that name, namespace `relay-agent-bootstrap`: a ten-minute token for the bootstrap script |
 | OpenBao policy, and Kubernetes-auth role for the same hours | `relay-agent-release-key-read` | read on the public half of the release key, one request | provision Job | ServiceAccount of that name, the same way, for `host` of the bootstrap script |
 | OpenBao transit | key named by `RELAY_AGENT_HOST_SIGNING_KEY`; policy and Kubernetes-auth role `relay-agent-host-signer` | host release signing | provision Job | ServiceAccount `relay-agent-host-signer`, namespace `relay-agent-release` |
+| OpenBao transit | key `relay-fleet-policy`; policy and Kubernetes-auth role `relay-agent-policy-signer` | the signature of the policy of Relay's agents | provision Job | ServiceAccount `relay-agent-policy-signer`, namespace `relay-agent-release`: ten minutes, two requests |
 | Kubernetes | `relay-agent-iac-pve-sdn`, `relay-agent-iac-pve-vm` | the tokens, key `pve_api_token` | ESO | the Terraform objects (`varsFrom`) |
 | Kubernetes | `relay-agent-iac-state-encryption` (both workspace namespaces) | `TF_ENCRYPTION` | ESO | runner pods (environment) |
 | Kubernetes | `tfstate-default-<name>`, `tfplan-default-<name>` | state and plan, encrypted client-side | runner pods | runner pods |
@@ -692,8 +693,12 @@ one, also not when the file of the unit goes.
 6. When every workspace reports its destroy applied: a commit sets
    `RELAY_AGENT_IAC_PROVISION_MODE: "absent"` and
    `RELAY_AGENT_IAC_ABSENT_CONFIRM: "workspaces-destroyed"`. The Job removes the Kubernetes-auth
-   roles, the seven policies and the documents, the state passphrases among them. The
-   signing key stays unless the confirm value is `workspaces-destroyed-and-signing-key`.
+   roles, the eight policies and the documents, the state passphrases among them. The
+   signing key of the releases stays unless the confirm value is `workspaces-destroyed-and-signing-key`.
+   **The key of the agents' policy, `relay-fleet-policy`, stays with either value**, and nobody can log in for it any more.
+   The operator removes it when the last policy that it signed has ended:
+   `bao write transit/keys/relay-fleet-policy/config deletion_allowed=true`, then
+   `bao delete transit/keys/relay-fleet-policy`.
 7. Stage 4: one commit changes `kustomize.toolkit.fluxcd.io/prune` from `disabled` to `enabled` for the two workspace
    namespaces, which hold the state (`kubernetes/apps/relay-agent-iac/namespaces.yaml`), for the namespace that holds the
    signer's memory (`kubernetes/apps/relay-agent-release/namespace.yaml`; its ConfigMap goes with it), for the three
@@ -725,8 +730,8 @@ do. When it does not, the operator removes them: `bao delete auth/kubernetes/rol
 - on the hosts, the packages the bootstrap and the roles installed (`dnsmasq-base`, `git`, `ansible-core`
   and what they pulled in) stay: the teardown removes configuration, units, keys and state, and
   never a package another use of the host may depend on;
-- the signing key, unless the confirm value names it, and the committed public key under
-  `docs/keys/`.
+- the signing key of the releases, unless the confirm value names it, the key of the agents' policy (step 6), and the
+  committed public key under `docs/keys/`.
 
 ## Human acts in this tier
 
