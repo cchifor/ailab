@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """The ailab side of the NIBE heat-pump app (clusters/ai/nibe*.yaml, infrastructure/nibe-operator): who may reach its
 pods (the edge proxy only, as defence in depth: the app has its own Keycloak login), where its pods may go (Keycloak
-through Cloudflare; the heat pump, which no other namespace may reach), how the edge publishes it (Access, then the
-proxy's tunnel listener), its Keycloak realm (staged until its client secret exists), what its Flux units apply (a
-suspended source pinned to one commit), which nodes its pods run on (the three the heat-pump firewall admits), that
+through Cloudflare; the heat pump, which no other namespace may reach), how the edge publishes it (the proxy's tunnel
+listener and the app's paths alone, no Access), its Keycloak realm (listed with its client secret), what its Flux units
+apply (a source pinned to one commit), which nodes its pods run on (the three the heat-pump firewall admits), that
 no pod in nibe holds an API token or runs as the Helm applier, and the namespace's fence: who writes what in nibe, the
 HelmRelease to the letter, no exec, foreign binding, token, ExternalSecret or NetworkPolicy (the admission guards'
 CEL, evaluated), no probe or lifecycle hook in any namespace that names the heat pump, and nibe-auth out of Velero.
@@ -248,12 +248,45 @@ def suspended(spec):
 
 def smoke_for(unit_spec):
     """The registry's smoke entries for host nibe while Flux's unit nibe has `unit_spec`: the edge's own 502 while the
-    release is suspended (no Service), the app's answers once it runs."""
+    release is suspended (no Service), the app's answers once it runs; and the edge's own 404s, in both."""
+    refused = [{"path": "/api/health", "status": 404}, {"path": "/openapi.json", "status": 404}]
     if suspended(unit_spec):
-        return [{"path": "/", "status": 502}, {"path": "/auth/login", "status": 502}]
+        return [{"path": "/", "status": 502}, {"path": "/auth/login", "status": 502}, *refused]
     return [{"path": "/", "status": 200},
             {"path": "/auth/login", "status": 303,
-             "location_contains": "https://id.chifor.me/realms/nibe/protocol/openid-connect/auth"}]
+             "location_contains": "https://id.chifor.me/realms/nibe/protocol/openid-connect/auth"}, *refused]
+
+
+# The app's paths at the commit the GitRepository nibe pins (cchifor/nibe backend/app/main.py: every route, the SPA's
+# `/` and its build's /assets/<file>), which the edge passes to the app; and paths it answers 404 itself, before the app.
+# A ref.commit bump restates both lists against the app's routes at the new commit, and APP_PATHS_AT with them.
+APP_PATHS_AT = "5558f3a5767b2e82a9b5940ca08e2572fb4e63e4"
+APP_PATHS = [
+    "/", "/assets/index-D3fA9_x-.js", "/assets/index-Bq7.css",
+    "/auth/login", "/auth/callback", "/auth/logout", "/auth/me",
+    "/api/state", "/api/refresh", "/api/history", "/api/reports/trends", "/api/reports/export.csv", "/api/points",
+    "/api/diagnostics/test", "/api/diagnostics/test/start", "/api/diagnostics/test/abort",
+    "/api/ui-preferences/alarms_explorer",
+    "/api/settings", "/api/settings/reset", "/api/settings/nibe", "/api/settings/nibe/reset", "/api/settings/tls-probe",
+    "/api/settings/test", "/api/aidmode", "/api/smartmode", "/api/notifications",
+]
+EDGE_404 = [
+    "/api/health", "/API/Health", "/api/health/", "/api/health/x", "/api/healthz",
+    "/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json", "/auth/login/preview",
+    "/index.html", "/favicon.ico", "/x", "/auth", "/auth/", "/auth/login/", "/auth/me/x", "/api", "/api/",
+    "/api/state/", "/api/settings/other", "/api/reports/export.csvx", "/api/reports/exportXcsv", "/api/ui-preferences/",
+    "/api/ui-preferences/Alarms", "/assets/", "/assets/a/b.js", "/Assets/index.js", "/api/State",
+]
+
+
+def edge_answer(host, path):
+    """What the edge does with `path` on a host with routes, as render.py writes them (each `handle` in order, the
+    first match wins, then routes_default): 'default' for the app, or '404'. Caddy's path_regexp is Go's RE2, which
+    agrees with Python's re on these patterns."""
+    for r in host["routes"]:
+        if re.search(r["match"]["path_regexp"], path):
+            return r["to"]
+    return "default" if host["routes_default"] == "backend" else host["routes_default"]
 
 
 class Edge(unittest.TestCase):
@@ -263,25 +296,68 @@ class Edge(unittest.TestCase):
         self.rules = yaml.safe_load(cm["data"]["config.yaml"])["ingress"]
 
     def test_registry_host(self):
+        # the owner's decision of 2027-01-01: no Access, the shape of specpulse-ai (the app's own login, uri_guard, an
+        # allowlist of its paths)
         h = self.reg["hosts"]["nibe"]
-        self.assertEqual({k: h[k] for k in ("exposure", "edge", "auth", "access_gated", "lan_dns")},
-                         {"exposure": "public", "edge": "tunnel", "auth": "native", "access_gated": True,
-                          "lan_dns": False})
-        self.assertNotIn("authelia_group", h)
-        self.assertEqual(h["backend"], {"url": "http://nibe.nibe.svc.cluster.local:80"})
+        self.assertEqual({k: h[k] for k in ("exposure", "edge", "auth", "access_gated", "lan_dns", "uri_guard")},
+                         {"exposure": "public", "edge": "tunnel", "auth": "native", "access_gated": False,
+                          "lan_dns": False, "uri_guard": True})
+        # the direct listener admits the LAN tier alone: no cluster or agent tier, no pinned name, no Authelia
+        self.assertFalse({"authelia_group", "cluster_access", "cluster_dns", "agent_access", "restricted_paths",
+                          "unavailable_page"} & set(h))
+        self.assertEqual(h["backend"], {"url": "http://nibe.nibe.svc.cluster.local:80", "no_store": True})
+        self.assertEqual(h["routes_default"], "404")
         self.assertTrue(h.get("publish", True))
         self.assertEqual(h["smoke"], smoke_for(one(CLUSTER / "nibe.yaml", "Kustomization")["spec"]))
 
     def test_the_smoke_follows_the_release(self):
         # suspended: no Service, so the edge answers 502; resumed: the SPA (its login page), and /auth/login starts the
-        # realm's sign-in
+        # realm's sign-in. The edge's own 404s hold in both.
+        refused = [{"path": "/api/health", "status": 404}, {"path": "/openapi.json", "status": 404}]
         self.assertEqual(smoke_for({"suspend": True}), [{"path": "/", "status": 502},
-                                                        {"path": "/auth/login", "status": 502}])
+                                                        {"path": "/auth/login", "status": 502}, *refused])
         for spec in ({}, {"suspend": False}):
             self.assertEqual(smoke_for(spec), [
                 {"path": "/", "status": 200},
                 {"path": "/auth/login", "status": 303,
-                 "location_contains": "https://id.chifor.me/realms/nibe/protocol/openid-connect/auth"}])
+                 "location_contains": "https://id.chifor.me/realms/nibe/protocol/openid-connect/auth"}, *refused])
+        for entry in refused:
+            self.assertEqual(edge_answer(self.reg["hosts"]["nibe"], entry["path"]), "404", entry)
+
+    def test_the_edge_serves_only_the_apps_paths(self):
+        # the lists are the app's at the pinned commit
+        self.assertEqual(one(CLUSTER / "nibe.yaml", "GitRepository", "nibe")["spec"]["ref"]["commit"], APP_PATHS_AT)
+        h = self.reg["hosts"]["nibe"]
+        self.assertEqual([p for p in APP_PATHS if edge_answer(h, p) != "default"], [])
+        self.assertEqual([p for p in EDGE_404 if edge_answer(h, p) != "404"], [])
+        # every rule is anchored at both ends, and names the app or the edge's 404, never another upstream
+        for r in h["routes"]:
+            rx = r["match"]["path_regexp"]
+            self.assertRegex(rx, r"^(\(\?i\))?\^/.*\$$", rx)
+            self.assertIn(r["to"], ("default", "404"), rx)
+        # the health endpoint is refused first, whatever a later rule admits
+        self.assertEqual(h["routes"][0], {"match": {"path_regexp": "(?i)^/api/health(/.*)?$"}, "to": "404"})
+
+    def test_the_proxy_holds_the_routes_on_both_listeners(self):
+        # the generated Caddyfile: each of nibe's two handlers (the tunnel listener and the direct one) stores nothing,
+        # refuses unsafe URIs before routing, answers the health endpoint 404 itself, proxies only the allowlist and
+        # answers 404 otherwise; on the direct listener it admits the LAN tier (@not_lan), no wider
+        text = (EDGE / "proxy/Caddyfile").read_text(encoding="utf-8")
+        blocks = []
+        for m in re.finditer(r"\n(\t+)handle @h_nibe \{\n", text):
+            end = text.index(f"\n{m.group(1)}}}\n", m.end())
+            blocks.append(text[m.end():end])
+        self.assertEqual(len(blocks), 2, "a nibe handler on the tunnel listener and on the direct one")
+        for b in blocks:
+            self.assertIn('header >Cache-Control "no-store"', b)
+            self.assertIn("respond @uri_unsafe 404", b)
+            self.assertLess(b.index("respond @uri_unsafe 404"), b.index("handle @rt_nibe_0 {"))
+            self.assertRegex(b, r"handle @rt_nibe_0 \{\n\t+respond 404\n")
+            self.assertEqual(b.count("reverse_proxy http://nibe.nibe.svc.cluster.local:80"), len(self.reg["hosts"]["nibe"]["routes"]) - 1)
+            self.assertRegex(b, r"\n\t+handle \{\n\t+respond 404\n\t+\}\n\t+\}$")  # the last handler, then route's end
+            self.assertNotIn("edge_authelia", b)
+        self.assertEqual(sum("respond @not_lan 403" in b for b in blocks), 1)
+        self.assertFalse(any("@not_admin" in b or "_or_cluster" in b or "_or_agent" in b for b in blocks))
 
     def test_no_authelia(self):
         conf = (ROOT / "kubernetes/apps/apps/auth/configuration.yml").read_text(encoding="utf-8")
@@ -305,17 +381,11 @@ class Edge(unittest.TestCase):
         self.assertIn({"hostname": "id.chifor.me", "path": "^/realms/nibe(/|$)", "service": kc}, self.rules)
         self.assertIn({"match": {"path_regexp": "^/realms/nibe(/|$)"}, "to": "default"}, self.reg["hosts"]["id"]["routes"])
 
-    def test_access_app_before_the_record(self):
-        tf = (ROOT / "kubernetes/infra/cloudflare/access.tf").read_text(encoding="utf-8")
-        m = re.search(r'resource "cloudflare_zero_trust_access_application" "nibe" \{(.*?)\n\}', tf, re.S)
-        self.assertTrue(m, "no Access application `nibe`")
-        body = m.group(1)
-        self.assertRegex(body, r'\n\s*domain\s*=\s*"nibe\.chifor\.me"\n')
-        self.assertRegex(body, r'\n\s*type\s*=\s*"self_hosted"\n')
-        self.assertRegex(body, r'policies\s*=\s*\[\{ id = cloudflare_zero_trust_access_policy\.allow_me\.id, precedence = 1 \}\]')
-        self.assertNotIn("bypass", body)
-        dns = (ROOT / "kubernetes/infra/cloudflare/dns.tf").read_text(encoding="utf-8")
-        self.assertIn("cloudflare_zero_trust_access_application.nibe,", dns)
+    def test_no_access_app(self):
+        # the owner's decision of 2027-01-01: no Cloudflare Access application for nibe in the module, under any
+        # resource or map key, and its record waits on none; the record is a proxied CNAME (through Cloudflare)
+        for tf in sorted((ROOT / "kubernetes/infra/cloudflare").glob("*.tf")):
+            self.assertNotRegex(tf.read_text(encoding="utf-8"), r"\bnibe\b", tf.name)
         rec = json.loads((ROOT / "kubernetes/edge/dns-records.json").read_text(encoding="utf-8"))
         self.assertEqual({k: rec["records"]["nibe"][k] for k in ("type", "proxied")}, {"type": "CNAME", "proxied": True})
 

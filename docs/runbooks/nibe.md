@@ -230,8 +230,14 @@ which the owner accepts then:
 - **(e)** helm-controller renders the chart as `nibe-helm`, whose Role reads Secrets in `nibe`: the chart can read
   `nibe-auth` at render time. The control is the review of each `ref.commit` bump and its render step
   (`kubernetes/apps/clusters/ai/nibe.yaml`).
-- **(f)** From the admin tier on the LAN, the edge proxy's direct listener serves `nibe.chifor.me` without Cloudflare
-  Access, by design: there the app's own Keycloak login is the gate.
+- **(f)** No Cloudflare Access in front of `nibe.chifor.me` (the owner, 2027-01-01, relayed: "remove Cloudflare Access
+  login for nibe. use teh same approach like specpulse"). From the internet, through the tunnel, and from the LAN tier,
+  on the edge proxy's direct listener, the app's own Keycloak login (realm nibe) is the only sign-in. The edge serves
+  only the app's paths, an anchored allowlist in `kubernetes/edge/hostnames.yaml` (`nibe`), and answers 404 to
+  everything else, `/api/health` included (the kubelet probes the pod directly).
 - **(g)** The firewall rule's source list is a control: it admits the agent nodes' addresses, `192.168.2.47`, `.48`
   and `.49`, and never the control planes' (`.41`-`.43`), because a control-plane source would admit connections that
   no pod policy governs.
+
+Accepted by the owner on 2027-01-01, relayed: "unblock teh nibe agent, I approve all!" (about 12:59Z), for (a), (d),
+(e), (f) and (g), and (f) as worded above the same day.

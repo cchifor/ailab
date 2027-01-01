@@ -34,8 +34,8 @@
 #                           the inline values exactly the agent-node pin and networkPolicy.allowDns: false; no
 #                           upgrade.preserveValues: true; no other spec field, so no valuesFrom, postRenderers,
 #                           commonMetadata, kubeConfig or chartRef.
-#   nibe-service-exposure   ClusterIP Services only, no externalIPs. The way in is the edge proxy, behind Cloudflare Access
-#                           (kubernetes/edge/hostnames.yaml `nibe`), and the pods admit the proxy alone
+#   nibe-service-exposure   ClusterIP Services only, no externalIPs. The way in is the edge proxy, which serves only the
+#                           app's paths (kubernetes/edge/hostnames.yaml `nibe`), and the pods admit the proxy alone
 #                           (ingress-edge-proxy-only.yaml). quota.yaml also counts LoadBalancers and NodePorts at 0.
 #   nibe-workload-identity  every Pod, and every pod template of a workload kind: not as nibe-helm (serviceAccountName or
 #                           the deprecated serviceAccount), automountServiceAccountToken: false in the pod spec itself (a
