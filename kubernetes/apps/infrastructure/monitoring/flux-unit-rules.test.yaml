@@ -65,8 +65,9 @@ tests:
                 See docs/runbooks/flux-units.md.
 
   # The exclusion rests on `suspended` alone. The first is as it is in the cluster on 2026-12-27: no `ready` at all.
-  # The last two are sources, which the metric has as well. Flux keeps no state of a HelmRepository of the type `oci`
-  # (kubernetes/apps/infrastructure/sources/kro.yaml): it never has a `ready`, and would count for ever.
+  # The last three are sources, which the metric has as well, one of each kind. Flux keeps no state of a HelmRepository of the
+  # type `oci` (kubernetes/apps/infrastructure/sources/kro.yaml): it never has a `ready`, and would count for ever.
+  # The name of the last one is made up.
   - name: a suspended unit is silent, with no ready, with "False" and with "Unknown", and so is a source
     interval: 1m
     input_series:
@@ -79,6 +80,8 @@ tests:
       - series: gotk_resource_info{customresource_kind="HelmRepository",exported_namespace="flux-system",name="kro",namespace="monitoring"}
         values: 1x300
       - series: gotk_resource_info{customresource_kind="GitRepository",exported_namespace="flux-system",name="flux-system",namespace="monitoring",ready="False"}
+        values: 1x300
+      - series: gotk_resource_info{customresource_kind="OCIRepository",exported_namespace="flux-system",name="some-chart",namespace="monitoring",ready="Unknown"}
         values: 1x300
     alert_rule_test:
       - eval_time: 30m
