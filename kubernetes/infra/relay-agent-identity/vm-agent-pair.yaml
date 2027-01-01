@@ -1,0 +1,15 @@
+# GENERATED: the pull request relay-agent/relay-release writes it (scripts/relay_agent_relay_release.py), and nobody edits it.
+# AGENTS OF A NEWER RELAY RELEASE IN THE VM IMAGE OF AN OLDER ONE (docs/runbooks/relay-agent-runtime.md, "An agent that is newer than
+# its image"). `guest_release` with its `guest_artifact` is the older one, whose VM image stays. MERGING THIS IS THE YES TO EXACTLY THESE
+# TWO: the turn driver and the harness versions of both signed guest artifacts were compared when this was proposed, and CI does it again
+# while the pin is the older one. Afterwards CI compares the values here, both digests too, with those of the release that runs, and reads
+# no artifact. The VM agent, its installer and the hub are of one release as always. `differs` names every file of the guest that is not the
+# same in both. The connector (relay-connector) is one of them at every release, because it carries its release's version: with this pair,
+# the hub is told the older one's.
+# Every value null: the image is of the agent's release too, and any other pair is refused.
+guest_release: null
+guest_artifact: null
+agent_release: null
+agent_commit: null
+agent_artifact: null
+differs: null

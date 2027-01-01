@@ -520,6 +520,10 @@ pr_reviewer_owner_approval_paths_by_repo:
     - kubernetes/apps/apps/relay/kustomization.yaml
     - kubernetes/components/relay-vm-site-approvals/
     - kubernetes/apps/relay-agent-pairing/
+    #   the VM agent and the hub's side of its site: the switches, the owner's policy, and what the installer may do
+    - kubernetes/components/relay-vm-sites/
+    - kubernetes/components/relay-fleet-policy/
+    - kubernetes/apps/relay-agent-runtime/
     #   what is planned: the identities and their rights, the site values, the modules
     - kubernetes/infra/relay-agent-identity/
     - kubernetes/infra/relay-agent-sdn/
@@ -607,6 +611,10 @@ pr_reviewer_owner_approval_paths_by_repo:
     - .gitea/workflows/manifests.yaml
     - .gitea/workflows/rules-lint.yaml
     - .gitea/workflows/script-tests.yaml
+    #   the three suites #3071 took out of manifests.yaml (2027-01-01): their steps were owner-only there
+    - .gitea/workflows/s2s-phase4.yaml
+    - .gitea/workflows/edge-runtime.yaml
+    - .gitea/workflows/workbricks-c1-provision.yaml
     - scripts/manifest-lint.sh
     - scripts/manifest-paths.py   # which paths it builds
     - scripts/rules-lint.sh

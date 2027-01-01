@@ -31,11 +31,12 @@
 #   nibe-helmrelease-scope  HelmReleases: from Flux's unit nibe alone (anybody else may only set spec.suspend: true, never
 #                           clear it); named nibe, release nibe; as nibe/nibe-helm, into nibe; the chart ./deploy/helm/nibe
 #                           of GitRepository flux-system/nibe, reconciled by Revision, with its two values files in order;
-#                           the inline values exactly the agent-node pin and networkPolicy.allowDns: false; no
+#                           the inline values exactly the agent-node pin, networkPolicy.allowDns: false and, at most,
+#                           config.allowWrites (true or false; every other config key is the values files'); no
 #                           upgrade.preserveValues: true; no other spec field, so no valuesFrom, postRenderers,
 #                           commonMetadata, kubeConfig or chartRef.
-#   nibe-service-exposure   ClusterIP Services only, no externalIPs. The way in is the edge proxy, behind Cloudflare Access
-#                           (kubernetes/edge/hostnames.yaml `nibe`), and the pods admit the proxy alone
+#   nibe-service-exposure   ClusterIP Services only, no externalIPs. The way in is the edge proxy, which serves only the
+#                           app's paths (kubernetes/edge/hostnames.yaml `nibe`), and the pods admit the proxy alone
 #                           (ingress-edge-proxy-only.yaml). quota.yaml also counts LoadBalancers and NodePorts at 0.
 #   nibe-workload-identity  every Pod, and every pod template of a workload kind: not as nibe-helm (serviceAccountName or
 #                           the deprecated serviceAccount), automountServiceAccountToken: false in the pod spec itself (a
@@ -177,7 +178,9 @@ spec:
     # matchExpressions item.
     - expression: >-
         has(object.spec.values) &&
-        object.spec.values.all(k, k in ['nodeSelector', 'affinity', 'tolerations', 'networkPolicy']) &&
+        object.spec.values.all(k, k in ['nodeSelector', 'affinity', 'tolerations', 'networkPolicy', 'config']) &&
+        (!has(object.spec.values.config) || object.spec.values.config == {'allowWrites': true} ||
+          object.spec.values.config == {'allowWrites': false}) &&
         has(object.spec.values.networkPolicy) &&
         object.spec.values.networkPolicy == {'allowDns': false} &&
         has(object.spec.values.nodeSelector) &&
@@ -190,8 +193,8 @@ spec:
           'nodeSelectorTerms': [{'matchExpressions': [{'key': dyn('kubernetes.io/hostname'), 'operator': dyn('In'),
             'values': dyn(['talos-agent-node-1', 'talos-agent-node-2', 'talos-agent-node-3'])}]}]}}}
       message: >-
-        The inline values of HelmReleases in nibe are exactly those of kubernetes/apps/nibe: the agent-node pin and
-        networkPolicy.allowDns: false.
+        The inline values of HelmReleases in nibe are exactly those of kubernetes/apps/nibe: the agent-node pin,
+        networkPolicy.allowDns: false and, at most, config.allowWrites (true or false) as the only config key.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

@@ -1,0 +1,111 @@
+# Every directory is mounted whole and never as a subPath: the kubelet does not refresh a subPath file, and the site file,
+# the pin and the renewed certificate must arrive without a rollout.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: relay
+  namespace: relay
+spec:
+  template:
+    spec:
+      containers:
+      - name: relay
+        env:
+        - name: RELAY_VM_SITES
+          value: "1"
+        - name: RELAY_VM_SITE_FILE
+          value: /etc/relay/vm-site/site.json
+        - name: RELAY_FLEET_BINDING_DIRECTORY
+          value: /etc/relay/fleet-binding
+        # THE OWNER'S DECISION on question Q1 of the release plan, for exactly ONE VM agent: the VM agent itself vouches for
+        # which VM receives a fleet agent's identity, and nothing independent of it checks that. The generator refuses a site
+        # with more than one slot. DO NOT take this away while a site is paired: see "Going back" in the runbook.
+        - name: RELAY_VM_AGENT_ASSERTED_BINDING
+          value: "1"
+        volumeMounts:
+        - name: vm-site
+          mountPath: /etc/relay/vm-site
+          readOnly: true
+        - name: fleet-binding
+          mountPath: /etc/relay/fleet-binding
+          readOnly: true
+        - name: fleet-binding-site
+          mountPath: /etc/relay/fleet-binding-site
+          readOnly: true
+      # The hub looks for a site's binding under the installation's id, and the id does not exist before the site is paired.
+      # This container reads the id from the public pin and makes the link: a program of the hub's image, from the first release
+      # with a VM agent on. It has no environment, no key and no token.
+      - name: vm-binding-link
+        image: RELAY-IMAGE # replaced from the relay container by kustomization.yaml
+        imagePullPolicy: IfNotPresent
+        command:
+        - node
+        - dist/scripts/vm-binding-link.js
+        args:
+        - /etc/relay/fleet-binding-pin/binding.json
+        - /etc/relay/fleet-binding
+        - /etc/relay/fleet-binding-site
+        resources:
+          requests:
+            cpu: 10m
+            memory: 48Mi
+          limits:
+            cpu: 100m
+            memory: 128Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: fleet-binding-pin
+          mountPath: /etc/relay/fleet-binding-pin
+          readOnly: true
+        - name: fleet-binding
+          mountPath: /etc/relay/fleet-binding
+      volumes:
+      - name: vm-site
+        configMap:
+          name: relay-vm-site
+          items:
+          - key: site.json
+            path: site.json
+      - name: fleet-binding
+        emptyDir:
+          medium: Memory
+          sizeLimit: 1Mi
+      # `relay-vm-site-binding` is the name of the hub's objects of the site (fleetBinding.hubClientCertificate.objectName of
+      # the site input, which the generator reads HERE). The installer makes the ConfigMap after the pairing, and cert-manager the
+      # Secret when client-certificate.yaml is there, so both are optional: the hub starts without them and finds no binding.
+      - name: fleet-binding-pin
+        configMap:
+          name: relay-vm-site-binding
+          optional: true
+          items:
+          - key: binding.json
+            path: binding.json
+      - name: fleet-binding-site
+        projected:
+          defaultMode: 288 # 0440: the client key is readable for the pod's group only
+          sources:
+          - configMap:
+              name: relay-vm-site-binding
+              optional: true
+              items:
+              - key: binding.json
+                path: binding.json
+          - secret:
+              name: relay-vm-site-binding-client
+              optional: true
+              items:
+              - key: tls.crt
+                path: client.pem
+              - key: tls.key
+                path: client.key
+              # One issuer signs both certificates (ClusterIssuer ailab-ca), so the client certificate's own CA is the CA of
+              # the agent's listeners.
+              - key: ca.crt
+                path: binding-ca.pem
+              - key: ca.crt
+                path: liveness-ca.pem
