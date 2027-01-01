@@ -1,10 +1,12 @@
-# DRAFT (relay VM-per-agent provider, relay issue 1051). This workflow has never run.
-#
-# THE WHOLE OFFLINE CHECK OF THE AGENT VM AUTOMATION, on every pull request and every push to main that
+# THE OFFLINE CHECK OF THE AGENT VM AUTOMATION (relay issue 1051), on every pull request and every push to main that
 # touches it: `bash scripts/relay-agent-offline-check.sh`, the one command docs/runbooks/relay-agent-automation.md
 # names. It runs every validator's `check` (among them scripts/relay_agent_approval.py: an approval that names
-# no plan of the pin, or a spec that changed under an approval, fails here before it can merge), every
-# relay-agent unit test, `bash -n` and the shell tests, a YAML parse, and `tofu fmt -check`.
+# no plan of the pin, or a spec that changed under an approval, fails here before it can merge), `bash -n`, a YAML
+# parse, `tofu fmt -check`, the unit tests that need tofu and the shell tests that no unit test starts.
+#
+# EVERY OTHER UNIT TEST RUNS ONCE INSTEAD OF TWICE: script-tests.yaml runs them all on the same commit, for every event
+# of this workflow and without a path filter. `--beside-script-tests` names each of them in the log and leaves it out.
+# scripts/tests/test_relay_agent_ci_workflows.py is red when script-tests no longer runs for all that starts this one.
 #
 # The other relay-agent workflows each cover one part with the real tools (ansible-lint, tofu validate).
 # This one is the net under them: a file that belongs to no path filter of theirs is still checked here.
@@ -88,7 +90,7 @@ jobs:
   relay-agent-offline-check:
     name: relay-agent-offline-check
     runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
-    timeout-minutes: 60  # it took 27 on a runner
+    timeout-minutes: 10
     steps:
       # The whole history: scripts/relay_agent_site.py derives two commit ids from it and refuses a shallow clone.
       - uses: actions/checkout@v7
@@ -109,4 +111,4 @@ jobs:
           set -euo pipefail
           command -v bash git openssl python3 tofu
           python3 -c 'import yaml, jinja2'
-          bash scripts/relay-agent-offline-check.sh
+          bash scripts/relay-agent-offline-check.sh --beside-script-tests

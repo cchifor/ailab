@@ -91,12 +91,12 @@ class Workflows(unittest.TestCase):
             self.assertIn(".gitea/workflows/relay-agent-*.yaml" if name in ("relay-agent-offline-check", PATH_OF_MERGES) else
                           f".gitea/workflows/{name}.yaml", self.triggers(name)["push"]["paths"])
 
-    def test_the_offline_check_runs_whole_and_requires_tofu(self):
+    def test_the_offline_check_requires_tofu_and_runs_beside_script_tests(self):
         self.assertEqual(self.doc["relay-agent-offline-check"]["permissions"], {"contents": "read"})
         job = self.doc["relay-agent-offline-check"]["jobs"]["relay-agent-offline-check"]
         step = job["steps"][-1]
         self.assertEqual(step["env"], {"RELAY_AGENT_OFFLINE_CHECK_REQUIRE_TOFU": "1"})
-        self.assertTrue(step["run"].rstrip().endswith("\nbash scripts/relay-agent-offline-check.sh"))
+        self.assertTrue(step["run"].rstrip().endswith("\nbash scripts/relay-agent-offline-check.sh --beside-script-tests"))
         self.assertIn("command -v bash git openssl python3 tofu\n", step["run"])
         self.assertTrue(any("setup-opentofu" in s.get("uses", "") for s in job["steps"]))
         self.assertEqual(job["steps"][0]["with"], {"fetch-depth": 0}, "the generator refuses a shallow clone")
@@ -109,6 +109,18 @@ class Workflows(unittest.TestCase):
                        ".gitea/workflows/relay-agent-*.yaml", "ansible/site.yml", "justfile",
                        "inventory/hosts.yml", "scripts/owner-ops/relay-agent-*"):
             self.assertIn(needed, paths)
+
+    def test_script_tests_runs_on_every_commit_on_which_the_offline_check_leaves_its_tests_out(self):
+        """Every event of the offline check starts script-tests too, with no filter and under no condition. That script-tests then runs
+        every module, and is red with one that fails, is in test_script_tests_workflow.py."""
+        doc = yaml.safe_load((WORKFLOWS / "script-tests.yaml").read_text(encoding="utf-8"))
+        events = doc.get("on", doc.get(True))
+        for event, filters in self.triggers("relay-agent-offline-check").items():
+            self.assertIn(event, events)
+            self.assertEqual(events[event] or {}, {key: value for key, value in filters.items() if key != "paths"}, event)
+        for job in doc["jobs"].values():
+            for part in (job, *job["steps"]):
+                self.assertFalse({"if", "needs", "continue-on-error"} & set(part), part.get("name"))
 
     def test_the_path_of_merges_is_tested_whole_when_a_file_of_it_changes(self):
         jobs = self.doc[PATH_OF_MERGES]["jobs"].values()

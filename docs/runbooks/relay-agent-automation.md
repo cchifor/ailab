@@ -860,6 +860,10 @@ step is printed as `SKIP` and counted; `RELAY_AGENT_OFFLINE_CHECK_REQUIRE_TOFU=1
 failure, which is what `.gitea/workflows/relay-agent-offline-check.yaml` sets: it runs this check on
 every pull request and every push to `main` that touches a relay-agent file.
 
+Only that workflow adds `--beside-script-tests`. `script-tests` runs every module of `scripts/tests/` on the same commit, so the
+check then leaves out the unit tests and the shell tests that run there, and its log names each. It still runs a module that looks
+for `tofu`, which `script-tests` does not have, and a shell test that no module starts.
+
 The `justfile` has no apply recipe for the relay-agent host roles. `just relay-agent-offline-check`
 is the one recipe; `scripts/tests/test_relay_agent_automation_index.py` fails if an apply recipe
 comes back, if a file named on this page is missing, or if a human act above has no object or no
@@ -881,14 +885,14 @@ and the tests run after the last one alone, when it touches no line there
 - that is itself a key, a list entry or a recipe with such a line under it, before the change or after it.
 
 The log of each part begins with `SHORT` or `whole`, and why. A green part that says `SHORT` has tested nothing after the merges
-before the last. On the tree as it is, the offline check and `script-tests` run the same tests for the same pull request. A commit
+before the last. On the tree as it is, `script-tests` and the offline check together run the same tests for the same pull request. A commit
 of `main` is always tested whole, and so are a change that the program cannot read and one of a `.gitattributes` file.
 
 **A line beside one with the name counts as one of others**, and that is meant: the `tags` of a play whose `roles` name one of this
 work, for example. The merges of the path change only the lines of this work, so such a change is the same after each of them, and
 the tests after the last one judge it. And it is the name that counts, not whose line it is. The reviewers' owner-only list has
 entries for this work without it, such as `inventory/`: a change of one is tested the short way. The tests that ask whether that list
-is complete run after the last merge too, and in the offline check.
+is complete run after the last merge too, and in `script-tests`.
 
 ## The pages behind this one
 

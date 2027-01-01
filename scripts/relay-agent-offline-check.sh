@@ -3,6 +3,12 @@
 # docs/runbooks/relay-agent-automation.md, "The offline check").
 #
 #   bash scripts/relay-agent-offline-check.sh        (or: just relay-agent-offline-check)
+#   bash scripts/relay-agent-offline-check.sh --beside-script-tests
+#
+# The second form is for .gitea/workflows/relay-agent-offline-check.yaml and nobody else. On the same commit
+# .gitea/workflows/script-tests.yaml runs every module of scripts/tests, so steps 2 and 3 name what runs there and
+# leave it out. What stays is found by a rule: a module that looks for tofu, which that workflow does not have,
+# and a shell test that no module starts.
 #
 # It READS FILES. It makes no call to Proxmox, OpenBao, the forge, the cluster or a host, needs no credential,
 # and changes nothing outside the temporary directories its tests make. It never makes a plan and never
@@ -22,7 +28,7 @@
 #   5. `tofu fmt -check -diff` on every relay-agent module, WHEN tofu is installed.
 #
 # Exit 0: every step passed. Exit 1: at least one failed; each is printed as `FAIL <step>` and listed again at
-# the end. Exit 2: the check could not start (no python, not a checkout).
+# the end. Exit 2: the check could not start (no python, not a checkout, an argument that it does not know).
 #
 # FAIL CLOSED: no step is skipped silently. Without tofu, step 5 prints `SKIP` and the summary counts it; set
 # RELAY_AGENT_OFFLINE_CHECK_REQUIRE_TOFU=1 (CI does) to make a missing tofu a failure.
@@ -32,6 +38,16 @@
 # variable this estate uses is dropped from the environment, the kubeconfig path names nothing, and every
 # proxy variable points at a closed port (loopback stays direct: the tests run their fakes there).
 set -uo pipefail
+
+beside=""
+case "$#:${1:-}" in
+  0:) ;;
+  1:--beside-script-tests) beside=1 ;;
+  *)
+    echo "usage: relay-agent-offline-check.sh [--beside-script-tests]" >&2
+    exit 2
+    ;;
+esac
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/.." && pwd)"
@@ -67,6 +83,7 @@ TOFU="${RELAY_AGENT_OFFLINE_CHECK_TOFU:-tofu}"
 failures=()
 passed=0
 skipped=0
+left_out=0
 
 fail() {
   printf 'FAIL %s\n' "$1"
@@ -86,6 +103,12 @@ step() {
   else
     fail "$label (exit $status)"
   fi
+}
+
+# leave_out LABEL WHERE   says what does not run here, and where it runs on the same commit.
+leave_out() {
+  printf 'note left out: %s (it runs in %s)\n' "$1" "$2"
+  left_out=$((left_out + 1))
 }
 
 shopt -s nullglob
@@ -140,7 +163,12 @@ fi
 [[ -f scripts/tests/test_gitea_runner_kvm.py ]] && tests+=(scripts/tests/test_gitea_runner_kvm.py)
 for path in "${tests[@]}"; do
   module="scripts.tests.$(basename "$path" .py)"
-  step "unit test $module" "$PY" -m unittest "$module"
+  # script-tests has no tofu, and a test that does not find it there is skipped.
+  if [[ -n "$beside" ]] && ! grep -Eq "which\([\"']tofu[\"']" "$path"; then
+    leave_out "unit test $module" "script-tests"
+  else
+    step "unit test $module" "$PY" -m unittest "$module"
+  fi
 done
 
 # 3. The shell files.
@@ -155,7 +183,17 @@ for path in "${shell_files[@]}"; do
   step "bash -n $path" bash -n "$path"
 done
 for path in scripts/tests/test-relay-agent-*.sh; do
-  step "shell test $path" bash "$path"
+  starter=""
+  if [[ -n "$beside" ]]; then
+    # How a module starts one: run(["bash", ...]), run([BASH, ...]), or the same with SCRIPT = ... at its begin.
+    # One that is started in any other way is not found here, and so it runs here.
+    starter="$(grep -lE "(run\(\[(BASH|\"bash\"), |^SCRIPT = )[^,]*[/\"]$(basename "$path")\"" scripts/tests/test_*.py | head -n 1)"
+  fi
+  if [[ -n "$starter" ]]; then
+    leave_out "shell test $path" "script-tests, started by $starter"
+  else
+    step "shell test $path" bash "$path"
+  fi
 done
 
 # 4. The YAML files. Templates (*.j2) are not YAML until rendered and are left to their roles' tests.
@@ -213,6 +251,9 @@ else
 fi
 
 printf -- '----\n'
+if [[ -n "$beside" ]]; then
+  printf '%s left out: script-tests runs them on the same commit\n' "$left_out"
+fi
 printf '%s passed, %s failed, %s skipped\n' "$passed" "${#failures[@]}" "$skipped"
 if [[ "${#failures[@]}" -gt 0 ]]; then
   for label in "${failures[@]}"; do
