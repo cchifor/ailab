@@ -29,9 +29,18 @@
 	}
 }
 
+# Forwarded headers: the proxy sets X-Forwarded-For to the TCP peer (it trusts no incoming one), X-Forwarded-Proto to
+# https and X-Forwarded-Host to the Host it was sent, this name. Gitea trusts them from 127.0.0.1 (the default
+# REVERSE_PROXY_TRUSTED_PROXIES), so a URL that Gitea builds from the request, such as the container registry's token
+# realm, is expected to name this door, and a reader that follows it stays on the verified path. URLs built from
+# ROOT_URL keep https://git.chifor.me/. Gitea's reverse-proxy sign-in is off, but its headers (X-WEBAUTH-USER, -EMAIL
+# and -FULLNAME by default) are removed here all the same, because Gitea would believe them from 127.0.0.1
+# (scripts/tests/test_gitea_internal_tls_runtime.py sends them).
 https://gitea-tls.gitea.svc.cluster.local:3443 {
 	tls /gitea-tls-certs/tls.crt /gitea-tls-certs/tls.key {
 		protocols tls1.3
 	}
-	reverse_proxy 127.0.0.1:3000
+	reverse_proxy 127.0.0.1:3000 {
+		header_up -X-Webauth-*
+	}
 }

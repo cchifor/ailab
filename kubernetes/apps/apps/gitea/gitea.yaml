@@ -48,11 +48,22 @@ spec:
   # stays as it is; when it is there, one upgrade brings the settings and the key. Another key is another annotation, so the
   # forge restarts by itself. Only the fingerprint is read here: Helm keeps the values of every release. The layer `apps`
   # waits for this release, so a key that does not come holds that layer up too: the runbook has the deadline.
+  # THE LISTENER'S CERTIFICATE FIRST, IN THE SAME WAY. The pod mounts gitea-tls-cert (the in-pod TLS listener,
+  # internal-tls.yaml), which cert-manager writes only after Flux has applied the Certificate. The Deployment is
+  # Recreate, so an upgrade before the Secret is there would stop the running forge and leave the new pod waiting for
+  # the volume. While the Secret is missing, helm-controller does not upgrade, and the running forge stays as it is.
+  # Only ca.crt is read: the public ailab root certificate. No template of the chart reads `internalTlsIssuer`, so it
+  # renders nothing, and a renewal of the listener's own certificate leaves it unchanged
+  # (scripts/tests/test_gitea_internal_tls.py).
   valuesFrom:
     - kind: Secret
       name: gitea-merge-key
       valuesKey: fingerprint
       targetPath: gitea.podAnnotations.merge-key
+    - kind: Secret
+      name: gitea-tls-cert
+      valuesKey: ca.crt
+      targetPath: internalTlsIssuer
   values:
     fullnameOverride: gitea
     replicaCount: 1
@@ -129,6 +140,15 @@ spec:
         readinessProbe:
           tcpSocket: { port: 3443 }
           periodSeconds: 10
+        # The readiness of any container is the pod's: a listener that stops accepting connections while its process
+        # lives would keep the whole forge, gitea-http too, out of its Services. After a minute of that, the kubelet
+        # restarts this container alone. TCP, because the kubelet's HTTPS probe sends no SNI, and strict SNI refuses it.
+        livenessProbe:
+          tcpSocket: { port: 3443 }
+          initialDelaySeconds: 10
+          periodSeconds: 20
+          timeoutSeconds: 5
+          failureThreshold: 3
         resources:
           requests: { cpu: 10m, memory: 32Mi }
           limits: { memory: 128Mi }
@@ -227,7 +247,7 @@ spec:
       # hash), so a change to either restarts the forge only through this (scripts/tests/test_gitea_internal_tls.py).
       podAnnotations:
         backup.velero.io/backup-volumes-excludes: merge-key-home,gitea-tls-run
-        internal-tls: "303e5dad2f3510d30a6c6c75aba90ecb9f7870d7bda7ffbe448b7237dab347de"
+        internal-tls: "ce5520deb9c0f57d2c0b124598895cedbf67f5beef173113fab773e3297c89be"
       # Break-glass local admin; OIDC is the day-to-day login. passwordMode keepUpdated re-syncs the
       # password from the secret on every start.
       admin:

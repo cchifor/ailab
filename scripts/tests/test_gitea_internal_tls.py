@@ -3,8 +3,9 @@ signer will read the forge through, verified against the ailab CA (ADR 0051, con
 docs/runbooks/workbricks-cell.md). The signer moves there in its own, later change, which adds its side to these pins.
 
 Pins that the name, the port and the CA agree across the Service, the sidecar, the Caddyfile and the Certificate; that
-the plain hop is the pod's loopback; that a Caddyfile or reloader change restarts the forge (the annotation); and that
-nothing the sidecar logs carries a credential.
+the plain hop is the pod's loopback; that a Caddyfile or reloader change restarts the forge (the annotation); that
+nothing the sidecar logs carries a credential; that a stalled listener is restarted; and that the upgrade waits for the
+listener's certificate. What the listener and the reloader DO is test_gitea_internal_tls_runtime.py.
 """
 import hashlib
 import pathlib
@@ -43,10 +44,34 @@ class InternalTls(unittest.TestCase):
         self.assertEqual(self.sidecars["gitea-tls"]["ports"],
                          [{"name": "https-internal", "containerPort": 3443, "protocol": "TCP"}])
 
+    def test_a_listener_that_stops_accepting_is_restarted(self):
+        """Its readiness is the pod's, so gitea-http's too: a stalled listener must not keep the forge out for good."""
+        tls = self.sidecars["gitea-tls"]
+        self.assertEqual(tls["readinessProbe"]["tcpSocket"], {"port": 3443})
+        live = tls["livenessProbe"]
+        self.assertEqual(live["tcpSocket"], {"port": 3443}, "TCP: the kubelet's HTTPS probe sends no SNI")
+        self.assertLessEqual(live["initialDelaySeconds"] + live["periodSeconds"] * live["failureThreshold"], 120)
+        self.assertGreaterEqual(live["failureThreshold"], 2, "one slow accept is not a stall")
+        self.assertNotIn("livenessProbe", self.sidecars["gitea-tls-reloader"], "the reloader has no port to probe")
+
+    def test_the_upgrade_waits_for_the_listeners_certificate(self):
+        """The pod mounts gitea-tls-cert and the Deployment is Recreate: helm-controller must not upgrade before
+        cert-manager has written the Secret. A valuesFrom entry without `optional` holds the upgrade until it exists."""
+        secret = self.objects["Certificate"]["spec"]["secretName"]
+        gate = [e for e in self.release["spec"]["valuesFrom"] if e.get("name") == secret]
+        self.assertEqual(gate, [{"kind": "Secret", "name": secret, "valuesKey": "ca.crt", "targetPath": "internalTlsIssuer"}],
+                         "ca.crt only (the public CA certificate: Helm keeps the values of every release), and no "
+                         "`optional`, which would let the upgrade go first")
+        self.assertNotIn("internalTlsIssuer", self.values, "the gate's value is set by valuesFrom alone")
+        volume = {v["name"]: v for v in self.values["extraVolumes"]}["gitea-tls-certs"]
+        self.assertNotIn("optional", volume["secret"], "the gate, not an optional volume: Caddy needs the pair to run")
+
     def test_caddy_serves_that_name_with_the_mounted_pair_and_proxies_over_loopback(self):
         self.assertIn(f"\nhttps://{NAME}:3443 {{\n", self.caddyfile)
         self.assertIn("\ttls /gitea-tls-certs/tls.crt /gitea-tls-certs/tls.key {\n\t\tprotocols tls1.3\n\t}\n", self.caddyfile)
         self.assertEqual(re.findall(r"reverse_proxy (\S+)", self.caddyfile), ["127.0.0.1:3000"])
+        self.assertIn("\treverse_proxy 127.0.0.1:3000 {\n\t\theader_up -X-Webauth-*\n\t}\n", self.caddyfile,
+                      "Gitea would believe a reverse-proxy sign-in header from 127.0.0.1")
         self.assertIn("strict_sni_host on", self.caddyfile)
         self.assertIn("admin localhost:2019", self.caddyfile)
         self.assertNotRegex(self.caddyfile, r"(?m)^\s*log\s*\{|^\s*log\s*$", "no access log: only the filtered default")
