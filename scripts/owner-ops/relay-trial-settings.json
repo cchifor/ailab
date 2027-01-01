@@ -1,0 +1,17 @@
+{
+  "private": true,
+  "default_branch": "main",
+  "has_actions": false,
+  "has_packages": false,
+  "has_wiki": false,
+  "has_projects": false,
+  "has_issues": true,
+  "has_pull_requests": true,
+  "allow_merge_commits": false,
+  "allow_rebase": false,
+  "allow_rebase_explicit": false,
+  "allow_fast_forward_only_merge": false,
+  "allow_squash_merge": true,
+  "default_merge_style": "squash",
+  "default_delete_branch_after_merge": true
+}

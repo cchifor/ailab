@@ -1,0 +1,8 @@
+{
+  "name": "relay-trial",
+  "description": "Trial repository for the work of Relay's agents. Nothing depends on it.",
+  "private": true,
+  "auto_init": true,
+  "readme": "Default",
+  "default_branch": "main"
+}

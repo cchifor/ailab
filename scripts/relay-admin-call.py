@@ -101,6 +101,16 @@ OPs (the allowlist; nothing else is reachable):
                                         other outcome, a 4xx included, may still complete (running, or deferred to
                                         Relay's settlement sweep): stop and read the inventory and
                                         cluster_agent_operations before a rerun. It cannot be undone
+    pause-vm-site ID --expect-name NAME --operation-id ID
+    resume-vm-site ID --expect-name NAME --operation-id ID
+                                        The pause of a VM site, which the console has no page for. ID is the site's installation:
+                                        it must exist, carry NAME and not be revoked (GET .../installations/ID), and
+                                        GET /api/clusters/ID must not know it: a Kubernetes cluster has its page, and is refused here.
+                                        Then ONE POST /api/clusters/ID/pause or .../resume {operationId}. A pause starts nothing
+                                        more and REMOVES the agent that runs, with what it did not save. Mint ONE operation id
+                                        for each act and give the same one when the act is repeated: the hub lets a resume that it
+                                        carried out before end no later pause. Done only when the hub's answer says so and names
+                                        no agent whose removal failed
     approve-host ID --expect-name NAME --expect-revision N --expect-account ACCOUNT --expect-sockets default
                  --owner-decision KEY
                                         Fleet's Approve of ONE waiting host. This is the ONLY approval the tool can
@@ -1404,6 +1414,52 @@ def remove_cluster_agent(c: Client, worker: str, name: str, installation: str, d
     return report
 
 
+# ---- the pause of a VM site (server/workers/clusters/lifecycle.ts, setClusterPaused) ----
+
+def set_site_paused(c: Client, site: str, name: str, paused: bool, op_id: str) -> dict:
+    """Refuses before sending (Fail), or sends ONE pause or resume. The hub shows the pause of a VM site in no view, so its
+    answer decides: `paused` is what the site is now, or None when no answer says it. It never raises after sending."""
+    op = "pause-vm-site" if paused else "resume-vm-site"
+    st, view = c.api("GET", f"/api/infrastructure/installations/{site}")
+    if st != 200 or not isinstance(view, dict) or view.get("id") != site:
+        raise Fail(f"{op}: refused, nothing sent: GET the installation: HTTP {st}, or not this installation")
+    if view.get("name") != name:
+        raise Fail(f"{op}: refused, nothing sent: the installation's name is {view.get('name')!r}, not {name!r}")
+    if not isinstance(view.get("state"), str) or view["state"] == "revoked":
+        raise Fail(f"{op}: refused, nothing sent: the installation is {view.get('state')!r}")
+    st, cluster = c.api("GET", f"/api/clusters/{site}")
+    if st != 404 or not isinstance(cluster, dict) or cluster.get("code") != "not_found":
+        raise Fail(f"{op}: refused, nothing sent: GET /api/clusters/{site} answers {st} and not that it is unknown there: a "
+                   "Kubernetes cluster is paused on its page in the console")
+    r = _call(c, "POST", f"/api/clusters/{site}/{'pause' if paused else 'resume'}", {"operationId": op_id})
+    body = r.get("body")
+    known = (r.get("status") == 200 and isinstance(body, dict) and type(body.get("paused")) is bool
+             and isinstance(body.get("removeFailed"), list))
+    return {"op": op, "installationId": site, "name": name, "operationId": op_id, **r,
+            "paused": body["paused"] if known else None,
+            "done": known and body["paused"] is paused and not body["removeFailed"]}
+
+
+def pause_trouble(out: dict) -> str:
+    """What to say of a pause or a resume that is not done."""
+    op, st = out["op"], out.get("status")
+    again = "Send it again with the SAME --operation-id"
+    if out["paused"] is None:
+        if isinstance(st, int) and 400 <= st < 500:
+            code = out["body"].get("code") if isinstance(out.get("body"), dict) else None
+            return f"{op}: the hub REFUSED it (HTTP {st}, {code}): the site is what it was"
+        return f"{op}: no usable answer ({st or out.get('error')}): it may have been carried out. {again}"
+    left = f"{len(out['body']['removeFailed'])} agent(s) could not be removed"
+    if op == "resume-vm-site":
+        if not out["paused"]:
+            return f"{op}: the site is NOT paused any more, but the hub answered that {left}. A resume removes none. Stop and look"
+        return (f"{op}: the site is still PAUSED: this operation id ended a pause before, and another pause came later. Find out "
+                "who set it and why; to end that one too is another act, with a new operation id")
+    if not out["paused"]:
+        return f"{op}: the hub answered that the site is NOT paused. Stop and look"
+    return f"{op}: the site is paused, and {left} and may work on. {again}, until none is left"
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--relay", default="https://relay.chifor.me")
@@ -1442,6 +1498,10 @@ def main() -> int:
     ra.add_argument("--expect-name", required=True); ra.add_argument("--installation", required=True)
     ra.add_argument("--owner-decision", required=True, choices=sorted(REMOVE_DECISIONS),
                     help="the owner decision that names this agent (REMOVE_DECISIONS)")
+    for op in ("pause-vm-site", "resume-vm-site"):
+        ps = sub.add_parser(op); ps.add_argument("id")
+        ps.add_argument("--expect-name", required=True)
+        ps.add_argument("--operation-id", required=True, help="a new UUID for each act, the same one when the act is repeated")
     ah = sub.add_parser("approve-host"); ah.add_argument("id"); ah.add_argument("--expect-name", required=True)
     ah.add_argument("--expect-revision", type=int, required=True); ah.add_argument("--expect-account", required=True)
     ah.add_argument("--expect-sockets", required=True, choices=sorted(APPROVE_SOCKETS))
@@ -1468,7 +1528,8 @@ def main() -> int:
         p.error("--expect-revision must be positive; --expect-name and --expect-route non-empty")
     if a.op == "enrollment-token" and not 60 <= a.ttl <= 3600:
         p.error("--ttl must be 60..3600")
-    if a.op in ("revoke-agent-key", "delete-host", "remove-cluster-agent") and not a.expect_name.strip():
+    if a.op in ("revoke-agent-key", "delete-host", "remove-cluster-agent", "pause-vm-site", "resume-vm-site") \
+            and not a.expect_name.strip():
         p.error("--expect-name must not be empty")
     if a.op == "delete-host":
         if a.expect_revision < 1:
@@ -1587,6 +1648,11 @@ def main() -> int:
                            "an unsettled final_cutoff, wait for the sweep. With a settled final_cutoff and the agent "
                            "still open, a rerun under this decision only replays the settled deferral: stop and ask "
                            "for a new decision key")
+        elif a.op in ("pause-vm-site", "resume-vm-site"):
+            out = set_site_paused(c, a.id, a.expect_name, a.op == "pause-vm-site", a.operation_id)
+            print(json.dumps(out, indent=1))
+            if not out["done"]:
+                raise Fail(pause_trouble(out))
         elif a.op == "get-holder-observation":
             print(json.dumps({"status": 200, "body": {"observation": get_observation(c, a.id)}}, indent=1))
         elif a.op == "retire-holder-observation":

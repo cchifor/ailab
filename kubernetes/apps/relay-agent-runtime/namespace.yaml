@@ -1,0 +1,19 @@
+# The namespace of the VM agent. THIS LINE IS ITS ONE HOME: scripts/relay_agent_runtime.py puts it into the site input.
+#
+# Relay's installer waits for the label `restricted` and has no right to change a namespace, its own included. The other labels
+# are the ones that Relay's bundle has for this object.
+#
+# NEVER PRUNED, AND IN NO BACKUP: the installer makes the site's keys here, as Secrets that exist nowhere else, and both
+# schedules of kubernetes/apps/backup/velero leave this namespace out by its name. With the namespace the site is lost and has
+# to be paired anew. Taking it down is an act of its own (docs/runbooks/relay-agent-runtime.md, "Going back").
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: relay-vm-agent
+  labels:
+    app.kubernetes.io/name: relay-vm-agent
+    app.kubernetes.io/part-of: relay
+    relay.vm-agent/stage: network
+    pod-security.kubernetes.io/enforce: restricted
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled

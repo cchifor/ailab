@@ -19,6 +19,8 @@ reads, and the file system says which those are: the access time of every file i
 after it (`Clone`), for any program in any language. A test is run again when one of them changed, and always when it asks
 the history. A file that came or went concerns a test that listed the directory, that read git's index, or that read a
 file which has the name in it. Where the file system keeps no access times every test runs after every step.
+Tests run side by side, and only a run that has ended can save another one. So the steps after which the files of the first run
+are the same make a group, and one of them goes first (`Tests._groups`).
 `--part N/M` takes the Nth of M shares of the tests, along the whole path.
 
 NOR IS A SHELL TEST STARTED TWICE that a module starts in the one form which is known to ask for its end (`scripts_of`): that is
@@ -44,6 +46,7 @@ scripts/tests/test_relay_agent_automation_index.py compares PATH with the list o
 import argparse
 import ast
 import concurrent.futures
+import contextlib
 import datetime
 import fnmatch
 import importlib
@@ -53,6 +56,7 @@ import queue
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -647,10 +651,17 @@ def scripts_of(root):
 
 
 def left_out(scripts, output, ended):
-    """Those of the SCRIPTS of a module (`scripts_of`) without a good run. The test that starts it has to say ok in the OUTPUT of the
-    module: it may be skipped. And bash has to have ENDED the script, with 0 each time (`Clone.ended`): the test may start another file."""
-    return [script for script, (case, test) in scripts.items()
-            if ended.get(script) != {"0"} or not re.search(rf"(?m)^{test} \([\w.]*\b{case}\b[\w.]*\)(?:\n.*)? \.\.\. ok$", output)]
+    """A line for each of the SCRIPTS of a module (`scripts_of`) without a good run. The test that starts it has to say ok in the OUTPUT
+    of the module: it may be skipped. And bash has to have ENDED it, with 0 each time (`Clone.ended`): the test may start another file."""
+    lines = []
+    for script, (case, test) in scripts.items():
+        # A test with a docstring says its name, and the docstring on the next line. Any other one says the result behind its name.
+        ok = re.search(rf"(?m)^{test} \([\w.]*\b{case}\b[\w.]*\)(?:\n.*)? \.\.\. ok$", output)
+        why = ([] if ok else [f"{case}.{test} does not say ok"]) + ([] if ended.get(script) == {"0"} else [
+            f"bash ended it with {', '.join(sorted(ended[script]))}" if script in ended else "no bash ended it"])
+        if why:
+            lines.append(f"no good run of {script}, and the path starts it nowhere else: {', and '.join(why)}")
+    return lines
 
 
 TESTS = ("scripts/tests/test_relay_agent_*.py", "scripts/tests/test-relay-agent-*.sh")
@@ -880,12 +891,23 @@ class Clone:
         self.ends.write_text("", encoding="utf-8")
         if proof:
             env["PATH"] = f"{self.shell}{os.pathsep}{env.get('PATH', os.defpath)}"
-        try:
-            done = subprocess.run(arguments, cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, timeout=TIMEOUT, text=True, encoding="utf-8", errors="replace")
-            status, output = done.returncode, done.stdout
-        except subprocess.TimeoutExpired as error:
-            status, output = 124, f"{error.stdout or ''}\nno end after {TIMEOUT} seconds"
+        # As in script-tests.yaml, the test and all that it starts are one process group, and what is left of it when the test has ended is
+        # killed. Until wait() no other group can have its number. Here `timeout` kills the whole group at the limit. ALRM is what its own
+        # clock sends, so it does the same when this program is taken away with a cancelled run. There TERM would not be enough: it can be
+        # ignored, and nobody is left to kill later. The system sends it when the THREAD ends that started the child: a place of the pool,
+        # and that one waits here. The output goes to a file: a program in a session of its own could hold a pipe open.
+        begun = time.monotonic()
+        with tempfile.TemporaryFile() as said:
+            leader = subprocess.Popen(["setpriv", "--pdeathsig", "ALRM", "timeout", "--signal=KILL", str(TIMEOUT), *arguments],
+                                      cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=said, stderr=subprocess.STDOUT,
+                                      process_group=0)
+            os.waitid(os.P_PID, leader.pid, os.WEXITED | os.WNOWAIT)
+            os.killpg(leader.pid, signal.SIGKILL)
+            status = leader.wait()
+            said.seek(0)
+            output = said.read().decode("utf-8", "replace")
+        if status != 0 and time.monotonic() - begun >= TIMEOUT:
+            status, output = 124, f"{output}\nno end after {TIMEOUT} seconds"
 
         def used(path):
             try:
@@ -966,16 +988,32 @@ class Tests:
         if self.remember and any(self._the_same(saw, rows) for saw in tuple(self.green.get(name, ()))):
             return None
         name, status, output, saw, ended, seconds = self._one(name, self.wanted[name], commit)
-        for script in left_out(self.scripts.get(name, {}), output, ended) if status == 0 else ():
-            status, output = 1, (f"{output}\nno good run of {script}, and the path starts it nowhere else. The test that starts it has "
-                                 "to say ok, and it has to end with 0 each time. "
-                                 f"Here it ended with: {', '.join(sorted(ended.get(script, ['-'])))}")
+        for line in left_out(self.scripts.get(name, {}), output, ended) if status == 0 else ():
+            status, output = 1, f"{output}\n{line}"
         if status == 0 and saw is not None:
             self.green.setdefault(name, []).append(saw)
         return name, status, output, seconds
 
+    def _groups(self, name, rows):
+        """The steps behind the first one, as lists of their numbers. To a test that reads the files which the first run read, the steps of
+        one list are the same. So when the first of them has run it nearly always saves the others. That is only a guess about the
+        order: `_unless_seen` decides by what a run really saw. Without a good first run every step stands alone."""
+        if not self.remember or name not in self.green:
+            return [[number] for number in range(1, len(rows))]
+        _, read, listed = self.green[name][0]
+        groups = []  # [(what such a test would see after the first step of the list, the list)]
+        for number in range(1, len(rows)):
+            for would_see, steps in groups:
+                if self._the_same(would_see, rows[number]):
+                    steps.append(number)
+                    break
+            else:
+                here = {rel: rows[number][rel] for rel in read if rel in rows[number]}
+                groups.append(((frozenset(rows[number]), here, listed), [number]))
+        return [steps for _, steps in groups]
+
     def along(self, commits):
-        """Start every test on the first of COMMITS, and each on the others as soon as it is known what it reads.
+        """Start every test on the first of COMMITS, and each on the others as soon as it is known what it reads, one of each group first.
         -> [{name: the future of `_unless_seen`} of each commit]. Stuck when one of them changes a test."""
         rows = [dict(reversed(row.split("\t")) for row in
                      self.estate.git("ls-tree", "-r", "--format=%(objectname)%x09%(path)", commit).split("\n")) for commit in commits]
@@ -986,16 +1024,37 @@ class Tests:
                         "is read only once, on the last commit")
         found = [{name: concurrent.futures.Future() for name in self.wanted} for _ in commits]
 
-        def one(name, number):
+        def hand_out(name, groups):
+            """Each of these GROUPS of steps to the pool. When it refuses one, for want of a thread, the steps of this one and of all
+            behind it get the error: nobody else would end the wait for them."""
+            for position, (number, *others) in enumerate(groups):
+                try:
+                    self.pool.submit(one, name, number, others)
+                except Exception as error:  # noqa: BLE001 - whoever waits for these futures gets it
+                    for left in (step for group in groups[position:] for step in group):
+                        # The pool puts a group into its queue before it asks for the thread. So another place may run this one all the
+                        # same, and who comes second finds the future done.
+                        with contextlib.suppress(concurrent.futures.InvalidStateError):
+                            found[left][name].set_exception(error)
+                    return
+
+        def one(name, number, others=()):
+            """The test after step NUMBER, and then the OTHERS of its group, whatever its end was. A red run saves none of them: each runs
+            by itself, so the log shows whether a fault is there after every step or came once. Nothing in the pool waits for another."""
             try:
                 found[number][name].set_result(self._unless_seen(name, commits[number], rows[number]))
             except Exception as error:  # noqa: BLE001 - whoever waits for this future gets it
                 found[number][name].set_exception(error)
+            hand_out(name, [[other] for other in others])
 
         def first(name):
             one(name, 0)
-            for number in range(1, len(commits)):
-                self.pool.submit(one, name, number)
+            try:
+                groups = self._groups(name, rows)
+            except Exception as error:  # noqa: BLE001 - only the order is lost: `one` asks the same for each step, and hands the error on
+                print(f"path-of-merges: no groups for {name}: {type(error).__name__}: {error}", flush=True)
+                groups = [[number] for number in range(1, len(rows))]
+            hand_out(name, groups)
 
         for name in self.wanted:
             self.pool.submit(first, name)
