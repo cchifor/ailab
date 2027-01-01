@@ -505,6 +505,15 @@ class ReadReport(ThroughCall):
         self.assertLess(argv.index("--log-driver"), argv.index(ro.IMAGE))
         self.assertEqual(self.revoke.call_count, 2)
 
+    def test_a_stream_that_is_closed_at_the_start_changes_nothing(self):
+        for name in ("stdout", "stderr"):
+            with self.subTest(name):
+                self.fresh()
+                with mock.patch.object(sys, name, None):
+                    self.assertEqual(self.read(), 0)
+                self.assertEqual(self.json.loads(self.path.read_bytes()), self.doc)
+                self.assertEqual("reportSha256" in self.printed(), name == "stderr")
+
     def emptied(self):
         """The command's file is still there, and empty. That is told, and nothing of an answer."""
         self.assertEqual(self.path.read_bytes(), b"")
@@ -870,12 +879,15 @@ class SendTask(ThroughCall):
                 "minutes": 30, "answerTo": None, "deadline": deadline}
         begun, asked, sent = self.lines()
         self.assertEqual(self.at_start, asked)  # it was there before the container started
+        (mark,) = {one["try"] for one in (begun, asked, sent)}
+        self.assertRegex(mark, "^[0-9a-f]{8}$")
         for one in (begun, asked, sent, line):
             one.pop("at")
-        self.assertEqual(begun, {"what": "begun", **task, "deadline": None})
-        self.assertEqual(asked, {"what": "asked", **task})
+        noted = {"try": mark, **task, "deadlineAt": "2027-01-15T08:30:00Z"}
+        self.assertEqual(begun, {"what": "begun", **noted, "deadline": None, "deadlineAt": None})
+        self.assertEqual(asked, {"what": "asked", **noted})
         receipt = {k: v for k, v in self.sent.items() if k != "outcome"}
-        self.assertEqual(sent, {"what": "sent", **task, **receipt, "exit": 0})
+        self.assertEqual(sent, {"what": "sent", **noted, **receipt, "exit": 0})
         self.assertEqual(line, sent)  # stdout has the record's last line
         (given,) = self.asked
         self.assertEqual(given, {**task, "site": {"id": self.SITE, "name": "site-one"}, "again": False, "brief": self.TEXT,
@@ -942,6 +954,7 @@ class SendTask(ThroughCall):
         with mock.patch.dict(os.environ, {"TZ": "XST-5"}):
             tzset()
             self.assertEqual(self.send()[0], 0)
+        self.assertEqual([one["deadlineAt"] for one in self.lines()], [None] + ["2027-01-15T08:30:00Z"] * 2)
         for one in self.lines():
             self.assertRegex(one["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
             away = datetime.now(timezone.utc) - datetime.fromisoformat(one["at"].replace("Z", "+00:00"))
@@ -1121,7 +1134,7 @@ class SendTask(ThroughCall):
             got, line, err = self.send()
             self.assertEqual((got, line, self.record.read_bytes()), (rc, sent, b"".join(lines)), err)
             self.assertEqual((self.docker.call_count, self.revoke.call_count, ro.grant.call_count), calls)
-            self.assertIn("nothing is sent now\n", err)
+            self.assertIn("sent already, and nothing is sent now. ", err)
         self.assertEqual(self.release.call_count, 3)
         self.release.return_value = True
         # The first one has asked, and nobody knows more.
@@ -1190,6 +1203,91 @@ class SendTask(ThroughCall):
             self.assertIn("NOT KNOWN", err)
         self.says(2, {"outcome": "not sent", "unused": True})
         self.assertEqual((self.send()[0], self.lines()[-1]["what"]), (2, "not sent"))
+        self.time.return_value += 3600
+        self.says(0, self.sent)
+        self.assertEqual(self.send()[0], 0)
+        self.assertEqual(self.asked[-1], {**self.asked[0], "deadline": self.asked[0]["deadline"] + 3_600_000})  # a first try once more
+
+    def test_a_line_that_comes_late_settles_nothing_of_a_later_try(self):
+        """The Lease goes back before the line of the outcome is written. Meanwhile another try can ask, and not know the end."""
+        for name, asks in (("it never asked Relay", False), ("Relay refused it", True)):
+            with self.subTest(name):
+                self.record.unlink(missing_ok=True)
+                self.asked.clear()
+                self.says(6, {"outcome": "unknown"})
+                self.send()
+                later = self.record.read_bytes()
+                self.record.unlink()
+                self.release.side_effect = lambda *_: self.record.write_bytes(self.record.read_bytes() + later) > 0
+                self.says(2, {"outcome": "not sent"})
+                ro.grant.side_effect = None if asks else SystemExit("kubectl exec failed")
+                self.assertEqual(self.send()[0], 2)
+                self.release.side_effect = ro.grant.side_effect = None
+                self.assertEqual(self.whats(), ["begun"] + ["asked"] * asks + ["begun", "asked", "unknown", "not sent"])
+                self.time.return_value += 3600
+                self.says(0, {**self.sent, "replayed": True})
+                rc, line, err = self.send()
+                self.assertEqual((rc, line["what"]), (0, "sent"), err)
+                self.assertEqual(self.asked[-1], {**self.asked[0], "again": True})
+                self.time.return_value -= 3600
+
+    def test_without_the_lease_the_record_is_read_again_too(self):
+        """The Lease is not free because another try of this very task has it, and that one has asked Relay by now."""
+        ros = ro._session_module()
+        sent = self.send()[1]
+        lines, calls = self.record.read_bytes().splitlines(True), self.docker.call_count
+        for written, what in ((lines[:2], "unknown"), (lines, "sent")):
+            with self.subTest(what):
+                self.record.unlink()
+
+                def taken(*_):
+                    self.record.write_bytes(b"".join(written))
+                    raise ros.LeaseLost("held")
+                ros.lease_acquire.side_effect = taken
+                rc, line, err = self.send()
+                self.assertEqual((rc, line["what"], line["deadline"], line.get("thisTry")),
+                                 (7, what, sent["deadline"], "not sent" if what == "unknown" else None), err)
+                self.assertEqual((self.record.read_bytes(), self.docker.call_count), (b"".join(written), calls))
+
+    def test_a_record_that_takes_no_line_still_says_what_is_open(self):
+        import builtins
+        real = open
+
+        def read_only(path, mode="r", *more, **k):
+            if str(path) == str(self.record) and set(mode) & set("wa+"):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, mode, *more, **k)
+        with mock.patch.object(builtins, "open", side_effect=read_only):
+            self.refused("Permission denied")
+        self.says(6, {"outcome": "unknown"})
+        first = self.send()[1]
+        with mock.patch.object(builtins, "open", side_effect=read_only):
+            self.refused("Permission denied", first)
+        self.says(0, {**self.sent, "replayed": True})
+        sent = self.send()[1]
+        with mock.patch.object(builtins, "open", side_effect=read_only):
+            rc, line, err = self.send()
+        self.assertEqual((rc, line), (6, sent), err)
+        self.assertIn(f"could not be confirmed on the disk, in {self.record} (PermissionError): run the same command again\n", err)
+
+    def test_without_kubectl_there_is_no_lease(self):
+        ros = ro._session_module()
+        for error in (FileNotFoundError(2, "No such file or directory", "kubectl"), ValueError("no JSON")):
+            with self.subTest(type(error).__name__):
+                ros.lease_acquire.side_effect = error
+                rc, line, err = self.send()
+                self.assertEqual((rc, line["what"], line["exit"], self.lines()), (7, "not sent", 7, []), err)
+                self.assertIn(f"relay-operator: the Lease could not be taken ({type(error).__name__}: ", err)
+        self.assertEqual((self.docker.call_count, self.revoke.call_count, self.release.call_count), (0, 0, 0))
+
+    def test_what_another_command_prints_is_not_lost_as_a_success(self):
+        """`call enrollment-token` prints the only copy of a token. With no stdout to print it on, that is no 0."""
+        self.docker.side_effect = None
+        self.docker.return_value = subprocess.CompletedProcess([], 0, stdout=b"{}", stderr=b"")
+        with mock.patch.object(sys, "argv", ["relay-operator.py", "call", "enrollment-token", "x"]):
+            with mock.patch.object(sys, "stdout", None):
+                self.assertEqual(ro.main(), 1)
+            self.assertEqual(ro.main(), 0)
 
     def test_the_exit_code_tells_what_is_not_closed_and_the_line_the_outcome(self):
         unknown, refused = {"outcome": "unknown"}, {"outcome": "not sent"}
@@ -1247,7 +1345,7 @@ class SendTask(ThroughCall):
         first = self.send()[1]
         rc, line, err = self.send()
         self.assertEqual((rc, line, line["exit"]), (0, first, 3))
-        self.assertIn("sent already, by a try that ended with exit code 3; this is its receipt, and nothing is sent now\n", err)
+        self.assertIn("sent already, and nothing is sent now. This is the receipt; its line gives that try the exit code 3\n", err)
 
     def test_nothing_was_sent_when_no_container_started(self):
         ros = ro._session_module()
@@ -1283,9 +1381,25 @@ class SendTask(ThroughCall):
             rc, line, err = self.send()
         self.assertEqual((rc, line["what"], line["exit"], calls), (6, "sent", 6, ["begun", "asked", "sent"]))
         self.assertNotIn("NOT KNOWN", err)
-        self.assertIn(f"{self.record} has no line of the outcome (OSError): run the same command again\n", err)
+        self.assertIn(f"send-task: the line of the outcome could not be confirmed on the disk, in {self.record} (OSError): run the same command again\n", err)
         self.says(0, {**self.sent, "replayed": True})
         self.assertEqual((self.send()[0], self.whats(), self.asked[1]["again"]), (0, ["begun", "asked"] * 2 + ["sent"], True))
+
+    def test_a_line_that_may_not_be_on_the_disk_is_confirmed_before_it_is_handed_on(self):
+        """The line was written, and the sync after it failed. A repeat finds it in the file."""
+        calls, asked = [], lambda: self.docker.call_count
+        with mock.patch.object(ro.os, "fsync", side_effect=lambda _: calls.append(1) or len(calls) < 3 or (_ for _ in ()).throw(OSError("disk"))):
+            rc, line, err = self.send()
+        self.assertEqual((rc, line["what"], line["exit"], self.whats(), self.lines()[-1]["exit"]), (6, "sent", 6, ["begun", "asked", "sent"], 0))
+        self.assertIn("could not be confirmed on the disk", err)
+        before = self.record.read_bytes()
+        for fails, wanted in ((OSError("disk"), 6), (None, 0)):
+            with self.subTest(wanted), mock.patch.object(ro.os, "fsync", side_effect=fails) as sync:
+                rc, line, err = self.send()
+                self.assertEqual((rc, line, sync.call_count), (wanted, self.lines()[-1], 1), err)
+                self.assertIn("its line gives that try the exit code 0\n", err)
+                self.assertEqual("could not be confirmed on the disk" in err, wanted == 6)
+        self.assertEqual((self.record.read_bytes(), asked()), (before, 1))
 
     def test_the_rest_of_a_line_after_a_crash_ends_nothing_and_hides_nothing(self):
         import hashlib
@@ -1400,7 +1514,7 @@ sys.exit(ro.main())
              "--operation-id", SendTask.OPERATION, "--record", str(record)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             env={k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"},  # with it nothing is left to flush at the end
-            preexec_fn=lambda: [os.close(int(fd)) for fd in closed])
+            preexec_fn=(lambda: [os.close(int(fd)) for fd in closed]) if closed else None)  # Windows has no such step
         out, err = p.communicate(timeout=60)
         self.assertEqual("Traceback" in err or "Exception ignored" in err, False, err)
         return p.returncode, out, err
@@ -1412,6 +1526,8 @@ sys.exit(ro.main())
             told = json.dumps({"outcome": what, **(ids if what == "sent" else {})})
             for during, closed in (("", ""), ("1", ""), ("2", ""), ("12", ""), ("", "1"), ("", "2"), ("", "12")):
                 with self.subTest(what, during=during, closed=closed):
+                    if closed and os.name != "posix":
+                        self.skipTest("a descriptor is closed for the new process, which Windows cannot do")
                     record = self.dir / f"{what}-{during}-{closed}.jsonl"
                     rc, out, err = self.run_it(record, told, during=during, closed=closed)
                     self.assertEqual(rc, 3, err)
@@ -1421,14 +1537,17 @@ sys.exit(ro.main())
                     self.assertEqual(out, "" if "1" in during + closed else lines[-1] + "\n")
                     self.assertEqual("send-task: scope: one line\n" in err, "2" not in closed)
 
-    def test_a_torn_line_that_nobody_reads_about_hides_no_6(self):
-        """An earlier try is open. The word about the torn line is the first one that finds nobody at stderr."""
+    def test_a_stderr_that_nobody_reads_from_the_start_changes_nothing(self):
+        """Neither the word about a torn line nor the first words, which are the next ones that find nobody."""
         import json
-        record = self.dir / "trial.jsonl"
-        record.write_text(json.dumps({"operationId": SendTask.OPERATION, "what": "asked"}) + '\n{"what": "as\n')
-        rc, out, err = self.run_it(record, before="2")
-        self.assertEqual((rc, err), (6, ""))
-        self.assertEqual({k: json.loads(out)[k] for k in ("what", "thisTry", "exit")}, {"what": "unknown", "thisTry": "not sent", "exit": 6})
+        record, told = self.dir / "trial.jsonl", json.dumps({"outcome": "sent", **{k: SendTask.BUS for k in ("busId", "threadId", "messageId")}})
+        for torn in ("", '{"what": "as\n'):
+            with self.subTest("a first try", torn=bool(torn)):
+                record.write_text(torn)
+                rc, receipt, err = self.run_it(record, told, before="2")
+                self.assertEqual((rc, err, json.loads(receipt)["what"]), (3, "", "sent"))
+            with self.subTest("its receipt", torn=bool(torn)):
+                self.assertEqual(self.run_it(record, told, before="2"), (0, receipt, ""))
 
 
 if __name__ == "__main__":

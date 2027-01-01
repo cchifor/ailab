@@ -312,6 +312,9 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
         except (ros.LeaseLost, SystemExit) as e:
             print(f"relay-operator: {e}; refusing (a session or reaper holds the identity)", file=sys.stderr)
             return 7
+        except (OSError, ValueError) as e:  # such as: no kubectl here
+            print(f"relay-operator: the Lease could not be taken ({type(e).__name__}: {e}); refusing", file=sys.stderr)
+            return 7
         subject = uid = None
         try:  # credentials, the grant and the call are all INSIDE the cleanup + Lease-release scope
             if ready is not None:
@@ -719,10 +722,11 @@ def _task(a) -> tuple[dict, dict]:
 
 
 def _tries(path: str, operation: str) -> list[dict]:
-    """What the record has of this operation id."""
-    with open(path, "a+b") as file:  # so nothing is granted where no line can be written
-        file.seek(0)
-        lines = file.read().decode("utf-8", "replace").splitlines()
+    """What the record has of this operation id. A record that takes no line any more can still say what is open."""
+    try:
+        lines = Path(path).read_bytes().decode("utf-8", "replace").splitlines()
+    except FileNotFoundError:
+        lines = []
     tries = []
     for n, line in enumerate(lines, 1):
         try:
@@ -754,8 +758,8 @@ def _noted(path: str, line: dict) -> None:
         os.fsync(file.fileno())
 
 
-def _now() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def _utc(seconds: float | None = None) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))  # None is now
 
 
 def _told(raw: bytes) -> dict:
@@ -784,26 +788,50 @@ def _last(line: dict | None, *said: str) -> None:
                 os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
 
 
+def _null_where_closed() -> None:
+    """For the two commands that have what they make in a file. Started with a closed stdout or stderr, Python has None there: a
+    write to it is an error that would hide the exit code, and `print` takes stdout when stderr is None. Not for `call`, whose
+    stdout can be the only copy of something."""
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is None:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8", errors="backslashreplace"))
+
+
 def send_task(a) -> int:
     """One task from a file to the only agent of the VM site that the owner approved, as one `call`. The record gets a line
     `begun` before anything is granted, `asked` before the container starts, and the outcome: ids, sums and times, no text.
     stdout has the last line that is known. Exit codes: 0 sent, now or by an earlier try; 2 refused, nothing was sent by this
-    try, and the record has no other one without a known end; 6 it is not known whether the task was sent, or it was sent and the
-    record could not take that line; 8 the message text was not confirmed closed; 3, before every other, the membership is not
+    try, and the record has no other one without a known end; 6 it is not known whether the task was sent, or it was sent and that
+    line is not confirmed in the record; 8 the message text was not confirmed closed; 3, before every other, the membership is not
     confirmed gone. Any other is that of `call`: with 7 the Lease could not be taken at the start and this try sent nothing, or
     only its release failed. With 3, 7 and 8 the line has the outcome."""
     open_try = receipt = None  # what the record has of this operation id: a try without a known end, and the one that sent it
     begun = asked = False
+    this = secrets.token_hex(4)  # in each line of this try
 
     def look() -> list[dict]:
+        """An end that is known settles what the record had when its own try asked Relay. That line can come late, when the Lease is
+        free and another try has asked. It settles nothing of that one."""
         nonlocal open_try
         tries = _tries(a.record, a.operation_id)
-        went = [row for row in tries if row.get("what") != "begun"]  # that one asked Relay for nothing
-        open_try = went[-1] if went and went[-1].get("what") not in ("sent", "not sent") else None
+        ended = {row.get("try") for row in tries if row.get("what") in ("sent", "not sent")}
+        went = [row for row in tries if row.get("what") not in ("begun", "sent", "not sent")]  # `begun` asked Relay for nothing
+        settled = max((n for n, row in enumerate(went, 1) if row.get("try") in ended), default=0)
+        open_try = went[-1] if len(went) > settled else None
         return tries
 
+    def unconfirmed(e: OSError) -> str:
+        return f"the line of the outcome could not be confirmed on the disk, in {a.record} ({type(e).__name__}): run the same command again"
+
     def sent_already(rc: int) -> int:
-        _last(receipt, f"sent already, by a try that ended with exit code {receipt.get('exit')}; this is its receipt, and nothing is sent now")
+        said = [f"sent already, and nothing is sent now. This is the receipt; its line gives that try the exit code {receipt.get('exit')}"]
+        try:
+            with open(a.record, "ab") as file:  # the try that wrote the line may not have got this far
+                os.fsync(file.fileno())
+        except OSError as e:
+            said.append(unconfirmed(e))
+            rc = rc or 6
+        _last(receipt, *said)
         return rc
 
     try:
@@ -813,23 +841,26 @@ def send_task(a) -> int:
         task, texts = _task(a)
         print(f"relay-operator: send-task: to {a.name} ({a.agent}), {a.minutes} minutes, operation id {a.operation_id}\n"
               f"relay-operator: send-task: file {a.brief_file}: {task['briefBytes']} bytes, sha256 {task['briefSha256']}\n"
-              f"relay-operator: send-task: scope: {a.scope}", file=sys.stderr)
+              f"relay-operator: send-task: scope: {a.scope}", file=_SafeStream(sys.stderr))
         receipt = _receipt(tries, task)
         if receipt is not None:
             return sent_already(0)
+        with open(a.record, "ab"):  # so nothing is granted where no line can be written
+            pass
         site = approved_site()
     except (SystemExit, OSError, ValueError) as e:
         refused = f"refused, this try sent nothing: {e}"
         if open_try is None:
             _last(None, refused)
             return 2
-        _last({**open_try, "at": _now(), "what": "unknown", "thisTry": "not sent", "exit": 6}, refused,
+        _last({**open_try, "at": _utc(), "what": "unknown", "thisTry": "not sent", "exit": 6}, refused,
               "NOT KNOWN whether an earlier try sent the task. Once the above is put right: the command of that try again, unchanged, with "
               f"the SAME --operation-id {a.operation_id}. It cannot send the task twice")
         return 6
 
     def line(what, **more):
-        return {"at": _now(), "what": what, **task, "deadline": deadline or (open_try or {}).get("deadline"), **more}
+        until = deadline or (open_try or {}).get("deadline")  # in milliseconds, as Relay has it
+        return {"at": _utc(), "what": what, "try": this, **task, "deadline": until, "deadlineAt": until and _utc(until / 1000), **more}
 
     def ready() -> None:  # the Lease is taken, so no other try is on its way, and nothing is granted yet
         nonlocal receipt, begun
@@ -852,6 +883,9 @@ def send_task(a) -> int:
 
     deadline, buf, standing = None, io.BytesIO(), []
     rc = call(["send-task"], sink=buf, ready=ready, behind=behind, on_standing=lambda: standing.append(True))
+    if not begun and receipt is None:  # such as a Lease that another try of this task has: what that one wrote by now counts
+        with contextlib.suppress(OSError, ValueError):
+            receipt = _receipt(look(), task)
     if receipt is not None:  # of a try that ended while this one waited for the Lease
         return sent_already(rc)
     if standing:
@@ -870,7 +904,7 @@ def send_task(a) -> int:
         if begun:
             _noted(a.record, done)
     except OSError as e:
-        said.append(f"{a.record} has no line of the outcome ({type(e).__name__}): run the same command again")
+        said.append(unconfirmed(e))
         rc = done["exit"] = rc or 6
     if what == "unknown":
         said.append("NOT KNOWN whether the task was sent. Next: the same command again, with the SAME "
@@ -897,11 +931,6 @@ def observer_probe() -> int:
 
 
 def main() -> int:
-    # Started with a closed stdout or stderr, Python has None there. A write to it is an error that would hide the exit code, and
-    # `print` takes stdout when stderr is None.
-    for name in ("stdout", "stderr"):
-        if getattr(sys, name) is None:
-            setattr(sys, name, open(os.devnull, "w", encoding="utf-8", errors="backslashreplace"))
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     pr = sub.add_parser("provision"); pr.add_argument("--rotate", action="store_true")
@@ -956,8 +985,10 @@ def main() -> int:
                 p.error(f"{w} has its own command, which {own[w]}")
         return call(a.op)
     if a.cmd == "read-report":
+        _null_where_closed()
         return read_report(a.bus, a.thread, a.message, a.out)
     if a.cmd == "send-task":
+        _null_where_closed()
         return send_task(a)
     subject = creds()["subject"]
     if a.cmd == "revoke":
