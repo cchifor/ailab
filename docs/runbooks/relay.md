@@ -1253,7 +1253,8 @@ is opened and nothing is sent. Then it is one `call`, with its grant and its rev
 bus, because Relay lets nobody write on a bus without it, sends the task once, and closes the text as `read-report` does.
 
 A follow-up is a task of its own, with a new file and a new operation id, and `--answer-to <uuid>`: the `messageId` of the
-agent's answer that `read-report` printed.
+agent's answer that `read-report` printed. The agent can still be busy for some seconds after its answer. Then the tool refuses
+with `it would start no turn now: HTTP 200, session-busy`, and nothing is sent: run the same command again a little later.
 
 Each task has one operation id for good. `--record` gets a line `begun` before anything is granted, one `asked` before the
 send, and one with the outcome: the time, the agent, the sum of the file, the operation id, the deadline and the ids of Relay's
