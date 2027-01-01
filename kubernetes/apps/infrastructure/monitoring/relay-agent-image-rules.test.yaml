@@ -339,8 +339,8 @@ tests:
       - { eval_time: 27h, alertname: RelayAgentVmTemplateNotReplaced, exp_alerts: [] }
       - { eval_time: 3d, alertname: RelayAgentVmTemplateNotReplaced, exp_alerts: [] }
 
-  # No word is not "replaced", and it does not stop the clock either: no label for a while, `unknown`, two words that begin like a day and
-  # are none, and then no series at all. What another ConfigMap says, or one elsewhere, is no answer.
+  # No word is not "replaced", and it does not stop the clock either: no label for a while, `unknown`, three words that begin like a day
+  # and are none, and then no series at all. What another ConfigMap says, or one elsewhere, is no answer.
   - interval: 5m
     name: nothing says what the template is made of
     input_series:
@@ -352,6 +352,8 @@ tests:
         values: "_x72 1x35 stale"
       - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_packages="20-invalid"}'
         values: "_x108 1x35 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_packages="2026-99-99"}'
+        values: "_x144 1x35 stale"
       - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="another", label_relay_agent_jobs_image_packages="2026-12-31"}'
         values: "1x400"
       - series: 'kube_configmap_labels{namespace="elsewhere", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_packages="2026-12-31"}'

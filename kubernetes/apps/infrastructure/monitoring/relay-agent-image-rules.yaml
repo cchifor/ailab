@@ -29,7 +29,9 @@
 # 24 hours after it was loaded the template of before is still the one that is there. A merge does not end it and neither does an
 # approval, only the new image.
 #   - It goes by the day of the packages: `none` for the template of before, a day for every one after it, because the next image is the
-#     first with a state of Ubuntu's archives. The label stays at `none` while the new image is built and when its build has failed.
+#     first with a state of Ubuntu's archives. The label stays at `none` while the new image is built and when its build has failed. The
+#     driver makes the day with strptime and writes `unknown` for what is no date (relay_agent_vm_job.py, image_days), so the form of a day
+#     is enough here.
 #   - No word is not "replaced", and neither is a word that is no day: without the label, without the ConfigMap or without
 #     kube-state-metrics the hours run on. So when the new image is there and its label is gone for 24 hours, the alert comes as well. That
 #     is known, and its text then names the CronJob whose last run to read.
@@ -100,7 +102,7 @@ spec:
         - alert: RelayAgentVmTemplateNotReplaced
           expr: |
             absent(
-              kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_packages=~"20[0-9]{2}-[0-9]{2}-[0-9]{2}"}
+              kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_packages=~"20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"}
             )
           for: 24h
           labels:

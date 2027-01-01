@@ -1033,14 +1033,15 @@ class ImageAge(unittest.TestCase):
     def test_a_template_that_is_not_replaced_is_told_from_the_next_one(self):
         """For one image only. It goes by the label that the driver writes: `none` for the template of before, a day for the next one, and
         nothing else counts as one. What the driver writes for a build that runs or has failed does not have this label."""
-        rule, day = self.rules[self.NOT_REPLACED], "20[0-9]{2}-[0-9]{2}-[0-9]{2}"
+        rule, day = self.rules[self.NOT_REPLACED], "20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
         label, where = job.exported(job.IMAGE_PACKAGES), f'namespace="{NAMESPACE}", configmap="{JOBS["build"]["configmap"]}"'
         self.assertEqual(rule["expr"].split(), f'absent( kube_configmap_labels{{{where}, {label}=~"{day}"}} )'.split())
         self.assertEqual(rule["for"], "24h")
         address = "https://cloud-images.ubuntu.com/releases/noble/release-20261213/x.img"
         before, after = (job.image_days({"image_url": address, "apt_snapshot": time_})[job.IMAGE_PACKAGES] for time_ in ("none", "20261231T235959Z"))
         self.assertEqual((before, after), ("none", "2026-12-31"))
-        self.assertEqual([word for word in (before, after, "unknown", "2026", "20-invalid") if re.fullmatch(day, word)], [after])
+        words = (before, after, "unknown", "2026", "20-invalid", "2026-00-00", "2026-99-99")
+        self.assertEqual([word for word in words if re.fullmatch(day, word)], [after])
         for state in ("building", "failed"):
             self.assertNotIn(job.IMAGE_PACKAGES, job.image_labels(state, "relay-agent-host-7"))
         for word in ("When the request relay-vm/image-7-a-way-free was merged and its plan applied, ", "When that plan was not applied, ",
