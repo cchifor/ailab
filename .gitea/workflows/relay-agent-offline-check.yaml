@@ -1,0 +1,112 @@
+# DRAFT (relay VM-per-agent provider, relay issue 1051). This workflow has never run.
+#
+# THE WHOLE OFFLINE CHECK OF THE AGENT VM AUTOMATION, on every pull request and every push to main that
+# touches it: `bash scripts/relay-agent-offline-check.sh`, the one command docs/runbooks/relay-agent-automation.md
+# names. It runs every validator's `check` (among them scripts/relay_agent_approval.py: an approval that names
+# no plan of the pin, or a spec that changed under an approval, fails here before it can merge), every
+# relay-agent unit test, `bash -n` and the shell tests, a YAML parse, and `tofu fmt -check`.
+#
+# The other relay-agent workflows each cover one part with the real tools (ansible-lint, tofu validate).
+# This one is the net under them: a file that belongs to no path filter of theirs is still checked here.
+#
+# NO SECRET IS READ and nothing is reached: no `secrets` context below, no Proxmox, OpenBao or cluster
+# address, no plan and no apply (scripts/tests/test_relay_agent_ci_workflows.py holds that). `tofu fmt`
+# reads files only; no provider is downloaded.
+#
+# ONE job, no `needs:`, no matrix, no `continue-on-error`, no `|| true`, and a timeout. A missing tofu is a
+# FAILURE here (RELAY_AGENT_OFFLINE_CHECK_REQUIRE_TOFU=1), not the skip a workstation gets.
+#
+# WHAT THE OPERATOR MUST CONFIRM BEFORE MERGING:
+#   * PIN: the setup action and the OpenTofu version, the same as relay-agent-sdn.yaml;
+#   * the runner has bash, git, openssl, python3 with PyYAML and Jinja2 (the unit tests that need a tool the
+#     runner lacks report a skip; the per-part workflows are the ones that refuse a skip).
+name: relay-agent-offline-check
+
+on:
+  pull_request:
+    paths:
+      - "ansible/relay-agent-*.yml"
+      - "ansible/roles/relay_agent_*/**"
+      - "ansible/host_vars/ai-node*.yml"
+      - "ansible/roles/openbao_agent/files/ailab-root-ca.crt"
+      - "ansible/roles/pr_reviewer/defaults/main.yml"
+      - "ansible/site.yml"
+      - "justfile"
+      - "kubernetes/apps/clusters/ai/relay-agent-*.yaml"
+      - "kubernetes/apps/infrastructure/monitoring/relay-agent-*"
+      - "kubernetes/apps/relay-agent-*/**"
+      - "kubernetes/apps/tofu-controller/**"
+      - "kubernetes/infra/relay-agent-*/**"
+      - "kubernetes/infra/relay-agent-identity/agent-pins.yaml"
+      - "inventory/hosts.yml"
+      - "docs/keys/relay-agent-*"
+      - "scripts/owner-ops/relay-agent-*"
+      - "scripts/relay_agent_*.py"
+      - "scripts/relay-agent-*"
+      - "scripts/edge/agent_pins.py"
+      - "scripts/tests/test_relay_agent_*.py"
+      - "scripts/tests/test-relay-agent-*.sh"
+      - "scripts/tests/relay_*.py"
+      - "docs/runbooks/relay-agent-*.md"
+      - ".gitea/workflows/relay-agent-*.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "ansible/relay-agent-*.yml"
+      - "ansible/roles/relay_agent_*/**"
+      - "ansible/host_vars/ai-node*.yml"
+      - "ansible/roles/openbao_agent/files/ailab-root-ca.crt"
+      - "ansible/roles/pr_reviewer/defaults/main.yml"
+      - "ansible/site.yml"
+      - "justfile"
+      - "kubernetes/apps/clusters/ai/relay-agent-*.yaml"
+      - "kubernetes/apps/infrastructure/monitoring/relay-agent-*"
+      - "kubernetes/apps/relay-agent-*/**"
+      - "kubernetes/apps/tofu-controller/**"
+      - "kubernetes/infra/relay-agent-*/**"
+      - "kubernetes/infra/relay-agent-identity/agent-pins.yaml"
+      - "inventory/hosts.yml"
+      - "docs/keys/relay-agent-*"
+      - "scripts/owner-ops/relay-agent-*"
+      - "scripts/relay_agent_*.py"
+      - "scripts/relay-agent-*"
+      - "scripts/edge/agent_pins.py"
+      - "scripts/tests/test_relay_agent_*.py"
+      - "scripts/tests/test-relay-agent-*.sh"
+      - "scripts/tests/relay_*.py"
+      - "docs/runbooks/relay-agent-*.md"
+      - ".gitea/workflows/relay-agent-*.yaml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-agent-offline-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  relay-agent-offline-check:
+    name: relay-agent-offline-check
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 60  # it took 27 on a runner
+    steps:
+      # The whole history: scripts/relay_agent_site.py derives two commit ids from it and refuses a shallow clone.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # PIN (see the header).
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: "1.12.16"
+          tofu_wrapper: false
+
+      - name: The offline check, with a missing tofu a failure
+        shell: bash
+        env:
+          RELAY_AGENT_OFFLINE_CHECK_REQUIRE_TOFU: "1"
+        run: |
+          set -euo pipefail
+          command -v bash git openssl python3 tofu
+          python3 -c 'import yaml, jinja2'
+          bash scripts/relay-agent-offline-check.sh

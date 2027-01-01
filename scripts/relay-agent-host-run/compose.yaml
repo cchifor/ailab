@@ -1,0 +1,187 @@
+# The containers that scripts/relay_agent_host_run.py runs in. It is not run on the workstation itself.
+# Relay VM-per-agent provider, relay issue 1051. Runbook: docs/runbooks/relay-agent-bootstrap.md, "From another machine".
+#
+#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm look
+#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm archive --commit <full commit id of main>
+#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm dry-run --host 192.168.2.4 --approved "<the line>" host
+#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run --host 192.168.2.4 --approved "<the line>" host
+#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run-identity --host 192.168.2.4 --approved "<the line>" identity
+#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm --no-deps run --host 192.168.2.4 --approved "<the line>" teardown
+#   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm forge-token sweep
+#
+# `look` says whether the kubeconfig is one that this program uses: `yes`, or which word of it is wrong. It has no network and makes no token.
+# The authority in that file, which the certificate of the API is checked against, is taken as it is: the file is the administrator's own.
+# `dry-run` is the program's `run --dry-run`, always. `run` starts `token` by itself, and `run-identity` starts `token-identity`: the two
+# are the same, for the two accounts of the two logins. `run-identity` starts `forge-token` too. With APPROVED at False in
+# forge_token.py `run-identity` is refused before it connects to a host. Nobody types a line for one of the three that give a token,
+# but for the last one above: with the word `sweep` forge_token.py makes none, and deletes what a run left behind.
+# `teardown` needs no token: with --no-deps its run starts none of them. What one of them said: `logs token` in the place of `run ...`.
+# Nothing is built: both images are published ones, each named by its digest.
+#
+# WHAT EACH HAS OF THIS COMPUTER, read-only, and nothing else. NO CONTAINER HAS THE KEY THAT LOGS IN TO A HOST AND A LOGIN TO THE
+# CLUSTER TOGETHER:
+#   scripts/ of the checkout   archive, dry-run, run, run-identity: the program, and the files that belong to it. Not the whole checkout:
+#                              that may hold files which are not in git, and the program needs none of it. The tree that a host gets
+#                              comes from the mirror.
+#                              `look`, `token`, `token-identity` and `forge-token` have this directory alone.
+#   the key                    dry-run, run, run-identity. enter.sh copies it to a file that ssh accepts, in memory.
+#   the kubeconfig             look, token, token-identity, forge-token: kubernetes/infra/_out/kubeconfig, which knows this one cluster. It
+#                              is not in git, so a checkout that does not have it says with AILAB_MAIN where the main checkout is.
+# `run` and `run-identity` get their tokens in directories that are in memory only and that they cannot write to. What the containers
+# write is in memory and is gone with them. They have no swap.
+#
+# WHAT THIS COMPUTER HAS TO BE:
+#   - every container runs as the user 1000. Where Docker runs on Linux itself, the key and the kubeconfig have to belong to that number, so
+#     whoever types these lines is the user 1000 there. Docker Desktop lends the files so that this user can read them;
+#   - `noswap`, which keeps the tokens out of the swap, is there from Linux 6.4 on: `docker info` names the kernel. With an older one `run`
+#     and `run-identity` do not start. `look`, `archive` and `dry-run` have no such volume, so they do not show it;
+#   - the key and the kubeconfig are there before the first line is typed. Docker Desktop makes an empty directory in the place of a file that
+#     is missing, whatever `create_host_path` says. For the kubeconfig `look` says `NO` then, and `run` is refused; for the key `look` says
+#     nothing, and `dry-run` and `run` are refused. Take the directory away before the file comes.
+#
+# WHERE THEY CONNECT, and nowhere else:
+#   github.com, port 443          archive, dry-run, run and run-identity, to read main. Without a login
+#   192.168.2.2, .3 or .4         dry-run, run and run-identity, port 22: the one host of --host
+#   192.168.2.40, port 6443       token, token-identity and forge-token: the API of the cluster
+#   git.chifor.me, port 443       forge-token, once: that the token is refused after its end
+#   nowhere                       look: it has no network
+#
+# WHAT HOLDS THEM TO THESE is the programs. Each gets its addresses from places.py, which knows these four, refuses every other one before
+# anything connects, and writes every connection down, a refused one too. git, ssh and kubectl are told to use that address, and no proxy,
+# no redirect and no settings of anybody else. All these files are compared with the approved commit before anybody asks for a token, and
+# nothing else may lie in this directory then.
+# WHAT DOES NOT HOLD THEM:
+#   - THE NETWORKS BELOW. Docker Compose cannot limit a container by destination, and from in here every address can be reached that this
+#     computer reaches. What they do: they are not the computer's own, no other container is in them, and nothing connects to these
+#     containers, because they publish no port. Names are looked up by Docker's own resolver;
+#   - a git, an ssh or a kubectl that does not do what its arguments say, and a redirect by the API of the cluster itself;
+#   - another line than those above. `--entrypoint`, `-e` and `-v` of `docker compose run` start something else than what is written here.
+name: relay-agent-host-run
+
+x-safe: &safe
+  init: true
+  user: "1000:1000"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  ulimits: { core: 0 }
+
+x-base: &base
+  <<: *safe
+  image: docker.io/library/python:3.13-bookworm@sha256:13fd93ea124518ab0c504b2eabd13e11d22706a958c82c0091b0399f22c2f82f
+  tmpfs: ["/home/hostrun:mode=0700,uid=1000,gid=1000,size=512m,noexec,nosuid,nodev"]
+  environment: { HOME: /home/hostrun, PYTHONDONTWRITEBYTECODE: "1" }
+  cpus: 2
+  mem_limit: 1g
+  memswap_limit: 1g
+  pids_limit: 256
+  networks: [out]
+
+x-lent:
+  - &scripts { type: bind, source: .., target: /checkout/scripts, read_only: true, bind: { create_host_path: false } }
+  # ssh does not start for a user without a name.
+  - &passwd { type: bind, source: ./passwd, target: /etc/passwd, read_only: true, bind: { create_host_path: false } }
+  - &key { type: bind, source: "~/.ssh/id_ed25519", target: /login/id_ed25519, read_only: true, bind: { create_host_path: false } }
+  - &program { type: bind, source: ., target: /program, read_only: true, bind: { create_host_path: false } }
+  - &kubeconfig
+    type: bind
+    source: ${AILAB_MAIN:-../..}/kubernetes/infra/_out/kubeconfig
+    target: /login/kubeconfig
+    read_only: true
+    bind: { create_host_path: false }
+
+# Whatever somebody writes behind the name of one of these becomes an argument of its program, and the program refuses it. One word is
+# known: `sweep`, behind `forge-token`.
+x-kubectl: &kubectl
+  <<: *safe
+  image: docker.io/alpine/k8s:1.35.9@sha256:b9cb6db0091a2327c0a56ecda69d37fa830c7a96ea669e7382b3ee778aa07a24
+  cpus: 1
+  mem_limit: 256m
+  memswap_limit: 256m
+  pids_limit: 64
+
+x-asks: &asks
+  <<: *kubectl
+  networks: [api]
+
+services:
+  look:
+    <<: *kubectl
+    entrypoint: [/usr/bin/python3, -I, -B, /program/cluster_token.py, look]
+    network_mode: none
+    volumes: [*program, *kubeconfig]
+  archive:
+    <<: *base
+    entrypoint: [sh, /checkout/scripts/relay-agent-host-run/enter.sh, archive]
+    volumes: [*scripts, *passwd]
+  dry-run:
+    <<: *base
+    entrypoint: [sh, /checkout/scripts/relay-agent-host-run/enter.sh, run, --dry-run]
+    volumes: [*scripts, *passwd, *key]
+  run:
+    <<: *base
+    entrypoint: [sh, /checkout/scripts/relay-agent-host-run/enter.sh, run]
+    depends_on: { token: { condition: service_started } }
+    volumes:
+      - *scripts
+      - *passwd
+      - *key
+      - { type: volume, source: token, target: /login/relay-agent-release-key-read, read_only: true }
+      - { type: volume, source: ask, target: /ask }
+  token:
+    <<: *asks
+    entrypoint: [/usr/bin/python3, -I, -B, /program/cluster_token.py, relay-agent-release-key-read]
+    volumes:
+      - *program
+      - *kubeconfig
+      - { type: volume, source: token, target: /answer }
+      - { type: volume, source: ask, target: /ask, read_only: true }
+  # The same two for `identity`, whose token is one of another account. Neither pair can use what the other one has.
+  run-identity:
+    <<: *base
+    entrypoint: [sh, /checkout/scripts/relay-agent-host-run/enter.sh, run]
+    depends_on: { token-identity: { condition: service_started }, forge-token: { condition: service_started } }
+    volumes:
+      - *scripts
+      - *passwd
+      - *key
+      - { type: volume, source: token-identity, target: /login/relay-agent-iac-bootstrap, read_only: true }
+      - { type: volume, source: ask-identity, target: /ask }
+      - { type: volume, source: token-forge, target: /login/forge, read_only: true }
+      - { type: volume, source: ask-forge, target: /ask-forge }
+  token-identity:
+    <<: *asks
+    entrypoint: [/usr/bin/python3, -I, -B, /program/cluster_token.py, relay-agent-iac-bootstrap]
+    volumes:
+      - *program
+      - *kubeconfig
+      - { type: volume, source: token-identity, target: /answer }
+      - { type: volume, source: ask-identity, target: /ask, read_only: true }
+  # The forge token of `identity`: there for the length of that run, and only while APPROVED of forge_token.py is True.
+  forge-token:
+    <<: *asks
+    entrypoint: [/usr/bin/python3, -I, -B, /program/forge_token.py]
+    stop_grace_period: 10m # whoever stops it waits until the token is deleted: 585 s at the longest (forge_token.py)
+    volumes:
+      - *program
+      - *kubeconfig
+      - { type: volume, source: token-forge, target: /answer }
+      - { type: volume, source: ask-forge, target: /ask, read_only: true }
+
+# In memory, never on a disk. Docker empties them when the last container that uses them ends, so the one that gives a token waits for
+# the one that asked, and not the other way round.
+x-memory: &memory
+  driver: local
+  driver_opts: { type: tmpfs, device: tmpfs, o: "size=64k,mode=0700,uid=1000,gid=1000,noexec,nosuid,nodev,noswap" }
+
+volumes:
+  token: *memory
+  ask: *memory
+  token-identity: *memory
+  ask-identity: *memory
+  token-forge: *memory
+  ask-forge: *memory
+
+networks: # not Docker's default pool: that overlaps the LAN, and no host would be reached
+  out: { ipam: { config: [{ subnet: 10.251.234.0/24 }] } }
+  api: { ipam: { config: [{ subnet: 10.251.235.0/24 }] } }

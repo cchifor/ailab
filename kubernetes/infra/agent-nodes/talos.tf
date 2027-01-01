@@ -38,13 +38,14 @@ locals {
   worker_patches = {
     for k, v in var.agent_nodes : k => templatefile("${path.module}/machine-config/worker.yaml.tftpl", {
       node_ip            = v.ip
-      prefix             = var.network_prefix
-      gateway            = var.gateway
+      prefix             = coalesce(v.network_prefix, var.network_prefix) # per-node override (C1 VLANs), else module-wide
+      gateway            = coalesce(v.gateway, var.gateway)
       nameservers        = jsonencode(var.nameservers)
       host_ip            = v.host_ip              # WS2/ADR 0011: next-hop (this node's Proxmox host) for the TB storage /32 route
       storage_service_ip = var.storage_service_ip # QNAP NFS/iSCSI service IP on the storage fabric
       install_image      = "factory.talos.dev/nocloud-installer/${lookup(local.install_schematics, k, data.terraform_remote_state.infra.outputs.schematic_id)}:${var.talos_version}"
-      edge_vip           = local.edge_lan.vip
+      edge_vip           = coalesce(v.edge_vip, local.edge_lan.vip) # per-node override (C2), else the registry's VIP
+      net_zone           = v.net_zone                               # C2: node label ailab.io/net-zone
       cluster_hosts      = local.edge_lan.cluster_hosts
     })
   }

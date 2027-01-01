@@ -76,6 +76,7 @@ class FakeGitea:
                           {"full_name": "cchifor/no-actions", "has_actions": False}]
         self.runs = {REPO: []}
         self.jobs = {}
+        self.org_jobs = {"queued": [], "in_progress": []}  # GET /orgs/{org}/actions/jobs?status=
         self.pulls = {REPO: []}
         self.branches = {REPO: {}}
         self.post_responses = {}
@@ -107,6 +108,9 @@ class FakeGitea:
         m = re.fullmatch(r"/orgs/([^/]+)/repos", path)
         if m:
             return self._page(self.org_repos, None, page, limit)
+        m = re.fullmatch(r"/orgs/([^/]+)/actions/jobs", path)
+        if m:
+            return self._page(self.org_jobs.get(params.get("status"), []), "jobs", page, limit)
         m = re.fullmatch(r"/repos/([^/]+/[^/]+)/actions/runs", path)
         if m:
             runs = sorted(self.runs.get(m.group(1), []), key=lambda r: -r.get("id", 0) if isinstance(r, dict) else 0)
@@ -1351,6 +1355,142 @@ class Plumbing(unittest.TestCase):
         self.assertEqual(app.ref_family("pull_request_target"), "pr")
         for ev in ("push", "schedule", "workflow_dispatch", "", None):
             self.assertEqual(app.ref_family(ev), "branch")
+
+
+# --- runner status gauges (monitoring only; ci-runners-gitea-rules.yaml reads them) --------------
+def label_objs(*names):
+    """Runner labels as Gitea returns them."""
+    return [{"id": i + 1, "name": n, "type": "custom"} for i, n in enumerate(names)]
+
+
+class RunnerStatus(Base):
+    def setUp(self):
+        super().setUp()
+        self.gitea.runners = [
+            {"id": AILAB, "name": "ci-runner-1", "status": "idle", "busy": False, "disabled": False,
+             "labels": label_objs("self-hosted-hv", "workbricks-pr")},
+            {"id": CLOUD_LOST, "name": "cloud-ci-1", "status": "offline", "busy": False, "disabled": False,
+             "labels": label_objs("self-hosted-hv")},
+            {"id": CLOUD_UP, "name": "cloud-ci-2", "status": "active", "busy": True, "disabled": True,
+             "labels": label_objs("self-hosted-hv", "workbricks-pr")},
+        ]
+        self.gitea.org_jobs = {
+            "queued": [{"id": 500, "labels": ["self-hosted-hv"], "created_at": ts(NOW - 600)},
+                       {"id": 501, "labels": ["self-hosted-hv", "workbricks-pr"], "created_at": ts(NOW - 120)},
+                       {"id": 502, "labels": ["ubuntu-latest"], "created_at": ts(NOW - 60)}],
+            "in_progress": [{"id": 600, "runner_id": CLOUD_UP, "started_at": ts(NOW - 300)},
+                            {"id": 601, "runner_id": CLOUD_UP, "started_at": ts(NOW - 7200)},
+                            {"id": 602, "runner_id": 0, "started_at": ts(NOW - 10)}],  # not picked yet
+        }
+
+    @staticmethod
+    def r(name, rid):
+        return {"runner": name, "runner_id": str(rid)}
+
+    def test_one_scan_publishes_every_runner_and_the_queue(self):
+        self.assertTrue(self.scan()["ok"])
+        g = self.metrics.get
+        r1, c1, c2 = self.r("ci-runner-1", AILAB), self.r("cloud-ci-1", CLOUD_LOST), self.r("cloud-ci-2", CLOUD_UP)
+        self.assertEqual([g("runner_online", x) for x in (r1, c1, c2)], [1, 0, 1])  # any status but offline
+        self.assertEqual([g("runner_disabled", x) for x in (r1, c1, c2)], [0, 0, 1])
+        self.assertEqual([g("runner_running_jobs", x) for x in (r1, c1, c2)], [0, 0, 2])  # runner 0 is no runner
+        self.assertEqual(g("runner_oldest_running_job_seconds", c2), 7200)
+        self.assertEqual(g("runner_oldest_running_job_seconds", r1), 0)
+        # A job is eligible when the runner carries every runs-on label (Gitea's matching).
+        self.assertEqual([g("runner_eligible_queued_jobs", x) for x in (r1, c1, c2)], [2, 1, 2])
+        self.assertEqual(g("queued_jobs"), 3)
+        # Only ci-runner-1 is online and not paused; nobody carries ubuntu-latest.
+        self.assertEqual(g("unschedulable_queued_jobs"), 1)
+        self.assertEqual(g("oldest_queued_job_seconds"), 600)
+        self.assertEqual(g("runners_observed_timestamp_seconds"), NOW)
+        out = self.metrics.render()
+        self.assertIn('ci_rerun_watchdog_runner_online{runner="cloud-ci-2",runner_id="%d"} 1\n' % CLOUD_UP, out)
+        self.assertIn("ci_rerun_watchdog_runner_oldest_running_job_seconds"
+                      '{runner="cloud-ci-2",runner_id="%d"} 7200\n' % CLOUD_UP, out)
+
+    def test_an_empty_queue_reads_zero_not_absent(self):
+        self.gitea.org_jobs = {"queued": [], "in_progress": []}
+        self.scan()
+        out = self.metrics.render()
+        for line in ("ci_rerun_watchdog_queued_jobs 0", "ci_rerun_watchdog_unschedulable_queued_jobs 0",
+                     "ci_rerun_watchdog_oldest_queued_job_seconds 0"):
+            self.assertIn(line + "\n", out)
+
+    def test_a_runner_gone_from_gitea_leaves_the_gauges(self):
+        self.scan()
+        self.gitea.runners = [x for x in self.gitea.runners if x["name"] != "cloud-ci-1"]
+        self.scan(now=NOW + 60)
+        out = self.metrics.render()
+        self.assertNotIn('runner="cloud-ci-1"', out)
+        self.assertIn('runner="ci-runner-1"', out)
+        self.assertEqual(self.metrics.get("runners_observed_timestamp_seconds"), NOW + 60)
+
+    def test_malformed_jobs_are_skipped_not_fatal(self):
+        self.gitea.org_jobs["queued"] = [None, {"id": 1, "labels": None, "created_at": None}]
+        self.gitea.org_jobs["in_progress"] = ["junk", {"id": 2, "runner_id": "x"}]
+        self.assertTrue(self.scan()["ok"])
+        self.assertEqual(self.metrics.get("queued_jobs"), 1)  # the malformed dict counts, `None` does not
+        self.assertEqual(self.metrics.get("runner_running_jobs", self.r("cloud-ci-2", CLOUD_UP)), 0)
+
+    def test_replace_swaps_a_metric_whole(self):
+        m = app.Metrics()
+        m.set("runner_online", 1, self.r("old", 1))
+        m.set("queued_jobs", 4)
+        m.replace({"runner_online": [(self.r("new", 2), 0)]})
+        out = m.render()
+        self.assertNotIn('runner="old"', out)
+        self.assertIn('ci_rerun_watchdog_runner_online{runner="new",runner_id="2"} 0\n', out)
+        self.assertIn("ci_rerun_watchdog_queued_jobs 4\n", out)  # a metric not named is left alone
+
+
+class RunnerStatusFailure(Base):
+    """The default runners, so the rerun path sees exactly what its own tests give it."""
+
+    def test_the_error_counters_exist_from_the_first_scrape(self):
+        app.init_metrics(self.metrics, self.cfg())
+        out = self.metrics.render()
+        for stage in app.OBSERVE_STAGES:
+            self.assertIn('ci_rerun_watchdog_runner_observe_errors_total{stage="%s"} 0\n' % stage, out)
+
+    def test_a_failed_job_read_neither_aborts_the_scan_nor_moves_the_timestamp(self):
+        self.candidate_pr_run()
+        self.gitea.fail[("GET", r"^/orgs/[^/]+/actions/jobs$", None)] = 502
+        summary = self.scan()
+        self.assertTrue(summary["ok"])
+        self.assertEqual(self.posted_ids(), [100])  # the rerun path is untouched
+        self.assertEqual(self.metrics.get("runner_observe_errors_total", {"stage": "org_jobs"}), 1)
+        self.assertEqual(sum(self.metrics.get("errors_total", {"stage": s}) for s in app.KNOWN_STAGES), 0)
+        self.assertNotIn("\nci_rerun_watchdog_runners_observed_timestamp_seconds ", self.metrics.render())
+
+    def test_the_observation_comes_after_the_rerun_path(self):
+        """Its two paged GETs must never delay a rerun decision (review of #2800)."""
+        self.candidate_pr_run()
+        self.scan()
+        calls = [(m, p) for m, p, _ in self.gitea.calls]
+        post = next(i for i, (m, _) in enumerate(calls) if m == "POST")
+        jobs = [i for i, (m, p) in enumerate(calls) if re.fullmatch(r"/orgs/[^/]+/actions/jobs", p)]
+        self.assertEqual(len(jobs), 2)  # queued, then in_progress
+        self.assertLess(post, min(jobs))
+
+    def test_an_aborted_rerun_stage_still_observes(self):
+        self.gitea.fail[("GET", r"^/orgs/[^/]+/repos$", None)] = 502
+        summary = self.scan()
+        self.assertFalse(summary["ok"])
+        self.assertEqual(self.metrics.get("errors_total", {"stage": "org_repos"}), 1)
+        self.assertEqual(self.metrics.get("runners_observed_timestamp_seconds"), NOW)
+
+    def test_a_failed_runner_list_observes_nothing(self):
+        self.gitea.fail[("GET", r"/actions/runners$", None)] = 502
+        self.assertFalse(self.scan()["ok"])
+        self.assertFalse(any(re.fullmatch(r"/orgs/[^/]+/actions/jobs", p) for _, p, _ in self.gitea.calls))
+        self.assertNotIn("\nci_rerun_watchdog_runners_observed_timestamp_seconds ", self.metrics.render())
+
+    def test_a_failure_after_a_success_keeps_the_last_values(self):
+        self.scan()
+        self.gitea.fail[("GET", r"^/orgs/[^/]+/actions/jobs$", None)] = 502
+        self.assertTrue(self.scan(now=NOW + 60)["ok"])
+        self.assertEqual(self.metrics.get("runners_observed_timestamp_seconds"), NOW)  # what alerts
+        self.assertEqual(self.metrics.get("runner_online", {"runner": "ci-runner-1", "runner_id": str(AILAB)}), 1)
 
 
 if __name__ == "__main__":

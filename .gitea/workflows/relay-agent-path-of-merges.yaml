@@ -1,0 +1,175 @@
+# The relay VM-per-agent provider, relay issue 1051.
+#
+# THE WHOLE PATH OF MERGES, from an empty estate to the gate of R1 and back, on a scratch copy: after each merge every
+# relay-agent test and every generator has to be green (scripts/tests/relay_agent_path_of_merges.py). A test that takes
+# "nothing is switched on yet" for the state of the tree turns red here, on the pull request that brings it, and not on
+# main on the day the owner switches the first thing on. There it would stop every host release.
+#
+# IT TAKES MINUTES, so it is not a part of `script-tests`, which has 20 for everything, and not of the offline check. It
+# runs only when a file of this work changes. The jobs share out the tests and run at once, each along the whole path. The
+# program deals the tests out by the time that each takes, so that the five jobs have about the same to do: half an hour.
+# A job may take 90 minutes, and one test 20: a runner with other work beside this is slower. That is longer than
+# scripts/gitea-owner-merge.sh waits by itself, 120 polls of 30 seconds: a merge of this work takes OWNER_MERGE_MAX_POLLS=200.
+#
+# A PULL REQUEST OF OTHERS IS SHORT. Five entries of the filter below are files that this work shares with the rest of the
+# repository (`COMMON` in the program). When only those changed, and no line was touched that has relay_agent or relay-agent in it,
+# in a key, a list entry or a recipe above it or in a line under it, each job makes every merge and runs its tests after the last
+# one alone, and its log says what it left out. A line for this work that does not have the name counts as one of others, and so
+# does one beside a line with the name. The program decides that itself, by git, so the jobs are the same five every time: it needs
+# all of the history (fetch-depth: 0). Whatever it cannot read is tested whole. MAIN ALWAYS IS: a push ends the run of the push
+# before it (`concurrency`), so its run speaks for both.
+#
+# NO SECRET IS READ and nothing is reached: no `secrets` context below. The tests run without a proxy that answers.
+name: relay-agent-path-of-merges
+
+on:
+  pull_request:
+    paths:
+      - "ansible/relay-agent-*.yml"
+      - "ansible/roles/relay_agent_*/**"
+      - "ansible/host_vars/ai-node*.yml"
+      - "ansible/roles/openbao_agent/files/ailab-root-ca.crt"
+      - "ansible/roles/pr_reviewer/defaults/main.yml"
+      - "ansible/site.yml"
+      - "justfile"
+      - "kubernetes/apps/clusters/ai/relay-agent-*.yaml"
+      - "kubernetes/apps/infrastructure/monitoring/relay-agent-*"
+      - "kubernetes/apps/relay-agent-*/**"
+      - "kubernetes/apps/tofu-controller/**"
+      - "kubernetes/infra/relay-agent-*/**"
+      - "kubernetes/infra/relay-agent-identity/agent-pins.yaml"
+      - "inventory/hosts.yml"
+      - "docs/keys/relay-agent-*"
+      - "scripts/owner-ops/relay-agent-*"
+      - "scripts/relay_agent_*.py"
+      - "scripts/relay-agent-*"
+      - "scripts/edge/agent_pins.py"
+      - "scripts/tests/test_relay_agent_*.py"
+      - "scripts/tests/test-relay-agent-*.sh"
+      - "scripts/tests/relay_*.py"
+      - "docs/runbooks/relay-agent-*.md"
+      - ".gitea/workflows/relay-agent-*.yaml"
+      - "kubernetes/apps/clusters/ai/tofu-controller*.yaml"
+      - "kubernetes/apps/tofu-controller-proof/**"
+      - "scripts/tests/test_tofu_controller.py"
+      - "scripts/tests/test_manifest_paths.py"
+  push:
+    branches: [main]
+    paths:
+      - "ansible/relay-agent-*.yml"
+      - "ansible/roles/relay_agent_*/**"
+      - "ansible/host_vars/ai-node*.yml"
+      - "ansible/roles/openbao_agent/files/ailab-root-ca.crt"
+      - "ansible/roles/pr_reviewer/defaults/main.yml"
+      - "ansible/site.yml"
+      - "justfile"
+      - "kubernetes/apps/clusters/ai/relay-agent-*.yaml"
+      - "kubernetes/apps/infrastructure/monitoring/relay-agent-*"
+      - "kubernetes/apps/relay-agent-*/**"
+      - "kubernetes/apps/tofu-controller/**"
+      - "kubernetes/infra/relay-agent-*/**"
+      - "kubernetes/infra/relay-agent-identity/agent-pins.yaml"
+      - "inventory/hosts.yml"
+      - "docs/keys/relay-agent-*"
+      - "scripts/owner-ops/relay-agent-*"
+      - "scripts/relay_agent_*.py"
+      - "scripts/relay-agent-*"
+      - "scripts/edge/agent_pins.py"
+      - "scripts/tests/test_relay_agent_*.py"
+      - "scripts/tests/test-relay-agent-*.sh"
+      - "scripts/tests/relay_*.py"
+      - "docs/runbooks/relay-agent-*.md"
+      - ".gitea/workflows/relay-agent-*.yaml"
+      - "kubernetes/apps/clusters/ai/tofu-controller*.yaml"
+      - "kubernetes/apps/tofu-controller-proof/**"
+      - "scripts/tests/test_tofu_controller.py"
+      - "scripts/tests/test_manifest_paths.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-agent-path-of-merges-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  relay-agent-path-of-merges-1:
+    name: relay-agent-path-of-merges-1
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Every relay-agent test after every merge of the path, part 1 of 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v bash git openssl python3
+          python3 -c 'import yaml, jinja2'
+          python3 scripts/tests/relay_agent_path_of_merges.py --part 1/5
+  relay-agent-path-of-merges-2:
+    name: relay-agent-path-of-merges-2
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Every relay-agent test after every merge of the path, part 2 of 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v bash git openssl python3
+          python3 -c 'import yaml, jinja2'
+          python3 scripts/tests/relay_agent_path_of_merges.py --part 2/5
+  relay-agent-path-of-merges-3:
+    name: relay-agent-path-of-merges-3
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Every relay-agent test after every merge of the path, part 3 of 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v bash git openssl python3
+          python3 -c 'import yaml, jinja2'
+          python3 scripts/tests/relay_agent_path_of_merges.py --part 3/5
+  relay-agent-path-of-merges-4:
+    name: relay-agent-path-of-merges-4
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Every relay-agent test after every merge of the path, part 4 of 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v bash git openssl python3
+          python3 -c 'import yaml, jinja2'
+          python3 scripts/tests/relay_agent_path_of_merges.py --part 4/5
+  relay-agent-path-of-merges-5:
+    name: relay-agent-path-of-merges-5
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Every relay-agent test after every merge of the path, part 5 of 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v bash git openssl python3
+          python3 -c 'import yaml, jinja2'
+          python3 scripts/tests/relay_agent_path_of_merges.py --part 5/5

@@ -7,7 +7,8 @@
 #     network, and allowInsecureRegistry is set for that plain-HTTP zot; and the policies' unit's ReplicaSet
 #     guard (policy/replicaset-guard.yaml, a ValidatingAdmissionPolicy) unchanged;
 #   * images signed with cosign 3.1.3 in the legacy .sig format through hashivault:// (the signer's
-#     path), one with the active key and one with the standby key; one unsigned digest; one unlisted
+#     path), one with the active key and one with the standby key; one with a third key that neither policy
+#     pins (wrong-key: its signature verifies under that key alone); one unsigned digest; one unlisted
 #     repository; the allowlist's references, the live ones (never fetched: no registry needed); and a
 #     signed runnable image (busybox under the unit repository) for pods that must run;
 #   * CloudNativePG's operator identity (its ServiceAccount and RBAC) for the bootstrap-controller exception
@@ -139,13 +140,15 @@ docker run -d --name "$BAO" --network "$NET" --cap-add IPC_LOCK -e HOME=/tmp --e
 bx() { docker exec -e BAO_ADDR=http://127.0.0.1:8200 -e BAO_TOKEN=root "$BAO" bao "$@"; }
 i=0; until bx status >/dev/null 2>&1; do i=$((i + 1)); [ $i -lt 100 ] || fail "bao did not start"; sleep 0.2; done
 bx secrets enable transit >/dev/null
-for key in throwaway-active throwaway-standby; do
+# throwaway-unpinned: the third key, never an attestor (asserted where the policy is written), so the image it signs is
+# wrongly signed, not unsigned.
+for key in throwaway-active throwaway-standby throwaway-unpinned; do
   bx write -f "transit/keys/$key" type=ecdsa-p256 exportable=false allow_plaintext_backup=false >/dev/null
 done
 ZPORT="$(docker port "$ZOT" 5000/tcp | head -1 | sed 's/.*://')"
 TAGS=("127.0.0.1:$ZPORT/workbricks/sandbox:signed-active" "127.0.0.1:$ZPORT/workbricks/sandbox-router:signed-standby"
   "127.0.0.1:$ZPORT/workbricks/sandbox:unsigned" "127.0.0.1:$ZPORT/workbricks/unlisted:signed-unlisted"
-  "127.0.0.1:$ZPORT/workbricks/sandbox:runnable")
+  "127.0.0.1:$ZPORT/workbricks/sandbox:runnable" "127.0.0.1:$ZPORT/workbricks/sandbox:wrong-key")
 i=0; until curl -fsS "http://127.0.0.1:$ZPORT/v2/" >/dev/null 2>&1; do i=$((i + 1)); [ $i -lt 100 ] || fail "zot did not start"; sleep 0.2; done
 mkdir -p "$WORK/bao" "$WORK/build"; chmod 777 "$WORK/bao"
 cos() { # cosign inside the network, so the reference it signs is the one admission sees
@@ -154,7 +157,8 @@ cos() { # cosign inside the network, so the reference it signs is the one admiss
 }
 cos public-key --key hashivault://throwaway-active >"$WORK/active.pem"
 cos public-key --key hashivault://throwaway-standby >"$WORK/standby.pem"
-grep -q "BEGIN PUBLIC KEY" "$WORK/active.pem" && grep -q "BEGIN PUBLIC KEY" "$WORK/standby.pem" || fail "no public keys"
+cos public-key --key hashivault://throwaway-unpinned >"$WORK/unpinned.pem"
+for f in active standby unpinned; do grep -q "BEGIN PUBLIC KEY" "$WORK/$f.pem" || fail "no public key $f"; done
 
 push() { # repo label [base image] -> in-network digest reference
   printf 'FROM %s\nLABEL wbimg=%s\nCOPY f /f\n' "${3:-scratch}" "$2" >"$WORK/build/Dockerfile"; echo "$2" >"$WORK/build/f"
@@ -171,17 +175,24 @@ STANDBY="$(push workbricks/sandbox-router signed-standby)"
 UNSIGNED="$(push workbricks/sandbox unsigned)"
 UNLISTED="$(push workbricks/unlisted signed-unlisted)"
 RUNNABLE="$(push workbricks/sandbox runnable "$BUSYBOX_IMAGE")"
+WRONGKEY="$(push workbricks/sandbox wrong-key)"
 sign() { cos sign --key "hashivault://$1" --allow-http-registry --tlog-upload=false --use-signing-config=false \
   --new-bundle-format=false -a test=wbimg "$2" >"$WORK/sign.log" 2>&1 || { cat "$WORK/sign.log" >&2; fail "sign $2"; }; }
 sign throwaway-active "$SIGNED"
 sign throwaway-standby "$STANDBY"
 sign throwaway-active "$UNLISTED"
 sign throwaway-active "$RUNNABLE"
+sign throwaway-unpinned "$WRONGKEY"
+# The wrong-key image carries a real signature: it verifies under the third key and under neither pinned one, so its
+# refusal (wrong-key-digest) is for the key alone, never for a missing or broken signature.
+verify() { cos verify --key "hashivault://$1" --allow-http-registry --insecure-ignore-tlog=true "$2" >"$WORK/verify.log" 2>&1; }
+verify throwaway-unpinned "$WRONGKEY" || { cat "$WORK/verify.log" >&2; fail "the wrong-key image does not verify under its key"; }
+if verify throwaway-active "$WRONGKEY" || verify throwaway-standby "$WRONGKEY"; then fail "the wrong-key image verifies under a pinned key"; fi
 # missing: a digest zot never received, in a repository it serves (the registry answers MANIFEST_UNKNOWN);
 # the only role whose refusal may be "missing image" here.
 MISSING="$ZOT:5000/workbricks/sandbox@sha256:$(printf '%s' 'workbricks-c1-images negative test: no such image' | sha256sum | cut -d' ' -f1)"
 cat >"$WORK/images.json" <<EOF
-{"signed": "$SIGNED", "signed-standby": "$STANDBY", "unsigned": "$UNSIGNED", "tag": "$ZOT:5000/workbricks/sandbox:signed-active",
+{"signed": "$SIGNED", "signed-standby": "$STANDBY", "wrong-key": "$WRONGKEY", "unsigned": "$UNSIGNED", "tag": "$ZOT:5000/workbricks/sandbox:signed-active",
  "foreign": "mirror.gcr.io/library/busybox@${UNSIGNED##*@}", "unlisted": "$UNLISTED", "missing": "$MISSING",
  "unserved": ["missing"]}
 EOF
@@ -297,6 +308,7 @@ for p in pol:
     assert names == ["active", "standby"], names
     for a, f in zip(spec["attestors"], ("active.pem", "standby.pem")):
         a["cosign"]["key"]["data"] = open(f"{work}/{f}").read()
+    assert open(f"{work}/unpinned.pem").read() not in [a["cosign"]["key"]["data"] for a in spec["attestors"]], "the third key is an attestor"
     assert spec["matchImageReferences"] == [{"glob": "registry.chifor.me/workbricks/*"}], spec["matchImageReferences"]
     spec["matchImageReferences"] = [{"glob": f"{zot}:5000/workbricks/*"}]
     hits = [v for v in spec["validations"] if unit_re in v["expression"]]

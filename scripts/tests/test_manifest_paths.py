@@ -62,10 +62,12 @@ EXPECTED_LOCAL_PATHS = frozenset(
         "./kubernetes/apps/apps",
         # Optional session key delivery must not gate the shared apps reconciliation.
         "./kubernetes/apps/apps/llm-router/sessions",
+        # 2026-12-26 - the key that signs the forge's merges, out of `apps`, whose HelmRelease gitea waits for it
+        # (docs/runbooks/gitea-merge-signing.md). Added deliberately.
+        "./kubernetes/apps/apps/gitea/merge-key",
         "./kubernetes/apps/backup",
         "./kubernetes/apps/infrastructure/cert-manager-config",
         "./kubernetes/apps/databases",
-        "./kubernetes/apps/edge-connector",
         "./kubernetes/apps/infrastructure/security/external-secrets",
         # ADR 0021 — the six per-worker Helm deploy namespaces. Added deliberately, which is the
         # point of this allowlist: a new locally-buildable Kustomization path is a review decision,
@@ -117,6 +119,21 @@ EXPECTED_LOCAL_PATHS = frozenset(
         "./kubernetes/apps/relay-router-connection/credentials",
         # (2026-11-16 the Relay candidate journal overlay ./kubernetes/apps/relay-candidate-journal was
         # added here; RETIRED 2026-11-22 with its Flux Kustomization, ailab #1753 comment 136889.)
+        # 2026-12-25 — the Relay agent VM provider's in-cluster applier (relay issue 1051): one instance of the
+        # ADR 0052 controller per credential namespace with its credential delivery, the two workspace units, the
+        # image-build, probe, gate and notice Jobs, the host-release signer with its read-only report, and the collector of
+        # the site's pairing requests
+        # (docs/runbooks/relay-agent-automation.md). All ship suspended. Added deliberately. The teardown overlays
+        # ./kubernetes/apps/relay-agent-iac/teardown/{sdn,vm} are in TEARDOWN_LOCAL_PATHS below: one takes the place of the
+        # unit's own path when a teardown names it.
+        "./kubernetes/apps/relay-agent-guards",  # who may run and write what in the namespaces of the five below
+        "./kubernetes/apps/relay-agent-iac",
+        "./kubernetes/apps/relay-agent-iac/sdn",
+        "./kubernetes/apps/relay-agent-iac/vm",
+        "./kubernetes/apps/relay-agent-jobs",
+        "./kubernetes/apps/relay-agent-pairing",
+        "./kubernetes/apps/relay-agent-release",
+        "./kubernetes/apps/relay-agent-source",  # the verified source of the six above and of the guards
         "./kubernetes/apps/platform-bootstrap",
         "./kubernetes/apps/muse-stream-bootstrap",
         "./kubernetes/apps/cloudlab-bootstrap",
@@ -146,11 +163,30 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # 2026-12-14 - hosted SpecPulse, phase 2: the install Job (after identity) and the app (after install).
         "./kubernetes/apps/specpulse-hosted/install",
         "./kubernetes/apps/specpulse-hosted/app",
+        # 2026-12-26 - the one-shot Jobs that move the hosted workspace to PostgreSQL (application issue #168;
+        # docs/runbooks/specpulse-hosted-postgresql-cutover.md). Removed when the move is tidied up.
+        "./kubernetes/apps/specpulse-hosted-move",
         # 2026-12-25 - the nightly dump of its identity database, out of the identity layer so that nothing waits for
         # it. Added deliberately.
         "./kubernetes/apps/specpulse-hosted/identity-dump",
-        # 2026-12-26 - one Job that deletes its old restore points, all but the newest two. It goes when it has run.
-        "./kubernetes/apps/specpulse-hosted/prune",
+        # 2026-12-28 - the nightly encrypted copy of its registry off its volume (infrastructure issue #2843): a layer of
+        # its own, which nothing waits for. Added deliberately.
+        "./kubernetes/apps/specpulse-hosted/registry-copy",
+        # 2026-12-25 - the PostgreSQL server for its workspace data, with its nightly dump: a layer of its own, which
+        # nothing waits for. Added deliberately.
+        "./kubernetes/apps/specpulse-hosted/data",
+        # 2026-12-25 - the one-shot Jobs that move specpulse.chifor.me from SQLite to PostgreSQL (application issue
+        # #168; docs/runbooks/specpulse-postgresql-cutover.md), after `apps`. Removed when the move is tidied up.
+        # Added deliberately.
+        "./kubernetes/apps/specpulse-move",
+        "./kubernetes/apps/specpulse-move/recovery",
+        # 2026-12-31 - the NIBE heat-pump app (clusters/ai/nibe*.yaml): its operator-owned prerequisites (namespace,
+        # quota, the applier's RBAC, admission guards, the pods' ingress and egress limits, the cluster-wide heat-pump
+        # egress deny), its SOPS Secrets (deploy key, auth), and its HelmRelease, whose chart and values files come
+        # from GitRepository flux-system/nibe (the qnap-csi pattern). Added deliberately.
+        "./kubernetes/apps/infrastructure/nibe-operator",
+        "./kubernetes/apps/nibe-bootstrap",
+        "./kubernetes/apps/nibe",
     }
 )
 
@@ -170,10 +206,23 @@ STAGED_LOCAL_PATHS = {
 }
 
 
-def expected_local_paths() -> set[str]:
-    """EXPECTED_LOCAL_PATHS plus each staged tree whose Flux file is in clusters/ai."""
-    return set(EXPECTED_LOCAL_PATHS) | {path for name, (_staged, path) in STAGED_LOCAL_PATHS.items()
-                                        if (REAL_CLUSTER_AI / name).is_file()}
+#: 2026-12-26 - a teardown of the Relay agent VM applier is a commit that points one of these units at its teardown overlay
+#: (docs/runbooks/relay-agent-automation.md, "Teardown order"). Both paths of each unit are reviewed here, so that commit needs
+#: no edit of this file; test_relay_agent_iac_manifests.py holds the order of the stages.
+TEARDOWN_LOCAL_PATHS = {
+    f"relay-agent-iac-{unit}.yaml": (f"./kubernetes/apps/relay-agent-iac/{unit}",
+                                     f"./kubernetes/apps/relay-agent-iac/teardown/{unit}") for unit in ("sdn", "vm")}
+
+
+def expected_local_paths(cluster_ai: pathlib.Path = REAL_CLUSTER_AI) -> set[str]:
+    """EXPECTED_LOCAL_PATHS plus each staged tree whose Flux file is in clusters/ai, and for each unit of a teardown the one
+    of its two paths that its file names. A file that names a third one leaves the first here, and the comparison fails."""
+    expected = set(EXPECTED_LOCAL_PATHS) | {path for name, (_staged, path) in STAGED_LOCAL_PATHS.items()
+                                            if (cluster_ai / name).is_file()}
+    for name, (live, teardown) in TEARDOWN_LOCAL_PATHS.items():
+        if f"\n  path: {teardown}\n" in (cluster_ai / name).read_text(encoding="utf-8"):
+            expected = expected - {live} | {teardown}
+    return expected
 
 EXCLUDED_EXTERNAL_PATHS = frozenset({
     "./deploy/gitops/flux/clusters/ailab", "./deploy/kubernetes/overlays/ailab",
@@ -324,6 +373,30 @@ class StagedRelayTrees(unittest.TestCase):
                 self.assertNotIn(path, EXPECTED_LOCAL_PATHS, "listed twice")
 
 
+class TeardownOfTheRelayAgentApplier(_FixtureRepo):
+    """The first commit of a teardown changes one path, and no test has to be edited with it."""
+
+    def test_each_unit_has_exactly_one_of_its_two_reviewed_paths(self):
+        rest = set(EXPECTED_LOCAL_PATHS) - {live for live, _ in TEARDOWN_LOCAL_PATHS.values()}
+        self.assertEqual(len(rest), len(EXPECTED_LOCAL_PATHS) - 2, "the unit's own path is the listed one")
+
+        def units(**paths):
+            for name, choice in TEARDOWN_LOCAL_PATHS.items():
+                which = paths[name.removeprefix("relay-agent-iac-").removesuffix(".yaml")]
+                path = which if isinstance(which, str) else choice[which]
+                (self.cluster_ai / name).write_text(_kustomization_doc(name.removesuffix(".yaml"), path))
+                self._mk_target(path)
+            return set(self._discover_both_modes()), expected_local_paths(self.cluster_ai) - rest
+
+        for sdn, vm in ((0, 0), (0, 1), (1, 1)):
+            found, expected = units(sdn=sdn, vm=vm)
+            self.assertEqual(found, {TEARDOWN_LOCAL_PATHS["relay-agent-iac-sdn.yaml"][sdn],
+                                     TEARDOWN_LOCAL_PATHS["relay-agent-iac-vm.yaml"][vm]})
+            self.assertEqual(found, expected)
+        found, expected = units(sdn=0, vm="./kubernetes/apps/relay-agent-iac/teardown/another")
+        self.assertNotEqual(found, expected, "a path that nobody reviewed")
+
+
 class DiscoverPathsAgainstRealRepo(unittest.TestCase):
     """These run against the actual kubernetes/apps/clusters/ai tree, not a fixture: the whole
     point of this discovery step is to describe THIS repo's THIS-moment manifest set."""
@@ -354,9 +427,10 @@ class DiscoverPathsAgainstRealRepo(unittest.TestCase):
         sources = mp.declared_git_repositories()
         self.assertEqual(
             set(sources),
-            {("flux-system", "flux-system"), ("flux-system", "platform"), ("flux-system", "muse-stream"), ("flux-system", "trueswarm-admin"), ("flux-system", "cloudlab"), ("flux-system", "envoy-gateway"), ("flux-system", "workbricks-c1")},
+            {("flux-system", "flux-system"), ("flux-system", "relay-agent-verified"), ("flux-system", "platform"), ("flux-system", "muse-stream"), ("flux-system", "trueswarm-admin"), ("flux-system", "cloudlab"), ("flux-system", "envoy-gateway"), ("flux-system", "workbricks-c1"), ("flux-system", "nibe")},
         )
         self.assertTrue(mp.is_this_repo(sources[("flux-system", "flux-system")]))
+        self.assertEqual(sources[("flux-system", "relay-agent-verified")], sources[("flux-system", "flux-system")])
         self.assertFalse(mp.is_this_repo(sources[("flux-system", "platform")]))
         self.assertFalse(mp.is_this_repo(sources[("flux-system", "muse-stream")]))
         self.assertFalse(mp.is_this_repo(sources[("flux-system", "trueswarm-admin")]))

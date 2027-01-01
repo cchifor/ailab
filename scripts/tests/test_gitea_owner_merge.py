@@ -51,6 +51,13 @@ GATE = "CI / ci-gate (pull_request)"
 RELAY_CTX = "Verify / verify (pull_request)"  # scripts/owner-ops/required-contexts-relay.txt
 PUBLISH = "Publish Relay release / release (pull_request)"  # scripts/owner-ops/release-contexts-relay.txt
 RELEASE = "release/v0.26"
+# scripts/owner-ops/required-contexts-ailab.txt: three named checks, and a pattern over every pull-request check
+REQUIRED_AILAB = [
+    "manifests / kustomize build + kubeconform (pull_request)",
+    "rules-lint / promtool check rules (pull_request)",
+    "script-tests / script unit tests (pull_request)",
+    "* (pull_request)",
+]
 RUN_URL = "/cchifor/platform/actions/runs/71276/jobs/471671"
 # the W8 fleet-pin hold (scripts/fleet_pin_hold.py): states, and a PR that moves one worker pin
 ARMED = {"record": "ailab#2191", "state": "armed", "frozen_main": None, "fleet_pin_pr": None, "allow": []}
@@ -201,6 +208,7 @@ RESPOND_PY = STATE_HELPERS + textwrap.dedent("""\
             pr["base"] = {"ref": ST["base"]}
         if "head_ref" in ST:
             pr["head"] = dict(pr.get("head") or {}, ref=ST["head_ref"])
+        pr["state"] = ST.get("state", pr.get("state"))
         if ST.get("merged"):
             pr.update(merged=True, state="closed", merge_commit_sha=SC["merge_sha"], base={"ref": ST["merged_into"]})
         ST["pr_reads"] = ST.get("pr_reads", 0) + 1
@@ -229,6 +237,13 @@ RESPOND_PY = STATE_HELPERS + textwrap.dedent("""\
         i = ST.get("hold_reads", 0)
         ST["hold_reads"] = i + 1
         reply(200, SC["holds"][min(i, len(SC["holds"]) - 1)])
+    if method == "GET" and path.startswith(f"{base}/git/commits/"):  # who made it; the forge has the commit of an old head too
+        reply(200, {"commit": {"author": {"email": SC.get("head_author", "somebody@example.invalid")}}})
+    if method == "GET" and path == f"{base}/actions/workflows/relay-agent-plan-review.yaml/runs":
+        if q.get("branch") != "main" or "review_runs" not in SC:
+            reply(404, {"message": "not found"})
+        i = ST["run_reads"] = ST.get("run_reads", 0) + 1
+        reply(200, {"workflow_runs": SC["review_runs"][min(i, len(SC["review_runs"])) - 1]})
     if method == "GET" and path == f"{base}/pulls/{n}/files":
         reply(200, page(SC.get("pr_files", [])))
     if method == "GET" and path.startswith(f"{base}/raw/"):
@@ -243,11 +258,27 @@ RESPOND_PY = STATE_HELPERS + textwrap.dedent("""\
             ST["status_fails"] = ST.get("status_fails", 0) + 1
             reply(502, {"message": "bad gateway"})
         phases, key = (SC["after_rerun"], "reads_after") if ST.get("rerun") else (SC["statuses"], "reads")
+        if ST.get("reopened"):  # somebody else's event started the checks of a workflow's pull request
+            phases, key = SC["after_reopen"], "reads_reopened"
         idx = min(ST.get(key, 0), len(phases) - 1)
         items = page(phases[idx])
         if q.get("page", "1") == "1":
             ST[key] = ST.get(key, 0) + 1
         reply(200, {"state": "x", "statuses": items, "total_count": len(items)})
+    if method == "PATCH" and auth == "ws" and path == f"{base}/pulls/{n}":
+        want = json.loads(body)["state"]
+        for kind in ("", ":302", ":stall"):  # refused, sent elsewhere, never answered; nothing is changed
+            if want + kind in SC.get("state_fails", []):
+                SC["state_fails"].remove(want + kind)
+                json.dump(SC, open(os.path.join(D, "scenario.json"), "w", encoding="utf-8"))
+                if kind == ":stall":
+                    save()
+                    import time
+                    time.sleep(600)
+                reply(302 if kind else 500, {"message": "no"})
+        ST["reopened"] = want == "open" and ST.get("state") == "closed"
+        ST["state"] = want
+        reply(201, {})
     if method == "POST" and auth == "owner":
         if path == f"{base}/issues/{n}/comments":
             reply(201, {"id": 1})
@@ -563,11 +594,14 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         d = os.path.join(REPO, "scripts", "owner-ops")
         # workbricks: GET /branches/main on 2026-11-27 (enable_status_check, one required context).
         # home: the rule scripts/owner-ops/reviewer-onboard-check.ops applies (2026-12-20).
+        # tracerig: the rule scripts/owner-ops/reviewer-onboard.ops applies (2026-12-30).
+        # ailab: the rule scripts/owner-ops/ailab-main-merge-rule.ops applies (owner decision 2026-12-26).
         # relay: GET /branches/main and /branches/release/v0.26 on 2026-12-21 (the same one context; the file covers both).
         # release-contexts-relay: the release workflow's context as relay#1010's head reported it on 2026-12-21.
-        expected = {"required-contexts-platform": REQUIRED_PLATFORM, "required-contexts-ailab": [],
+        expected = {"required-contexts-platform": REQUIRED_PLATFORM, "required-contexts-ailab": REQUIRED_AILAB,
                     "required-contexts-workbricks": ["CI / verify (pull_request)"],
                     "required-contexts-home": ["CI / check (pull_request)"], "required-contexts-relay": [RELAY_CTX],
+                    "required-contexts-tracerig": ["CI / verify (pull_request)"],
                     "release-contexts-relay": [PUBLISH]}
         for repo, want in expected.items():
             with open(os.path.join(d, f"{repo}.txt"), "rb") as f:
@@ -689,6 +723,127 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         self.assertGreaterEqual(len(status_reads), 3)
         self.assertTrue(all(i < first_mint for i in status_reads), "every status read happens before the mint")
         self.assertEqual(len(self.mints()), 1)
+
+    # -- a pull request that a workflow opened: its checks start with the event of a real account -----------------
+    WORKFLOW_PR = {"number": 7, "state": "open", "merged": False, "draft": False, "title": "chore: approve a plan",
+                   "head": {"sha": HEAD}, "base": {"ref": "main"}, "mergeable": True, "user": {"login": "gitea-actions"}}
+    OWN_STATUS = [status("relay-agent-automation / checks run before this commit was proposed", "success", 90)]
+
+    def workflow_scenario(self, **kw):
+        self.scenario(**{"pr": self.WORKFLOW_PR, "statuses": [self.OWN_STATUS],
+                         "after_reopen": [self.OWN_STATUS, green(**{GATE: "pending"}), green()], **kw})
+
+    def state_calls(self):
+        return [json.loads(e.split(" ", 4)[4])["state"] for e in self.events() if e.startswith("CALL ws PATCH ")]
+
+    def test_the_checks_of_a_workflows_pull_request_are_started_once_and_waited_for(self):
+        self.workflow_scenario()
+        r = self.run_script("platform", "7", HEAD, polls="6")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.state_calls(), ["closed", "open"], "once, though the next read still shows no check")
+        ev = self.events()
+        self.assertLess(max(i for i, e in enumerate(ev) if e.startswith("CALL ws PATCH ")),
+                        next(i for i, e in enumerate(ev) if e.startswith("MINT ")), "with no owner token")
+        self.assertFalse([e for e in ev if "/statuses/" in e], "no status is posted: a posted one proves nothing")
+        self.assertEqual(len(self.merge_bodies()), 1)
+        self.assert_no_secret_in_argv_or_output(r)
+
+    def test_a_started_check_that_fails_or_never_reports_refuses(self):
+        for after in ([green(**{GATE: "failure"})], [self.OWN_STATUS]):
+            with self.subTest(after=after[0][0]):
+                self.fresh()
+                self.workflow_scenario(after_reopen=after)
+                r = self.run_script("platform", "7", HEAD, polls="3")
+                self.assert_refused_without_minting(r)
+                self.assertEqual(self.state_calls(), ["closed", "open"])
+
+    def test_a_dry_run_says_that_the_checks_would_be_started_and_changes_nothing(self):
+        self.workflow_scenario()
+        r = self.run_script("platform", "7", HEAD, execute=False)
+        self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
+        self.assertIn("would close and reopen the PR as workstation-bot", r.stdout)
+        self.assert_nothing_but_reads()
+
+    def test_the_checks_of_a_workflows_commit_on_a_persons_pull_request_are_started(self):
+        """A push with a job's token starts nothing, whoever opened the pull request."""
+        self.workflow_scenario(pr=dict(self.WORKFLOW_PR, user={"login": "workstation-bot"}), statuses=[[]],
+                               head_author="relay-agent-automation@noreply.invalid")
+        r = self.run_script("platform", "7", HEAD, polls="6")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.state_calls(), ["closed", "open"])
+
+    # -- an approval of a plan: only while the plan review says that this plan still waits ------------------------
+    def approval_scenario(self, *reads, ref="relay-agent/approve-relay-agent-sdn", repo="ailab"):
+        """READS: for each read of the runs, the runs the forge answers with, as (minutes ago, conclusion or None)."""
+        with open(os.path.join(REPO, "scripts", "owner-ops", f"required-contexts-{repo}.txt"), encoding="utf-8") as f:
+            contexts = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+        ago = lambda minutes: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60 * minutes))  # noqa: E731
+        self.scenario(
+            repo=repo, pr=dict(self.WORKFLOW_PR, head={"sha": HEAD, "ref": ref}),
+            branch={"name": "main", "protected": True, "enable_status_check": True, "status_check_contexts": contexts},
+            statuses=[[status(c.replace("*", "x"), "success", 200 + i) for i, c in enumerate(contexts)]
+                      + [status("any / check (pull_request)", "success", 199)]],
+            review_runs=[[{"id": 900 - i, "status": "completed" if end else "in_progress", "conclusion": end or "", "started_at": ago(m)}
+                          for i, (m, end) in enumerate(runs)] for runs in reads])
+
+    def test_an_approval_is_merged_only_after_a_fresh_plan_review(self):
+        for label, runs, said in (("old", [(21, "success"), (36, "success")], "started 21 minutes ago"), ("never", [], "has never run on main"),
+                                  ("red", [(3, "failure"), (18, "success")], "is failure, not success"),
+                                  ("running", [(1, None), (16, "success")], "is in_progress, not success")):
+            with self.subTest(label):
+                self.fresh()
+                self.approval_scenario(runs)
+                r = self.run_script("ailab", "7", HEAD)
+                self.assert_refused_without_minting(r)
+                self.assertIn(said, r.stdout + r.stderr)
+                r = self.run_script("ailab", "7", HEAD, execute=False)
+                self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
+        self.fresh()
+        self.approval_scenario([(19, "success"), (34, "failure")])
+        r = self.run_script("ailab", "7", HEAD)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_an_approval_waits_for_the_next_plan_review(self):
+        self.approval_scenario([(25, "success")], [(1, None), (25, "success")], [(1, "success"), (25, "success")])
+        r = self.run_script("ailab", "7", HEAD, polls="5")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sum(e.endswith("/actions/workflows/relay-agent-plan-review.yaml/runs") for e in self.events()), 3)
+
+    def test_no_other_pull_request_asks_for_the_plan_review(self):
+        for ref, repo in (("relay-agent/clear-relay-agent-sdn", "ailab"), ("feat/x", "ailab"), ("relay-agent/approve-x", "relay")):
+            with self.subTest(ref=ref, repo=repo):
+                self.fresh()
+                self.approval_scenario([(500, "failure")], ref=ref, repo=repo)
+                r = self.run_script(repo, "7", HEAD)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertFalse([e for e in self.events() if "/actions/workflows/" in e])
+
+    def test_nothing_is_reopened_when_a_person_opened_it_or_a_check_has_started_or_a_bot_has_not_approved(self):
+        person = dict(self.WORKFLOW_PR, user={"login": "workstation-bot"})
+        for label, kw in (("a person's", {"pr": person}), ("started", {"statuses": [green(**{GATE: "pending"})]}),
+                          ("not approved", {"reviews": [approved("reviewer-claude")]})):
+            with self.subTest(label):
+                self.fresh()
+                self.workflow_scenario(**kw)
+                self.assert_refused_without_minting(self.run_script("platform", "7", HEAD))
+                self.assertEqual(self.state_calls(), [])
+
+    def test_a_pull_request_that_was_closed_for_its_checks_is_opened_again(self):
+        for fails, calls, said in ((["open"], ["closed", "open", "open"], ""), (["closed"], ["closed", "open"], "could not be started"),
+                                   # An answer that is none is not believed: the PR is read back.
+                                   (["open:302", "open:stall"], ["closed"] + ["open"] * 3, ""),
+                                   (["open"] * 3, ["closed"] + ["open"] * 3, "Look for a newer PR of the same branch"),
+                                   (["open", "open:302", "open:302"], ["closed"] + ["open"] * 3, "THE PR IS CLOSED and could not be reopened")):
+            with self.subTest(fails=fails):
+                self.fresh()
+                self.workflow_scenario(state_fails=fails)
+                r = self.run_script("platform", "7", HEAD, polls="6", held="3")
+                self.assertEqual(self.state_calls(), calls, r.stdout + r.stderr)
+                self.assertIn(said, r.stderr)
+                if said:
+                    self.assert_refused_without_minting(r)
+                else:
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     # -- the owner operation --------------------------------------------------------------------------------
     def test_happy_path_mints_once_merges_and_deletes_once(self):
@@ -1009,9 +1164,41 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
         self.assert_nothing_but_reads()
 
+    @staticmethod
+    def ailab_statuses(**overrides):
+        """A green cchifor/ailab head: the three checks every pull request runs. OVERRIDES: workflow name -> state, or
+        None for a check that never reported."""
+        states = {c: "success" for c in REQUIRED_AILAB[:3]}
+        for c in states:
+            states[c] = overrides.pop(c.split(" / ")[0].replace("-", "_"), states[c])
+        states.update({f"{w.replace('_', '-')} / {w.replace('_', '-')} (pull_request)": s for w, s in overrides.items()})
+        return [status(c, s, 100 + i) for i, (c, s) in enumerate(states.items()) if s is not None]
+
+    def test_ailab_needs_its_three_checks_and_every_other_pull_request_check_green(self):
+        rule = {"name": "main", "protected": True, "enable_status_check": True,
+                "status_check_contexts": list(REQUIRED_AILAB)}
+        for label, statuses, code in (
+                ("green", self.ailab_statuses(), 0),
+                ("a path-filtered check that ran and passed", self.ailab_statuses(runner_scripts="success"), 0),
+                ("a path-filtered check that Gitea reports as skipped", self.ailab_statuses(runner_scripts="skipped"), 0),
+                ("a path-filtered check still running", self.ailab_statuses(runner_scripts="pending"), 6),
+                ("a path-filtered check that failed", self.ailab_statuses(runner_scripts="failure"), 3),
+                ("a named check that never reported", self.ailab_statuses(script_tests=None), 6),
+                ("a named check that failed", self.ailab_statuses(manifests="failure"), 3),
+                # a pull request that a job opened: Gitea starts no workflow for it, and the job's own status is no substitute
+                ("only the status a job posted about itself",
+                 [status("relay-agent-automation / checks run before this commit was proposed", "success", 100)], 6)):
+            with self.subTest(label):
+                self.fresh()
+                self.scenario(repo="ailab", branch=rule, statuses=[statuses])
+                r = self.run_script("ailab", "7", HEAD, execute=False)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertIn("protection: main requires 4 context(s), all in the contexts file", r.stdout)
+                self.assert_nothing_but_reads()
+
     def test_hold_is_not_read_for_other_repositories(self):
         self.scenario(repo="ailab", branch={"name": "main", "enable_status_check": False},
-                      holds=[ACTIVE])
+                      statuses=[self.ailab_statuses()], holds=[ACTIVE])
         r = self.run_script("ailab", "7", HEAD, execute=False)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.hold_reads(), [])
@@ -1144,12 +1331,13 @@ class GiteaOwnerMergeTest(unittest.TestCase):
 
     def test_main_base_is_unchanged(self):
         # a PR into main needs no prepare/ head ref and no release context
-        for repo, contexts in (("relay", (RELAY_CTX,)), ("ailab", ())):
+        for repo, contexts, statuses in (("relay", (RELAY_CTX,), [status(RELAY_CTX, "success", 101)]),
+                                         ("ailab", (), self.ailab_statuses())):
             self.fresh()
             self.relay_scenario(repo=repo, base="main", main_contexts=contexts,
                                 pr={"number": 7, "state": "open", "merged": False, "draft": False, "title": "feat: x",
                                     "head": {"sha": HEAD, "ref": "feat/x"}, "base": {"ref": "main"}},
-                                statuses=[[status(RELAY_CTX, "success", 101)]])
+                                statuses=[statuses])
             r = self.run_script(repo, "7", HEAD, execute=False)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("(base main)", r.stdout)

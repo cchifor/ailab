@@ -17,3 +17,39 @@ pve_lxc_fstrim_start: "04:30"
 # same curve as ai-node1 (the role defaults). Secure Boot disabled here 2026-11-19 (mokutil: disabled,
 # lockdown [none]), which the unsigned ec_su_axb35 module needs.
 pve_ec_fan_enabled: true
+
+# ---- Relay agent VM provider, host tier (relay issue 1051; docs/runbooks/relay-agent-host-pull.md) ----------
+# This host converges ITSELF from a signed release tag (roles/relay_agent_host_pull, ansible/relay-agent-host.yml).
+# It gets no agent VNet in the first releases (R0 to R2 use ai-node3), but an SDN apply reloads networking on
+# EVERY Proxmox host, so the local guard of an SDN apply has to be switchable here too: once any row of
+# kubernetes/infra/relay-agent-sdn/vnets.yaml is marked `apply`, scripts/tests/test_relay_agent_sdn_guard.py
+# refuses the tree unless the guard is `present` on all three hosts. Every switch is OFF until a pull request
+# flips it. Nothing is applied from a workstation or from CI.
+#   off | present | absent. `absent` is the teardown.
+relay_agent_host_vnet_dns_state: "off"       # dnsmasq for the agent VNet (role relay_agent_vnet_dns)
+relay_agent_host_outer_filter_state: "off"   # the nftables outer table (role relay_agent_outer_filter)
+relay_agent_host_sdn_guard_state: "present"  # the local guard of an SDN apply (role relay_agent_sdn_guard)
+relay_agent_host_build_seed_state: "off"     # the build VM's cloud-init snippet (role relay_agent_vm_build_seed)
+# The deadline stop timer, and with it the watch over the outer table (role relay_agent_vm_deadline_stop): on exactly where
+# the table is, so no agent network comes without them.
+relay_agent_host_deadline_stop_enabled: "{{ relay_agent_host_outer_filter_state == 'present' }}"
+
+# Minutes between the notice of a change to this host's network and the change. The notice is the Prometheus alert
+# HostNetworkChange, raised from a metric this host writes; it needs no address and no credential here. Never below
+# 10: the wrapper enforces the floor itself, and adds the time an alert takes to be delivered.
+relay_agent_host_notice_minutes: 10
+
+# The local health check after a network change (and what the SDN guard reads).
+# talos-cp2 runs on this host: VMID 4002 in kubernetes/infra/variables.tf (control_planes.cp2).
+relay_agent_host_pull_health_control_plane_vmid: 4002
+# The mount points whose answer proves this host's storage links: the QNAP share, which holds the disk of the
+# control-plane VM above (docs/decisions/0043-talos-control-plane-disks-on-qnap-nfs.md records the mount).
+relay_agent_host_pull_health_storage_paths: [/mnt/pve/qnap-nfs]
+
+# The storage-fabric SNAT (role storage_router, tag router). It has run on this host since 2026-06-15, installed
+# outside this repository: the live storage-router.sh and its 30 s timer SNAT 192.168.0.0/24 -> 10.55.0.254 out of
+# thunderbolt0 to this host's storage_ip (inventory/hosts.yml), which is what the role renders. Managed from here
+# since C2 (docs/runbooks/infra-zone-move.md), which adds the Infra VLAN 192.168.2.0/24 (vm_subnet_infra). Converge
+# with `ansible-playbook site.yml --tags router --limit <host> --check --diff` first: the diff must be the added
+# subnet only.
+storage_router_enabled: true

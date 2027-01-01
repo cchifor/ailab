@@ -237,7 +237,7 @@ variable "runner_ssh_public_key" {
 #          ci-runner-7  .29  ai-node3  vmid 4107   (was wrongly declared .20 = cloud1)
 #          ci-runner-8  .30  ai-node1  vmid 4108   (was wrongly declared .21 = cloud2)
 #          ci-runner-9  .31  ai-node2  vmid 4109   (was wrongly declared .22 = cloud3)
-#          ci-runner-10 .23  ai-node2  vmid 4110
+#          ci-runner-10 .23  ai-node2  vmid 4110   (retired 2026-12-27)
 #
 # `lifecycle { ignore_changes = [initialization] }` means `ip` here is DOCUMENTATION ONLY for an
 # existing VM -- but it is NOT documentation-only at CREATE time, which is exactly the path an
@@ -327,6 +327,12 @@ variable "runner_nodes" {
     # so the pressure path stops pruning hot caches (each prune re-pull/rebuild is NVMe writes). The
     # ai-node3 runners are NOT grown: node3's thin pool is 94% provisioned. The workbricks push-runner
     # label change is the other half (one event cache per runner).
+    #
+    # C1 (owner decision 2026-12-29): every runner in this map moves from Home (192.168.0.N, untagged) to the Lab VLAN
+    # (VLAN 3, 192.168.3.0/24, gateway 192.168.3.1), same host number (docs/network-plan.md, the Lab table), one at a
+    # time. The entries keep their Home values (ip = "192.168.0.N", no tag): a runner is on Lab only once its name is in
+    # lab_vlan_guests (lab-vlan.tf), which derives its Lab address from this ip. So the tree matches the VMs at every
+    # moment, and a plan changes no runner's network until its own move adds its name.
     "ci-runner-1" = { node_name = "ai-node1", vm_id = 4101, ip = "192.168.0.14", hostname = "ci-runner-1", rootfs_gb = 320, memory_floating_mib = 14336 } # floor: see ci-runner-4
     # Cost of 30 MiB/s (why D1c, #1838, raised node2 to 45 at ~19:45Z on 2026-11-17): a workbricks stack Postgres on
     # ci-runner-5 crashed into recovery (io pressure full avg10 85%, no OOM), cold workbricks jobs spend 8-14 min
@@ -400,7 +406,14 @@ variable "runner_nodes" {
     # rule (D1d, above ci-runner-3): cp3 is the etcd leader. State: `tofu state rm` + `tofu import
     # 'proxmox_virtual_environment_vm.runner["ci-runner-9"]' ai-node3/4109` (no `migrate = true` here,
     # so a bare node_name change would plan a destroy+create).
-    "ci-runner-9"  = { node_name = "ai-node3", vm_id = 4109, ip = "192.168.0.31", hostname = "ci-runner-9", memory_mib = 14336, memory_floating_mib = 14336, disk_write_mibps = 60 } # pinned 14 GiB + node3 write cap, see above
-    "ci-runner-10" = { node_name = "ai-node2", vm_id = 4110, ip = "192.168.0.23", hostname = "ci-runner-10", rootfs_gb = 320, disk_write_mibps = 60 }                                # write cap: D1, above ci-runner-1
+    "ci-runner-9" = { node_name = "ai-node3", vm_id = 4109, ip = "192.168.0.31", hostname = "ci-runner-9", memory_mib = 14336, memory_floating_mib = 14336, disk_write_mibps = 60 } # pinned 14 GiB + node3 write cap, see above
+    # ci-runner-10 (vm_id 4110, .23, ai-node2) RETIRED 2026-12-27 (owner decision): removed from this map
+    # so the next apply destroys it and its 320 GB disk. It frees ai-node2's balloon floor (10 GiB) and
+    # thin pool for dev-worker-8, now dev-worker-6 (kubernetes/infra/dev-workers). ORDER (owner decision 2026-12-27): the drain
+    # (runner disabled in Gitea, its running job ended) and a plan showing exactly 2 to destroy come BEFORE
+    # the merge, because after the merge ANY apply of this module destroys VM 4110; the targeted destroy
+    # follows the merge at once. stop_on_destroy = true hard-stops the VM, so a job still running at that
+    # moment is cut. Its Gitea registration is deleted after the destroy (check-ci-runners.py fails closed on
+    # duplicate runner names). .23 is free once VM 4110 is gone (docs/network-plan.md).
   }
 }

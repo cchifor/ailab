@@ -6,7 +6,7 @@
 #   just node-exporter # host node_exporter for the AI Lab Fleet dashboard (tags: monitoring)
 #   just perf          # pin CPU governor to performance (tags: performance)
 #   just ec-fan        # EC fan driver + CPU-fan curve, ai-node1/2 (tags: ec_fan)
-#   just thinpool      # LVM thin-pool zeroing, OFF on node1/2 only (tags: thinpool)
+#   just thinpool      # LVM thin-pool zeroing (OFF on node1/2 only) and discards mode (nopassdown on all) (tags: thinpool)
 #   just lxc-fstrim    # nightly trim of the running containers' local-lvm volumes (tags: lxc_fstrim)
 #   just autostart     # start onboot LXCs whose NFS bind source was late at boot (tags: autostart)
 #   just nfs-disk-gate # pve-guests waits (bounded) for the NFS storage of an onboot VM's disk (tags: nfs_disk_gate)
@@ -60,6 +60,13 @@
     # /mnt/pve bind mount (2026-10-30) and the Talos CP VMs on qnap-nfs (2026-11-27). `just autostart`.
     - role: pve_nfs_guest_autostart
       tags: [autostart]
+
+    # The Relay agent VM host roles (relay_agent_vm_deadline_stop, relay_agent_vnet_dns, relay_agent_outer_filter,
+    # relay_agent_sdn_guard, relay_agent_vm_build_seed) are NOT in this play, on purpose. Each Proxmox host
+    # converges them itself from a signed release tag (ansible/relay-agent-host.yml, started by the host's own
+    # pull timer), which sets their switches as play facts. Listed here they would run with the role defaults
+    # on a plain `just net`: the deadline stop's disabled branch removes the timer the host tier installed.
+    # scripts/tests hold their absence. docs/runbooks/relay-agent-host-pull.md.
 
     - role: validate_links
       tags: [validate]

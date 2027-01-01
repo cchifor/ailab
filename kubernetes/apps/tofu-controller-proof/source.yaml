@@ -16,9 +16,9 @@ spec:
   url: https://github.com/cchifor/ailab.git # the public mirror every unit here reads; no credential
   ref:
     branch: main
-    # UNSET. Forty zeros is no commit, so the source cannot become Ready. Set it, with the unsuspend, to a full
-    # commit of main that contains the module (runbook, step 3).
-    commit: "0000000000000000000000000000000000000000"
+    # The merge commit of #2693, which added the module: always a full commit of main that contains it (runbook,
+    # step 3). Forty zeros would be UNSET: no commit, so the source could not become Ready.
+    commit: "3ed833b6892a32b49d152af61242294ad670470f"
   # The artifact is this one directory: the controller hands it to the runner in one gRPC message of at most 4 MiB.
   ignore: |
     /*

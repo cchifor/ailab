@@ -1,0 +1,173 @@
+# DRAFT (relay VM-per-agent provider plan, stage S20b). This workflow has never run.
+#
+# The SDN module for the Relay agent VNets (kubernetes/infra/relay-agent-sdn). The plan's CI measure for S20b
+# is `tofu validate` passing here: validate checks every resource and attribute name in main.tf against the
+# schema of the provider the lock file pins, which is the proof that the SNAT, DHCP and port-isolation names
+# are real. The names were taken from the provider's documentation.
+#
+# Also here: the behaviour test of the dead-man script the apply runs under. The module's and the VNet list's
+# Python tests (scripts/tests/test_relay_agent_sdn.py) run in script-tests.yaml, on every PR.
+#
+# AND THE SIBLING MODULE, kubernetes/infra/relay-agent-firewall (S21b), in the same job: the same operator
+# identity applies both, both pin the same provider version, and that module's names were also read from
+# documentation only. Its steps: `scripts/relay_agent_firewall.py check` on the committed files, then fmt, init
+# and validate. It lives in this file, and not in a workflow of its own, so that one job proves both.
+#
+# AND THE TWO VM MODULES, kubernetes/infra/relay-agent-template and kubernetes/infra/relay-agent-pool, in the same
+# job: the applier's VM token applies both, and both pin the same provider constraint as the two modules above.
+# Their steps: `scripts/relay_agent_identity.py check` on the committed identity data (both modules read it), then
+# fmt, init and validate of each, written with `-chdir` in one loop. Both are also planned on a copy with a mocked
+# provider (scripts/tests/relay_agent_template_plan.py): the relay release's download and disk, the test VM as a clone,
+# and what each module refuses.
+#
+# FAIL CLOSED, following runner-scripts.yaml and relay-agent-vnet-dns.yaml: ONE job, no `needs:`, no matrix, no
+# aggregator, no `continue-on-error`, no `if:`, no `|| true`, and a timeout. A tool that cannot be installed
+# fails the step; nothing is skipped.
+#
+# NO CREDENTIAL AND NO PROXMOX. `tofu init -backend=false` downloads the provider from the OpenTofu registry
+# and configures no state; `tofu validate` calls no API. This job never runs `tofu plan`: a plan needs a Proxmox
+# token, and NO Proxmox credential is ever a CI secret (adopted executor design of 2026-12-25). Plans and applies
+# are the in-cluster applier's, from merged main only. This workflow reads no secret at all.
+#
+# WHAT THE OPERATOR MUST CONFIRM BEFORE MERGING (docs/runbooks/relay-agent-sdn.md, "CI"):
+#   * PIN: the setup action's commit is that of the release named beside it, and the OpenTofu version below is a
+#     patch of the series that the applier's runner has. That series is 1.12: tofu-controller v0.17.0, whose
+#     published runner bundles OpenTofu 1.12.1. This job validates the modules for it, and
+#     relay-agent-site-render.yaml writes their lock files for it. renovate.json holds the series for every
+#     workflow that installs OpenTofu, until the change that moves the runner to a new one;
+#   * the runner reaches registry.opentofu.org and github.com (the provider's release assets);
+#
+# THE LOCK FILES ARE COMMITTED, one beside each module, and the inits below run with `-lockfile=readonly`: CI
+# validates against the provider version the applier applies with, and not the newest one the constraint admits.
+# Without its lock file a module fails here. Nobody writes one by hand: they come from `tofu providers lock
+# -platform=linux_amd64` of the version above, and relay-agent-site-render.yaml does that again for a pull request
+# that changes a module, and prints a difference as a patch for its branch, where it is reviewed like any other
+# change.
+# After an init `tofu version` names the provider that the lock file gave. `tofu providers` cannot be asked: it wants the
+# backend that `-backend=false` leaves out.
+name: relay-agent-sdn
+
+on:
+  pull_request:
+    paths:
+      - "kubernetes/infra/relay-agent-sdn/**"
+      - "scripts/relay-agent-sdn-deadman.sh"
+      - "scripts/tests/test-relay-agent-sdn-deadman.sh"
+      - "kubernetes/infra/relay-agent-firewall/**"
+      - "scripts/relay_agent_firewall.py"
+      - "scripts/edge/agent_pins.py"
+      - "scripts/relay_agent_host_facts.py"
+      - "kubernetes/infra/relay-agent-template/**"
+      - "kubernetes/infra/relay-agent-pool/**"
+      - "kubernetes/infra/relay-agent-identity/**"
+      - "scripts/relay_agent_identity.py"
+      - "ansible/relay-agent-vm-image-inputs.yml"
+      - "scripts/relay_agent_guest_units.py"
+      - "scripts/tests/relay_agent_template_plan.py"
+      - ".gitea/workflows/relay-agent-sdn.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "kubernetes/infra/relay-agent-sdn/**"
+      - "scripts/relay-agent-sdn-deadman.sh"
+      - "scripts/tests/test-relay-agent-sdn-deadman.sh"
+      - "kubernetes/infra/relay-agent-firewall/**"
+      - "scripts/relay_agent_firewall.py"
+      - "scripts/edge/agent_pins.py"
+      - "scripts/relay_agent_host_facts.py"
+      - "kubernetes/infra/relay-agent-template/**"
+      - "kubernetes/infra/relay-agent-pool/**"
+      - "kubernetes/infra/relay-agent-identity/**"
+      - "scripts/relay_agent_identity.py"
+      - "ansible/relay-agent-vm-image-inputs.yml"
+      - "scripts/relay_agent_guest_units.py"
+      - "scripts/tests/relay_agent_template_plan.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-agent-sdn-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  relay-agent-sdn:
+    name: relay-agent-sdn
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      # PIN (see the header).
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: "1.12.16"
+          tofu_wrapper: false
+
+      - name: tofu fmt and validate (no backend, no credential)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd kubernetes/infra/relay-agent-sdn
+          trap 'rm -rf .terraform' EXIT
+          tofu version
+          tofu fmt -check -diff
+          tofu init -backend=false -input=false -lockfile=readonly
+          tofu version
+          tofu validate
+
+      # S21b. The committed stage, inputs and generated files agree (on the runner's python3 and system
+      # PyYAML, as script-tests.yaml does), then the module's names against the locked provider.
+      - name: Firewall module - the committed files are consistent
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/relay_agent_firewall.py check
+
+      - name: Firewall module - tofu fmt and validate (no backend, no credential)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd kubernetes/infra/relay-agent-firewall
+          trap 'rm -rf .terraform' EXIT
+          tofu fmt -check -diff
+          tofu init -backend=false -input=false -lockfile=readonly
+          tofu version
+          tofu validate
+
+      # The VM modules. The identity data both read (pools, VMIDs, storage ids) is checked first, on the runner's
+      # python3 and system PyYAML; then each module's names against the locked provider. `-chdir` and one loop:
+      # the two modules are the same kind of check, and a third VM module is one more word here.
+      - name: Template and pool modules - the identity data is consistent
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/relay_agent_identity.py check
+
+      - name: Template and pool modules - tofu fmt and validate (no backend, no credential)
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'rm -rf kubernetes/infra/relay-agent-template/.terraform kubernetes/infra/relay-agent-pool/.terraform' EXIT
+          for module in kubernetes/infra/relay-agent-template kubernetes/infra/relay-agent-pool; do
+            echo "== ${module}"
+            tofu -chdir="${module}" fmt -check -diff
+            tofu -chdir="${module}" init -backend=false -input=false -lockfile=readonly
+            tofu -chdir="${module}" version
+            tofu -chdir="${module}" validate
+          done
+
+      # Planned by OpenTofu with a mocked provider, no Proxmox and no state: the template with and without a pinned relay
+      # release, the test VM as a clone, and the refusals of both modules.
+      - name: Template and pool modules - the plan cases (mocked provider)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/tests/relay_agent_template_plan.py
+
+      - name: Dead-man script (syntax and behaviour, with stand-ins for systemd and ifupdown2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/relay-agent-sdn-deadman.sh
+          bash scripts/tests/test-relay-agent-sdn-deadman.sh

@@ -1,0 +1,104 @@
+{
+  "version": 1,
+  "kind": "relay-vm-agent-site",
+  "namespace": "relay-vm-agent",
+  "hub": {
+    "origin": "https://relay.chifor.me",
+    "guestUrl": "https://relay.chifor.me"
+  },
+  "site": {
+    "release": {
+      "version": 1,
+      "kind": "vm",
+      "minAgent": "0.1.0",
+      "sizeProfiles": [
+        {
+          "profile": "standard",
+          "minimum": {
+            "milliCpu": 4000,
+            "memoryMiB": 8192,
+            "rootGiB": 40
+          }
+        }
+      ]
+    },
+    "egress": {
+      "pins": [
+        {
+          "address": "192.168.2.51",
+          "port": 443,
+          "protocol": "tcp"
+        }
+      ],
+      "denied": [
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.0.0.0/24",
+        "192.168.0.0/16",
+        "198.18.0.0/15",
+        "224.0.0.0/4",
+        "240.0.0.0/4"
+      ],
+      "internet": {
+        "allowed": true,
+        "exceptPorts": [
+          25,
+          465,
+          587,
+          853
+        ]
+      },
+      "resolvers": [
+        "10.66.1.1"
+      ],
+      "ingress": "deny-all",
+      "digest": "fde90dcada7942d874557e5d1d1a8f3fadd4ba72cfb210b64703b90e0170d18e"
+    },
+    "enrolment": "delivered-secret",
+    "workspace": {
+      "sizeGiB": 40
+    }
+  },
+  "proxmox": {
+    "origin": "https://192.168.2.4:8006",
+    "scope": {
+      "nodes": {
+        "ai-node3": {
+          "template": 9300
+        }
+      },
+      "vmidBand": {
+        "min": 9100,
+        "max": 9179
+      },
+      "pool": "relay-agent-vms",
+      "storage": "relay-agent-vm",
+      "features": {
+        "firewallApply": false,
+        "guestFileWrite": true,
+        "guestFileRead": false
+      }
+    },
+    "slotWidth": 2,
+    "volumeVmids": {
+      "min": 9160,
+      "max": 9179
+    },
+    "profiles": {
+      "standard": {
+        "cores": 4,
+        "memoryMiB": 8192
+      }
+    },
+    "firewall": {
+      "bridge": {
+        "ai-node3": "agentv3"
+      },
+      "group": "relay-agent-egress"
+    }
+  }
+}

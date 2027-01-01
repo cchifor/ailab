@@ -1,0 +1,11 @@
+---
+# Not a setting. The longest that one run of relay-agent-sdn-guard.service may take: TimeoutStartSec of the unit, and what the
+# role waits for such a run before it removes the guard.
+#
+# The settle time and the window, which are seconds however long a reading takes. Two windows: a change that comes right after
+# another one was kept is judged by the same run, because systemd starts no second one while this runs. And an hour for the
+# rest, every command as slow as it may be: the wait for a `status` that has the lock, the readings between the two windows, one
+# restore with its reload (up to 600 s), the undoing of the rules and the question whether the host is ready again. Each command
+# has a limit of its own, so this one ends nothing that still works. scripts/tests/test_relay_agent_sdn_guard.py adds them up.
+relay_agent_sdn_guard_run_limit_s: >-
+  {{ 2 * ((relay_agent_sdn_guard_settle_s | int) + (relay_agent_sdn_guard_window_s | int)) + 3600 }}

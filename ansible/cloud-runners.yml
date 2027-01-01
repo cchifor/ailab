@@ -2,7 +2,9 @@
 # Opportunistic Gitea Actions runner VMs on the CLOUDLAB cluster (cloud-ci-N, ADR 0032). A dedicated
 # playbook (NOT part of site.yml, NOT runners.yml/gitea-runners.yml) so nothing that iterates the
 # ailab runner groups ever touches these — they are offline for hours every day by design.
-# Create the VMs first (../cloudlab: `just ci-runners-apply`), then:
+# Create the VMs first, one per apply (../cloudlab: `just ci-runners-plan <name>`, then `just
+# ci-runners-apply <name>`, which applies only that saved plan; a runner moves to the Lab VLAN only by
+# its own lab_vlan_guests PR, docs/runbooks/dev-workers.md), then:
 #   just cloud-runners                  # base toolchain + act_runner, registers cloud-ci-N
 #   just cloud-runners --check --diff   # any ansible-playbook args pass through
 #   just ping-cloud-runners             # connectivity check

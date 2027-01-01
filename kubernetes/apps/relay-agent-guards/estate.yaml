@@ -1,0 +1,282 @@
+# THE GUARDS THAT LOOK AT LIVE PARTS OF THE ESTATE (relay#1051). Those of guards.yaml hold the namespaces of the Relay agent
+# VM applier. Those trust Flux and External Secrets, so these rules hold who runs, writes or asks as one of the two. Runbook:
+# docs/runbooks/relay-agent-applier.md, "The guards".
+#
+#   accounts   nothing but Flux and External Secrets themselves runs with their service accounts, or holds a token of one.
+#   identities no service account takes a token of those accounts, or starts a program in one of their pods, and no unit or release
+#              of Flux acts as one of them.
+#   readers    no ExternalSecret, store or generator elsewhere reads our paths in OpenBao or its breakglass token.
+#
+# There is no rule here for the account of the cluster's web UI: ADR 0015 is about that one.
+#
+# THEY MUST NEVER STOP A REPAIR. `accounts` and `identities` hold no person with kubectl. `readers` holds everybody, and refuses
+# only what names our own things. If one is wrong all the same, a cluster admin deletes its binding:
+#   kubectl delete validatingadmissionpolicybinding relay-agent-guard-<name>
+# Flux puts it back at the next reconcile of the unit relay-agent-guards, unless that is suspended first.
+#
+# Measured against a real API server, with the committed manifests of Flux and External Secrets:
+# scripts/relay_agent_guards_measure.py.
+
+# Nobody but Flux and External Secrets runs with THEIR service accounts, because the guards trust these accounts. Kubernetes
+# itself lets a pod name any account of its namespace, whichever file brings the pod.
+#
+# It judges the ACCOUNT, not the namespace: a Job of another tenant in flux-system with an account of its own is none of its
+# business. The unit `flux-system` applies more than Flux: all of clusters/ai. So a Deployment has to be one of Flux's own by its
+# name too, and each of them runs with the account of that name, and so do those of External Secrets. A controller that an
+# upgrade brings has an account that is not on the list, and is not asked.
+#
+# What it lets through is the whole life of these Deployments: their own unit or release applies them, the
+# Deployment controller makes the ReplicaSets, the ReplicaSet controller starts the pods (after an upgrade, an eviction, a lost
+# node), anybody restarts or scales them (the pod stays the same), Velero gives them back, and a person makes or changes them
+# by hand. Only a Job that a person makes with such an account gets no pod, because the Job controller has to start that.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-agent-guard-accounts
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: [external-secrets, flux-system]
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [pods, replicationcontrollers, secrets]
+      - apiGroups: [apps]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [daemonsets, deployments, replicasets, statefulsets]
+      - apiGroups: [batch]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [cronjobs, jobs]
+  variables:
+    - name: user
+      expression: "request.userInfo.username"
+    # A person with a certificate, a kubelet, the controller manager under its own name.
+    - name: person
+      expression: "!variables.user.startsWith('system:serviceaccount:')"
+    - name: trusted
+      expression: >-
+        request.namespace == 'external-secrets' ? ['external-secrets', 'external-secrets-cert-controller'] :
+        ['helm-controller', 'image-automation-controller', 'image-reflector-controller', 'kustomize-controller',
+         'notification-controller', 'source-controller', 'source-watcher']
+    - name: labels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    # A Secret has no spec, and a template may be missing. Then there is no account, and nothing to refuse.
+    - name: pod
+      expression: >-
+        !has(object.spec) ? {} : has(object.spec.jobTemplate) ? object.spec.jobTemplate.spec.template.spec :
+        has(object.spec.template) ? object.spec.template.spec : object.spec
+    - name: before
+      expression: >-
+        !has(oldObject.spec) ? {} : has(oldObject.spec.jobTemplate) ? oldObject.spec.jobTemplate.spec.template.spec :
+        has(oldObject.spec.template) ? oldObject.spec.template.spec : oldObject.spec
+    - name: same
+      expression: "request.operation == 'UPDATE' && variables.pod == variables.before"
+    - name: owner
+      expression: >-
+        request.kind.kind == 'Deployment' && object.metadata.name == variables.pod.serviceAccountName &&
+        (request.namespace == 'flux-system' ?
+          (variables.user == 'system:serviceaccount:flux-system:kustomize-controller' &&
+           'kustomize.toolkit.fluxcd.io/name' in variables.labels && 'kustomize.toolkit.fluxcd.io/namespace' in variables.labels &&
+           variables.labels['kustomize.toolkit.fluxcd.io/name'] == 'flux-system' &&
+           variables.labels['kustomize.toolkit.fluxcd.io/namespace'] == 'flux-system') :
+          (variables.user == 'system:serviceaccount:flux-system:helm-controller' &&
+           'helm.toolkit.fluxcd.io/name' in variables.labels && 'helm.toolkit.fluxcd.io/namespace' in variables.labels &&
+           variables.labels['helm.toolkit.fluxcd.io/name'] == 'external-secrets' &&
+           variables.labels['helm.toolkit.fluxcd.io/namespace'] == 'external-secrets'))
+    - name: controller
+      expression: >-
+        (request.kind.kind == 'Pod' && variables.user == 'system:serviceaccount:kube-system:replicaset-controller') ||
+        (request.kind.kind == 'ReplicaSet' && variables.user == 'system:serviceaccount:kube-system:deployment-controller')
+    - name: tokenOf
+      expression: >-
+        request.kind.kind == 'Secret' && has(object.type) && object.type == 'kubernetes.io/service-account-token' &&
+        has(object.metadata.annotations) && 'kubernetes.io/service-account.name' in object.metadata.annotations ?
+        object.metadata.annotations['kubernetes.io/service-account.name'] : ''
+  validations:
+    - expression: >-
+        variables.person || !has(variables.pod.serviceAccountName) || !(variables.pod.serviceAccountName in variables.trusted) ||
+        variables.same || variables.owner || variables.controller || variables.user == 'system:serviceaccount:velero:velero-server'
+      message: >-
+        Only Flux's own Deployments run with Flux's service accounts, and only those of External Secrets with its own, each with
+        the one of its name. Give this workload an account of its own.
+    - expression: "variables.person || !(variables.tokenOf in variables.trusted)"
+      message: "No Secret holds a token of Flux or of External Secrets."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-agent-guard-accounts
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  policyName: relay-agent-guard-accounts
+  validationActions: [Deny]
+---
+# The same accounts, without a workload that names them: by a token that the API server makes on request, by a program that
+# somebody else starts in a pod of theirs, and by a unit or a release that names one as its own (`spec.serviceAccountName`): Flux
+# then writes under that name whatever the unit or the chart says, the labels of an owner too. No service account does any of it.
+#
+# WHO GOES ON. A person with kubectl. The kubelet, which asks for the token of each pod that it runs and is no service account.
+# The controllers of Kubernetes, Flux, External Secrets and Velero ask for no token of these accounts and start no program here
+# (Velero's hooks are annotations of a pod, and no pod here has one). An account of another tenant in flux-system takes tokens
+# of itself as before, and a unit or a release may name any other account. The API server does not say whose pod an exec or an
+# attach goes to, so those two are refused in every pod of the two namespaces. A port-forward lends no account and is not asked.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-agent-guard-identities
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: [external-secrets, flux-system]
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE]
+        resources: [serviceaccounts/token]
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CONNECT]
+        resources: [pods/attach, pods/exec]
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [pods/ephemeralcontainers]
+      - apiGroups: [helm.toolkit.fluxcd.io, kustomize.toolkit.fluxcd.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [helmreleases, kustomizations]
+  variables:
+    - name: person
+      expression: "!request.userInfo.username.startsWith('system:serviceaccount:')"
+    # The API server leaves the field out for an object itself, and a rule that reads what is not there refuses the request.
+    - name: part
+      expression: "has(request.subResource) ? request.subResource : ''"
+    # The list of the rule `accounts`.
+    - name: trusted
+      expression: >-
+        request.namespace == 'external-secrets' ? ['external-secrets', 'external-secrets-cert-controller'] :
+        ['helm-controller', 'image-automation-controller', 'image-reflector-controller', 'kustomize-controller',
+         'notification-controller', 'source-controller', 'source-watcher']
+  validations:
+    - expression: "variables.person || variables.part != 'token' || !(request.name in variables.trusted)"
+      message: "No service account takes a token of Flux or of External Secrets. The kubelet gets the ones of their pods."
+    - expression: >-
+        variables.person || variables.part != 'ephemeralcontainers' || !has(object.spec.serviceAccountName) ||
+        !(object.spec.serviceAccountName in variables.trusted)
+      message: "No service account adds a container to a pod of Flux or of External Secrets."
+    - expression: "variables.person || !(variables.part in ['attach', 'exec'])"
+      message: "No service account starts a program in a pod of Flux's namespace or of the one of External Secrets."
+    - expression: >-
+        variables.person || !(request.kind.kind in ['HelmRelease', 'Kustomization']) || !has(object.spec.serviceAccountName) ||
+        !(object.spec.serviceAccountName in variables.trusted)
+      message: "No unit or release names an account of Flux or of External Secrets as its own. Give it one of its own, or none."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-agent-guard-identities
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  policyName: relay-agent-guard-identities
+  validationActions: [Deny]
+---
+# No credential store of another namespace reads or writes what is ours. External Secrets does whatever such an object says, and
+# it may read every Secret. So this rule reads the spec as one text, and refuses one that names our paths in OpenBao, our
+# namespaces or OpenBao's breakglass token. What our own namespaces may hold says the rule `objects`.
+# A Secret can also be asked for without its name. So no store of the provider `kubernetes` reads the namespace openbao, an
+# ExternalSecret there names what it takes (no `find`), and a PushSecret there names what it gives (no search by labels). None of
+# the three is in this estate. What a Cluster... kind makes in that namespace is judged there, when External Secrets makes it.
+# In the namespaces of Flux and External Secrets no store logs in with a service account: External Secrets would send that
+# account's token to whatever server the store names. None is there today. An object that stays as it is, is left alone.
+#
+# A NAMESPACE OF OURS THAT COMES LATER, as the VM agent's relay-vm-agent does, whose ExternalSecret reads a path of ours: it joins
+# NAMESPACES of scripts/relay_agent_guards.py, the NotIn list below and the names in the first expression, all in the one change
+# that puts the rules `never`, `workloads`, `objects` and `tokens` over it. Not before: a namespace of this list that those rules do
+# not hold may read our paths. scripts/tests/test_relay_agent_guards.py compares all these places with NAMESPACES.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-agent-guard-readers
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - relay-agent-sdn
+            - relay-agent-vm
+            - relay-agent-sdn-controller
+            - relay-agent-vm-controller
+            - relay-agent-release
+            - relay-agent-gate
+            - relay-agent-bootstrap
+    resourceRules:
+      # A ClusterSecretStore has a rule of its own (guards.yaml, `stores`).
+      - apiGroups: [external-secrets.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [clusterexternalsecrets, clusterpushsecrets, externalsecrets, pushsecrets, secretstores]
+      - apiGroups: [generators.external-secrets.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: ["*"]
+  variables:
+    - name: text
+      expression: "has(object.spec) ? '%s'.format([object.spec]).lowerAscii() : ''"
+    - name: same
+      expression: >-
+        request.operation == 'UPDATE' && has(object.spec) && has(oldObject.spec) && object.spec == oldObject.spec
+  validations:
+    - expression: >-
+        variables.same || !(variables.text.contains('openbao-breakglass-token') || (variables.text.contains('relay-') &&
+        ['relay-agent-iac', 'relay-agent-sdn', 'relay-agent-vm', 'relay-agent-release', 'relay-agent-gate',
+          'relay-agent-bootstrap'].exists(n,
+          variables.text.contains(n))))
+      message: "This names a secret, a path in OpenBao or a namespace of the Relay agent applier, or OpenBao's breakglass token."
+    - expression: >-
+        variables.same || !(request.namespace in ['external-secrets', 'flux-system'] && variables.text.contains('serviceaccount'))
+      message: "No credential store logs in with a service account of Flux or of External Secrets."
+    - expression: >-
+        variables.same || request.kind.kind != 'SecretStore' || !has(object.spec) || !has(object.spec.provider) ||
+        !('kubernetes' in object.spec.provider) || !has(object.spec.provider.kubernetes.remoteNamespace) ||
+        object.spec.provider.kubernetes.remoteNamespace != 'openbao'
+      message: "No credential store reads the Secrets of the namespace openbao."
+    - expression: >-
+        variables.same || request.namespace != 'openbao' || request.kind.kind != 'ExternalSecret' || !has(object.spec) ||
+        !has(object.spec.dataFrom) || !object.spec.dataFrom.exists(d, has(d.find))
+      message: "An ExternalSecret in the namespace openbao names each secret that it takes."
+    - expression: >-
+        variables.same || request.namespace != 'openbao' || request.kind.kind != 'PushSecret' || !has(object.spec) ||
+        !has(object.spec.selector) || !has(object.spec.selector.secret) || !has(object.spec.selector.secret.selector)
+      message: "A PushSecret in the namespace openbao names the Secret that it gives."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-agent-guard-readers
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  policyName: relay-agent-guard-readers
+  validationActions: [Deny]

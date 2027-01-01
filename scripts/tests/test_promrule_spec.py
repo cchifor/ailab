@@ -6,7 +6,7 @@ scripts/rules-lint.sh hands to promtool) and scripts/rules-lint.sh itself, which
 These tests lived in test_broker_refresh_intervals.py, which went with AgentForge on 2026-10-31
 (plans/2026-10-31-retire-agentforge-plan.md). They were never AgentForge-specific: they guard every
 rules file that remains, including the column-0-comment truncation regression. Moved verbatim.
-Stdlib-only, like every module in scripts/tests.
+Stdlib-only, but for the test that reads the folder's kustomization.yaml: that one takes PyYAML.
 
     python -m unittest discover -s scripts/tests -p "test_*.py"
 """
@@ -160,11 +160,23 @@ class RulesLintScriptRunsPromtoolOverEveryRulesFile(unittest.TestCase):
             self.assertNotIn(forbidden, code, forbidden)
 
 
+class FluxAppliesTheFluxUnitRules(unittest.TestCase):
+    def test_the_folders_list_has_the_rules_once_and_not_their_fixtures(self) -> None:
+        """promtool reads the rule file itself, Flux only what this list names. Read as YAML, so a comment is no entry."""
+        import yaml
+
+        listed = yaml.safe_load((MONITORING_DIR / "kustomization.yaml").read_text(encoding="utf-8"))["resources"]
+        self.assertEqual(1, listed.count("flux-unit-rules.yaml"))
+        self.assertNotIn("flux-unit-rules.test.yaml", listed)
+
+
 def assert_pr_and_main_push_triggers(case: unittest.TestCase, code: str) -> None:
     """`push` is filtered to main, and `pull_request` has NO nested filter: the PR run is the only pre-merge signal
     since 2026-12-21, so a `branches:`/`paths:` under it would silently drop the check from some PRs."""
+    # A filter may stand behind an empty line or a comment.
+    code = "\n".join(ln for ln in code.splitlines() if ln.strip() and not ln.lstrip().startswith("#")) + "\n"
     case.assertRegex(code, r"(?m)^on:\n(?:  .*\n)*  push:\n    branches: \[main\]\n")
-    case.assertRegex(code, r"(?m)^  pull_request:[ \t]*\n(?! {4})", "pull_request must have no nested filter")
+    case.assertRegex(code, r"(?m)^  pull_request:[ \t]*\n(?! {3})", "pull_request must have no nested filter")
 
 
 class WorkflowTriggers(unittest.TestCase):
@@ -175,16 +187,16 @@ class WorkflowTriggers(unittest.TestCase):
             with self.subTest(workflow=name):
                 path = RULES_LINT_WORKFLOW.parent / name
                 self.assertTrue(path.is_file(), f"{path} missing")
-                text = path.read_text(encoding="utf-8")
-                code = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-                assert_pr_and_main_push_triggers(self, code)
+                assert_pr_and_main_push_triggers(self, path.read_text(encoding="utf-8"))
 
     def test_the_trigger_check_rejects_a_filtered_pull_request(self) -> None:
-        bad = "on:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n\njobs:\n"
-        with self.assertRaises(AssertionError):
-            assert_pr_and_main_push_triggers(self, bad)
-        good = "on:\n  push:\n    branches: [main]\n  pull_request:\n\npermissions:\n"
-        assert_pr_and_main_push_triggers(self, good)
+        for below in ("    branches: [main]\n", "\n    branches: [main]\n", "   branches: [main]\n",  # each is valid YAML
+                      "  # a note\n    paths: [x]\n", "# a note\n\n    # another\n    paths: [x]\n"):
+            bad = f"on:\n  push:\n    branches: [main]\n  pull_request:\n{below}\njobs:\n"
+            with self.subTest(below=below), self.assertRaises(AssertionError):
+                assert_pr_and_main_push_triggers(self, bad)
+        for good in ("\n", "    # a note\n\n"):
+            assert_pr_and_main_push_triggers(self, f"on:\n  push:\n    branches: [main]\n  pull_request:\n{good}permissions:\n")
 
 
 if __name__ == "__main__":

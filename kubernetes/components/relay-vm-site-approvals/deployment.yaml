@@ -1,0 +1,23 @@
+# The whole directory, never a subPath: a subPath file is not refreshed, and an approval would wait for a rollout.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: relay
+  namespace: relay
+spec:
+  template:
+    spec:
+      containers:
+      - name: relay
+        env:
+        - name: RELAY_VM_SITE_APPROVALS_FILE
+          value: /etc/relay/vm-site-approvals/approvals.json
+        volumeMounts:
+        - name: vm-site-approvals
+          mountPath: /etc/relay/vm-site-approvals
+          readOnly: true
+      volumes:
+      - name: vm-site-approvals
+        configMap:
+          name: relay-vm-site-approvals
+          defaultMode: 0444

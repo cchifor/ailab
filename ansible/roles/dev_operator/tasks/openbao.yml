@@ -1,0 +1,358 @@
+---
+# The admin set from OpenBao (owner decision 2026-12-28): a root-owned bao agent logs in with this VM's own
+# AppRole (dev-operator, devworker-provision-job.yaml), keeps a periodic token alive and renders the files
+# listed in dev_operator_admin_renders, all from the one document the policy grants
+# (af/operator-hosts/<host>): workstation-bot's Gitea login, the kubeconfig, the talosconfig, the SOPS age key,
+# the Proxmox SSH key, the Proxmox API token as a tfvars file, the Cloudflare token and the VM's LLM-router key
+# (owner, 2026-12-29). Nothing is copied by hand onto the VM, and a change of the document reaches the files
+# without a playbook run. They land in the
+# fixed directory /var/lib/ailab-admin, root:<admin user> 2750, as 0640 root:<admin user> files: the admin user
+# reads them and cannot change, move or replace them, and nothing is rendered into a home directory
+# (tasks/admin_paths.yml; the home gets links, tasks/admin_links.yml).
+#
+# The host-agnostic half (CA, openbao-lan pin, pinned bao, group/user, AppRole files, unit) is the shared
+# openbao_agent role, as on the dev workers and reviewers. The rest is this file, modelled on
+# pr_reviewer/tasks/openbao.yml (the small consumer): a preflight of a running agent, the config, a guarded
+# restart and verification, and a rescue that stops the agent. The cluster side and the AppRole mint are
+# operator ceremonies: docs/runbooks/openbao-dev-workers.md, "The operator VM (dev-operator)".
+#
+# NO VALUE IN THE OUTPUT. Every task that handles a credential, the agent's token or a rendered file's content
+# is no_log, its result included. A task that has to say what failed prints a CODE line on stdout and
+# nothing else (OK, FIRST-START, FAIL <index> <reason>, ...); the next task keeps only the lines that match
+# the code pattern and names the failing file by its index into dev_operator_admin_renders, so a message
+# carries paths, fields and reasons, never content. scripts/tests/test_dev_operator_role.py holds both rules.
+
+- name: Check where the admin set may land
+  ansible.builtin.import_tasks: admin_paths.yml
+
+# The AppRole pair lives beside the dev workers' in ansible/secrets/dev-worker.sops.yaml: the file's creation
+# rule and its own encrypted_regex already cover dev_worker_openbao_.* and every role_id/secret_id leaf, so
+# no SOPS rule changes. Only THIS host's entry is read, through the sops lookup on the controller into one
+# no_log fact. A load_vars of the whole file would bring the fleet's other secrets (the shared web-terminal
+# password among them) into this play. Read here, not in the playbook, so only this file needs the age key.
+- name: Check for the dev-worker secrets file (control node)
+  ansible.builtin.stat:
+    path: "{{ dev_operator_secrets_file }}"
+  delegate_to: localhost
+  become: false
+  register: dev_operator_secrets_stat
+  check_mode: false # read-only
+
+- name: Read this host's OpenBao AppRole pair (that entry only)
+  ansible.builtin.set_fact:
+    dev_operator_openbao_credentials: >-
+      {{ ((lookup('community.sops.sops', dev_operator_secrets_file) | from_yaml)
+          .dev_worker_openbao_credentials | default({}))[inventory_hostname] | default({}) }}
+  no_log: true
+  when: dev_operator_secrets_stat.stat.exists
+
+- name: Record whether the pair is complete (a yes or no; the values stay in the no_log fact)
+  ansible.builtin.set_fact:
+    dev_operator_pair_complete: >-
+      {{ (dev_operator_openbao_credentials.role_id | default('') is string)
+         and (dev_operator_openbao_credentials.role_id | default('') | trim | length > 0)
+         and (dev_operator_openbao_credentials.secret_id | default('') is string)
+         and (dev_operator_openbao_credentials.secret_id | default('') | trim | length > 0) }}
+  no_log: true
+
+- name: Require this host's AppRole pair before changing the agent
+  ansible.builtin.assert:
+    that: dev_operator_pair_complete | bool
+    fail_msg: >-
+      No complete AppRole pair for {{ inventory_hostname }}: mint it and add
+      dev_worker_openbao_credentials.{{ inventory_hostname }}.{role_id,secret_id} to
+      ansible/secrets/dev-worker.sops.yaml (docs/runbooks/openbao-dev-workers.md, "The operator VM
+      (dev-operator)"); run with SOPS_AGE_KEY_FILE set (just dev-operator does).
+    quiet: true
+
+# Every value below is substituted unescaped into consul-template markup, agent.hcl or a shell command,
+# so it is validated once, before anything uses it (the destinations: admin_paths.yml above).
+- name: Assert the admin set's paths, fields and templates are well formed
+  vars:
+    renders: "{{ dev_operator_admin_renders }}"
+    checks: [git-credentials, kubeconfig, talosconfig, age-key, ssh-key, tfvars, token]
+  ansible.builtin.assert:
+    that:
+      - renders | length > 0
+      - renders | map(attribute='dest') | unique | length == renders | length
+      - renders | map(attribute='ctmpl') | unique | length == renders | length
+      - renders | map(attribute='path') | reject('match', '^af/data/[a-z0-9][a-z0-9/-]*$') | list | length == 0
+      - renders | map(attribute='field') | reject('match', '^[a-z][a-z0-9_]*$') | list | length == 0
+      - renders | map(attribute='ctmpl') | reject('match', '^[a-z0-9-]+\.ctmpl$') | list | length == 0
+      - renders | map(attribute='check') | difference(checks) | length == 0
+      - dev_operator_gitea_user is match('^[a-z][a-z0-9-]*$')
+    fail_msg: >-
+      dev_operator_admin_renders must name unique .ctmpl names, KV-v2 data paths (af/data/...), plain field
+      names and a known check; dev_operator_gitea_user a plain login.
+    quiet: true
+
+# A template pointing at a missing field exits the agent (error_on_missing_key + exit_on_retry_failure). On a
+# re-run with a RUNNING agent, prove every path/field of the new list under the running token first, so a
+# list change cannot take working credentials down. A new host has no sink until its first start; there the
+# verification after the start is the proof. The token and the values never leave the python process.
+- name: Probe every path and field of the admin set with the running agent's token (codes only)
+  vars:
+    pairs: "{{ dev_operator_admin_renders | map(attribute='path') | zip(dev_operator_admin_renders | map(attribute='field')) | map('join', '#') | list }}"
+  ansible.builtin.shell: |
+    set -uo pipefail
+    systemctl is-active --quiet openbao-agent || { echo FIRST-START; exit 0; }
+    python3 - {{ pairs | map('quote') | join(' ') }} <<'PY' 2>/dev/null || echo "FAIL internal"
+    import json, os, subprocess, sys
+    try:
+        token = open("/run/openbao-agent/token").read().strip()
+    except Exception:
+        token = ""
+    if not token:
+        print("FAIL token"); sys.exit(0)
+    docs, bad = {}, False
+    for i, pair in enumerate(sys.argv[1:]):
+        path, field = pair.split("#", 1)
+        if path not in docs:
+            try:
+                out = subprocess.run(["/usr/local/bin/bao", "read", "-format=json", path], env=dict(os.environ, BAO_TOKEN=token),
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
+                docs[path] = json.loads(out)["data"]["data"]
+            except Exception:
+                docs[path] = None
+        if docs[path] is None:
+            print(f"FAIL {i} read"); bad = True; continue
+        value = docs[path].get(field) if isinstance(docs[path], dict) else None
+        if not isinstance(value, str) or not value.strip():
+            print(f"FAIL {i} field"); bad = True
+    if not bad:
+        print("OK")
+    PY
+  args:
+    executable: /bin/bash
+  environment:
+    BAO_ADDR: "{{ dev_operator_openbao_addr }}"
+    BAO_CACERT: /usr/local/share/ca-certificates/ailab-root-ca.crt
+  register: dev_operator_preflight
+  no_log: true
+  changed_when: false
+  failed_when: false
+  check_mode: false # read-only
+
+- name: Keep only the probe's code lines
+  vars:
+    code_re: '^(OK|FIRST-START|FAIL (token|internal)|FAIL [0-9]+ (read|field))$'
+  ansible.builtin.set_fact:
+    dev_operator_preflight_codes: "{{ dev_operator_preflight.stdout_lines | default([]) | select('match', code_re) | list }}"
+  no_log: true # it reads the registered result; only the code lines leave this task
+
+- name: Stop before changing the agent if its token cannot read the new admin set (paths and fields only)
+  vars:
+    why: { read: "the document cannot be read (no grant, or no document)", field: "the field is missing, empty or not a string" }
+  ansible.builtin.fail:
+    msg: >-
+      The running openbao-agent's token cannot read the admin set this run would render, so the agent was left
+      as it is.
+      {% for code in dev_operator_preflight_codes if code.startswith('FAIL') %}
+      {%- set part = code.split(' ') %}
+      {%- if part | length == 3 and (part[1] | int) < dev_operator_admin_renders | length %}
+      {%- set r = dev_operator_admin_renders[part[1] | int] %} {{ r.path }} field {{ r.field }}: {{ why[part[2]] }}.
+      {%- else %} {{ 'The agent token is missing or empty.' if part[1] == 'token' else 'The probe failed (output withheld).' }}
+      {%- endif %}
+      {%- endfor %}
+      {{ '' if dev_operator_preflight_codes | length > 0 else 'The probe gave no result (output withheld).' }}
+  when: >-
+    dev_operator_preflight_codes | length == 0
+    or dev_operator_preflight_codes | select('match', '^FAIL') | list | length > 0
+
+- name: Install the bao agent (shared openbao_agent role)
+  ansible.builtin.import_role:
+    name: openbao_agent
+  vars:
+    openbao_agent_role_id: "{{ dev_operator_openbao_credentials.role_id | default('') }}"
+    openbao_agent_secret_id: "{{ dev_operator_openbao_credentials.secret_id | default('') }}"
+    openbao_agent_addr: "{{ dev_operator_openbao_addr }}"
+    openbao_agent_sink_readers: ["{{ dev_operator_admin_user }}"]
+    openbao_agent_unit_description: "OpenBao agent (operator VM admin set)"
+
+# Before the agent starts: it would create a missing destination directory as root:root 0755. setgid, so each
+# file the agent writes there gets the admin user's group with no command run as root on a path; 0750, so the
+# group reads and only root writes. admin_paths.yml has refused a symlink or a non-root owner here.
+- name: Ensure the admin directory exists, root-owned, mode 2750, group {{ dev_operator_admin_user }}
+  ansible.builtin.file:
+    path: "{{ dev_operator_admin_dir }}"
+    state: directory
+    owner: root
+    group: "{{ dev_operator_admin_user }}"
+    mode: "2750"
+    follow: false
+
+- name: Lay down the render templates
+  ansible.builtin.template:
+    src: "{{ item.template }}"
+    dest: "/etc/openbao-agent/{{ item.ctmpl }}"
+    owner: root
+    group: openbao-agent
+    mode: "0640"
+  loop: "{{ dev_operator_admin_renders }}"
+  loop_control:
+    label: "{{ item.ctmpl }}"
+  register: dev_operator_ctmpl_result
+
+- name: Lay down the bao agent config
+  ansible.builtin.template:
+    src: openbao-agent.hcl.j2
+    dest: /etc/openbao-agent/agent.hcl
+    owner: root
+    group: openbao-agent
+    mode: "0640"
+    backup: true # the rollback target if the verification below fails
+  register: dev_operator_agent_hcl
+
+# The rendered login is useless without a helper that reads it: dev_worker's helper reads ~/.git-credentials,
+# which links to the admin directory's git-credentials (admin_links.yml), and never writes it.
+- name: Point git at the read-only credential helper (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: git_credential_helper.yml }
+
+# CA trust and systemd reloads queued by the shared role run now, before the restart below.
+- name: Apply the handlers queued so far
+  ansible.builtin.meta: flush_handlers
+
+# Restart and verification are ONE block/rescue: a failure anywhere in it stops the agent and fails the play.
+- name: Start the agent on this config and verify the admin set, or stop it
+  when: not ansible_check_mode
+  block:
+    - name: Restart openbao-agent when anything it loads changed (start it otherwise)
+      ansible.builtin.systemd:
+        name: openbao-agent.service
+        enabled: true
+        daemon_reload: true
+        state: >-
+          {{ 'restarted' if ([openbao_agent_ca_result | default({}), openbao_agent_bin_result | default({}),
+                              openbao_agent_role_id_result | default({}), openbao_agent_secret_id_result | default({}),
+                              openbao_agent_unit_result | default({}), dev_operator_agent_hcl, dev_operator_ctmpl_result]
+                             | select('changed') | list | length > 0) else 'started' }}
+
+    # Reads the directory (root:<admin user> 2750) and every rendered file (0640 root:<admin user>, shape) inside
+    # python; prints code lines only.
+    - name: Verify the agent is up on the new config and rendered every file (codes only)
+      vars:
+        pairs: "{{ dev_operator_admin_renders | map(attribute='dest') | zip(dev_operator_admin_renders | map(attribute='check')) | map('join', '#') | list }}"
+      ansible.builtin.shell: |
+        set -uo pipefail
+        [ "$(systemctl is-active openbao-agent)" = active ] || { echo "FAIL agent-down"; exit 0; }
+        started=$(date -d "$(systemctl show openbao-agent -p ExecMainStartTimestamp --value)" +%s)
+        written=$(stat -c %Y /etc/openbao-agent/agent.hcl)
+        [ "$started" -ge "$written" ] || { echo "FAIL agent-stale"; exit 0; }
+        before=$(systemctl show openbao-agent -p NRestarts --value)
+        sleep 20
+        [ "$(systemctl is-active openbao-agent)" = active ] || { echo "FAIL agent-died"; exit 0; }
+        [ "$(systemctl show openbao-agent -p NRestarts --value)" = "$before" ] || { echo "FAIL agent-looping"; exit 0; }
+        python3 - {{ dev_operator_admin_user | quote }} {{ pairs | map('quote') | join(' ') }} <<'PY' 2>/dev/null || echo "FAIL internal"
+        import os, pwd, re, stat, sys
+        import yaml
+        gid = pwd.getpwnam(sys.argv[1]).pw_gid
+        bad = False
+        for d in sorted({os.path.dirname(p.split("#", 1)[0]) for p in sys.argv[2:]}):
+            try:
+                st = os.lstat(d)
+                ok = stat.S_ISDIR(st.st_mode) and (st.st_uid, st.st_gid) == (0, gid) and stat.S_IMODE(st.st_mode) == 0o2750
+            except OSError:
+                ok = False
+            if not ok:
+                print("FAIL dir"); bad = True
+        for i, pair in enumerate(sys.argv[2:]):
+            dest, check = pair.split("#", 1)
+            try:
+                st = os.lstat(dest)
+            except OSError:
+                print(f"FAIL {i} missing"); bad = True; continue
+            if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+                print(f"FAIL {i} type"); bad = True; continue
+            if stat.S_IMODE(st.st_mode) != 0o640 or (st.st_uid, st.st_gid) != (0, gid):
+                print(f"FAIL {i} mode"); bad = True; continue
+            ok = False
+            try:
+                text = open(dest, encoding="utf-8").read()
+                if check == "kubeconfig":
+                    d = yaml.safe_load(text)
+                    ok = bool(d.get("clusters")) and bool(d.get("users")) and bool(d.get("current-context"))
+                elif check == "talosconfig":
+                    d = yaml.safe_load(text)
+                    ok = bool(d.get("context")) and d["context"] in (d.get("contexts") or {})
+                elif check == "age-key":
+                    ok = any(line.startswith("AGE-SECRET-KEY-1") for line in text.splitlines())
+                elif check == "ssh-key":
+                    ok = text.startswith("-----BEGIN ") and "PRIVATE KEY-----" in text and text.endswith("\n")
+                elif check == "git-credentials":
+                    ok = re.fullmatch(r"https://[a-z][a-z0-9-]*:[^@\s]+@git\.chifor\.me\n?", text) is not None
+                elif check == "tfvars":
+                    ok = re.search(r'(?m)^pve_api_token += "[^"\s]+"$', text) is not None and "pve_ssh_key_path" in text
+                elif check == "token":
+                    ok = len(text.strip()) > 0 and not any(c.isspace() for c in text.strip())
+            except Exception:
+                ok = False
+            if not ok:
+                print(f"FAIL {i} shape"); bad = True
+        if not bad:
+            print("OK")
+        PY
+      args:
+        executable: /bin/bash
+      register: dev_operator_verify
+      no_log: true
+      changed_when: false
+      failed_when: false
+
+    - name: Keep only the verification's code lines
+      vars:
+        code_re: '^(OK|FAIL (dir|agent-down|agent-stale|agent-died|agent-looping|internal)|FAIL [0-9]+ (missing|type|mode|shape))$'
+      ansible.builtin.set_fact:
+        dev_operator_verify_codes: "{{ dev_operator_verify.stdout_lines | default([]) | select('match', code_re) | list }}"
+      no_log: true # it reads the registered result; only the code lines leave this task
+
+    - name: Fail with the files the agent did not render right (paths and reasons only)
+      vars:
+        why:
+          missing: "not rendered"
+          type: "not a non-empty regular file"
+          mode: "not mode 0640, owner root, group {{ dev_operator_admin_user }}"
+          dir: "the admin directory is not a root:{{ dev_operator_admin_user }} directory of mode 2750"
+          shape: "not the shape of its kind (content not shown)"
+          agent-down: "openbao-agent is not active"
+          agent-stale: "openbao-agent started before agent.hcl was written"
+          agent-died: "openbao-agent died after its start"
+          agent-looping: "openbao-agent is restart-looping"
+          internal: "the check itself failed (output withheld)"
+      ansible.builtin.fail:
+        msg: >-
+          {% for code in dev_operator_verify_codes if code.startswith('FAIL') %}
+          {%- set part = code.split(' ') %}
+          {%- if part | length == 3 and (part[1] | int) < dev_operator_admin_renders | length %}
+          {%- set r = dev_operator_admin_renders[part[1] | int] %} {{ r.dest }}: {{ why[part[2]] }}.
+          {%- elif part | length == 2 %} {{ why[part[1]] }}.
+          {%- else %} A code named a file that is not in the list (output withheld).
+          {%- endif %}
+          {%- endfor %}
+          {{ '' if dev_operator_verify_codes | length > 0 else 'The verification gave no result (output withheld).' }}
+      when: >-
+        dev_operator_verify_codes | length == 0
+        or dev_operator_verify_codes | select('match', '^FAIL') | list | length > 0
+
+  rescue:
+    # The agent stays stopped + disabled until the source is fixed and the play re-run. The previous
+    # agent.hcl, if any, is put back so the next run diffs against the last config that worked.
+    - name: Stop the agent and restore the previous agent config
+      ansible.builtin.shell: |
+        set -eu
+        systemctl disable --now openbao-agent || true
+        BAK="{{ dev_operator_agent_hcl.backup_file | default('') }}"
+        if [ -n "$BAK" ] && [ -f "$BAK" ]; then
+          cp "$BAK" /etc/openbao-agent/agent.hcl
+        fi
+      changed_when: true
+
+    # ansible_failed_result is the fail task's message above (paths and reasons only) or the systemd task's.
+    - name: Fail loudly after stopping the agent
+      ansible.builtin.fail:
+        msg: >-
+          openbao-agent did not render the admin set on {{ inventory_hostname }}: it was stopped and disabled,
+          and the previous agent.hcl, if any, restored. {{ ansible_failed_result.msg | default('') }} Check that
+          {{ dev_operator_admin_renders | map(attribute='path') | unique | join(', ') }} has every field
+          ({{ dev_operator_admin_renders | map(attribute='field') | join(', ') }}) and that the dev-operator policy
+          and AppRole exist (`journalctl -u openbao-agent` names the path), then re-run -t openbao
+          (docs/runbooks/openbao-dev-workers.md, "The operator VM (dev-operator)").

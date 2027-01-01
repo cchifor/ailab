@@ -1,0 +1,5 @@
+#!/bin/sh
+# Managed by ansible (dev_worker role, tasks/pi.yml). `pi` on PATH: the Pi coding agent of the runtime in
+# {{ dev_worker_qwen_pi_root }}/current (tasks/pi_runtime.yml), on that runtime's own Node. A wrapper, not a link: bin/pi
+# finds its release from its own path, so run through a link in /usr/local/bin it would look for Node under /usr/local.
+exec "{{ dev_worker_qwen_pi_root }}/current/bin/pi" "$@"

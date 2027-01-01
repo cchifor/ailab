@@ -1,0 +1,63 @@
+---
+# DRAFT (relay VM-per-agent provider plan, stage S20c). Nothing here has run on a host.
+#
+# DHCP and DNS for the agent VNet of a Proxmox host, by a service of this estate's own: relay-agent-vnet-dns.service, which
+# runs dnsmasq on the VNet's bridge and on nothing else. Proxmox's own DHCP is not used (`dhcp` of the SDN zone is unset):
+# with it, an SDN apply fails its network reload on EVERY host of the cluster that has no package `dnsmasq`, and that
+# package belongs on no host but the one with a VNet. docs/runbooks/relay-agent-vnet-dns.md.
+#
+#   off      (default) the role does nothing at all.
+#   staged   mask the default dnsmasq.service, install the packages that are missing. The only state that
+#            needs a package mirror; it runs no service. The pull wrapper runs it before `present`, on every release, and
+#            before it arms the dead-man timer of the outer table.
+#   present  require the packages, write and run the service, check the listeners. It downloads nothing.
+#   absent   the rollback: remove what `staged` and `present` wrote. Refused while the VNet's bridge exists.
+relay_agent_vnet_dns_state: "off"
+
+# This host's row of kubernetes/infra/relay-agent-sdn/vnets.yaml, and the VMIDs of
+# kubernetes/infra/relay-agent-identity/identity.yaml. NO DEFAULTS, on purpose: ansible/relay-agent-host.yml sets them for
+# the host it runs on, and the role refuses to act without them. Never set one in a file the three hosts share.
+# relay_agent_vnet_dns_interface: ""   the VNet, which is the name of its bridge; the one interface dnsmasq serves
+# relay_agent_vnet_dns_cidr: ""        its /24
+# relay_agent_vnet_dns_gateway: ""     the host's address in it: the VMs' route and resolver
+# relay_agent_vnet_dns_range: []       [first, last]: the n-th VMID below has the n-th address from the first on
+# relay_agent_vnet_dns_vmids: []       every VMID an agent, build or template VM may have, sorted
+
+# The agent VNets whose bridge is there now: the interface above, or none. With an empty list the role's last task requires
+# that NOTHING listens on ports 53 and 67. With the name, it requires the service's listeners on it and none anywhere else.
+relay_agent_vnet_dns_vnets: []
+
+# rebind-domain-ok: the one zone whose names may resolve to a private address. relay, git and router.chifor.me
+# answer 192.168.2.51 on the LAN, which stop-dns-rebind would otherwise strip. The estate zone only (plan A5,
+# "DNS"): the same value as `zone` in kubernetes/edge/hostnames.yaml (the test compares them).
+relay_agent_vnet_dns_rebind_ok_domains:
+  - chifor.me
+
+# dns-forward-max: the cap on concurrent queries forwarded upstream, so a guest cannot use the host as an
+# unbounded amplifier towards the LAN resolver. 150 is dnsmasq's own default, written out so that it is pinned.
+relay_agent_vnet_dns_forward_max: 150
+
+# How the package gets its security updates. The runbook, "Updates of dnsmasq", has what each mode means for a person.
+#   with-release  only dnsmasq-base is installed, and nothing on the host updates it by itself. A newer one comes with a host
+#                 release that names its version below. Until then the installed one stays.
+#   dnsmasq-only  the role installs unattended-upgrades and limits it to dnsmasq and dnsmasq-base, strictly, with
+#                 no automatic reboot. It runs every day.
+#   host-policy   the host already runs unattended-upgrades with its own policy. The role writes nothing and only
+#                 asserts that the package is installed.
+# For the first two the host has no unattended-upgrades of its own. The role REFUSES them on a host where the package is
+# installed and the role's own file is absent: the whitelist would narrow a policy somebody else set.
+# The hosts' state was not measured for this draft; the runbook's preconditions read it.
+relay_agent_vnet_dns_unattended_mode: with-release
+
+# The version of dnsmasq-base this release brings to the host, in quotes, as Debian writes it ("2.91-1+deb13u3"), and only in
+# the mode with-release. Empty: the one the package mirror has at the first install, and no other one after that.
+relay_agent_vnet_dns_version: ""
+
+# Whether this converge has just loaded or changed the outer table. It is on trial then: its unit is not enabled at boot yet
+# and its dead-man timer runs. The service is started, so that the trial is one of the whole, and is enabled at boot by the
+# converge that enables the table's unit too. The role relay_agent_outer_filter, which the play runs first, sets the fact.
+# Nobody sets this variable.
+relay_agent_vnet_dns_table_on_trial: "{{ relay_agent_outer_filter_needs_load | default(false) | bool }}"
+
+# Where the read-only listener check is installed.
+relay_agent_vnet_dns_check_path: /usr/local/sbin/relay-agent-vnet-dns-check

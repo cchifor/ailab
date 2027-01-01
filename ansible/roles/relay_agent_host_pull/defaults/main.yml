@@ -1,0 +1,52 @@
+---
+# DRAFT (relay VM-per-agent provider, relay issue 1051, host tier). Nothing here has run on a host.
+#
+# The pull wrapper of a Proxmox host: a root timer that fetches a SIGNED release tag of ailab from the public
+# mirror, verifies it against the key pinned on the host, and runs ansible/relay-agent-host.yml locally
+# (files/relay-agent-host-pull.py has the how; docs/runbooks/relay-agent-host-pull.md has the rest).
+#
+# This role only keeps the wrapper itself current: the script, the manifest library, the two units and the
+# health file. It runs from a tag the wrapper has already verified, or once from the owner bootstrap
+# (phase `bootstrap` of the playbook).
+#
+# NEVER WRITTEN HERE, and no variable of this role names them: the pinned key
+# (/etc/relay-agent-host/release.pub) and the mirror URL and tag pattern (/etc/relay-agent-host/source.json).
+# The one-time owner bootstrap writes them; a release cannot change who signs releases or where they come
+# from. The role only checks that both exist (scripts/tests/test_relay_agent_host_pull.py pins this).
+
+# Where the wrapper and its library are installed. The library directory is fixed in the script
+# (Paths.library): the test compares the two.
+relay_agent_host_pull_tool_path: /usr/local/sbin/relay-agent-host-pull
+relay_agent_host_pull_library_dir: /usr/local/lib/relay-agent-host
+
+# The manifest contract, shared with the release workflow's signer. Installed beside the wrapper so that the
+# host verifies a new tag with the copy an EARLIER verified tag installed.
+relay_agent_host_pull_library_source: "{{ playbook_dir }}/../scripts/relay_agent_host_release.py"
+
+# How often the host looks for a newer release, and the spread that keeps three hosts from fetching at once.
+# A network change waits for a timer run at least relay_agent_host_notice_minutes (and three minutes for the alert
+# to be delivered) after its notice, so the interval must be shorter than that.
+relay_agent_host_pull_interval_s: 300
+relay_agent_host_pull_random_delay_s: 60
+
+# ---- the local health check (the wrapper's `health`; also what the SDN guard reads) ----
+# The VMID of THIS host's Talos control-plane VM: it must still be running after a network change. Per host,
+# in host_vars. null = not set: no health file is written, the check is then red, and the wrapper makes no
+# network change on this host.
+relay_agent_host_pull_health_control_plane_vmid: null
+# The mount points whose answer proves the storage links: absolute paths of mounted file systems on this host.
+# Per host, in host_vars. null = not set, as above. Never a guess: the mount a decision record or the
+# inventory of this repository states.
+relay_agent_host_pull_health_storage_paths: null
+# Green = this many consecutive good readings, the first one after the settle time, at most max_rounds readings
+# one interval apart. Settle time + max_rounds x interval may be 300 s at most (the wrapper refuses more): the ten minutes
+# of the dead-man timer also hold the converge. Here it is 20 s + 12 x 10 s.
+relay_agent_host_pull_health_settle_s: 20
+relay_agent_host_pull_health_interval_s: 10
+relay_agent_host_pull_health_green_rounds: 3
+relay_agent_host_pull_health_max_rounds: 12
+
+# The agents' disk store on THIS host, for the read-only look for disks that no guest names: {vg, lower, upper}, the
+# volume group and the first and last VMID of the agent and test VMs. The playbook passes what identity.yaml says, on the one
+# node that has the store. Empty = no store on this host.
+relay_agent_host_pull_store: {}

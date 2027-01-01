@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from pathlib import Path, PurePosixPath
 from unittest import mock
 
@@ -65,7 +66,7 @@ API = {"ConfigMap": "v1", "Namespace": "v1", "ServiceAccount": "v1", "Job": "bat
        "Terraform": "infra.contrib.fluxcd.io/v1alpha2"}
 #: The Job that holds the breakglass token: its spec, and its script with MAY_GENERATE taken out. Compared with nothing that
 #: could change along with it. After a reviewed change the failing test prints the new value.
-JOB_SHA256 = {"spec": "7cd136a15b5f0dede4f11e95139d7211069c8f847f22eed976eb590d88adec6c",
+JOB_SHA256 = {"spec": "3e803bc206e7d57229f7316b39e7a45a930596be52fdaf5713beb27b4ceec028",
               "script": "58ba8861a63dc39c1d714cd0dd3a95d6ef0939a2984b5bc18a1245f89332e99c"}
 UNIT = "interval retryInterval timeout sourceRef path prune wait suspend"
 #: EVERYTHING FLUX APPLIES HERE: file -> its objects in order -> the fields each has under `spec` (or, without a spec,
@@ -83,6 +84,9 @@ APPLIED = {
     "tofu-controller/admission.yaml": [
         ("ValidatingAdmissionPolicy", None, "tofu-controller-proof-creates", "failurePolicy matchConstraints validations"),
         ("ValidatingAdmissionPolicyBinding", None, "tofu-controller-proof-creates", "policyName validationActions")],
+    "tofu-controller/approval.yaml": [
+        ("ValidatingAdmissionPolicy", None, "tofu-controller-proof-approval", "failurePolicy matchConstraints validations variables"),
+        ("ValidatingAdmissionPolicyBinding", None, "tofu-controller-proof-approval", "policyName validationActions")],
     "tofu-controller/networkpolicy.yaml": [
         ("NetworkPolicy", NS, "default-deny", "podSelector policyTypes"),
         ("NetworkPolicy", WORK, "default-deny", "podSelector policyTypes"),
@@ -206,6 +210,7 @@ def shape_problems():
     return problems
 
 
+CLUSTER = "kubernetes/apps/clusters/ai/"
 #: What only this applier has: the names of its namespaces, accounts and images, the API group, resource and kind of its
 #: objects, and the field that approves.
 NAMED = re.compile(r"tofu-controller|tf-runner|infra\.contrib\.fluxcd\.io|\bterraforms\b|approvePlan|^(.*/)?Terraform$")
@@ -213,18 +218,52 @@ NAMED = re.compile(r"tofu-controller|tf-runner|infra\.contrib\.fluxcd\.io|\bterr
 NAME_IT = {
     ".gitea/workflows/manifests.yaml": "runs `Built`",
     "ansible/roles/pr_reviewer/defaults/main.yml": "lists the paths that need the owner's approval",
+    ".gitea/workflows/relay-agent-applier-upstream.yaml": "verifies the images and the chart (condition 9)",
+    ".gitea/workflows/relay-agent-site-render.yaml": "runs when the controller changes that the second applier copies",
+    ".gitea/workflows/relay-agent-offline-check.yaml": "the same",
+    ".gitea/workflows/relay-agent-path-of-merges.yaml": "the same",
+    ".gitea/workflows/relay-agent-guards.yaml": "runs when one of the two units changes: it measures them against the guards",
 }
+#: THE SECOND APPLIER, a reviewed change of its own: the Relay agent's (docs/runbooks/relay-agent-applier.md). It has its
+#: own controllers, namespaces, accounts and workspaces, and scripts/tests/test_relay_agent_iac_manifests.py holds them. So
+#: its files may name the software and the kind of its objects. What is THIS applier's stays closed to them: `reaches_ours`.
+#: A new file that names the applier is a line here, and so a review decision. The first is a directory, the others are files.
+SECOND = ("kubernetes/apps/relay-agent-iac/", CLUSTER + "relay-agent-iac.yaml", CLUSTER + "relay-agent-iac-sdn.yaml",
+          "kubernetes/apps/relay-agent-guards/guards.yaml",
+          "kubernetes/apps/relay-agent-jobs/rbac.yaml", "kubernetes/apps/relay-agent-jobs/relay_agent_vm_job.py")
+#: What its workspaces plan from: this repository at one commit. No Flux unit applies anything from it.
+SECOND_SOURCE = "kubernetes/apps/relay-agent-iac/source/source.yaml"
+#: What its Flux units are read from: the same branch as the parent, but only with the forge's signature. A unit is judged by
+#: its path here, whichever source it names.
+SECOND_VERIFIED = "kubernetes/apps/relay-agent-source/source.yaml"
+#: And where that commit is written into it, by a replacement.
+SECOND_PIN = ("kubernetes/apps/relay-agent-iac/source/kustomization.yaml",)
+#: This applier's own namespaces, accounts, workspace and directories, wherever they stand in a text ...
+OURS = re.compile(
+    r"tofu-controller-proof|noop-proof|serviceaccounts?:tofu-controller\b|kubernetes/apps/tofu-controller"
+    # its first namespace inside a longer text: an option of a command, a comparison, a line of YAML or JSON, a name in DNS
+    r"|(?:-n|--namespace)[\s=,'\"]*tofu-controller(?![\w-])|(?i:namespace)['\"]?\s*(?:[=!]?=|:)\s*['\"]?tofu-controller(?![\w-])"
+    r"|(?i:namespace)\s+in\s*\[[^]]*['\"]tofu-controller['\"]|\.tofu-controller\.svc")
+#: ... but for one list, which protects them: the rule over Flux units names the three that come before the verified source, so
+#: that only a commit changes one of them, and only to its own tree (kubernetes/apps/relay-agent-guards, `ours` and `verified`).
+PROTECTS = ("kubernetes/apps/relay-agent-guards/guards.yaml", "'relay-agent-source', 'tofu-controller', 'tofu-controller-proof']")
+#: The places where its first namespace has to be read by its bare name.
+A_NAMESPACE = re.compile(r"(?i)(namespaces?|kubernetes\.io/metadata\.name|\.values)$")
 #: *.yaml files that are Helm templates, so no YAML before Helm renders them. Only their raw text is searched.
 TEMPLATES = {"kubernetes/apps/infrastructure/helmtest/hack/smoke-chart/templates/" + name: "the smoke chart of helmtest"
              for name in ("deployment.yaml", "service.yaml", "tests/test-connection.yaml")}
-CLUSTER = "kubernetes/apps/clusters/ai/"
 SYNC = CLUSTER + "flux-system/gotk-sync.yaml"  # the parent unit and its source
 UNITS = ("/kubernetes/apps/tofu-controller/", "/kubernetes/apps/tofu-controller-proof/")
 #: Where a second applier could lay a patch over the units: their files, and the Flux units themselves (the parent's too).
 ONE_APPLIER = (*UNITS, "/" + CLUSTER)
 #: The directories from which a unit would do that, as `rooted` writes them.
 HOLDERS = ("/kubernetes/", "/kubernetes/apps/", "/kubernetes/apps/clusters/", "/" + CLUSTER, "/" + CLUSTER + "flux-system/")
-THIS_REPOSITORY = re.compile(r"(?i)(^|[/:])cchifor/ailab(\.git)?/*$")
+THIS_REPOSITORY = "cchifor/ailab"
+#: What Flux acts on. An object that is turned into one, or a change of one, is made after every check of its file.
+FLUX_KINDS = ("Kustomization", "HelmRelease", "GitRepository", "OCIRepository", "Bucket", "HelmRepository", "HelmChart",
+              "ExternalArtifact", "ArtifactGenerator")
+#: What says which object an object is, as a JSON pointer in a patch.
+IDENTITY = ("", "/kind", "/apiVersion", "/metadata", "/metadata/name", "/metadata/namespace")
 EVERYONE = ("system:serviceaccounts", "system:authenticated")  # groups that the applier's accounts are in
 KUSTOMIZATIONS = ("kustomization.yaml", "kustomization.yml", "Kustomization")
 #: The patches of clusters/ai/flux-system/kustomization.yaml, whole: kustomize-controller refuses remote bases, and
@@ -328,20 +367,107 @@ def bound_elsewhere(rule):
     if "nodeSelector" in rule and "endpointSelector" not in rule:
         return True  # a rule for the nodes themselves
     ours = [metadata("Namespace", None, name)["labels"] for name in (NS, WORK)]
-    for key, value in ((rule.get("endpointSelector") or {}).get("matchLabels") or {}).items():
+    selector = rule.get("endpointSelector") if isinstance(rule.get("endpointSelector"), dict) else {}
+    for key, value in (selector.get("matchLabels") or {}).items():
         key = key.removeprefix("k8s:")
         if key == "io.kubernetes.pod.namespace":  # NAMED refuses ours
             return True
         label = key.removeprefix("io.cilium.k8s.namespace.labels.")
         if label != key and all(labels.get(label) != value for labels in ours):
             return True
-    return False
+    # Or by exclusion, for a rule that must hold in every namespace but some (nibe-operator/heat-pump-egress.yaml denies
+    # one address to all but `nibe`): a term that refuses BOTH of ours by name. Every term of a selector has to hold, so
+    # such a rule can never select a pod of either; a term that leaves out one of them is no exclusion.
+    return any(map(excludes_ours, selector.get("matchExpressions") or ()))
+
+
+def excludes_ours(term):
+    """Is TERM of an endpoint selector `the pod's namespace NotIn [...]`, with both of the applier's namespaces in it?"""
+    return (isinstance(term, dict) and str(term.get("key", "")).removeprefix("k8s:") == "io.kubernetes.pod.namespace"
+            and term.get("operator") == "NotIn" and isinstance(term.get("values"), list) and {NS, WORK} <= set(term["values"]))
+
+
+#: The one place where a file outside the units may name the applier's namespaces: in the values of an endpoint selector's
+#: term that excludes both (`excludes_ours`), at the top of a cluster-wide Cilium policy. There the names keep it off them.
+EXCLUDING = (".spec.endpointSelector.matchExpressions.values", ".specs.endpointSelector.matchExpressions.values")
+
+
+def names_ours_to_exclude(document, at, value):
+    """Does VALUE, at AT in DOCUMENT, name one of the applier's namespaces only to exclude both? Every term at that place that
+    holds it must be such an exclusion: a term that selects them by name is the opposite."""
+    if type_of(document) != "CiliumClusterwideNetworkPolicy" or value not in (NS, WORK) or at not in EXCLUDING:
+        return False
+    rules = [document.get("spec")] if at.startswith(".spec.") else document.get("specs")
+    terms = [term for rule in (rules if isinstance(rules, list) else ()) if isinstance(rule, dict)
+             and isinstance(rule.get("endpointSelector"), dict)
+             for term in rule["endpointSelector"].get("matchExpressions") or ()
+             if isinstance(term, dict) and isinstance(term.get("values"), list) and value in term["values"]]
+    return bool(terms) and all(map(excludes_ours, terms))
+
+
+def of_this_repository(url):
+    """Does a source read this repository? git and the forges read `//`, `/./`, `%61` and a `?` or `#` part away."""
+    url = urllib.parse.unquote(re.split(r"[?#]", str(url).strip(), maxsplit=1)[0]).lower()
+    path = re.sub(r"^[a-z+]+://[^/]*", "", url) if "://" in url else url.partition(":")[2] or url
+    return posixpath.normpath("/" + path.lstrip("/")).removesuffix(".git").endswith("/" + THIS_REPOSITORY)
+
+
+def in_any_case(value):
+    """The keys of a kustomization as kustomize reads them, which is in any case. Two that differ in nothing else: both."""
+    keys = {}
+    for key, inner in value.items():
+        keys.setdefault(str(key).lower(), []).append(inner)
+    return keys
+
+
+def selects_flux(selector):
+    """Can the target of a patch or a replacement be a Flux object? kustomize reads the kind as a regular expression of Go, and
+    no kind as every one. Python reads some of them otherwise, so whatever is not a plain name can be a Flux kind."""
+    kinds = in_any_case(selector).get("kind") or [""]
+    return any(kind in FLUX_KINDS or not re.fullmatch("[A-Za-z0-9]+", str(kind or "")) for kind in kinds)
+
+
+def rewrites(name, value):
+    """Why a kustomization, a Flux unit or a policy outside the parent unit could make a Flux object out of another, or change
+    one: the object is then not the one whose file was read."""
+    found, keys = [], in_any_case(value)
+    targets, selects = ([v for v in keys.get(f, ()) if isinstance(v, dict)] for f in ("target", "select"))
+    only_read = (("path", "test"), ("from", "copy"))  # what an operation compares, and what it copies from
+    if "op" in value and any(str(value[f]).rstrip("/") in IDENTITY and (f, value["op"]) not in only_read for f in ("path", "from") if f in value):
+        found.append("a patch that changes which object an object is")
+    if any(keys.get("allownamechange", ())) or any(keys.get("allowkindchange", ())):
+        found.append("a patch that may change which object an object is")
+    if {"patch", "path"} & set(keys) and any(selects_flux(target) for target in targets):
+        found.append("a patch of a Flux object")
+    if selects:
+        if any(selects_flux(select) for select in selects) and name not in SECOND_PIN:
+            found.append("a replacement in a Flux object")
+        if any(str(f).strip("[]") in ("kind", "apiVersion") for paths in keys.get("fieldpaths", ()) for f in paths or ()):  # another name alone is harmless
+            found.append("a replacement that changes the kind of an object")
+    if type_of(value) == "Kustomization" and value.get("name") == "flux-system":
+        found.append("a selector of the parent Kustomization")
+    return found
+
+
+def flux_unit_like(value):
+    """A Flux Kustomization, or a part of one that something merges into it. kustomize's own is of another group."""
+    group = str(value.get("apiVersion") or "")
+    return type_of(value) == "Kustomization" and not group.startswith("kustomize.config.k8s.io/") and (
+        "toolkit.fluxcd.io" in group or "spec" in value)
+
+
+def names_it(name, at, text):
+    """Does TEXT, which stands at AT in the file NAME, name the applier? In a file of the second one: does it reach ours?"""
+    if name.startswith(SECOND[0]) or name in SECOND[1:]:
+        text = text.replace(PROTECTS[1], "") if name == PROTECTS[0] else text
+        return bool(OURS.search(text) or text in (NS, WORK) and A_NAMESPACE.search(at))
+    return bool(NAMED.search(text))
 
 
 def raw_problems(name, raw):
     return ["%s:%d: names the applier from outside its units" % (name, number)
             for number, line in enumerate(raw.decode(errors="replace").splitlines(), 1)
-            if NAMED.search(line) and not line.lstrip().startswith("#")]
+            if names_it(name, "", line) and not line.lstrip().startswith("#")]
 
 
 @functools.lru_cache(maxsize=None)
@@ -362,7 +488,7 @@ def document_problems(name, raw):
             problems.append("%s: %s: %s" % (name, at.lstrip(".") or "top", text))
 
         if isinstance(value, str):
-            if NAMED.search(value):
+            if names_it(name, at, value) and not names_ours_to_exclude(document, at, value):
                 problem("%r names the applier from outside its units" % value[:200])
             if value in EVERYONE:
                 problem("%r includes the applier's accounts" % value)
@@ -373,12 +499,23 @@ def document_problems(name, raw):
                 if not (at.startswith((".data.", ".stringData.", ".sops.")) if kind == "Secret"
                         else name.startswith("ansible/secrets/") and not kind):
                     problem("an encrypted value outside the data of a Secret")
+        elif isinstance(value, list) and any(a in ("-n", "--namespace") and b == NS for a, b in zip(value, value[1:])):
+            problem("%r names the applier from outside its units" % NS)  # an option and its value, one item each
+        elif isinstance(value, dict) and not name.startswith(CLUSTER + "flux-system/") and rewrites(name, value):
+            for why in rewrites(name, value):
+                problem(why)
+        elif type_of(value) == "Namespace" and (value.get("metadata") or {}).get("name") in (NS, WORK):
+            problem("a second definition of the applier's namespace")
         elif type_of(value) in ("Kustomization", "GitRepository") and not (name == SYNC and value is document):
             spec, metadata_ = value.get("spec") or {}, value.get("metadata") or {}
+            if flux_unit_like(value) and not name.startswith(CLUSTER):
+                problem("a Flux unit outside " + CLUSTER)
+            if metadata_.get("name") in (NS, WORK):
+                problem("a second definition of the applier's own %s" % type_of(value))
             if metadata_.get("name") == "flux-system":  # a part of one is enough: Flux merges it into the object there is
                 problem("a second definition of the parent %s" % type_of(value))
             if type_of(value) == "GitRepository":
-                if THIS_REPOSITORY.search(str(spec.get("url"))):
+                if of_this_repository(spec.get("url")) and name not in (SECOND_SOURCE, SECOND_VERIFIED):
                     problem("a second source of this repository")
                 if "include" in spec:
                     problem("a source laid over another, so no path says what a unit applies")
@@ -883,8 +1020,8 @@ class Controller(Check):
         # RBAC can narrow neither of these by name. `create` is narrowed by the admission rule; reading is the residual.
         self.assertEqual(unnamed, {(r, v) for r in ("secrets", "configmaps") for v in ("get", "list", "create")}
                          | {("leases", "create")})
-        policy = one(self.objects, "ValidatingAdmissionPolicy")
-        self.assertEqual(one(self.objects, "ValidatingAdmissionPolicyBinding")["spec"],
+        policy = one(self.objects, "ValidatingAdmissionPolicy", "tofu-controller-proof-creates")
+        self.assertEqual(one(self.objects, "ValidatingAdmissionPolicyBinding", policy["metadata"]["name"])["spec"],
                          {"policyName": policy["metadata"]["name"], "validationActions": ["Deny"]})
         self.assertEqual(policy["spec"]["failurePolicy"], "Fail")
         self.assertEqual(policy["spec"]["matchConstraints"], {
@@ -900,6 +1037,34 @@ class Controller(Check):
         self.assertEqual(names, "request.userInfo.username != 'system:serviceaccount:%s:tf-runner' || "
                                 "object.metadata.name in { 'secrets': ['%s', '%s'], 'configmaps': ['%s'], 'leases': ['%s'] }"
                                 "[request.resource.resource]" % (WORK, state, plan, plan, lock))
+
+    def test_only_flux_writes_what_decides_an_apply(self):
+        # Condition 7. What the API server makes of it is measured (scripts/relay_agent_guards_measure.py, `first_applier`).
+        policy = one(self.objects, "ValidatingAdmissionPolicy", "tofu-controller-proof-approval")
+        self.assertEqual(one(self.objects, "ValidatingAdmissionPolicyBinding", policy["metadata"]["name"])["spec"],
+                         {"policyName": policy["metadata"]["name"], "validationActions": ["Deny"]})
+        self.assertEqual(policy["spec"]["failurePolicy"], "Fail")
+        self.assertEqual(policy["spec"]["matchConstraints"], {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": WORK}},
+            "resourceRules": [{"apiGroups": ["infra.contrib.fluxcd.io"], "apiVersions": ["*"], "operations": ["CREATE", "UPDATE"],
+                               "resources": ["terraforms"]}]})  # not `status`, which the controller writes all the time
+        self.assertEqual([{**v, "expression": re.sub(r"\s+", " ", v["expression"])} for v in policy["spec"]["variables"]], [{
+            "name": "same", "expression":  # as it was, or as it was and stopped
+            "request.operation == 'UPDATE' && "
+            "object.spec.all(k, (k in oldObject.spec && object.spec[k] == oldObject.spec[k]) || "
+            "(k == 'suspend' && object.spec[k] == true)) && "
+            "oldObject.spec.all(k, k in object.spec || (k == 'suspend' && oldObject.spec[k] == false))"}])
+        self.assertEqual([re.sub(r"\s+", " ", v["expression"]) for v in policy["spec"]["validations"]], [
+            "request.userInfo.username == 'system:serviceaccount:flux-system:kustomize-controller' || variables.same",
+            "!has(object.spec.approvePlan) || object.spec.approvePlan.matches('^(|plan-main-[0-9a-f]{10})$')",
+            "request.operation == 'UPDATE' || !has(object.spec.approvePlan) || object.spec.approvePlan == ''",
+            "(!has(object.spec.force) || object.spec.force == false) && "
+            "(!has(object.spec.destroyResourcesOnDeletion) || object.spec.destroyResourcesOnDeletion == false)",
+            "!has(object.spec.breakTheGlass) || object.spec.breakTheGlass == false",
+            "!has(object.spec.sourceRef.namespace) || object.spec.sourceRef.namespace == object.metadata.namespace"])
+        # The unit that brings the rule is Ready before the one that brings the first Terraform object starts.
+        self.assertIn({"name": NS}, unit(WORK)["dependsOn"])
+        self.assertIs(unit(NS)["wait"], True)
 
     def test_the_controller_never_updates_a_secret(self):
         # v0.17.0 keeps its CA in memory and creates each runner mTLS Secret once, immutable (mtls/rotator.go).
@@ -1361,6 +1526,8 @@ images:
 """, """  name: tofu-controller-proof-creates
   annotations: { kustomize.toolkit.fluxcd.io/ssa: Ignore }
 """)], r"ValidatingAdmissionPolicy \S+: its annotations are .*Ignore"),
+    "an approval rule that only takes notes": ([("tofu-controller/approval.yaml", "  validationActions: [Deny]\n", "  validationActions: [Audit]\n")],
+                                               r"test_only_flux_writes_what_decides_an_apply(?s:.*)Audit"),
     "a controller image rendered over the chart": ([("tofu-controller/helmrelease.yaml", "    - kustomize:\n", """    - kustomize:
         images: [{ name: registry.chifor.me/flux-iac/tofu-controller, newName: example.invalid/controller }]
 """)], r"test_it_watches_the_workspace_namespace(?s:.*)example\.invalid/controller"),
@@ -1519,6 +1686,29 @@ spec:
         [("docs/zy/kustomization.yaml", "", (ZZ % ("../../" + CLUSTER + "flux-system")).replace("v1beta1", "v1alpha1").replace(
             "Kustomization", "Component")), ("clusters/ai/zy.yaml", "", flux_unit("./docs", "  components: [zy]\n"))],
         r"docs/zy/kustomization\.yaml: builds from \S+, which only the parent unit applies"),
+    # The operator's notes on the merged change: an object that becomes another one, and a unit past the list of sources.
+    "a harmless object that a patch turns into the parent unit": (
+        [("infrastructure/sources/kustomization.yaml", "", """patches:
+  - target: { kind: GitRepository, name: qnap-csi }
+    patch: |-
+      - { op: replace, path: /kind, value: Kustomization }
+      - { op: replace, path: /metadata/name, value: flux-system }
+      - { op: add, path: /spec/patches, value: [{ target: { kind: Kustomization }, patch: "- { op: add, path: /spec/suspend, value: false }" }] }
+replacements:
+  - source: { kind: Namespace, fieldPath: metadata.name }
+    targets:
+      - { select: { kind: Kustomization, name: flux-system }, fieldPaths: [spec.path], options: { delimiter: /, index: 4 } }
+""")], r"sources/kustomization\.yaml: patches: a patch of a Flux object(?s:.*)a patch that changes which object an object is"
+           r"(?s:.*)replacements\.targets: a replacement in a Flux object(?s:.*)targets\.select: a selector of the parent Kustomization"),
+    "a unit elsewhere, with a source of another repository": (
+        [("infrastructure/sources/kustomization.yaml", "", "  - zz-other.yaml\n"),
+         ("infrastructure/sources/zz-other.yaml", "", """apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata: { name: other, namespace: flux-system }
+spec: { interval: 10m, url: "https://example.invalid/other/other", ref: { branch: main } }
+---
+""" + flux_unit("./docs").replace("name: flux-system }", "name: other }"))],
+        r"sources/zz-other\.yaml: top: a Flux unit outside kubernetes/apps/clusters/ai/"),
     # What cannot be read in one way only is refused, not skipped.
     "one of two equal keys": ([("clusters/ai/unit.yaml", "", json.dumps(yaml.safe_load(flux_unit("./docs"))).replace(
         '"spec": {', '"spec": {"path": "./kubernetes", '))], r"ai/unit\.yaml: cannot be read, .*a repeated key in a JSON object"),
@@ -1553,6 +1743,32 @@ class OneDocument(unittest.TestCase):
                 (PARENT.replace("Kustomization\nmeta", "GitRepository\nmeta"), "a second definition of the parent GitRepository"),
                 ("kind: List\nitems: [%s]" % json.dumps(yaml.safe_load(PARENT)), "items: a second definition of the parent Kustom"),
                 ("kind: GitRepository\nspec: { url: 'ssh://git@GitHub.com/CChifor/ailab' }", "a second source of this repository"),
+                *(("kind: GitRepository\nspec: { url: '%s' }" % url, "a second source of this repository") for url in (
+                    "https://github.com/cchifor/ailab.git#main", "https://github.com/cchifor/ailab?x=y", "https://github.com//cchifor//ailab",
+                    "https://github.com/cchifor/./ailab/", "https://github.com/other/../cchifor/ailab", "https://x@github.com/cchifor/%61ilab.git/",
+                    "git@github.com:cchifor/ailab.git", "ssh://git@example.invalid:2222/cchifor/ailab.git", "https://example.invalid/mirror/cchifor/ailab")),
+                ("- { op: move, from: /spec/name, path: /metadata/name }", "a patch that changes which object an object is"),
+                ("- { op: replace, path: /metadata, value: { name: a } }", "a patch that changes which object an object is"),
+                ("- { op: copy, from: /spec/name, path: /metadata/name }", "a patch that changes which object an object is"),
+                ("- { op: move, from: /metadata/name, path: /spec/name }", "a patch that changes which object an object is"),
+                ("- { op: none, path: /metadata/name }", "a patch that changes which object an object is"),
+                ("a: |\n  [{\"op\": \"replace\", \"path\": \"/ki\\u006ed\", \"value\": \"b\"}]", "a patch that changes which object an object is"),
+                ("patches: [{ path: a.yaml, options: { allowKindChange: true } }]", "a patch that may change which object"),
+                *(("patches: [{ target: %s, path: a.yaml }]" % target, "a patch of a Flux object") for target in (
+                    "{ kind: Kustomization, name: a }", "{ kind: 'Helm.*' }", "{ name: a }", "{ labelSelector: a=b }", "{ kind: '[' }",
+                    "{ kind: '[[:alpha:]]+' }", "{ kind: null }", "{ Kind: HelmRelease }", "{ kind: ConfigMap, Kind: HelmRelease }")),
+                ("patches: [{ Target: { kind: GitRepository }, path: a.yaml }]", "a patch of a Flux object"),
+                ("patches: [{ target: { kind: GitRepository }, Patch: a }]", "a patch of a Flux object"),
+                ("patches: [{ target: { kind: ConfigMap }, Target: { kind: GitRepository }, path: a.yaml }]", "a patch of a Flux object"),
+                ("patches: [{ path: a.yaml, Options: { AllowKindChange: true } }]", "a patch that may change which object"),
+                ("targets: [{ Select: { kind: OCIRepository }, fieldPaths: [spec.url] }]", "a replacement in a Flux object"),
+                ("targets: [{ select: { kind: ConfigMap }, FieldPaths: [kind] }]", "a replacement that changes the kind"),
+                ("targets: [{ select: { kind: OCIRepository, name: a }, fieldPaths: [spec.url] }]", "a replacement in a Flux object"),
+                ("targets: [{ select: { kind: ConfigMap }, fieldPaths: [data.a, kind] }]", "a replacement that changes the kind"),
+                ("targets: [{ select: { kind: ConfigMap }, fieldPaths: ['[apiVersion]'] }]", "a replacement that changes the kind"),
+                ("a: { kind: Kustomization, name: flux-system }", "a selector of the parent Kustomization"),
+                (flux_unit("./docs"), "a Flux unit outside"), ("kind: List\nitems: [%s]" % json.dumps(yaml.safe_load(flux_unit("./docs"))), "a Flux unit outside"),
+                ("a: |\n  kind: Kustomization\n  metadata: { name: other }\n  spec: { suspend: false }", "a Flux unit outside"),
                 ("kind: GitRepository\nspec: { include: [{ repository: { name: flux-system } }] }", "a source laid over another"),
                 ("- { op: replace, path: /spec/path, value: ./kubernetes/apps/clusters/ai }", "is a directory with the two units"),
                 ("kind: List\nitems: [{ kind: Kustomization, spec: { path: /kubernetes/infra/../apps/ } }]",
@@ -1560,30 +1776,116 @@ class OneDocument(unittest.TestCase):
                 (cilium("{}").replace("spec:\n  end", "specs:\n- end"), "a cluster-wide policy"),
                 (cilium("{ matchExpressions: [{ key: x, operator: DoesNotExist }] }"), "a cluster-wide policy"),
                 (cilium("{ matchLabels: { %s: restricted } }" % label), "a cluster-wide policy"),
+                # By exclusion only with BOTH of ours in the list, on the pod's namespace, as NotIn; no namespace term is no bound.
+                (cilium("{ matchExpressions: [{ key: app, operator: Exists }] }"), "a cluster-wide policy"),
+                (cilium("{ matchExpressions: [{ key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [nibe] }] }"),
+                 "a cluster-wide policy"),
+                *((cilium("{ matchExpressions: [{ key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [nibe, %s] }] }" % one),
+                   r"(?s)a cluster-wide policy.*'%s' names the applier" % one) for one in (NS, WORK)),
+                (cilium("{ matchExpressions: [{ key: k8s:io.kubernetes.pod.namespace, operator: In, values: [%s, %s] }] }" % (NS, WORK)),
+                 r"(?s)a cluster-wide policy.*names the applier"),
+                (cilium("{ matchExpressions: [{ key: app, operator: NotIn, values: [%s, %s] }] }" % (NS, WORK)),
+                 r"(?s)a cluster-wide policy.*names the applier"),
+                (cilium("{ matchExpressions: [{ key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [%s] }] }" % NS
+                        ).replace("[%s]" % NS, "'%s %s'" % (NS, WORK)), "names the applier"),  # one string is no list
+                # The exclusion lets the names stand in that term alone: beside it, or as a peer, they still name the applier.
+                (cilium("{ matchExpressions: [{ key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [%s, %s] },"
+                        " { key: k8s:io.kubernetes.pod.namespace, operator: In, values: [%s] }] }" % (NS, WORK, WORK)),
+                 "'%s' names the applier" % WORK),
+                (cilium("{ matchExpressions: [{ key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [%s, %s] }] }" % (NS, WORK)
+                        ).replace("[{ toEntities: [world] }]", "[{ toEndpoints: [{ matchLabels: { k8s:io.kubernetes.pod.namespace: %s } }] }]" % WORK),
+                 "egress.toEndpoints.matchLabels.k8s:io.kubernetes.pod.namespace: '%s' names the applier" % WORK),
+                (cilium("{ matchExpressions: [{ key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [%s, %s] }] }" % (NS, WORK)
+                        ).replace("spec:\n  end", "specs:\n- endpointSelector: {}\n  egress: [{ toEntities: [world] }]\n- end"),
+                 "a cluster-wide policy"),
                 (binding().encode("utf-16"), "cannot be read"),
                 ("a: &a [*a]", "cannot be read")):
             with self.subTest(text):
                 self.assertRegex(self.problems(text), reason)
 
     def test_what_does_not_is_left_alone(self):
-        for text in (flux_unit("./docs"), flux_unit("./kubernetes/apps/tofu"), flux_unit("./kubernetes/apps/clusters/ai2"),
+        for text in (flux_unit("./docs"), flux_unit("./kubernetes/apps/tofu"), flux_unit("./kubernetes/apps/clusters/ai2")):
+            self.assertEqual(self.problems(text, CLUSTER + "x.yaml"), "")
+        for text in (ZZ % "a.yaml", "kind: Kustomization\nresources: [a.yaml]", "sourceRef: { kind: GitRepository, name: flux-system }",
+                     "patches: [{ target: { kind: Deployment, name: a }, patch: '- { op: replace, path: /spec/replicas, value: 1 }' }]",
+                     "targets: [{ select: { kind: Job, name: a }, fieldPaths: [metadata.name, spec.template.kind] }]",
+                     "- { op: test, path: /metadata/name, value: a }", "- { op: copy, from: /metadata/name, path: /spec/name }",
+                     "kind: GitRepository\nspec: { url: 'https://github.com/other/ailab' }", "kind: GitRepository\nspec: { url: 'https://github.com/xcchifor/ailab' }",
                      "kind: GitRepository\nspec: { url: 'https://github.com/cchifor/ailab-more' }", binding("other", "other"), "# tf-runner\na: b",
                      binding("system:serviceaccounts:other", "other")):
             with self.subTest(text):
                 self.assertEqual(self.problems(text), "")
         for selector in ("{ matchLabels: { io.kubernetes.pod.namespace: other } }",
-                         "{ matchLabels: { k8s:io.cilium.k8s.namespace.labels.example/role: other } }"):
-            self.assertEqual(self.problems(cilium(selector)), "")
+                         "{ matchLabels: { k8s:io.cilium.k8s.namespace.labels.example/role: other } }",
+                         "{ matchExpressions: [{ key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [other, %s, %s] }] }" % (NS, WORK),
+                         "{ matchExpressions: [{ key: io.kubernetes.pod.namespace, operator: NotIn, values: [%s, %s] }] }" % (WORK, NS),
+                         "{ matchExpressions: [{ key: app, operator: Exists },"
+                         " { key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [%s, %s] }] }" % (NS, WORK)):
+            with self.subTest(selector):
+                self.assertEqual(self.problems(cilium(selector)), "")
+        # The one policy written in that form today: every namespace but nibe (and ours) is denied the heat pump.
+        ccnp = "kubernetes/apps/infrastructure/nibe-operator/heat-pump-egress.yaml"
+        self.assertEqual(self.problems((REPO / ccnp).read_bytes(), ccnp), "")
         secret = "kind: Secret\ndata: { a: 'ENC[x]' }\nsops: { mac: 'ENC[y]' }"
         self.assertEqual(self.problems(secret), "")
         self.assertIn("an encrypted value", self.problems(secret.replace("Secret", "ConfigMap")))
         self.assertEqual(self.problems("a: 'ENC[x]'", "ansible/secrets/x.yaml"), "")
         self.assertIn("an encrypted value", self.problems("a: 'ENC[x]'"))
 
+    def test_the_second_applier_names_the_kind_and_never_what_is_ours(self):
+        name = SECOND[0] + "x.yaml"
+        own = "kind: %s\nmetadata: { name: %s, namespace: %s }\n"
+        for text in (own % ("Terraform", "a", "relay-agent-vm") + "spec: { approvePlan: '' }", own % ("HelmRelease", NS, "relay-agent-vm-controller"),
+                     binding(namespace="relay-agent-vm"), "dependsOn: [{ name: tofu-controller }]"):
+            with self.subTest(text):
+                self.assertEqual(self.problems(text, name), "")
+                self.assertIn("names the applier", self.problems(text))
+        for text, reason in (
+                (own % ("Terraform", "a", WORK), "names the applier"), (own % ("RoleBinding", "a", NS), "names the applier"),
+                (binding(), "names the applier"), (binding(NS, NS), "names the applier"),
+                ("a: \"x == 'system:serviceaccount:tofu-controller:tofu-controller'\"", "names the applier"),
+                ("- { op: replace, path: /spec/path, value: ./kubernetes/apps/tofu-controller }", "names the applier"),
+                ("kind: Role\nrules: [{ resourceNames: [noop-proof] }]", "names the applier"),
+                (cilium("{ matchLabels: { k8s:io.kubernetes.pod.namespace: tofu-controller } }"), "names the applier"),
+                ("from: [{ matchExpressions: [{ key: kubernetes.io/metadata.name, operator: In, values: [tofu-controller] }] }]", "names the applier"),
+                ("kind: Namespace\nmetadata: { name: tofu-controller }", "a second definition of the applier's namespace"),
+                (flux_unit("./docs").replace("name: other", "name: tofu-controller"), "a second definition of the applier's own Kust"),
+                (flux_unit(CLUSTER), "a Flux unit at"), (binding("system:authenticated", "a"), "includes the applier's accounts"),
+                ("kind: GitRepository\nspec: { url: 'https://github.com/cchifor/ailab' }", "a second source of this repository")):
+            with self.subTest(text):
+                self.assertRegex(self.problems(text, name), reason)
+        for other in (CLUSTER + "relay-agent-iac.yaml.yml", CLUSTER + "relay-agent-iac-sdn.yaml.yml"):  # a file, and no beginning of one
+            self.assertIn("names the applier", self.problems(own % ("Terraform", "a", "a") + "spec: { approvePlan: b }", other))
+        listed = "a: \"name in [%s\"" % PROTECTS[1]
+        self.assertEqual(self.problems(listed, PROTECTS[0]), "")
+        for text, where in ((listed, name), (listed.replace(" in ", " != 'tofu-controller-proof' || name in "), PROTECTS[0])):
+            self.assertIn("names the applier", self.problems(text, where))
+        self.assertEqual(raw_problems(SECOND[-1], b"get terraforms\n"), [])
+        self.assertNotEqual(raw_problems(SECOND[-1], b"get terraforms -n tofu-controller-proof\n"), [])
+        for text in ("kubectl -n tofu-controller get secrets", "kubectl --namespace=tofu-controller get secrets", "kubectl --namespace 'tofu-controller' get a",
+                     "object.metadata.namespace == 'tofu-controller'", "request.namespace != 'tofu-controller'",
+                     "object.metadata.namespace in ['a', 'tofu-controller']", "metadata: { namespace: tofu-controller }", '{"targetNamespace": "tofu-controller"}',
+                     "NAMESPACE=tofu-controller", 'f(namespace="tofu-controller")', "get secrets --field-selector metadata.namespace=tofu-controller",
+                     "http://tofu-controller.tofu-controller.svc:8080", "a.tofu-controller.svc.cluster.local"):
+            with self.subTest(text):
+                self.assertIn("names the applier", self.problems("a: %s" % json.dumps(text), name))
+                self.assertEqual(len(raw_problems(SECOND[-1], text.encode())), 1)
+        self.assertEqual(len(raw_problems(SECOND[-1], b'kubectl(["--namespace", "tofu-controller", "get", "secrets"])')), 1)
+        for text, reason in (("args: [-n, tofu-controller, get, secrets]", "args: 'tofu-controller' names the applier"), ("args:\n- get\n- --namespace\n- "
+                             "tofu-controller", "names the applier"), ("args: [-n, relay-agent-vm-controller, get, tofu-controller]", "^$")):
+            with self.subTest(text):
+                self.assertRegex(self.problems(text, name), reason)
+        for text in ("kubectl -n relay-agent-vm-controller get deployment tofu-controller", "--namespace=tofu-controller-of-another", "namespace: relay-agent-vm",
+                     "object.metadata.namespace == 'relay-agent-vm-controller' && object.metadata.name == 'tofu-controller'",
+                     "object.metadata.namespace in ['a'] && object.metadata.name in ['tofu-controller']",
+                     "http://tofu-controller.relay-agent-vm-controller.svc"):
+            with self.subTest(text):
+                self.assertEqual((self.problems("a: %s" % json.dumps(text), name), raw_problems(SECOND[-1], text.encode())), ("", []))
+
     def test_a_file_that_may_name_it_holds_no_object(self):
-        name, = (n for n in NAME_IT if n.startswith(".gitea/"))
-        self.assertEqual(self.problems("run: tofu-controller", name), "")
-        self.assertIn("holds a Kubernetes object", self.problems("a: b\n---\n" + binding(), name))
+        for name in NAME_IT:
+            self.assertEqual(self.problems("run: tofu-controller", name), "")
+            self.assertIn("holds a Kubernetes object", self.problems("a: b\n---\n" + binding(), name))
 
 
 @functools.lru_cache(maxsize=None)

@@ -1,0 +1,36 @@
+# The two accounts of the one-time bootstrap, alone in a namespace of their own (docs/runbooks/relay-agent-bootstrap.md, "The
+# two logins"). They hold no right in the cluster. No pod may run here and no Secret may lie here: the guards know no
+# workload of this namespace (kubernetes/apps/relay-agent-guards).
+#
+# A token of one of them is its login in OpenBao, and good for nothing else: for ten minutes, for the audience
+# `relay-agent-bootstrap`, and only while the roles exist: for the hours of the bootstrap, which `bootstrap_login.open_until`
+# of kubernetes/infra/relay-agent-identity/site.yaml opens (kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml,
+# section 8).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: relay-agent-bootstrap
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+# Create and update on the four token documents and the host facts: `identity`, `rotate` and `host-facts`.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relay-agent-iac-bootstrap
+  namespace: relay-agent-bootstrap
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+automountServiceAccountToken: false
+---
+# Read on the public half of the release key, one request: `host`.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relay-agent-release-key-read
+  namespace: relay-agent-bootstrap
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+automountServiceAccountToken: false

@@ -1,5 +1,5 @@
 ###############################################################################
-# Interactive dev-worker VMs — one per Proxmox node.
+# Interactive dev-worker VMs, plus the operator VM (dev-operator, role "operator").
 # Ubuntu 24.04 boxes that run Claude Code + Codex inside tmux for interactive,
 # persistent agent development (the ailab port of the homelab "claude-worker" VMs).
 # Guest config is applied by the ansible role `dev_worker` (just dev-workers).
@@ -19,13 +19,16 @@ resource "proxmox_virtual_environment_download_file" "ubuntu_cloud" {
 }
 
 resource "proxmox_virtual_environment_vm" "dev_worker" {
-  for_each = var.dev_worker_nodes
+  # dev_worker_nodes with each VM's effective network (lab-vlan.tf, C1): the same keys, so the same addresses.
+  for_each = local.dev_worker_nodes
 
   name      = each.value.hostname
   vm_id     = each.value.vm_id
   node_name = each.value.node_name
   pool_id   = "ailab"
-  tags      = ["vm", "dev", "agent", "claude-code", "ailab"]
+  # `role` is "dev" unless the entry says otherwise (dev-operator is "operator"), so the four original
+  # workers keep exactly the tags they were created with.
+  tags = ["vm", each.value.role, "agent", "claude-code", "ailab"]
 
   # The minimal Ubuntu cloud image does NOT ship qemu-guest-agent, so leave the agent disabled:
   # with it enabled, bpg would block `apply` waiting for an agent that never reports, then time out.
@@ -36,8 +39,12 @@ resource "proxmox_virtual_environment_vm" "dev_worker" {
   }
   stop_on_destroy = true
 
+  # cores: the module scalar unless the entry overrides it. units: the PVE CPU weight (cpuunits),
+  # set only where an entry asks for it; null leaves the attribute to the provider/PVE default, so
+  # the original workers see no change.
   cpu {
-    cores = var.dev_worker_cores
+    cores = coalesce(each.value.cores, var.dev_worker_cores)
+    units = each.value.cpu_units
     type  = "host" # homogeneous CPUs; no live migration (dev workers are rebuildable)
   }
 
@@ -81,8 +88,11 @@ resource "proxmox_virtual_environment_vm" "dev_worker" {
     discard      = "on"
   }
 
+  # vlan_id null (a VM in neither lab_vlan_guests nor infra_vlan_guests) = bpg's default 0 = untagged, as in state today: no
+  # change. A tag change is NOT hidden by ignore_changes: it plans as an in-place update of this block.
   network_device {
-    bridge = var.bridge
+    bridge  = var.bridge
+    vlan_id = each.value.vlan_id
   }
 
   # Static IP + the ansible SSH key, both via cloud-init on first boot. The `c4` user is created by
@@ -93,8 +103,13 @@ resource "proxmox_virtual_environment_vm" "dev_worker" {
     datastore_id = var.vm_datastore
     ip_config {
       ipv4 {
-        address = "${each.value.ip}/${var.network_prefix}"
-        gateway = var.gateway
+        # The Lab gateway / prefix for a worker in lab_vlan_guests (lab-vlan.tf), else the module-wide value.
+        # initialization is in ignore_changes, so on a live VM these change nothing and never show in a plan. A re-address
+        # also needs the guest's netplan and `qm set <vmid> --ipconfig0 ip=<ip>/<prefix>,gw=<gw> --name <hostname>`
+        # + `qm cloudinit update <vmid>` (CLAUDE.md, "Renumbering a guest takes THREE edits";
+        # docs/runbooks/dev-workers.md, IP renumber: the new instance-id regenerates the SSH host keys).
+        address = "${each.value.ip}/${coalesce(each.value.network_prefix, var.network_prefix)}"
+        gateway = coalesce(each.value.gateway, var.gateway)
       }
     }
     dns {
@@ -127,6 +142,25 @@ resource "proxmox_virtual_environment_vm" "dev_worker" {
     precondition {
       condition     = coalesce(each.value.workspace_gb, var.dev_worker_workspace_gb) >= var.dev_worker_workspace_gb
       error_message = "dev_worker_nodes[\"${each.key}\"].workspace_gb is below dev_worker_workspace_gb: an override may only grow one worker's /workspace disk."
+    }
+    # C1 (lab-vlan.tf): every name in lab_vlan_guests is a VM of this map, and a listed VM's entry still has its
+    # Home address (192.168.0.N), the host number its Lab address keeps.
+    precondition {
+      condition     = length(setsubtract(var.lab_vlan_guests, keys(var.dev_worker_nodes))) == 0
+      error_message = "lab_vlan_guests names ${jsonencode(setsubtract(var.lab_vlan_guests, keys(var.dev_worker_nodes)))}, not in dev_worker_nodes."
+    }
+    precondition {
+      condition     = !contains(var.lab_vlan_guests, each.key) || can(regex("^192\\.168\\.0\\.[0-9]+$", var.dev_worker_nodes[each.key].ip))
+      error_message = "dev_worker_nodes[\"${each.key}\"].ip must stay its Home address (192.168.0.N): lab_vlan_guests derives the Lab address from it."
+    }
+    # C2 (infra-vlan.tf): the same for infra_vlan_guests, the operator VMs on Infra.
+    precondition {
+      condition     = length(setsubtract(var.infra_vlan_guests, keys(var.dev_worker_nodes))) == 0
+      error_message = "infra_vlan_guests names ${jsonencode(setsubtract(var.infra_vlan_guests, keys(var.dev_worker_nodes)))}, not in dev_worker_nodes."
+    }
+    precondition {
+      condition     = !contains(var.infra_vlan_guests, each.key) || can(regex("^192\\.168\\.0\\.[0-9]+$", var.dev_worker_nodes[each.key].ip))
+      error_message = "dev_worker_nodes[\"${each.key}\"].ip must stay its Home address (192.168.0.N): infra_vlan_guests derives the Infra address from it."
     }
   }
 }

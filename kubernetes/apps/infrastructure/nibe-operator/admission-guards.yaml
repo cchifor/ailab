@@ -1,0 +1,704 @@
+# ADMISSION GUARDS of the nibe namespace. nibe holds nibe-auth (the app's OIDC client secret, session and settings keys)
+# and the app's volume with the heat pump's credential, and its pods are the one workload the firewall lets reach the
+# heat pump. ADR 0052 (condition 7, "Before any credential lies in a namespace") asks such a namespace for guards after
+# the pattern of ADR 0051: which workloads, ServiceAccounts and images may run there, and no foreign RoleBinding,
+# ExternalSecret, NetworkPolicy or exec. The fences below follow the Relay agent applier's
+# (kubernetes/apps/relay-agent-guards/guards.yaml). Every policy here has failurePolicy Fail and is bound with Deny.
+#
+# WHO WRITES IN nibe, and nobody else:
+#   Flux's unit nibe-operator      ServiceAccount nibe-helm, Role and RoleBinding nibe-helm-applier, the two
+#                                  CiliumNetworkPolicies (and the namespace's quota and limits, which are not fenced)
+#   Flux's unit nibe-git-auth      Secret nibe-auth
+#   Flux's unit nibe               HelmRelease nibe
+#   helm-controller as nibe-helm   what the chart renders: Deployment, ServiceAccount and NetworkPolicy nibe, the PVC, the
+#                                  Service, and Helm's release records
+#   Kubernetes                     ReplicaSets (deployment-controller), Pods (replicaset-controller), ServiceAccount default
+# A Flux unit is known by the labels kustomize.toolkit.fluxcd.io/name and /namespace, which kustomize-controller writes on
+# every object it applies (relay-agent-guard-units refuses a Kustomization that would set them by hand). An UPDATE that
+# changes only metadata is admitted from anybody, so the controllers can add their finalizers and annotations; the one
+# exception is nibe-auth's label velero.io/exclude-from-backup: "true", which every write keeps (nibe-fence-objects).
+# Deletes are matched for the two CiliumNetworkPolicies alone (nibe-fence-deletes).
+#
+# WHAT THESE GUARDS DO NOT CLAIM. helm-controller renders the chart as nibe-helm, so the chart itself acts with the
+# applier's rights at every install and upgrade. What it renders is held by the pinned commit (clusters/ai/nibe.yaml:
+# every app version is a PR here), by nibe-helmrelease-scope (this chart, these values, no post-render, this identity)
+# and by the fences (one Deployment, one ServiceAccount, one NetworkPolicy of a fixed shape, release records).
+# nibe-workload-identity and nibe-no-token-secrets hold something narrower: no RUNNING pod holds an API token,
+# nibe-helm's least of all. Not held here at all: a cluster administrator, who can act as anybody or delete these
+# policies, and ClusterRoleBindings, which no namespaced guard sees. Host-network pods and the nodes' own processes
+# connect with a node's address whatever a guard here admits: they are cluster-administrator trust.
+#
+#   nibe-helmrelease-scope  HelmReleases: from Flux's unit nibe alone (anybody else may only set spec.suspend: true, never
+#                           clear it); named nibe, release nibe; as nibe/nibe-helm, into nibe; the chart ./deploy/helm/nibe
+#                           of GitRepository flux-system/nibe, reconciled by Revision, with its two values files in order;
+#                           the inline values exactly the agent-node pin and networkPolicy.allowDns: false; no
+#                           upgrade.preserveValues: true; no other spec field, so no valuesFrom, postRenderers,
+#                           commonMetadata, kubeConfig or chartRef.
+#   nibe-service-exposure   ClusterIP Services only, no externalIPs. The way in is the edge proxy, behind Cloudflare Access
+#                           (kubernetes/edge/hostnames.yaml `nibe`), and the pods admit the proxy alone
+#                           (ingress-edge-proxy-only.yaml). quota.yaml also counts LoadBalancers and NodePorts at 0.
+#   nibe-workload-identity  every Pod, and every pod template of a workload kind: not as nibe-helm (serviceAccountName or
+#                           the deprecated serviceAccount), automountServiceAccountToken: false in the pod spec itself (a
+#                           pod overrides its ServiceAccount's default), no projected serviceAccountToken volume.
+#   nibe-no-token-secrets   no Secret of type kubernetes.io/service-account-token, which the token controller would fill
+#                           with a long-lived token of the account it names.
+#   nibe-fence-never        no exec, attach, port-forward or proxy, no ephemeral container, no StatefulSet, DaemonSet,
+#                           ReplicationController, Job or CronJob, and no ExternalSecret, SecretStore or PushSecret
+#                           (nibe's Secrets are SOPS).
+#   nibe-fence-workloads    Deployment nibe from the chart alone; ReplicaSets and Pods from Kubernetes' controllers alone;
+#                           every pod as ServiceAccount nibe, with the app's image registry.chifor.me/nibe/nibe alone.
+#   nibe-fence-objects      Secrets, ServiceAccounts, Roles, RoleBindings, NetworkPolicies and CiliumNetworkPolicies from
+#                           their writer above, by name. The one RoleBinding binds Role nibe-helm-applier to nibe-helm
+#                           alone. The chart's NetworkPolicy allows egress only to the heat pump on TCP 8443, and ingress
+#                           only from the edge proxy on TCP 8000; the pods' DNS is oidc-egress.yaml's, for id.chifor.me
+#                           alone.
+#                           nibe-auth keeps the label velero.io/exclude-from-backup: "true" on every write, from anybody.
+#   nibe-fence-tokens       TokenRequests for nibe's ServiceAccounts: from a kubelet, for a pod, alone. For nibe-helm from
+#                           nobody: helm-controller impersonates it and needs no token.
+#   nibe-fence-deletes      the two CiliumNetworkPolicies are deleted by Flux's unit nibe-operator (its prune) or by the
+#                           namespace controller (when the namespace itself goes), by nobody else.
+#   nibe-heat-pump-probe-hosts  IN EVERY NAMESPACE, not bound to nibe: every Pod and pod template of a workload kind. A
+#                           probe's or lifecycle hook's httpGet or tcpSocket host is unset, localhost or an IP address,
+#                           and never 192.168.30.250, the heat pump (heat-pump-egress.yaml's CIDR).
+# No rule names a cluster-scoped resource: a namespaceSelector never skips one, so such a rule would hold the cluster.
+# Every policy but nibe-heat-pump-probe-hosts is bound to nibe by its namespaceSelector.
+#
+# LIFTING nibe-heat-pump-probe-hosts (its rollback). Flux's unit nibe-operator applies a deleted binding again at its next
+# run, and flux-system, which applies nibe-operator itself, takes a hand-set spec.suspend back at its own next run. So
+# the order is: annotate the Kustomization nibe-operator kustomize.toolkit.fluxcd.io/reconcile=disabled (flux-system
+# then leaves it alone); suspend it; read the suspend back after a flux-system run, and wait, at most the unit's
+# spec.timeout, until kustomize-controller has handled a new reconcile request of it (status.lastHandledReconcileAt),
+# so no run started before the suspend is still going; only if neither step stopped, delete the binding
+# nibe-heat-pump-probe-hosts; merge the revert of the policy and its binding here; resume the unit only after the
+# revert is in its source (GitRepository flux-system at the revert's commit or later), so that resuming applies the
+# revert; remove the annotation last. docs/runbooks/nibe.md has the commands.
+#
+# A VELERO RESTORE INTO nibe is refused by nibe-helmrelease-scope, nibe-fence-workloads and nibe-fence-objects: the
+# writers above do not include velero-server, and the images do not include the helper container Velero adds to a pod
+# whose volume it restores. The restore is a break-glass (docs/runbooks/nibe.md): annotate, suspend, read back and wait
+# idle as above, first the HelmRelease nibe (when it exists), then Flux's unit nibe (whether the HelmRelease exists or
+# not), then a check that the HelmRelease is held or still absent, then Flux's unit nibe-operator; only if nothing
+# stopped, delete those three bindings and restore without HelmReleases; then resume nibe-operator, which applies them
+# again, nibe and the HelmRelease, removing each annotation. Admitting velero-server instead would still leave its
+# helper container refused, and would add a writer to every list here for a rare, supervised act.
+# nibe-auth is not in the backups at all (velero.io/exclude-from-backup, which nibe-fence-objects holds on every write);
+# Flux's unit nibe-git-auth applies it again.
+#
+# A CHANGE TO THIS FILE is proven after it applies with server-side dry runs (PR #3034, Order step 2; they persist
+# nothing) of objects the rules admit as well as of objects they refuse, not by the tests alone:
+# scripts/tests/test_nibe_manifests.py evaluates this CEL with a small interpreter of its own. A change to the pinned
+# values or values files changes this file and kubernetes/apps/nibe in one PR.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: nibe-helmrelease-scope
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: nibe
+    resourceRules:
+      - apiGroups: ["helm.toolkit.fluxcd.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["helmreleases"]
+  variables:
+    - name: labels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: committed # applied by Flux's unit nibe (clusters/ai/nibe.yaml, path ./kubernetes/apps/nibe)
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:flux-system:kustomize-controller' &&
+        'kustomize.toolkit.fluxcd.io/name' in variables.labels &&
+        'kustomize.toolkit.fluxcd.io/namespace' in variables.labels &&
+        variables.labels['kustomize.toolkit.fluxcd.io/name'] == 'nibe' &&
+        variables.labels['kustomize.toolkit.fluxcd.io/namespace'] == 'flux-system'
+    - name: suspended # after the request
+      expression: "has(object.spec.suspend) && object.spec.suspend == true"
+    - name: wasSuspended # before it
+      expression: "request.operation == 'UPDATE' && has(oldObject.spec.suspend) && oldObject.spec.suspend == true"
+    - name: same # the spec as it was, but for `suspend`, which may be set and not cleared
+      expression: >-
+        request.operation == 'UPDATE' &&
+        object.spec.all(k, k == 'suspend' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&
+        oldObject.spec.all(k, k == 'suspend' || k in object.spec) &&
+        (variables.suspended || !variables.wasSuspended)
+  validations:
+    - expression: "variables.committed || variables.same"
+      message: >-
+        HelmReleases in nibe come from Flux's unit nibe (kubernetes/apps/nibe) alone. Anybody else may only suspend one
+        (spec.suspend: true); clearing it is the unit's.
+    - expression: "has(object.spec.serviceAccountName) && object.spec.serviceAccountName == 'nibe-helm'"
+      message: "HelmReleases in nibe must set spec.serviceAccountName: nibe-helm."
+    - expression: "!has(object.spec.kubeConfig)"
+      message: "HelmReleases in nibe may not target another cluster (spec.kubeConfig)."
+    - expression: >-
+        (!has(object.spec.targetNamespace) || object.spec.targetNamespace == 'nibe') &&
+        (!has(object.spec.storageNamespace) || object.spec.storageNamespace == 'nibe')
+      message: "HelmReleases in nibe install into and store their release in nibe only."
+    - expression: >-
+        !has(object.spec.chartRef) && has(object.spec.chart) &&
+        object.spec.chart.spec.sourceRef.kind == 'GitRepository' &&
+        object.spec.chart.spec.sourceRef.name == 'nibe' &&
+        has(object.spec.chart.spec.sourceRef.namespace) &&
+        object.spec.chart.spec.sourceRef.namespace == 'flux-system'
+      message: "HelmReleases in nibe render only the chart of GitRepository flux-system/nibe."
+    - expression: >-
+        object.spec.all(k, k in ['serviceAccountName', 'interval', 'timeout', 'releaseName', 'chart', 'values',
+        'install', 'upgrade', 'suspend'])
+      message: >-
+        HelmReleases in nibe have no field that changes what is rendered, or as whom, beyond kubernetes/apps/nibe: no
+        valuesFrom, postRenderers, commonMetadata, dependsOn, driftDetection or test.
+    - expression: >-
+        has(object.spec.releaseName) && object.spec.releaseName == 'nibe' &&
+        object.spec.chart.all(k, k == 'spec') &&
+        object.spec.chart.spec.all(k, k in ['chart', 'version', 'reconcileStrategy', 'sourceRef', 'valuesFiles',
+        'interval']) &&
+        object.spec.chart.spec.chart == './deploy/helm/nibe' &&
+        has(object.spec.chart.spec.valuesFiles) &&
+        object.spec.chart.spec.valuesFiles == ['deploy/helm/nibe/values.yaml', 'deploy/helm/nibe/values/ailab.yaml']
+      message: >-
+        HelmReleases in nibe install release nibe from ./deploy/helm/nibe with values.yaml, then values/ailab.yaml, and
+        nothing else (no ignoreMissingValuesFiles, no verify).
+    - expression: "object.metadata.name == 'nibe'"
+      message: "The one HelmRelease in nibe is named nibe, as in kubernetes/apps/nibe."
+    # The CRD defaults an unset reconcileStrategy to ChartVersion, which this refuses.
+    - expression: >-
+        has(object.spec.chart) && has(object.spec.chart.spec.reconcileStrategy) &&
+        object.spec.chart.spec.reconcileStrategy == 'Revision'
+      message: "HelmReleases in nibe set chart.spec.reconcileStrategy: Revision, as in kubernetes/apps/nibe."
+    - expression: >-
+        !has(object.spec.upgrade) || !has(object.spec.upgrade.preserveValues) ||
+        object.spec.upgrade.preserveValues == false
+      message: "HelmReleases in nibe do not set upgrade.preserveValues: true; each upgrade takes the values given here."
+    # The API server compiles CEL with homogeneous list and map literals: dyn() marks the mixed entries of the one
+    # matchExpressions item.
+    - expression: >-
+        has(object.spec.values) &&
+        object.spec.values.all(k, k in ['nodeSelector', 'affinity', 'tolerations', 'networkPolicy']) &&
+        has(object.spec.values.networkPolicy) &&
+        object.spec.values.networkPolicy == {'allowDns': false} &&
+        has(object.spec.values.nodeSelector) &&
+        object.spec.values.nodeSelector == {'ailab.io/agent-pool': 'true'} &&
+        has(object.spec.values.tolerations) &&
+        object.spec.values.tolerations == [{'key': 'dedicated', 'operator': 'Equal', 'value': 'agent',
+          'effect': 'NoSchedule'}] &&
+        has(object.spec.values.affinity) &&
+        object.spec.values.affinity == {'nodeAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': {
+          'nodeSelectorTerms': [{'matchExpressions': [{'key': dyn('kubernetes.io/hostname'), 'operator': dyn('In'),
+            'values': dyn(['talos-agent-node-1', 'talos-agent-node-2', 'talos-agent-node-3'])}]}]}}}
+      message: >-
+        The inline values of HelmReleases in nibe are exactly those of kubernetes/apps/nibe: the agent-node pin and
+        networkPolicy.allowDns: false.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: nibe-helmrelease-scope
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  policyName: nibe-helmrelease-scope
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: nibe-service-exposure
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: nibe
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["services"]
+  validations:
+    - expression: "!has(object.spec.type) || object.spec.type == 'ClusterIP'"
+      message: "Services in nibe must be type ClusterIP (traffic arrives through the edge proxy)."
+    - expression: "!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0"
+      message: "Services in nibe may not set spec.externalIPs."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: nibe-service-exposure
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  policyName: nibe-service-exposure
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: nibe-workload-identity
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: nibe
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "replicationcontrollers"]
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs", "cronjobs"]
+  variables:
+    - name: pod # the pod spec, wherever the kind keeps it
+      expression: >-
+        object.kind == 'Pod' ? object.spec :
+        (object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec : object.spec.template.spec)
+  validations:
+    - expression: >-
+        (!has(variables.pod.serviceAccountName) || variables.pod.serviceAccountName != 'nibe-helm') &&
+        (!has(variables.pod.serviceAccount) || variables.pod.serviceAccount != 'nibe-helm')
+      message: "Pods in nibe may not run as nibe-helm, the Helm applier's account."
+    - expression: "has(variables.pod.automountServiceAccountToken) && variables.pod.automountServiceAccountToken == false"
+      message: "Pods in nibe must set automountServiceAccountToken: false in the pod spec."
+    - expression: >-
+        !has(variables.pod.volumes) ||
+        variables.pod.volumes.all(v, !has(v.projected) || !has(v.projected.sources) ||
+        v.projected.sources.all(s, !has(s.serviceAccountToken)))
+      message: "Pods in nibe may not mount a projected serviceAccountToken."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: nibe-workload-identity
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  policyName: nibe-workload-identity
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: nibe-no-token-secrets
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: nibe
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["secrets"]
+  validations:
+    - expression: "!has(object.type) || object.type != 'kubernetes.io/service-account-token'"
+      message: "Secrets in nibe may not be of type kubernetes.io/service-account-token."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: nibe-no-token-secrets
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  policyName: nibe-no-token-secrets
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: nibe-fence-never
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: nibe
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CONNECT"]
+        resources: ["pods/exec", "pods/attach", "pods/portforward", "pods/proxy", "services/proxy"]
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods/ephemeralcontainers", "replicationcontrollers"]
+      - apiGroups: ["apps"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["statefulsets", "daemonsets"]
+      - apiGroups: ["batch"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs", "cronjobs"]
+      - apiGroups: ["external-secrets.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["externalsecrets", "secretstores", "pushsecrets"]
+  validations:
+    - expression: "false"
+      message: >-
+        Not in nibe: no exec, attach, port-forward, proxy or ephemeral container, no StatefulSet, DaemonSet,
+        ReplicationController, Job or CronJob, and no ExternalSecret, SecretStore or PushSecret (nibe's Secrets are
+        SOPS). The pods here hold the app's credentials.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: nibe-fence-never
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  policyName: nibe-fence-never
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: nibe-fence-workloads
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: nibe
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+      - apiGroups: ["apps"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "replicasets"]
+  variables:
+    - name: user
+      expression: "request.userInfo.username"
+    - name: same # nothing but metadata changes
+      expression: "request.operation == 'UPDATE' && object.spec == oldObject.spec"
+    - name: pod
+      expression: "object.kind == 'Pod' ? object.spec : object.spec.template.spec"
+  validations:
+    - expression: >-
+        variables.same ||
+        (object.kind == 'Pod' && variables.user == 'system:serviceaccount:kube-system:replicaset-controller') ||
+        (object.kind == 'ReplicaSet' && variables.user == 'system:serviceaccount:kube-system:deployment-controller') ||
+        (object.kind == 'Deployment' && variables.user == 'system:serviceaccount:nibe:nibe-helm' &&
+        object.metadata.name == 'nibe')
+      message: >-
+        The one workload in nibe is Deployment nibe, from the chart (helm-controller as nibe-helm). Its ReplicaSets and
+        Pods come only from the controllers of Kubernetes.
+    - expression: "variables.same || (has(variables.pod.serviceAccountName) && variables.pod.serviceAccountName == 'nibe')"
+      message: "Pods in nibe run as the chart's own ServiceAccount nibe."
+    - expression: >-
+        variables.same ||
+        (variables.pod.containers.all(c, c.image.startsWith('registry.chifor.me/nibe/nibe:') ||
+        c.image.startsWith('registry.chifor.me/nibe/nibe@')) &&
+        (!has(variables.pod.initContainers) || variables.pod.initContainers.all(c,
+        c.image.startsWith('registry.chifor.me/nibe/nibe:') || c.image.startsWith('registry.chifor.me/nibe/nibe@'))))
+      message: "Pods in nibe run the app's image, registry.chifor.me/nibe/nibe, and no other."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: nibe-fence-workloads
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  policyName: nibe-fence-workloads
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: nibe-fence-objects
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: nibe
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["secrets", "serviceaccounts"]
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["roles", "rolebindings"]
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["networkpolicies"]
+      - apiGroups: ["cilium.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["ciliumnetworkpolicies"]
+  variables:
+    - name: user
+      expression: "request.userInfo.username"
+    - name: what
+      expression: "request.resource.resource"
+    - name: name
+      expression: "object.metadata.name"
+    - name: labels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: unit # the Flux unit that applies it, or ''
+      expression: >-
+        variables.user == 'system:serviceaccount:flux-system:kustomize-controller' &&
+        'kustomize.toolkit.fluxcd.io/name' in variables.labels &&
+        'kustomize.toolkit.fluxcd.io/namespace' in variables.labels &&
+        variables.labels['kustomize.toolkit.fluxcd.io/namespace'] == 'flux-system' ?
+        variables.labels['kustomize.toolkit.fluxcd.io/name'] : ''
+    - name: chart # what the chart renders, as helm-controller impersonates nibe-helm
+      expression: "variables.user == 'system:serviceaccount:nibe:nibe-helm'"
+    - name: same # nothing but metadata (and status) changes
+      expression: >-
+        request.operation == 'UPDATE' &&
+        object.all(k, k in ['metadata', 'status'] || (k in oldObject && object[k] == oldObject[k])) &&
+        oldObject.all(k, k in ['metadata', 'status'] || k in object)
+  validations:
+    - expression: >-
+        variables.what != 'secrets' || variables.same ||
+        (variables.unit == 'nibe-git-auth' && variables.name == 'nibe-auth') ||
+        (variables.chart && has(object.type) && object.type == 'helm.sh/release.v1' &&
+        variables.name.startsWith('sh.helm.release.v1.nibe.v'))
+      message: >-
+        Secrets in nibe: nibe-auth from Flux's unit nibe-git-auth, and the release records of release nibe from
+        helm-controller as nibe-helm. Nothing else, from nobody else.
+    # Held on every write, from every writer, a metadata-only update included: `same` does not admit it.
+    - expression: >-
+        variables.what != 'secrets' || variables.name != 'nibe-auth' ||
+        ('velero.io/exclude-from-backup' in variables.labels &&
+        variables.labels['velero.io/exclude-from-backup'] == 'true')
+      message: >-
+        Secret nibe-auth in nibe carries the label velero.io/exclude-from-backup: "true" on every create and update, from
+        every writer; an update that removes or changes it is refused.
+    - expression: >-
+        variables.what != 'serviceaccounts' || variables.same ||
+        (variables.unit == 'nibe-operator' && variables.name == 'nibe-helm') ||
+        (variables.chart && variables.name == 'nibe') ||
+        (variables.user == 'system:serviceaccount:kube-system:service-account-controller' && variables.name == 'default')
+      message: "ServiceAccounts in nibe: nibe-helm from nibe-operator, nibe from the chart, default from Kubernetes."
+    - expression: >-
+        variables.what != 'roles' || variables.same ||
+        (variables.unit == 'nibe-operator' && variables.name == 'nibe-helm-applier')
+      message: "The one Role in nibe is nibe-helm-applier, from Flux's unit nibe-operator."
+    - expression: >-
+        variables.what != 'rolebindings' || variables.same ||
+        (variables.unit == 'nibe-operator' && variables.name == 'nibe-helm-applier' &&
+        object.roleRef.kind == 'Role' && object.roleRef.name == 'nibe-helm-applier' &&
+        has(object.subjects) && size(object.subjects) == 1 && object.subjects[0].kind == 'ServiceAccount' &&
+        object.subjects[0].name == 'nibe-helm' && has(object.subjects[0].namespace) &&
+        object.subjects[0].namespace == 'nibe')
+      message: >-
+        The one RoleBinding in nibe binds Role nibe-helm-applier to ServiceAccount nibe-helm alone, from Flux's unit
+        nibe-operator. No other binding, of that Role or of a ClusterRole.
+    - expression: >-
+        variables.what != 'networkpolicies' || variables.same ||
+        (variables.chart && variables.name == 'nibe' &&
+        (!has(object.spec.egress) || object.spec.egress.all(r,
+          has(r.to) && size(r.to) != 0 && has(r.ports) && size(r.ports) != 0 &&
+          r.to.all(p, p == {'ipBlock': {'cidr': '192.168.30.250/32'}}) &&
+          r.ports.all(x, has(x.port) && x.port == 8443 && has(x.protocol) && x.protocol == 'TCP' &&
+          !has(x.endPort)))) &&
+        (!has(object.spec.ingress) || object.spec.ingress.all(r, has(r.from) && size(r.from) != 0 &&
+          r.from.all(p, p == {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'edge'}},
+            'podSelector': {'matchLabels': {'app.kubernetes.io/name': 'edge-proxy'}}}) &&
+          has(r.ports) && size(r.ports) != 0 &&
+          r.ports.all(x, has(x.port) && x.port == 8000 && has(x.protocol) && x.protocol == 'TCP' &&
+          !has(x.endPort)))))
+      message: >-
+        The one NetworkPolicy in nibe is the chart's, and it allows egress only to the heat pump (192.168.30.250/32)
+        on TCP 8443, no DNS, and ingress only from the edge proxy on TCP 8000.
+    - expression: >-
+        variables.what != 'ciliumnetworkpolicies' || variables.same ||
+        (variables.unit == 'nibe-operator' && variables.name in ['nibe-ingress-edge-proxy-only', 'nibe-oidc-egress'])
+      message: "The CiliumNetworkPolicies in nibe are nibe-operator's two."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: nibe-fence-objects
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  policyName: nibe-fence-objects
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: nibe-fence-tokens
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: nibe
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CREATE"]
+        resources: ["serviceaccounts/token"]
+  validations:
+    - expression: >-
+        request.name != 'nibe-helm' &&
+        request.userInfo.username.startsWith('system:node:') &&
+        has(request.userInfo.groups) && 'system:nodes' in request.userInfo.groups &&
+        has(object.spec.boundObjectRef) && object.spec.boundObjectRef.kind == 'Pod'
+      message: >-
+        A token of a ServiceAccount of nibe goes only to a kubelet, for a pod. nibe-helm's goes to nobody:
+        helm-controller impersonates it and needs none.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: nibe-fence-tokens
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  policyName: nibe-fence-tokens
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: nibe-fence-deletes
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: nibe
+    resourceRules:
+      - apiGroups: ["cilium.io"]
+        apiVersions: ["*"]
+        operations: ["DELETE"]
+        resources: ["ciliumnetworkpolicies"]
+  variables:
+    - name: labels # of the object being deleted
+      expression: "has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}"
+  validations:
+    - expression: >-
+        request.userInfo.username == 'system:serviceaccount:kube-system:namespace-controller' ||
+        (request.userInfo.username == 'system:serviceaccount:flux-system:kustomize-controller' &&
+        'kustomize.toolkit.fluxcd.io/name' in variables.labels &&
+        'kustomize.toolkit.fluxcd.io/namespace' in variables.labels &&
+        variables.labels['kustomize.toolkit.fluxcd.io/name'] == 'nibe-operator' &&
+        variables.labels['kustomize.toolkit.fluxcd.io/namespace'] == 'flux-system')
+      message: >-
+        The CiliumNetworkPolicies in nibe are deleted only by Flux's unit nibe-operator (its prune) or by the namespace
+        controller, when the namespace itself is deleted.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: nibe-fence-deletes
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  policyName: nibe-fence-deletes
+  validationActions: ["Deny"]
+---
+# In every namespace: no namespaceSelector here or on the binding. The CIDR is heat-pump-egress.yaml's egressDeny (a test
+# holds the two equal). A host must be an IP address or localhost; an IPv4-mapped IPv6 form, a zone or a leading zero is
+# no IP address to isIP(), so such a host is refused as a name is.
+# EVERY FIELD IS READ BEHIND `in` AND A NULL CHECK, and the kind comes from request.resource, so no shape of a pod
+# raises an error here under failurePolicy Fail: a missing or null spec, template, containers list, container, probe,
+# lifecycle, hook, handler or host is read as absent (nothing to check), and an empty handler {} has no host.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: nibe-heat-pump-probe-hosts
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "replicationcontrollers"]
+      - apiGroups: ["apps"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+      - apiGroups: ["batch"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs", "cronjobs"]
+  variables:
+    - name: heatPump
+      expression: "cidr('192.168.30.250/32')"
+    - name: spec # {} where the object has none
+      expression: "'spec' in object && object.spec != null ? object.spec : {}"
+    - name: template # the pod template of a workload kind, where the kind keeps it; {} for a Pod or where there is none
+      expression: >-
+        request.resource.resource == 'pods' ? {} :
+        request.resource.resource != 'cronjobs' ?
+        ('template' in variables.spec && variables.spec.template != null ? variables.spec.template : {}) :
+        ('jobTemplate' in variables.spec && variables.spec.jobTemplate != null &&
+        'spec' in variables.spec.jobTemplate && variables.spec.jobTemplate.spec != null &&
+        'template' in variables.spec.jobTemplate.spec && variables.spec.jobTemplate.spec.template != null ?
+        variables.spec.jobTemplate.spec.template : {})
+    - name: pod # the pod spec; {} where there is none
+      expression: >-
+        request.resource.resource == 'pods' ? variables.spec :
+        ('spec' in variables.template && variables.template.spec != null ? variables.template.spec : {})
+    - name: containers # init containers too: a sidecar (restartPolicy Always) has probes and hooks
+      expression: >-
+        ('containers' in variables.pod && variables.pod.containers != null ? variables.pod.containers : []) +
+        ('initContainers' in variables.pod && variables.pod.initContainers != null ? variables.pod.initContainers : [])
+    - name: handlers # every probe and lifecycle hook of every container that has one
+      expression: >-
+        variables.containers.filter(c, c != null).map(c,
+        ['livenessProbe', 'readinessProbe', 'startupProbe'].filter(p, p in c && c[p] != null).map(p, c[p]) +
+        ('lifecycle' in c && c.lifecycle != null ?
+        ['postStart', 'preStop'].filter(h, h in c.lifecycle && c.lifecycle[h] != null).map(h, c.lifecycle[h]) : []))
+  validations:
+    - expression: >-
+        variables.handlers.all(l, l.all(x, ['httpGet', 'tcpSocket'].all(a,
+        !(a in x) || x[a] == null || !('host' in x[a]) || x[a].host == null || x[a].host in ['', 'localhost'] ||
+        (isIP(x[a].host) && !variables.heatPump.containsIP(ip(x[a].host))))))
+      message: >-
+        The host of a probe or lifecycle hook (httpGet, tcpSocket) is unset, localhost or an IP address, and never
+        192.168.30.250, the heat pump (infrastructure/nibe-operator/heat-pump-egress.yaml).
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: nibe-heat-pump-probe-hosts
+  labels:
+    app.kubernetes.io/part-of: nibe
+spec:
+  policyName: nibe-heat-pump-probe-hosts
+  validationActions: ["Deny"]

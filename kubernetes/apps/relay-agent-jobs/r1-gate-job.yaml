@@ -1,0 +1,203 @@
+# The R1 gate (relay#1051; docs/runbooks/relay-agent-jobs.md, "The R1 gate").
+# `relay_agent_vm_job.py gate-r1`, from the generated ConfigMap.
+#
+# R1 of the release plan: "the backend works against Proxmox 9.2.2". In one run, in this order:
+#   commands           every command and every `gate` step of the CLI in the image is asked for, without an option, which
+#                      changes nothing. An image that lacks one is refused here: `gate_image_lacks_command`, with
+#                      their names
+#   sweep              what an earlier run left is removed: VMs of the gate's part of the band with the gate's site id
+#   wait               at most an hour, until Prometheus shows that R0 passed with this run, image, table and probe, the host says
+#                      that the drill is off, and Proxmox that the token has its rights on the template and sees no VM but the
+#                      gate's, an agent's and the template. Nothing runs meanwhile; without R0's verdict it ends here, and after
+#                      every other vain wait it goes on and the steps judge
+#   read               the CLI reads the version, the listing, the template and the storage; it fails here without VM.Audit on
+#                      the template or beside a VM that is neither the gate's nor the template
+#   create             the CLI, with the provider's TEST token, in the gate's part of the agent band (clause 1)
+#   forbidden proof    pve-403-proof.sh with the same token, the created (stopped) VM as its scratch
+#                      VM: every probe must be refused with exactly 403 (clause 4)
+#   start, stop, start the CLI; each is read back with `status`
+#   deadline stop      nothing is sent: the host's own timer must stop the VM once its deadline has passed (clause 2)
+#   destroy
+#   keep               a second VM that runs, for the four that follow
+#   guest              the guest answers a ping and takes a file, with the same token (clause 4, what is allowed)
+#   network, outer     R0's network rows on this VM, which the provider made and not the applier, and the host's counters rose by
+#                      what the rows asked for (clause 5)
+#   reboot             its guest restarts itself; the host must read it as stopped, and it stays off (clause 3)
+#   disk               beside that watch: a workspace disk goes from a VM to its holder and to a new VM; what was on it is
+#                      there (clause 6)
+#   drop               removes the second VM
+#   nothing left       the sweep again, which must find nothing
+# It takes about nineteen minutes, and up to four more: a number whose VM was just removed rests for two minutes, before `keep` and
+# before the second VM of `disk`, and the CLI waits for it itself. No step begins after `run_seconds`: what is there is removed, and the run failed.
+# The verdict of every step goes to ConfigMap relay-agent-vm-gate-r1. Exit 0 only when every step passed.
+#
+# A RUN IS MADE ONCE. From `gate_started` in the log on it has a verdict, also when it was cut off or did not come to its end
+# (`ended_by`), and it is never retried into a pass: another try is a new `runs.gate`. The same id does nothing only while
+# that verdict is stored, so after `gate_record_not_written`, or when the record was lost, a new `runs.gate` is needed too.
+# So this Job has no `ttlSecondsAfterFinished`: when the cluster removes a Job that Flux declares, Flux makes it again. And
+# NO NEW `runs.gate` AND NO CHANGE OF THE SCRIPTS WHILE A RUN IS ON: Flux then starts a second gate beside the first, and
+# each removes the VMs of the other.
+# AND NONE WHILE THE APPLIER'S TEST VM EXISTS: the test token sees it, and `read` refuses a VM that is neither the gate's nor the
+# template. The run waits for its end for an hour and is used up then (docs/runbooks/relay-agent-jobs.md, "Before a run of the gate").
+#
+# IT HAS THE TEST TOKEN AND NO OTHER, in a namespace of its own (gate-namespace.yaml).
+#
+# WHO WATCHES ITS VMS. The driver, for heat, as long as its pod lives. There is no lease and no second run that would take
+# them over: when the pod dies, the host stops a VM at its deadline, at most `vm_deadline_seconds` after it was made
+# (30 minutes), and the next run of the gate removes it. The host's temperature alerts are there the whole time.
+#
+# WHILE NO RUN IS NAMED (`runs.gate` of site.yaml is `unset`) this Job is committed with `suspend: true`, and `gate_image` of
+# probe-config.yaml is a name that never resolves. The pull request of the first run sets `runs.gate_image` and `runs.gate` in
+# site.yaml and removes the `suspend` line; a later run needs no change here. The manifest test refuses a gate that is not
+# suspended while its run or its image is the placeholder.
+#
+# The main container is the gate image, so it is the one container here that is not a stock python: it must
+# run as a non-root user with a read-only root file system, like the others.
+#
+# READ THE VERDICT (dev worker, read-only):
+#   platform kubectl -n relay-agent-gate logs job/relay-agent-vm-gate-r1-<gate_run>
+#   platform kubectl -n relay-agent-gate get configmap relay-agent-vm-gate-r1 -o yaml
+# `passed: "false"` with `ended_by: not_ended` stands there while the run is on, and it stays when the pod was killed or the
+# last write failed: it is a verdict only once the Job has ended.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: relay-agent-vm-gate-r1-unset
+  namespace: relay-agent-gate
+  annotations:
+    kustomize.toolkit.fluxcd.io/force: "enabled"
+  labels:
+    app.kubernetes.io/name: relay-agent-vm-gate-r1
+    app.kubernetes.io/part-of: relay-agent-jobs
+spec:
+  backoffLimit: 0
+  # The wait for R0 and for a cooler host, the run, a sweep before and after, a stop, and the host's next count of the disks
+  # that are left (gate.volumes_wait_seconds): test_relay_agent_jobs_manifests adds
+  # them up.
+  activeDeadlineSeconds: 8700
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: relay-agent-vm-gate-r1
+        app.kubernetes.io/part-of: relay-agent-jobs
+        relay-agent-jobs/reaches: proxmox
+    spec:
+      serviceAccountName: relay-agent-gate-r1
+      automountServiceAccountToken: true
+      restartPolicy: Never
+      # An end by the deadline still powers the gate's VMs off and removes them (gate.sweep_seconds), and writes the verdict.
+      terminationGracePeriodSeconds: 780
+      enableServiceLinks: false
+      hostNetwork: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # kubectl is one static binary: copied out of the image the estate already pins.
+        - name: kubectl
+          image: docker.io/alpine/k8s:1.34.13@sha256:4011c68d73de6803987509ad1ab9520124a27e31484e3f0e45f95a74ecac7a45
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec", 'cp "$(command -v kubectl)" /tools/kubectl']
+          volumeMounts:
+            - { name: tools, mountPath: /tools }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+        # The token goes from the ESO Secret onto the memory-backed volume, and only that volume is
+        # mounted into the container that talks to Proxmox. The value is never an argument or a variable.
+        - name: token
+          image: mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
+          imagePullPolicy: IfNotPresent
+          command:
+            - python3
+            - -B
+            - -c
+            - |
+              import os
+              data = open("/secret/pve_api_token", "rb").read()
+              fd = os.open("/run/relay-agent-token/provider-test", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o400)
+              os.write(fd, data)
+              os.close(fd)
+          volumeMounts:
+            - { name: provider-test-secret, mountPath: /secret, readOnly: true }
+            - { name: token, mountPath: /run/relay-agent-token }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+      containers:
+        - name: gate
+          # Replaced with gate_image by kustomize.
+          image: registry.invalid/relay-vm-provider-cli:unset
+          imagePullPolicy: IfNotPresent
+          command: [python3, -u, -B, /scripts/relay_agent_vm_job.py, gate-r1, --config, /config/jobs.json]
+          env:
+            - { name: PATH, value: "/tools:/usr/local/bin:/usr/bin:/bin" }
+            - { name: PYTHONDONTWRITEBYTECODE, value: "1" }
+            - { name: HOME, value: /tmp }
+            # Replaced with gate_run by kustomize. `unset` is refused by the driver.
+            - { name: RELAY_AGENT_JOB_RUN_ID, value: unset }
+            # Replaced with probe_run by kustomize: the run of R0 that must have passed.
+            - { name: RELAY_AGENT_JOB_R0_RUN_ID, value: unset }
+          volumeMounts:
+            - { name: scripts, mountPath: /scripts, readOnly: true }
+            - { name: config, mountPath: /config, readOnly: true }
+            - { name: tools, mountPath: /tools, readOnly: true }
+            # Writable here only: the 403 proof keeps its curl header file beside the token, in memory.
+            - { name: token, mountPath: /run/relay-agent-token }
+            - { name: tmp, mountPath: /tmp }
+          resources:
+            requests: { cpu: 10m, memory: 48Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+      volumes:
+        - name: scripts
+          configMap:
+            name: relay-agent-gate-scripts
+            defaultMode: 0555
+        - name: config
+          configMap:
+            name: relay-agent-gate-config
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: tools
+          emptyDir:
+            sizeLimit: 128Mi
+        # Memory-backed: the driver refuses a token file on any other file system.
+        - name: token
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: provider-test-secret
+          secret:
+            secretName: relay-agent-vm-provider-test
+            defaultMode: 0440
+            items:
+              - { key: pve_api_token, path: pve_api_token }

@@ -795,7 +795,9 @@ class Manifests(unittest.TestCase):
              "ports": [{"port": 8200, "protocol": "TCP"}]},
             {"to": [peer("gitea", **{"app.kubernetes.io/name": "gitea", "app.kubernetes.io/instance": "gitea"})],
              "ports": [{"port": 3000, "protocol": "TCP"}]},
-            {"to": [{"ipBlock": {"cidr": "192.168.0.36/32"}}], "ports": [{"port": 443, "protocol": "TCP"}]},
+            # the registry LXC on Home and, for C2's move, on the Infra VLAN (same host number)
+            {"to": [{"ipBlock": {"cidr": "192.168.0.36/32"}}, {"ipBlock": {"cidr": "192.168.2.36/32"}}],
+             "ports": [{"port": 443, "protocol": "TCP"}]},
         ])
         # The pod's endpoints are those destinations.
         env = {e["name"]: e["value"] for e in self.pod["containers"][0]["env"]}

@@ -1,0 +1,80 @@
+{
+  "realm": "nibe",
+  "enabled": true,
+  "displayName": "NIBE Control",
+  "sslRequired": "external",
+  "registrationAllowed": false,
+  "registrationEmailAsUsername": false,
+  "loginWithEmailAllowed": true,
+  "duplicateEmailsAllowed": false,
+  "verifyEmail": false,
+  "resetPasswordAllowed": false,
+  "rememberMe": false,
+  "editUsernameAllowed": false,
+  "bruteForceProtected": true,
+  "eventsEnabled": true,
+  "eventsExpiration": 7776000,
+  "enabledEventTypes": [
+    "LOGIN",
+    "LOGIN_ERROR",
+    "LOGOUT",
+    "CODE_TO_TOKEN",
+    "CODE_TO_TOKEN_ERROR",
+    "REFRESH_TOKEN",
+    "REFRESH_TOKEN_ERROR"
+  ],
+  "passwordPolicy": "length(12) and notUsername and notEmail",
+  "roles": {
+    "realm": [
+      {
+        "name": "admin",
+        "description": "Full read/write access to NIBE heat pump controls, diagnostics, and encrypted connection settings"
+      },
+      {
+        "name": "viewer",
+        "description": "Read-only access to NIBE telemetry, alarms, energy reports, and CSV exports"
+      }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "nibe",
+      "name": "NIBE Control",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "${NIBE_OIDC_CLIENT_SECRET}",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "rootUrl": "https://nibe.chifor.me",
+      "redirectUris": [
+        "https://nibe.chifor.me/auth/callback"
+      ],
+      "webOrigins": [
+        "https://nibe.chifor.me"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      },
+      "protocolMappers": [
+        {
+          "name": "nibe-realm-roles",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "consentRequired": false,
+          "config": {
+            "multivalued": "true",
+            "userinfo.token.claim": "true",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "claim.name": "nibe_roles",
+            "jsonType.label": "String"
+          }
+        }
+      ]
+    }
+  ]
+}

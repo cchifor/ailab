@@ -1,0 +1,16 @@
+# reviewer-policy-put: write policy.json to `main` of the private chifor/reviewer-coord, in one commit. The two review bots
+# read that file before every merge.
+# Do not run this file by hand: scripts/reviewer-policy-edit.py does, for `write` and for `undo`. The request holds the whole
+# policy, so it is not in this repository; the tool builds it in a private directory and removes it afterwards.
+# Calls 1 to 5 must answer 404, or nothing is written: dsh-collaborator-remove.ops comes first. For an undo they mean that
+# dsh does not become a merge author again while it can write.
+# Call 6 names the blob id of the file it replaces. The forge writes (200) only when that is the live file, and answers 422
+# otherwise.
+# The whole procedure: dev-workers.md, "Protected files and the reviewer policy".
+# scopes: write:repository
+GET /repos/cchifor/ailab/collaborators/dsh - 404
+GET /repos/cchifor/llm-router/collaborators/dsh - 404
+GET /repos/cchifor/dsh-team-conductor/collaborators/dsh - 404
+GET /repos/cchifor/cloudlab/collaborators/dsh - 404
+GET /repos/cchifor/platform/collaborators/dsh - 404
+PUT /repos/chifor/reviewer-coord/contents/policy.json reviewer-policy-put.json 200
