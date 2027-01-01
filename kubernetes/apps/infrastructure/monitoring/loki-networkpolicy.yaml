@@ -1,6 +1,7 @@
 # Who may write to Loki and who may read it. The policy admits the callers named below, each with the requests it makes:
 # the collector and, for now, the reviewer machines push; Grafana, Gatus, Homepage, the platform's failure reader and
-# log-store-check read; Loki reaches its own gRPC and memberlist ports. Another pod needs a rule of its own here.
+# log-store-check read, and, for now, readers on the LAN query; Loki reaches its own gRPC and memberlist ports.
+# Another pod needs a rule of its own here.
 #
 # WHY A CiliumNetworkPolicy AND NOT THE NetworkPolicy tempo.yaml USES: Tempo takes writes and queries on
 # different ports, Loki takes both on 3100. Only the method and the path tell them apart, and a
@@ -42,7 +43,11 @@ spec:
               - { method: "POST", path: "/loki/api/v1/push" }
     # INTERIM, until the gateway replaces loki-lan.yaml: the journals of the two reviewer machines. Push only.
     # While this rule exists log-store-check does not write the attestation.
-    - fromEntities: [world, remote-node, host]
+    # Their pushes reach the pod through the NodePort as `world` (Hubble, 2027-01-01). NOT `host`: the node's
+    # own traffic, the kubelet's readiness probe (GET /ready) among it, is admitted by Cilium outside these
+    # rules; naming `host` in an HTTP rule would send the probe through the proxy, which admits only what the
+    # rule names.
+    - fromEntities: [world, remote-node]
       toPorts:
         - ports:
             - { port: "3100", protocol: TCP }
@@ -50,6 +55,17 @@ spec:
             http:
               - { method: "POST", path: "/loki/api/v1/push" }
     # ---- read --------------------------------------------------------------------------------------
+    # INTERIM, for as long as loki-lan.yaml exists: reading from the LAN, the two query paths only.
+    # scripts/relay_agent_trial_check.py (the record of the agent VM's acceptance run) reads the agent's log
+    # here; the operator's machine reads through the same port. Before loki-lan goes, those readers need
+    # another way in. This rule admits no push, so it changes nothing for the attestation.
+    - fromEntities: [world, remote-node]
+      toPorts:
+        - ports:
+            - { port: "3100", protocol: TCP }
+          rules:
+            http:
+              - { method: "GET", path: "/loki/api/v1/query(_range)?(\\?.*)?" }
     # Grafana: dashboards and Explore. The data source sends GET only; live tail is a GET that upgrades.
     - fromEndpoints:
         - matchLabels:

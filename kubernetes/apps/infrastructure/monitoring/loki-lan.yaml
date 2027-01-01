@@ -10,7 +10,9 @@
 # Loki is a ClusterIP service and these VMs are outside the cluster, so ingestion needs a LAN
 # endpoint. This mirrors the shape of prometheus-lan.yaml rather than inventing a second pattern.
 #
-# PUSH ONLY: loki-networkpolicy.yaml has one rule for this Service, the push. Reading is Grafana's
+# WHAT THIS DOOR TAKES: loki-networkpolicy.yaml has two rules for callers from outside the cluster,
+# the push and, while this Service exists, the two query paths (scripts/relay_agent_trial_check.py
+# reads here). Every other request is refused. Reading from inside the cluster is Grafana's
 # (docs/runbooks/log-store.md). The label set is fixed by the shipper's config (roles/journal_ship),
 # which knows only a URL (journal_ship_loki_url).
 #
