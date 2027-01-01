@@ -1,0 +1,61 @@
+{
+  "schema": "ailab.dev-operator.tool-manifest/v1",
+  "about": [
+    "The operator-only tools the dev_operator role installs on top of the dev_worker task files it imports (those keep",
+    "their own manifest, ansible/roles/dev_worker/files/tool-manifest.json). The ONE place to bump them: defaults/main.yml",
+    "reads version, url, sha256 and bins from here; tasks/admin_tools.yml installs exactly that.",
+    "url: {version} stands for the tool's version. sha256 is the release asset's; checksum_source says where it was read.",
+    "bins: each stable name in /usr/local/bin (name) and the file it links to inside the versioned install directory (path; for a",
+    "tarball, the member that is unpacked; the rest of the archive is not). probe: the version command and what it prints.",
+    "scripts/tests/test_dev_operator_role.py holds talosctl to the running cluster (talos_version in",
+    "kubernetes/infra/variables.tf) and every task to these values."
+  ],
+  "platform": "linux/amd64 Ubuntu 24.04 (noble)",
+  "tools": {
+    "talosctl": {
+      "install": "binary", "version": "v1.14.2", "match": "exact",
+      "url": "https://github.com/siderolabs/talos/releases/download/{version}/talosctl-linux-amd64",
+      "sha256": "c6c9552b0e5f767352c595fa1c0af4f186f697488646872955057d23990a66c4",
+      "checksum_source": "the release's sha256sum.txt (2026-12-28); equal to GitHub's asset digest",
+      "bins": [{"name": "talosctl", "path": "talosctl"}],
+      "purpose": "Must be the cluster's version (CLAUDE.md: an older client silently drops newer config keys). Also linked as _out/talosctl-1142.exe in each checkout, the name scripts/talos-upgrade-node.sh globs for.",
+      "probe": {"command": ["talosctl", "version", "--client", "--short"], "expect": "Talos {version}"}
+    },
+    "tofu": {
+      "install": "tarball", "version": "1.12.15", "match": "exact",
+      "url": "https://github.com/opentofu/opentofu/releases/download/v{version}/tofu_{version}_linux_amd64.tar.gz",
+      "sha256": "0bf73249670056ba4949b8b0edcfe8d8a4c8516d83baafa889584ad07e8b194e",
+      "checksum_source": "the release's tofu_1.12.15_SHA256SUMS (2026-12-28); equal to GitHub's asset digest",
+      "bins": [{"name": "tofu", "path": "tofu"}],
+      "purpose": "The same minor as the runner that applies in the cluster (docs/runbooks/relay-agent-applier.md), so state stays readable by both, and as the CI pin (tofu_version in .gitea/workflows/relay-agent-*.yaml). Check a new version against the two.",
+      "probe": {"command": ["tofu", "version"], "expect": "OpenTofu v{version}"}
+    },
+    "sops": {
+      "install": "binary", "version": "3.13.3", "match": "exact",
+      "url": "https://github.com/getsops/sops/releases/download/v{version}/sops-v{version}.linux.amd64",
+      "sha256": "e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b",
+      "checksum_source": "the release's sops-v3.13.3.checksums.txt (2026-12-28); equal to GitHub's asset digest",
+      "bins": [{"name": "sops", "path": "sops"}],
+      "purpose": "Decrypts and writes the repo's *.sops.yaml with the age key the bao agent renders (SOPS_AGE_KEY_FILE).",
+      "probe": {"command": ["sops", "--version", "--disable-version-check"], "expect": "sops {version}"}
+    },
+    "age": {
+      "install": "tarball", "version": "1.3.2", "match": "exact",
+      "url": "https://github.com/FiloSottile/age/releases/download/v{version}/age-v{version}-linux-amd64.tar.gz",
+      "sha256": "cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10",
+      "checksum_source": "GitHub's asset digest, read 2026-12-28: upstream publishes no checksum file, only a sigsum proof (.proof). Hashed at pin time like herdr; recompute on a bump.",
+      "bins": [{"name": "age", "path": "age/age"}, {"name": "age-keygen", "path": "age/age-keygen"}],
+      "purpose": "The escrow and key ceremonies (age-keygen -y, passphrase files).",
+      "probe": {"command": ["age", "--version"], "expect": "v{version}"}
+    },
+    "just": {
+      "install": "tarball", "version": "1.60.0", "match": "exact",
+      "url": "https://github.com/casey/just/releases/download/{version}/just-{version}-x86_64-unknown-linux-musl.tar.gz",
+      "sha256": "c8f0c3c43a4ad4061857a491dce23427f2828f24cff2ebb6dd8d8024ba79a131",
+      "checksum_source": "the release's SHA256SUMS (2026-12-28); equal to GitHub's asset digest and to the downloaded file",
+      "bins": [{"name": "just", "path": "just"}],
+      "purpose": "The repo's task runner (justfile): the recipes the runbooks name (just dev-operator, just runners, just agent-nodes-plan, ...).",
+      "probe": {"command": ["just", "--version"], "expect": "just {version}"}
+    }
+  }
+}

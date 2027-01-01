@@ -31,14 +31,14 @@ gotchas; the source of truth is `docs/decisions/` (ADRs) and `docs/runbooks/`.
   Modules: `infra/` (Talos CPs) · `infra/runners/` · `infra/dev-workers/` · `infra/agent-nodes/` (Talos workers: llm-router, llm-router-edge, relay; AgentForge retired 2026-10-31, ADR 0041; also the opt-in relay-worker pool, `relay-workers.tf`, declared in the gitignored `relay-workers.auto.tfvars` that every agent-nodes plan/apply loads; without it a plan would destroy relay-worker-1, which `prevent_destroy` refuses) · `infra/registry-lxc/` (`infra/ai-lxc/` was removed 2026-12-08, ADR 0044).
   Recipes: Talos CPs (`infra/`): no recipe, use `tofu -chdir=kubernetes/infra plan|apply` · `just plan|apply|fmt` (the repo-root `tofu/` module, Proxmox access and storage; not the CPs) · `just runners` · `just dev-workers` · `just agent-nodes-plan/apply` · `just registry` (+ `*-plan/apply`). `just --list` for all.
 - Secrets = **SOPS + age** (`.sops.yaml`, key at **`kubernetes/infra/_out/age.agekey`** — matches README; `_out/` is gitignored so it does NOT exist in a git worktree, resolve the main checkout's copy via `"$(cd "$(git rev-parse --git-common-dir)/.." && pwd -P)"`). **Never commit `_out/`** — kubeconfig, talosconfig, age key, and tofu creds all live there (gitignored).
-- Run **tofu on Windows** (`~/.tofubin/tofu.exe`): providers are `windows_amd64` and **WSL has no internet**, so Ansible-over-`/mnt/c` and tofu provider downloads fail there. State is **local** (`kubernetes/infra/**/terraform.tfstate`).
+- Run **tofu on Windows** (`~/.tofubin/tofu.exe`): providers are `windows_amd64` and **WSL has no internet**, so Ansible-over-`/mnt/c` and tofu provider downloads fail there. State is **local** (`kubernetes/infra/**/terraform.tfstate`). **Exception since 2026-12-27:** the `infra/dev-workers` and `infra/runners` states, and cloudlab's `ci-runners` state, were moved (not copied) to dev-worker-4, `~/vm-apply-20261227/{ailab,cloudlab}/kubernetes/infra/<module>/terraform.tfstate` (a second copy is on dev-operator, ex-operator-1, `~/tofu-state-20261227/`). The workstation copies are renamed `terraform.tfstate.moved-to-dev-worker-4-20261227`, so a plan of those modules on the workstation starts from no state (`docs/runbooks/dev-workers.md` § State and known plan lines).
 
 ## Reaching the cluster (easy to hit the WRONG one)
 - `kubectl` default context is **`home-lab`, a DIFFERENT k3s cluster**. For ailab use **`kubectl --context admin@ai`** (merged into `~/.kube/config`) or `KUBECONFIG=kubernetes/infra/_out/kubeconfig`.
 - Prometheus is distroless (no shell) → `kubectl --context admin@ai -n monitoring port-forward svc/kube-prometheus-stack-prometheus 9090:9090`, then curl the HTTP API.
 
 ## Reaching hosts/guests (no Ansible in WSL → paramiko scripts)
-- Proxmox hosts (root): `python scripts/node-ssh.py <192.168.0.2|.3|.4> "<cmd>"`
+- Proxmox hosts (root): `python scripts/node-ssh.py <192.168.2.2|.3|.4> "<cmd>"` (Infra VLAN since C2)
 - LXCs: `python scripts/node-ssh.py <host> "pct exec <ctid> -- <cmd>"`. (`scripts/lxc-exec.py`, the old AI-LXC
   provisioner, was removed 2026-12-08 with the module, ADR 0044.)
 - Runner VMs: `ssh ubuntu@<ip>` · dev-workers: `ssh c4@<ip>` (key `~/.ssh/id_ed25519`)
@@ -53,24 +53,25 @@ gotchas; the source of truth is `docs/decisions/` (ADRs) and `docs/runbooks/`.
 
 ## Inventory (mgmt LAN 192.168.0.0/24)
 
-**`docs/network-plan.md` is the IPAM registry — read it before allocating ANY address.** The LAN is
-shared with the `cloudlab` GPU cluster (`.20`–`.22`, `.26`–`.28`), which is invisible to ailab tooling.
-Free static space: **none** (statics end at `.56`; the router DHCP pool starts at `.57`; `.54`–`.56` are reserved for three more cloud2 CI runners; `.53` frees once a home device's lease on it renews; `.45`/`.46` are reserved, not free, until 2027-01-07). A Kubernetes node's address also goes into `kubernetes/edge/hostnames.yaml` `trusted_sources.exclude` (its pods egress as the node). The `Home` network is really a /23 (`192.168.0.0/23`). The next address needs a release or another pool shrink — see `docs/network-plan.md`.
+**`docs/network-plan.md` is the IPAM registry — read it before allocating ANY address.** The `cloudlab`
+GPU cluster, invisible to ailab tooling, has left this LAN apart from its Windows VM (`.38`): on 2026-12-31 its model-server CTs moved to Infra `192.168.2.26`–`.28` (C2) and its hosts to `192.168.2.20`–`.22` (C3). Their former Home `.20`–`.22` and `.26`–`.28` are allocatable only once `docs/network-plan.md` marks them free.
+Free static space: **only the rows marked free in `docs/network-plan.md`** (`.53`, verified free 2026-12-25; `.23`, free since ci-runner-10's destroy on 2026-12-27, see its row; statics end at `.56`; the router DHCP pool starts at `.57`, applied 2026-12-21; `.54`–`.56` are cloud2's CI runners `cloud-ci-16/17/18`; `.45`/`.46` went to dev-worker-7/8 on 2026-12-27). A Kubernetes node's address also goes into `kubernetes/edge/hostnames.yaml` `trusted_sources.exclude` (its pods egress as the node). A free lab static is in `admin_sources.exclude` too, so it is never an edge admin source (see the `.53` row in `docs/network-plan.md`). The `Home` network is really a /23 (`192.168.0.0/23`). After the free rows, the next address needs a release or another pool shrink — see `docs/network-plan.md`.
 
 | Role | IPs | vmid |
 |---|---|---|
-| Proxmox hosts | ai-node1/2/3 = .2 / .3 / .4 | — |
-| Talos CPs (disks on `qnap-nfs`, ADR 0043) | .41 / .42 / .43 (API VIP .40:6443) | 4001–4003 |
-| GHA / Gitea CI runners | .14 / .15 / .16 / .17 / .18 | 4101–4105 |
-| CI runners | .19 / .31 / .23 | 4106, 4109, 4110 |
-| dev-workers `dev-worker-1..4` (**slot ≠ vmid**: dw3 = vmid 4204, dw4 = vmid 4205) | .8–.11 (user `c4`) | 4201, 4202, 4204, 4205 |
-| Agent nodes (Talos workers running llm-router, llm-router-edge and relay) | .47 / .48 / .49 | 4301–4303 |
+| Proxmox hosts (Infra VLAN 2, `192.168.2.0/24`, since C2 2026-12-30) | ai-node1/2/3 = .2.2 / .2.3 / .2.4 | — |
+| Talos CPs (disks on `qnap-nfs`, ADR 0043; Infra VLAN 2) | .2.41 / .2.42 / .2.43 (API VIP .2.40:6443; the cluster's token issuer stays the string `https://192.168.0.40:6443`) | 4001–4003 |
+| GHA / Gitea CI runners (on the Lab VLAN 3 at `192.168.3.N` since 2026-12-30, C1) | 192.168.3.14 / .15 / .16 / .17 / .18 | 4101–4105 |
+| CI runners (ci-runner-6 / ci-runner-9, on the Lab VLAN 3 since 2026-12-30, C1; ci-runner-10 at .23 retired 2026-12-27) | 192.168.3.19 / 192.168.3.31 | 4106, 4109 |
+| dev-workers `dev-worker-1..4` (**slot ≠ vmid**: dw3 = vmid 4204, dw4 = vmid 4205; all four on the Lab VLAN 3 at `192.168.3.N` since 2026-12-30, C1) | 192.168.3.8 / 192.168.3.9 / 192.168.3.10 / 192.168.3.11 (user `c4`) | 4201, 4202, 4204, 4205 |
+| Operator VM `dev-operator` (created as `operator-1`, renamed 2026-12-28; ai-node2; where the operator session runs instead of the owner's workstation, 2026-12-27; `infra/dev-workers` module, role `operator`, not a dev-worker slot; inventory group `operators`; Infra VLAN 2 since 2026-12-30, C2, net0 tag=2 set by hand) | 192.168.2.13 (user `c4`) | 4210 |
+| Agent nodes (Talos workers running llm-router, llm-router-edge and relay; Infra VLAN 2) | .2.47 / .2.48 / .2.49 | 4301–4303 |
 | Relay-worker pool: Talos worker `relay-worker-1` on ai-node3, label `ailab.io/relay-worker-pool`, taint `dedicated=relay-worker`, gVisor schematic, RuntimeClass `relay-gvisor` (`infra/agent-nodes/relay-workers.tf`; `docs/runbooks/relay-worker-capacity.md`; KubeVirt spike `docs/runbooks/relay-worker-kubevirt-feasibility.md`) | .52 | 4304 |
-| Reviewer VMs (out-of-band, not in tofu) | .24 / .25 | 4501–4502 |
-| ~~AI LLM LXCs~~ retired 2026-12-08 (ADR 0044); **`.45` / `.46` stay reserved until 2027-01-07** | .45 / .46 | 5002–5003 (gone) |
-| registry LXC (node3; the old CT 5004 on node1 was archived and destroyed 2026-11-22) | .36 | 5005 |
-| Edge ingress VIP (MetalLB pool `edge`, Caddy `edge-proxy`; WAN 443 forwarded here; `docs/standards/edge-ingress.md`) | .51 | — |
-| Cloud CI runner VMs (`cloud-ci-1..15` on **cloudlab** cloud1 ×5 / cloud2 ×3 / cloud3 ×7, all in service, `cloud-ci-6` included; opportunistic, offline at night by design; `../cloudlab/kubernetes/infra/ci-runners`, ailab `just cloud-runners`, ADR 0032) | .32 / .33 / .29 / .37 / .39 (cloud1) · .13 / .44 / .50 (cloud2) · .34 / .35 / .30 / .5 / .6 / .7 / .12 (cloud3) | 6101–6115 |
+| Reviewer VMs (Lab VLAN 3 since 2026-12-30, C1; net0 tag=3 set by hand: out-of-band, not in tofu) | 192.168.3.24 / 192.168.3.25 | 4501–4502 |
+| dev-workers `dev-worker-5` / `dev-worker-6` (ai-node1 / ai-node2, 2026-12-27; created as `dev-worker-7` / `dev-worker-8`, renamed 2026-12-28 by owner decision; slots 7/8 are retired) — the addresses of the AI LLM LXCs retired 2026-12-08 (ADR 0044), whose rollback window the owner ended on 2026-12-27; both on the Lab VLAN 3 at `192.168.3.N` since 2026-12-30, C1 | 192.168.3.45 / 192.168.3.46 (user `c4`) | 4207, 4208 |
+| registry LXC (node3; the old CT 5004 on node1 was archived and destroyed 2026-11-22). On **Infra** (VLAN 2) since 2026-12-30 (C2) | 192.168.2.36 | 5005 |
+| Edge ingress VIP (MetalLB pool `edge-infra`, Caddy `edge-proxy`; WAN 443 forwarded here; LAN name `edge-vip.lan`; `docs/standards/edge-ingress.md`) | .2.51 | — |
+| Cloud CI runner VMs (`cloud-ci-1..18` on **cloudlab** cloud1 ×5 / cloud2 ×5 / cloud3 ×7; on cloud2, `cloud-ci-9` was retired 2026-12-27 (its `.13` is dev-operator) and on the Lab VLAN 3 (`192.168.3.N`, the same host numbers, C1) are cloud2's five (`cloud-ci-18`, created 2026-12-26, ADR 0032, since 2026-12-29; `cloud-ci-10/11/16/17` since 2026-12-30), cloud1's five and cloud3's seven (since 2026-12-30); opportunistic, offline at night by design; `../cloudlab/kubernetes/infra/ci-runners`, ailab `just cloud-runners`, ADR 0032) | 192.168.3.32 / .33 / .29 / .37 / .39 (cloud1) · 192.168.3.44 / .50 / .54 / .55 / .56 (cloud2) · 192.168.3.34 / .35 / .30 / .5 / .6 / .7 / .12 (cloud3) | 6101–6118 (no 6109) |
 | Cloud Windows 11 Pro VM `constantin-win-01` (**cloudlab** cloud3; RDP as `c4` with the `af/estate/cloudlab-win11` password, key-only SSH `ssh c4@192.168.0.38`; `../cloudlab/kubernetes/infra/windows-vm`) | .38 | 6201 |
 
 > **Renumbering a guest takes THREE edits**: the guest (netplan), the tofu variable, AND the Proxmox

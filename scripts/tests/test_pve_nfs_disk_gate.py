@@ -18,6 +18,7 @@ fake /etc/pve (qemu-server confs and storage.cfg), a fake /proc/self/mountinfo a
     replaces a real outcome. An empty export stays "failed" even when the last check's read is cut off, a probe that
     overran its whole limit stays "timed out", and a hang that only the budget ever cut reads "timed out: the wait
     budget ran out first" (the race that flaked test_an_empty_export_is_not_ready under CPU load);
+  * the budget is counted by the host's uptime: a correction of the wall clock during the boot does not move it;
   * on a timeout it exits 1 with a WARNING (priority warning under systemd) and hands over; ready = exit 0;
   * the drop-in runs the gate as a "-" ExecStartPre with the role's settings, and the role wiring.
 
@@ -270,6 +271,43 @@ class Gate(unittest.TestCase):
         self.assertEqual(0, self.run_gate(), self.out)
         self.assertEqual(["status --storage qnap-nfs"], self.calls())
         self.assertRegex(self.out, r"qnap-nfs ready after [01]s")
+
+    # ---- the budget's clock: the host's uptime, not the wall clock ----
+    def uptime_moves(self, later, mounts):
+        """A host that is up for 100 s, and for `later` once the gate has asked PVE to activate the storage."""
+        uptime = self.tmp / "uptime"
+        uptime.write_text("100.90 1.00\n", encoding="utf-8", newline="\n")
+        (self.tmp / "line").write_text(self.mount_line(self.qnap) if mounts else "", encoding="utf-8", newline="\n")
+        self.pvesm.write_text(f'#!/usr/bin/env bash\ncat "{(self.tmp / "line").as_posix()}" >> "$MOUNTINFO_FILE"\n'
+                              f'echo "{later} 1.00" > "$UPTIME"\n', encoding="utf-8", newline="\n")
+        return uptime.as_posix()
+
+    def test_the_wait_is_counted_by_the_uptime(self):
+        self.vm(4001, *CP)
+        self.image("4001/vm-4001-disk-0.raw")
+        self.assertEqual(0, self.run_gate(wait_s=60, UPTIME=self.uptime_moves("140.20", mounts=True)), self.out)
+        self.assertRegex(self.out, r"qnap-nfs ready after 40s")
+
+    def test_the_budget_ends_by_the_uptime(self):
+        self.vm(4001, *CP)
+        self.assertEqual(1, self.run_gate(wait_s=20, UPTIME=self.uptime_moves("121.00", mounts=False)), self.out)
+        self.assertIn("qnap-nfs not ready after 21s", self.out)
+        self.assertLess(self.elapsed, 10)
+
+    def test_the_wall_clock_counts_nowhere(self):
+        code = [l for l in SCRIPT.read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#")]
+        self.assertEqual([], [l for l in code if re.search(r"\b(EPOCH)?SECONDS\b|\bEPOCHREALTIME\b|date \+%s", l)])
+
+    def test_without_an_uptime_it_does_not_wait(self):
+        self.vm(4001, *CP)
+        for text in (None, "", "soon\n"):
+            with self.subTest(text):
+                uptime = self.tmp / "no-uptime"
+                if text is not None:
+                    uptime.write_text(text, encoding="utf-8", newline="\n")
+                self.assertEqual(1, self.run_gate(wait_s=20, UPTIME=uptime.as_posix()), self.out)
+                self.assertIn("no-uptime does not say how long this host is up; not waiting", self.out)
+                self.assertLess(self.elapsed, 5)
 
     def test_times_out_hands_over_and_says_how_to_recover(self):
         self.vm(4001, *CP)

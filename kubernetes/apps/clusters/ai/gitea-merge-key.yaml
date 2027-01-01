@@ -1,0 +1,22 @@
+# The key that signs the forge's merges: an empty Secret and the Job that fills it once, in the cluster
+# (kubernetes/apps/apps/gitea/merge-key; docs/runbooks/gitea-merge-signing.md).
+#
+# Its own unit, wait:false: once there is a key, a run of the Job that fails holds nothing. WITHOUT a key it does hold the layer
+# `apps` and what depends on it: HelmRelease gitea reads the key's fingerprint from the Secret (valuesFrom) and waits for it,
+# and `apps` waits for that release (the runbook, "If the key does not come"). No dependsOn: the namespace comes from `apps`,
+# which must not be waited for. On a new cluster the apply fails until the namespace is there, and is tried again.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: gitea-merge-key
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 1m
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/apps/gitea/merge-key
+  prune: true
+  wait: false

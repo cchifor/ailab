@@ -15,23 +15,43 @@
 
 # systemd-resolved serves /etc/hosts (ReadEtcHosts=yes, the default) and re-reads it when it changes,
 # to host processes through 127.0.0.53 and to containers through the extra stub below.
-- name: Pin the edge LAN hosts to the VIP in /etc/hosts
+#
+# Pinned in BOTH files, as roles/openbao_agent does. The Proxmox cloud-init user-data carries
+# `manage_etc_hosts: true`, so cloud-init rewrites /etc/hosts from /etc/cloud/templates/hosts.debian.tmpl
+# on every boot: a block in /etc/hosts alone is gone after the next reboot, and until the next converge
+# the runner resolves the edge hosts through public DNS (Cloudflare) again. The template block survives
+# reboots; the /etc/hosts block makes the pin live now.
+- name: Pin the edge LAN hosts to the VIP (/etc/hosts now, the cloud-init hosts template for every boot)
   ansible.builtin.blockinfile:
-    path: /etc/hosts
+    path: "{{ item }}"
     marker: "# {mark} lan_direct_dns: kubernetes/edge/lan-hosts.json (ansible/roles/lan_direct_dns)"
     # One line per name: on a shared line resolvers report the FIRST name as every name's canonical one.
     block: |-
       {% for h in lan_direct_dns_doc.hosts %}
       {{ lan_direct_dns_doc.vip }} {{ h }}
       {% endfor %}
+    create: false # the Ubuntu cloud image ships the template; a host without cloud-init is not one of ours
     state: present
+  loop:
+    - /etc/hosts
+    - /etc/cloud/templates/hosts.debian.tmpl
   when: lan_direct_dns_enabled | bool
+
+# blockinfile fails on a missing path even with state: absent, so the removal reads the template's
+# existence first: switching the role off must work on any host the play reaches.
+- name: Find the cloud-init hosts template (for the removal)
+  ansible.builtin.stat:
+    path: /etc/cloud/templates/hosts.debian.tmpl
+  register: lan_direct_dns_tmpl
+  when: not (lan_direct_dns_enabled | bool)
 
 - name: Remove the edge LAN hosts block when disabled
   ansible.builtin.blockinfile:
-    path: /etc/hosts
+    path: "{{ item }}"
     marker: "# {mark} lan_direct_dns: kubernetes/edge/lan-hosts.json (ansible/roles/lan_direct_dns)"
     state: absent
+  # The loop is templated before `when`, so an enabled run (stat skipped) must template too.
+  loop: "{{ ['/etc/hosts'] + (['/etc/cloud/templates/hosts.debian.tmpl'] if (lan_direct_dns_tmpl.stat.exists | default(false)) else []) }}"
   when: not (lan_direct_dns_enabled | bool)
 
 - name: Ensure the systemd-resolved drop-in directory exists
@@ -83,6 +103,14 @@
   changed_when: false
   failed_when: lan_direct_dns_doc.vip not in lan_direct_dns_check.stdout
   when: lan_direct_dns_enabled | bool
+
+# The block that survives the next boot: the template carries the same pin. (Check mode writes nothing.)
+- name: The cloud-init hosts template pins the router to the VIP
+  ansible.builtin.command: grep -qxF -- "{{ lan_direct_dns_doc.vip }} router.chifor.me" /etc/cloud/templates/hosts.debian.tmpl
+  changed_when: false
+  when:
+    - lan_direct_dns_enabled | bool
+    - not ansible_check_mode
 
 - name: The resolved stub listens on the docker bridge
   ansible.builtin.command: ss -H -lnu

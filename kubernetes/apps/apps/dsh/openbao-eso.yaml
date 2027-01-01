@@ -103,7 +103,8 @@ spec:
 # -- and an ExternalSecret that can never sync is NotReady FOREVER. The `apps` Flux Kustomization
 # runs wait:true, so from 2026-09-10T15:44Z this one object failed the whole apps health check every
 # 5 minutes (lastAppliedRevision stuck at d965063 while newer manifests were still being applied)
-# and held edge-connector (cloudflared) and agentforge-tenants in DependencyNotReady for a day.
+# and held edge-connector (the Tailscale subnet router, removed since) and agentforge-tenants in
+# DependencyNotReady for a day.
 # That is exactly the "a not-Ready thing must never wedge the layer" rule openbao.yaml,
 # agentforge-tenants.yaml and agentforge/db-migrate.yaml already state.
 #

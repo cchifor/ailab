@@ -109,6 +109,7 @@ class WorkloadTests(unittest.TestCase):
         self.assertIn("docker compose", vm["volumes"][3]["cloudInitNoCloud"]["userData"])
         cnp = docs[3]["spec"]
         self.assertIn("192.168.0.0/23", cnp["egressDeny"][0]["toCIDR"])
+        self.assertIn("192.168.3.0/24", cnp["egressDeny"][0]["toCIDR"])  # the Lab VLAN (C1): the moved guests
         # Guest DNS reaches Cilium as the untranslated kube-dns ClusterIP: only a /32 toCIDR rule, DNS
         # port and DNS-proxy rules only, admits it.
         dns_cidr = [r for r in cnp["egress"] if "toCIDR" in r]
@@ -166,7 +167,7 @@ class WorkloadTests(unittest.TestCase):
         meta = json.loads(self.render()["workload-metadata.json"])
         self.assertEqual(meta["kube_dns_cluster_ip"], BUNDLE["cluster_dns"]["cluster_ip"])
         # A wrong or estate address must never become a DNS allow rule.
-        for bad in ("not-an-ip", "8.8.8.8", "192.168.0.1", "100.100.100.100", None):
+        for bad in ("not-an-ip", "8.8.8.8", "192.168.0.1", "192.168.3.8", "100.100.100.100", None):
             with self.subTest(bad), self.assertRaisesRegex(BundleError, "cluster_ip"):
                 workload.render(evidence(), LAUNCHER, "#cloud-config\n", bad)
         # Pins without the value refuse to render instead of shipping a rule that never matches.

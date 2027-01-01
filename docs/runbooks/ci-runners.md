@@ -12,6 +12,80 @@ See ADR 0013. IaC: `kubernetes/infra/runners/` (VMs) + `ansible/roles/github_run
 | Registration | Ephemeral, GitHub App auth → `ephem-<host>-<epoch>-<8hex>`, one job per cycle |
 | Toolchain | Docker CE + Compose v2.31.0 + Buildx, uv, k6, Node 20, plus the system packages jobs expect (`github_runner_ci_job_packages`: Playwright's browser libraries for jobs that run Playwright on the host, build-essential, postgresql-client, ffmpeg, …) |
 
+## Naming, pools and monitoring
+
+*(2026-12-27. The rest of this runbook predates it in places; where they differ, this section wins.)*
+
+**Two pools, two names.** Every Gitea Actions runner of the estate belongs to one of them:
+
+| | `ci-runner` pool | `cloud-ci` pool |
+|---|---|---|
+| Members | `ci-runner-N`, 24/7 | `cloud-ci-N`, opportunistic: powered off by cloud-power when its Auto OFF is enabled (ADR 0032). Auto OFF has been disabled since 2026-12-21, and the owner keeps it so (2026-12-27), so the pool runs 24/7 for now |
+| Where | ai-node1..3 (this cluster) | cloud1..3 (the cloudlab cluster) |
+| VMs (OpenTofu) | `kubernetes/infra/runners/` (no recipe; one runner per apply, from its saved plan: `tofu -chdir=kubernetes/infra/runners plan -target=<that runner's addresses> -out=<name>.tfplan`, read all of it, then `tofu -chdir=kubernetes/infra/runners apply <name>.tfplan`, §3 below and `docs/runbooks/dev-workers.md`, "VLAN move (C1)", steps 6 and 7; the state is on dev-worker-4 since 2026-12-27, see CLAUDE.md) | `../cloudlab/kubernetes/infra/ci-runners/` (one runner per apply, from its saved plan: cloudlab `just ci-runners-plan <name>` saves that runner's plan and shows it, read all of it, then `just ci-runners-apply <name>` applies only that saved plan, and refuses it once it is stale; the state is on dev-worker-4 since 2026-12-27) |
+| Configure + register (Ansible) | `just runners` (base toolchain), then `just gitea-runners` | `just cloud-ci` (`just cloud-runners` is its old name, kept as an alias) |
+| Inventory group | `github_runners` + `gitea_runners` | `cloud_gitea_runners` |
+| Prometheus scrape job | `ci-runner-node` (`ci-runners-node.yaml`) | `ci-runner-cloud` (`ci-runners-cloud.yaml`) |
+| Alerts | `CIRunner*` (`ci-runners-rules.yaml`) | `CloudCIRunner*` (`ci-runners-cloud-rules.yaml`, gated on the cloud host being up) |
+| Both pools | Gitea-side status: `ci-runners-gitea-rules.yaml`. Dashboards: "AI Lab Fleet", row "CI Runners", and "CI Runners" (every runner, its Gitea status, the queue) | |
+| vmid | 4100 + N | 6100 + N |
+
+**One name per runner, everywhere.** A runner's name is `<pool>-<N>` and it is the same string as:
+the Proxmox VM name, the guest hostname, the Ansible inventory host, the Gitea runner name
+(`gitea_runner_name` defaults to `inventory_hostname`), the `hostname:` of its address in the scrape
+Endpoints (copied into the Prometheus label `nodename`), and so the Grafana legend and every alert.
+The alert rules join Gitea's view to the VM's on that name, so a mismatch is not cosmetic:
+`CIRunnerTargetNameMismatch` fires when a host reports another name than its Endpoints entry declares,
+`CIRunnerTargetUnnamed` when an address has no `hostname:`. A number is never reused: `ci-runner-7` and
+`-8` are retired, `ci-runner-10` and `cloud-ci-9` were retired on 2026-12-27 (owner), and a rebuilt
+runner keeps its name (a Gitea rename means a new registration).
+
+**`cloud-ci`, not "cloud runners".** The pool and its members are `cloud-ci`. The recipe that configures
+them is `just cloud-ci` / `just ping-cloud-ci`; the old `cloud-runners` names remain as aliases. These
+keep their names on purpose, because renaming them buys nothing and costs state or history:
+cloudlab's module directory `kubernetes/infra/ci-runners` and its `ci-runners-*` recipes (the module's
+local state lives in that directory, and on cloudlab these are its only runners), the tofu `for_each`
+keys (a key change is a destroy and re-create of the VM), the Gitea registrations (a rename is a new
+runner id, which breaks the rerun watchdog's loss correlation), the inventory group `cloud_gitea_runners`
+and the playbook `ansible/cloud-runners.yml` (internal; the recipe is the entry point), and the
+Prometheus job `ci-runner-cloud` (a new job name splits every series' history).
+
+**Adding a runner** (either pool), in one change where the repo allows:
+1. Allocate the address in `docs/network-plan.md`; add the VM to its tofu map under its name; plan that one VM
+   into a saved plan, read it, and apply that file (§3 here; cloudlab `just ci-runners-plan <name>`, then
+   `just ci-runners-apply <name>`).
+2. Add it to the inventory group under the same name; converge (`just gitea-runners` or `just cloud-ci -l <name>`).
+3. Add its address with `hostname: <name>` to `ci-runners-node.yaml` or `ci-runners-cloud.yaml`. Skipping
+   this leaves a runner that takes jobs with no node alerts and no panel: `CIRunnerUnmonitored` fires
+   after 30 minutes.
+
+**Taking a runner out.** Retire: destroy the VM, remove its address, and delete its Gitea registration
+(otherwise `CIRunnerOrphanRegistration`). Quarantine (out for now, coming back): stop the VM with
+`started = false`, remove the address, keep the registration, and add the runner with its reason to
+`ci_runner:quarantined` in `ci-runners-gitea-rules.yaml`. Nobody is quarantined today. The last was
+`cloud-ci-9`, out since 2026-11-17 with bad RAM on cloud2 (ailab#1824, cloudlab#69) and retired on 2026-12-27:
+its VM 6109 was destroyed and its Gitea registration (id 93) deleted, and its entry left the list.
+`CIRunnerQuarantinedOnline` fires if a quarantined runner polls Gitea again.
+
+**Only org runners are watched.** ci-rerun-watchdog lists the org's runners, so a repo-scoped or
+instance-level runner is invisible to every alert below, and nothing here says which host it runs on.
+Register runners at the org level. On 2026-12-27 the audit found `dsh-conductor-ci-runner-1` (repo-scoped to
+cchifor/dsh-team-conductor) only by its registration: it was a second act_runner unit,
+`gitea-dsh-runner.service`, on ci-runner-1. The owner deleted the registration at 10:20Z, and the unit
+was stopped and disabled with no job running (its files are kept).
+
+**Stale-runner alerts** (`ci-runners-gitea-rules.yaml`, from Gitea's view, published by ci-rerun-watchdog,
+the one service whose token may list org runners): `CIRunnerOfflineInGitea` (VM up, daemon not polling),
+`CIRunnerNotRegisteredInGitea`, `CIRunnerUnmonitored`, `CIRunnerIdleWhileJobsQueued` (polls but takes
+no work), `CIRunnerJobStuck` (one job past the 4h30m cap), `CIRunnerPausedWhileJobsQueued`,
+`CIRunnerDuplicateRegistration`, `CIRunnerOrphanRegistration`, `CIRunnerQuarantinedOnline`,
+`CIJobsQueuedNoRunnerCanTake`, `CIRunnerPoolDown` (critical: jobs wait and no runner is online), and
+`CIRunnerStatusStale` / `CIRunnerStatusMissing` for the input itself. None fires on a planned OFF of the
+cloud pool, and none reads a clock: they key on what is up, so they stay right whether or not
+cloud-power's Auto OFF is enabled (it has been disabled since 2026-12-21). The file's header says why,
+rule by rule. A cloudlab host under ADR 0032's 30 GiB MemAvailable floor is `CloudHostMemoryUnderFloor`
+(`ci-runners-cloud-rules.yaml`).
+
 ## 1. Create the GitHub App (one-time)
 1. GitHub → Settings → Developer settings → **GitHub Apps → New GitHub App**. Name it (e.g.
    `ailab-ci-runners`). Webhook: **uncheck Active**. Permissions → **Repository**:
@@ -39,12 +113,27 @@ Prereq: the `qnap-nfs` datastore must have the **import** content type enabled (
 disks `import_from` it — PVE rejects importing from an `iso`-typed source, and the file must end in
 `.qcow2`/`.raw` (not `.img`). Enable it via the UI, or:
 `pvesm set qnap-nfs --content backup,vztmpl,iso,images,import`.
+
+**One runner per apply, from its saved plan; never a bare `tofu apply`.** No recipe covers this module (`just
+runners` is the Ansible step in §4). A runner is on `Lab` only once its name is in `lab_vlan_guests` (`lab-vlan.tf`; C1,
+`docs/runbooks/dev-workers.md`, "VLAN move (C1)"): every other entry is its Home values, so a plan changes no unmoved
+runner's network, and a runner's move is its list PR, then this saved plan. Run it from the checkout that holds the state
+(dev-worker-4 since 2026-12-27; `docs/runbooks/dev-workers.md`, "State and known plan lines"). Plan the one runner into
+a file, read all of it, and apply that file straight after: for a new runner, its VM and its
+`terraform_data.enable_guest_agent` step (and the image download, once); for one that exists, only its change, and
+no `vlan_id` line unless the plan is that runner's own move (any other, do not apply). If the apply fails or is
+interrupted, delete the file, plan again and read that before any retry.
 ```bash
 cd kubernetes/infra/runners
 cp terraform.tfvars.example terraform.tfvars   # set pve_api_token + runner_ssh_public_key
 tofu init
-tofu plan
-tofu apply        # downloads the Ubuntu image once (qnap-nfs), creates the new runner VMs
+tofu plan                                      # the whole module: read only, never applied
+N='<name>'                                     # the one runner: its key in runner_nodes, e.g. ci-runner-2
+tofu plan -target="proxmox_virtual_environment_vm.runner[\"$N\"]" \
+  -target="terraform_data.enable_guest_agent[\"$N\"]" -out="$N.tfplan"
+tofu show "$N.tfplan"                          # read all of it: that runner's create or change, nothing else
+tofu apply "$N.tfplan"                         # that saved plan only (a create downloads the Ubuntu image once)
+rm "$N.tfplan"
 tofu output runner_vms
 ```
 
@@ -524,10 +613,11 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
     min at the defaults). A `stuck` fstrim can outlast any tail; see "Residual risk".
     Every window plus its tail ends by 05:30, and windows on one node are at least a tail apart: they end
     by 05:25 and sit 5 min apart. The role default, 00:00-05:25 every day, is for a runner without one.
-    - ai-node1: ci-runner-1 00:00-01:25, ci-runner-4 01:30-03:10, ci-runner-9 04:15-05:25 **except
-      Sundays**.
-    - ai-node2: ci-runner-2 00:00-01:45, ci-runner-5 01:50-03:35, ci-runner-10 03:40-05:25.
-    - ai-node3: ci-runner-3 00:00-01:45, ci-runner-6 01:50-03:35.
+    - ai-node1: ci-runner-1 00:00-01:25, ci-runner-4 01:30-03:10.
+    - ai-node2: ci-runner-2 00:00-01:45, ci-runner-5 01:50-03:35 (ci-runner-10, 03:40-05:25, retired
+      2026-12-27).
+    - ai-node3: ci-runner-3 00:00-01:45, ci-runner-6 01:50-03:35, ci-runner-9 04:15-05:25 **except
+      Sundays** (on ai-node3 since 2026-11-26; it kept its ai-node1 window).
   - **Days, and the registry trim on ai-node1.** (History: that unit went with CT 5004 on 2026-11-22; the registry
     is CT 5005 on ai-node3, trimmed by that host's nightly sweep. ci-runner-9 still skips Sundays; the text below
     explains `gitea_runner_fstrim_days`.) The node's weekly registry LXC trim
@@ -718,13 +808,15 @@ Extra act_runners on the **cloudlab** Proxmox cluster (cloud1, cloud2 and cloud3
 the same jobs. cloud2 hosts runners only since its BIOS SVM was enabled on 2026-10-04 (Gigabyte TRX40
 AORUS MASTER: Tweaker → Advanced CPU Settings → SVM Mode, **default Disabled** — a CMOS clear or
 Load Optimized Defaults turns it off again; the cloudlab runbook has the check). The cloud
-hosts are **powered off at night by a human**, so these runners are `offline` in Gitea for hours
-every day **by design** — nothing registers or deregisters at runtime: act_runner registration is
-persistent, Gitea only hands a task to a runner that polls, and a runner is `offline` one minute
-after its last poll and back the minute the VM boots (`onboot`, `Restart=always`).
+hosts are **powered off by cloud-power when its Auto OFF is enabled**, or on request, so these runners
+can be `offline` in Gitea for hours **by design** (Auto OFF has been disabled since 2026-12-21 and the
+owner keeps it so, 2026-12-27: the pool runs 24/7 for now) — nothing registers or deregisters at
+runtime: act_runner registration is persistent, Gitea only hands a task to a runner that polls, and a
+runner is `offline` one minute after its last poll and back the minute the VM boots (`onboot`,
+`Restart=always`).
 
-**Where things live.** VMs: `../cloudlab/kubernetes/infra/ci-runners` (`just ci-runners-plan|apply`
-there; vmids 61xx, IPs in `docs/network-plan.md`). Config + registration: **this repo**,
+**Where things live.** VMs: `../cloudlab/kubernetes/infra/ci-runners` (`just ci-runners-plan <name>` saves and shows
+one runner's plan, and `just ci-runners-apply <name>` applies only that saved plan, there; vmids 61xx, IPs in `docs/network-plan.md`). Config + registration: **this repo**,
 `ansible/cloud-runners.yml` → `just cloud-runners` (`inventory/hosts.yml` group
 `cloud_gitea_runners`, `group_vars/cloud_gitea_runners.yml`). The group is deliberately NOT a child
 of `github_runners`/`gitea_runners`: `just runners`, `just gitea-runners` and
@@ -732,7 +824,7 @@ of `github_runners`/`gitea_runners`: `just runners`, `just gitea-runners` and
 it; `--include-cloud` lists them as info. Monitoring: job `ci-runner-cloud`
 (`ci-runners-cloud.yaml`, one Service+Endpoints per cloud host carrying a `cloud_host` label) with
 rules **gated on the host being up** (`ci-runners-cloud-rules.yaml`) — the 24/7 rules would page
-every evening.
+at every OFF.
 
 **The roles, minus the GitHub agent.** `github_runner` runs for its base toolchain only
 (`github_runner_agent_enabled: false` skips `tasks/agent.yml`: no App key, no ephemeral wrapper, no
@@ -784,8 +876,8 @@ global — do NOT lower it, a >2 min infra-pg stall would reap every live job). 
 `ci-rerun-watchdog` (`kubernetes/apps/apps/ci-rerun-watchdog/`, deployed 2026-09-23, ailab#839) re-runs
 a run's failed jobs once when the failure is correlated with the loss of the cloud runner it ran on
 (its own observation of the runner going offline, within a bounded window) and the run is still the
-current head of its open PR / branch; re-queued jobs go to whichever labelled runner is online (at
-the nightly power-off, necessarily an ailab one). **It is in SHADOW mode (`DRY_RUN=true`) for its
+current head of its open PR / branch; re-queued jobs go to whichever labelled runner is online (while
+the cloud pool is powered off, necessarily an ailab one). **It is in SHADOW mode (`DRY_RUN=true`) for its
 first week**: it logs `would-rerun …` and counts `ci_rerun_watchdog_reruns_total{mode="dry_run"}`
 but POSTs nothing, so until the `DRY_RUN=false` PR lands a lost job still needs a MANUAL rerun:
 `POST /api/v1/repos/{o}/{r}/actions/runs/{run}/rerun-failed-jobs` (201; the run id is in the commit
@@ -795,8 +887,9 @@ cm ci-rerun-watchdog-state -p '{"data":{"disabled":"true"}}'` (next scan, ≤ 60
 `ci_rerun_watchdog_*` metrics; `CIRerunWatchdogScanStale` / `…Missing` fire when it stops scanning.
 
 **Reading an `offline` `cloud-ci-*`.** Check whether the host is up first (`up{job="cloud-node"}`
-or cloudlab `just power-status`). Host down = nightly state, nothing to do. Host up + runner offline
-= `CloudCIRunnerDownWhileHostUp` territory: `qm status <vmid>` on the host, then the daemon.
+or cloudlab `just power-status`). Host down = a planned OFF (Auto OFF enabled, or on request),
+nothing to do. Host up + runner offline = `CloudCIRunnerDownWhileHostUp` territory: `qm status <vmid>`
+on the host, then the daemon.
 **Quarantining a runner that corrupts jobs.** Symptom: one `cloud-ci-N` fails jobs the rest of the
 pool passes, with host-level errors rather than test failures: git `inflate: data stream error
 (incorrect data check)`, segfaults (`exit code: 139`) in npm, pip or python, and checkout failing
@@ -806,11 +899,16 @@ task's outcome in `GET /repos/{o}/{r}/actions/tasks`, then compare failure rates
 To quarantine: `sudo systemctl stop gitea-act-runner` on the VM. It stops taking jobs at once and lets
 a running job finish for up to 10 minutes (`shutdown_timeout: 10m`, `TimeoutStopSec=11min`, #745);
 a longer job is killed, so stop it while the runner is idle if you can;
-then set `started = false` on it in cloudlab `runner_nodes` and `just ci-runners-apply` (VM off and
-not booted with its host; disk and registration kept); and comment its address out of
+then set `started = false` on it in cloudlab `runner_nodes`, `just ci-runners-plan <name>` (only `started` and
+`on_boot` `true -> false`) and `just ci-runners-apply <name>`, which applies that saved plan (VM off and not booted
+with its host; disk and registration kept); and comment its address out of
 `ci-runners-cloud.yaml` and its entry out of `inventory/hosts.yml` in one ailab PR, or `CloudCIRunnerDownWhileHostUp`
 fires. Undo all three together after a clean memory test of the host. cloud-ci-6 was quarantined
 this way on 2026-09-24 (#848).
+
+During C1 (`docs/runbooks/dev-workers.md`, "VLAN move (C1)"): a runner that is not in cloudlab's `lab_vlan_guests`
+keeps its Home entry, so its quarantine plan shows only the `started` and `on_boot` lines above and no `vlan_id` line.
+A plan with a `vlan_id` line is applied only as that runner's move.
 
 **A runner whose root filesystem has died** (seen on cloud-ci-5 and cloud-ci-7, 2026-10-12).
 - **Symptoms:**
@@ -830,15 +928,18 @@ this way on 2026-09-24 (#848).
      - In this order:
        1. `qm stop <vmid>`, and check that `qm status` says `stopped`. The module sets `stop_on_destroy = false`, so destroying a running guest is a graceful shutdown, and a guest hung in the initramfs never answers it.
        2. If the runner is quarantined, restore its `started = true`, inventory entry and Endpoints address (the quarantine paragraph above). With `started = false` the guest-agent hook cannot reach the VM, and the playbook has no host to run on.
-       3. Plan from a cloudlab checkout at `main`. The state and `terraform.tfvars` are local (both gitignored) to the cloudlab checkout that holds them. A worktree needs `tofu init -backend-config=path=<that checkout>/kubernetes/infra/ci-runners/terraform.tfstate`, `-var-file` on every plan, and a copy of that checkout's `.env`, because the guest-agent hook runs `scripts/node-ssh.py` from the worktree. Remove the copy afterwards.
-       4. Run a plain `plan` first. The only drift allowed is `started = false -> true` on the dead VM, because step 1 stopped it. Never apply that plan: it would only start the hung guest again.
-       5. Then plan the replacement and apply that saved plan. A bare `apply` re-plans without the `-replace`:
+       3. Plan from a cloudlab checkout at `main`. The state and `terraform.tfvars` are local (both gitignored) to the cloudlab checkout that holds them. Since 2026-12-27 the state is in the checkout on dev-worker-4 (CLAUDE.md), not the workstation's. A worktree needs `tofu init -backend-config=path=<that checkout>/kubernetes/infra/ci-runners/terraform.tfstate`, `-var-file` on every plan, and a copy of that checkout's `.env`, because the guest-agent hook runs `scripts/node-ssh.py` from the worktree. Remove the copy afterwards.
+       4. Run a plain `plan` of that runner first (`-target` on its two addresses, as in step 5). The only drift allowed is `started = false -> true` on the dead VM, because step 1 stopped it. Never apply that plan: it would only start the hung guest again.
+       5. Then plan the replacement of that runner only and apply that saved plan. A bare `apply` re-plans without the `-replace`, and the whole module:
           ```bash
           T=<that checkout>/kubernetes/infra/ci-runners
-          tofu plan -var-file="$T/terraform.tfvars" -replace='proxmox_virtual_environment_vm.runner["cloud-ci-N"]' -out=ci-N.tfplan
+          tofu plan -var-file="$T/terraform.tfvars" -replace='proxmox_virtual_environment_vm.runner["cloud-ci-N"]' \
+            -target='proxmox_virtual_environment_vm.runner["cloud-ci-N"]' -target='terraform_data.enable_guest_agent["cloud-ci-N"]' \
+            -out=ci-N.tfplan
           # must be "2 to add, 0 to change, 2 to destroy": that VM and terraform_data.enable_guest_agent["cloud-ci-N"]
           tofu apply ci-N.tfplan
           ```
+          During C1 the new VM is created where the tree puts it: on `Home` (its entry), or on `Lab` (`vlan_id = 3`, `192.168.3.N/24`) once its name is in `lab_vlan_guests`, and then with that move's follow-ups (`docs/runbooks/dev-workers.md`, "VLAN move (C1)").
      - The new VM has a new MAC and new SSH host keys, and no guest agent until the role installs it. So the first pin is provisional:
        - on the cloud host, `ip neigh show <ip>` must show the new `net0` MAC;
        - `ssh-keyscan` from the host and from the workstation must return the same key;
@@ -870,7 +971,9 @@ being device FLUSHes on the NVMe the node's etcd member uses. The trade-off: a *
 writes. Runner disks are rebuildable, and no power loss is assumed.
 
 **Applying a cache change.** QEMU takes it only on a full stop/start, and `reboot_after_update = false` keeps
-`tofu apply` from bouncing every runner at once. So apply, then for **one runner at a time**:
+`tofu apply` from bouncing every runner at once. Apply it one runner at a time, each from its saved plan (§3), and
+during C1 the plan has no `vlan_id` line (one with it is applied only as that runner's move). Then, for
+**one runner at a time**:
 1. Pause it in Gitea (Disable runner; or the operator's one-shot-token script). Wait until it has no running task.
 2. On its host, run `qm shutdown <vmid> --timeout 300 --forceStop 1`, then `qm start <vmid>`. `--forceStop` stops a
    guest that ignores ACPI (a hung docker or a stuck job) after the timeout; without it the VM would stay up on
@@ -911,12 +1014,11 @@ stop/start for each.
   the agent also auto-updates on connect).
 - **App key rotation:** generate a new key on the App, re-encrypt `github-runner.sops.yaml`, `just
   runners`. Revoke the old key.
-- **Rebuild a VM (DR):** `tofu apply` (recreates) → `just runners`. Stateless/ephemeral — no data loss.
-  **Except ci-runner-1:** it also carries the dsh conductor's validation image, its archive and the
-  `dsh-conductor-image-pin` container that keeps the image out of BOTH runners' image prunes
-  (`host_vars/ci-runner-1.yml` exempts it from the Gitea reap and from the GitHub agent's
-  `runner-reclaim.sh`; `ansible/dsh-validator-pin.yml` installs the pin). None of that survives a
-  rebuild and the archive is not IaC — see `dsh.md` § "The conductor validator image pin on ci-runner-1".
+- **Rebuild a VM (DR):** that runner's saved plan and its apply (§3; it recreates the VM) → `just runners`.
+  Stateless/ephemeral — no data loss. During C1 a runner in `lab_vlan_guests` is recreated on `Lab`, and any other on
+  `Home` (`docs/runbooks/dev-workers.md`, "VLAN move (C1)").
+  ci-runner-1's dsh validator image pin is removed in C1 (dsh is retired; `dsh.md` § "The conductor
+  validator image pin on ci-runner-1" has the play and its check), so ci-runner-1 rebuilds like the others.
 - **Teardown:** `tofu -chdir=kubernetes/infra/runners destroy`, then remove the offline runners in the
   GitHub UI.
 
@@ -1083,8 +1185,7 @@ stop/start for each.
   - *Heal by hand* (runner idle — `pgrep -P $(systemctl show -p MainPID --value gitea-act-runner)` empty):
     `sudo systemctl stop gitea-act-runner` (drains a live job) → `sudo docker image prune -af` →
     `sudo systemctl restart docker` → `sudo docker builder prune -af` → `<Y>` is no longer listed →
-    `sudo systemctl start gitea-act-runner`. The persistent `dsh-conductor-image-pin` container on
-    ci-runner-1 is `unless-stopped` and comes back with dockerd. Cost: the runner's warm images and
+    `sudo systemctl start gitea-act-runner`. Cost: the runner's warm images and
     cache (ci-runner-1 on 10-07: 43 GB images + 9.4 GB cache), re-pulled from the registry mirror.
 - **Every job that uses one action (e.g. `actions/setup-node@v5`) fails in 1-2 s on ONE runner with
   `Unable to resolve v5: reference not found`, right after `git clone '…' # ref=v5`** (other jobs pass
@@ -1192,7 +1293,7 @@ stop/start for each.
   apply doesn't wait on a guest agent the minimal cloud image lacks (the role installs it later). The
   static IP comes from cloud-init, so if a VM is unreachable after apply, check cloud-init on the
   console (`qm terminal <vmid>` on the host) and that `runner_ssh_public_key` was set before apply.
-- **`just runners` can't reach a host:** the VM must exist (`tofu apply`) and the `runner_ssh_public_key`
+- **`just runners` can't reach a host:** the VM must exist (§3) and the `runner_ssh_public_key`
   must match `~/.ssh/id_ed25519`; `just ping-runners` to isolate SSH vs config issues.
 - **Canary fails `memory.max`:** the `20-reclaim`/unit drop-ins didn't apply — `systemctl daemon-reload`
   + re-run `just runners`. `MemoryMax` must be `10G` (10737418240 bytes). NB: `MemoryMax=10G` is the
@@ -1204,7 +1305,7 @@ stop/start for each.
   12 GiB, and the `github_runner` role adds an **8 GiB guest swapfile** (`swappiness=10`) so a peak
   spills to the VM's own disk instead of OOM-killing. Verify on a VM: `free -h` shows ~12 GiB+ and an
   8 GiB swap; on the host `qm config <vmid> | grep -E 'memory|balloon'` shows `memory: 24576` +
-  `balloon: 12288`. To re-assert: `tofu apply` (floor) + `just runners` (swap).
+  `balloon: 12288`. To re-assert: the runner's saved plan and its apply (§3; the floor) + `just runners` (swap).
   (The module default is now 10240; see `runner_memory_floating_mib`.)
 - **Stack lanes time out / `du` crawls / swap-in on a runner whose host sits at ~80% RAM (2026-11-16):**
   on such a host pvestatd never inflates a runner above its floor, so the floor IS the working size.

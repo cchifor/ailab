@@ -1,0 +1,14 @@
+# The pinned source, once: each workspace unit (../sdn, ../vm) lists this directory and sets its own namespace, so
+# the two GitRepository objects cannot differ and neither can their commit.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - source.yaml
+components:
+  - ../site
+replacements:
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.plan_commit }
+    targets:
+      - select: { kind: GitRepository, name: relay-agent-iac }
+        fieldPaths:
+          - spec.ref.commit

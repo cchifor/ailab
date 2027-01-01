@@ -68,8 +68,7 @@
     {
       "fromEntities": [
         "world",
-        "remote-node",
-        "host"
+        "remote-node"
       ],
       "toPorts": [
         {
@@ -84,6 +83,30 @@
               {
                 "method": "POST",
                 "path": "/loki/api/v1/push"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "fromEntities": [
+        "world",
+        "remote-node"
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "3100",
+              "protocol": "TCP"
+            }
+          ],
+          "rules": {
+            "http": [
+              {
+                "method": "GET",
+                "path": "/loki/api/v1/query(_range)?(\\?.*)?"
               }
             ]
           }

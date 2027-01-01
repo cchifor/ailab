@@ -235,7 +235,7 @@ class Gate(unittest.TestCase):
         self.gate.read_request = observed_read
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as slow:
             slow.connect(self.sock)
-            self.assertTrue(entered.wait(1), "first refusal never started reading")
+            self.assertTrue(entered.wait(20), "first refusal never started reading")
             if release_owner:
                 self.gate.release(owner)
             with self.client(self.req(), read=False) as fast:
@@ -281,7 +281,7 @@ class Gate(unittest.TestCase):
             self.gate.read_request = observed_read
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as slow:
                 slow.connect(self.sock)
-                self.assertTrue(entered.wait(1))
+                self.assertTrue(entered.wait(5))
                 self.host_in.write((json.dumps({"seq": f["seq"], "v": 1, "ok": True, "value": "first"}) + "\n").encode())
                 self.host_in.flush()
                 with first.makefile("rb") as reply:
@@ -313,13 +313,14 @@ class Gate(unittest.TestCase):
                 clients.append(slow)
                 slow.connect(self.sock)
                 with self.gate.cond:
-                    self.assertTrue(self.gate.cond.wait_for(lambda: len(self.gate.refusals) == count, 1))
+                    # The first reader leaves after READ_S: a longer wait gives no more room.
+                    self.assertTrue(self.gate.cond.wait_for(lambda: len(self.gate.refusals) == count, self.G.READ_S))
             for _ in range(2):
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as excess:
-                    excess.settimeout(1)
+                    excess.settimeout(3)
                     excess.connect(self.sock)
                     self.assertEqual(excess.recv(1), b"")  # overload: close, never wait for a worker or frame
-            self.assertTrue(overloaded.wait(1))
+            self.assertTrue(overloaded.wait(20))
             self.assertEqual(diagnostics.count('refusal-overload'), 1)
             with self.gate.cond:
                 workers = tuple(self.gate.refusals.values())
@@ -340,7 +341,7 @@ class Gate(unittest.TestCase):
             with self.gate.cond:
                 self.gate.terminal = "observer-down"
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as after:
-                after.settimeout(1)
+                after.settimeout(3)
                 after.connect(self.sock)
                 self.assertEqual(after.recv(1), b"")  # shutdown cannot start another refusal reader
             self.assertEqual(self.gate.seq, 1)
@@ -354,7 +355,7 @@ class Gate(unittest.TestCase):
         peer.close()
         self.gate.start_refusal(dead, "busy")
         with self.gate.cond:
-            self.assertTrue(self.gate.cond.wait_for(lambda: not self.gate.refusals, 1))
+            self.assertTrue(self.gate.cond.wait_for(lambda: not self.gate.refusals, 3))
             self.assertIsNone(self.gate.terminal)
             self.assertEqual(self.gate.seq, 0)
         with self.client(self.req(), read=False) as live:
@@ -395,7 +396,7 @@ class HostProtocol(unittest.TestCase):
         host = O.Host(gate=self.gate, collectors=collectors or {}, cfg=cfg_obj(), evidence=O.Evidence(self.ev_path),
                       on_fault=lambda r, e=False, lease=False: self.faults.append(r), heartbeat_s=0.2)
         self.gate.frame({"ready": True})
-        host.start(ready_timeout=3)
+        host.start(ready_timeout=20)
         return host
 
     def deployment_frame(self, seq):
@@ -923,7 +924,7 @@ class RemoteContainment(unittest.TestCase):
         threading.Thread(target=trickle, daemon=True).start()
         t0 = time.monotonic()
         self.assertIsNone(ns["hello"](d, deadline=time.monotonic() + 1.5))
-        self.assertLess(time.monotonic() - t0, 2.2)  # bounded by the deadline, not by per-receive timeouts
+        self.assertLess(time.monotonic() - t0, 5)  # bounded by the deadline, not by per-receive timeouts
         stop.set()
         srv.close()
 

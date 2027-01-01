@@ -1,0 +1,27 @@
+# Managed by ansible (role: relay_agent_vnet_dns). docs/runbooks/relay-agent-vnet-dns.md (ailab).
+#
+# The outer table first: a VM without it must not even get an address. `Requisite`, never `Requires`: this unit waits for
+# the table's unit, does not start without it and stops with it, but it never STARTS it. A table that its dead-man timer took
+# out would else come back at the next boot, by way of this unit.
+# The program waits for the bridge by itself, which an SDN apply makes later or a network reload makes again, so nothing
+# here names it.
+[Unit]
+Description=DHCP and DNS for the agent VNet {{ relay_agent_vnet_dns_interface }}
+Documentation=https://git.chifor.me/cchifor/ailab/src/branch/main/docs/runbooks/relay-agent-vnet-dns.md
+Requisite=relay-agent-outer-filter.service
+After=relay-agent-outer-filter.service pve-cluster.service network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/local/sbin/relay-agent-vnet-dns serve
+Restart=always
+RestartSec=10
+RuntimeDirectory=relay-agent-vnet-dns
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

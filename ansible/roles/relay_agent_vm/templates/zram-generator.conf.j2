@@ -1,0 +1,4 @@
+# Managed by ansible (role: relay_agent_vm). The guest's only swap: a zram device of half of memory
+# (plan A4). There is no disk swap in the image.
+[zram0]
+zram-size = {{ relay_agent_vm_zram_size }}

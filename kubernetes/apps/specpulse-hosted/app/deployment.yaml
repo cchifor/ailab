@@ -34,7 +34,7 @@ spec:
         # policy (specpulse-hosted-keys), the Google credential (specpulse-hosted-google) or the Metrics MCP keyring
         # (specpulse-hosted-metrics-mcp): the changed pod template makes Flux restart web and provision together. Not a
         # secret; a plain counter.
-        ailab.io/config-revision: "4"
+        ailab.io/config-revision: "5"
     spec:
       automountServiceAccountToken: false
       # Phase 3 (plan D6/D8): the web container reaches its public authority (token exchange, JWKS, userinfo) and its own
@@ -43,7 +43,7 @@ spec:
       # to an edge-proxy pod on 8443 (egress grant specpulse-hosted-to-edge), whose certificate for both names is the
       # public one (Let's Encrypt). The VIP is kubernetes/edge/hostnames.yaml `vip`.
       hostAliases:
-        - ip: 192.168.0.51
+        - ip: 192.168.2.51
           hostnames: [specpulse.ai, auth.specpulse.ai]
       securityContext:
         runAsNonRoot: true
@@ -58,7 +58,7 @@ spec:
       initContainers:
         # The image's HOME (/data/home) exists in the image, which a compose named volume inherits and a PVC does not.
         - name: prepare
-          image: registry.chifor.me/specpulse/specpulse@sha256:b437c5eceaacda2c870e4fb78b5edea057e810d38c38ec002a5aa27a6620a04a
+          image: registry.chifor.me/specpulse/specpulse@sha256:81900531e1cd7015aa6fad87e55895d69e262be72ab26ad166e6e0567686b78b
           command: ["python", "-c", "import os; os.makedirs('/data/home', mode=0o700, exist_ok=True)"]
           securityContext: &restricted
             allowPrivilegeEscalation: false
@@ -75,9 +75,43 @@ spec:
             limits: { memory: 64Mi }
           volumeMounts:
             - { name: customers, mountPath: /data }
+        # The workspace's database (application issue #168): applies the migrations as the role that owns the schema, before
+        # the server starts, and gives the other roles their rights. The owner's password is in no other container.
+        # `migrate` has to be told of every role that may replicate or read statistics. Kind `server` gives nothing;
+        # `connect` lets the metrics exporter connect to the database, which it would skip in silence, and no more.
+        - name: migrate
+          image: registry.chifor.me/specpulse/specpulse@sha256:81900531e1cd7015aa6fad87e55895d69e262be72ab26ad166e6e0567686b78b
+          args:
+            - migrate
+            - --db
+            - postgresql://sp-data-pg-rw.specpulse-hosted.svc:5432/workspace_a?user=specpulse_owner
+            - --db-password-file
+            - /run/secrets/pg-password
+            - --tenant # refused by a database that is another workspace's, or nobody's
+            - $(SP_WORKSPACE_A):1
+            - --access
+            - specpulse_app=application
+            - --access
+            - streaming_replica=server
+            - --access
+            - cnpg_metrics_exporter=connect
+          env:
+            - { name: HOME, value: /tmp }
+            - name: SP_WORKSPACE_A
+              valueFrom: { secretKeyRef: { name: specpulse-hosted-workspace, key: workspace-a } }
+            - { name: SPECPULSE_PG_PREVIEW, value: "1" }
+            - { name: PGSSLMODE, value: verify-full }
+            - { name: PGSSLROOTCERT, value: /run/secrets/pg-ca.crt }
+          securityContext: *restricted
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { cpu: "1", memory: 768Mi }
+          volumeMounts:
+            - { name: secrets-migrate, mountPath: /run/secrets, readOnly: true }
+            - { name: tmp-web, mountPath: /tmp }
       containers:
         - name: web
-          image: registry.chifor.me/specpulse/specpulse@sha256:b437c5eceaacda2c870e4fb78b5edea057e810d38c38ec002a5aa27a6620a04a
+          image: registry.chifor.me/specpulse/specpulse@sha256:81900531e1cd7015aa6fad87e55895d69e262be72ab26ad166e6e0567686b78b
           command: ["python", "-m", "specpulse.hosted"]
           args: ["web"]
           env:
@@ -85,6 +119,10 @@ spec:
             - { name: SP_AUTHORITY, value: "https://auth.specpulse.ai" }
             - { name: SPECPULSE_UI, value: all }
             - { name: HOME, value: /data/home }
+            # The id of the workspace whose data moves to PostgreSQL (application issue #168): for the backup's hook, and for
+            # SP_PG_TARGETS after the move. No credential, but the repository's mirror is public, so it is not written here.
+            - name: SP_WORKSPACE_A
+              valueFrom: { secretKeyRef: { name: specpulse-hosted-workspace, key: workspace-a } }
             # Metrics MCP (docs/mcp.md in the SpecPulse repo). Hosted takes its origin from SP_ORIGIN
             # (hosted/gateway.py), so SPECPULSE_MCP_ORIGIN is not set. The keyring is this deployment's own, not the
             # standalone's. The proxy CIDR is trusted only because specpulse-hosted-from-edge admits nothing but the edge
@@ -97,6 +135,15 @@ spec:
             - { name: SPECPULSE_MCP_KEYS_FILE, value: /run/secrets/keyring.json }
             - { name: SPECPULSE_MCP_PROXY, value: 10.244.0.0/16 }
             - { name: SPECPULSE_MCP_DISABLED, value: "0" }
+            # The workspaces whose data is on PostgreSQL, as <realm>:<generation>=<locator>, further pairs after
+            # a space (application issue #168), with the id from the variable above. The move marked the database with that pair,
+            # and one that has another mark, or none, is refused. A workspace that is not named here is on its file. The password is
+            # in /run/secrets/pg-password.
+            # A workspace that has moved and is not named is refused: go back only by the cutover runbook.
+            - { name: SP_PG_TARGETS, value: "$(SP_WORKSPACE_A):1=postgresql://sp-data-pg-rw.specpulse-hosted.svc:5432/workspace_a?user=specpulse_app" }
+            - { name: SPECPULSE_PG_PREVIEW, value: "1" }
+            - { name: PGSSLMODE, value: verify-full }
+            - { name: PGSSLROOTCERT, value: /run/secrets/pg-ca.crt }
           ports:
             - { name: http, containerPort: 8000, protocol: TCP }
           # /healthz answers by Host: the stack's own check sends the configured origin's host. No liveness probe: the
@@ -125,7 +172,7 @@ spec:
             - { name: customers, mountPath: /data }
             - { name: tmp-web, mountPath: /tmp }
         - name: provision
-          image: registry.chifor.me/specpulse/specpulse@sha256:b437c5eceaacda2c870e4fb78b5edea057e810d38c38ec002a5aa27a6620a04a
+          image: registry.chifor.me/specpulse/specpulse@sha256:81900531e1cd7015aa6fad87e55895d69e262be72ab26ad166e6e0567686b78b
           command: ["python", "-m", "specpulse.hosted"]
           args: ["provision"]
           env:
@@ -150,7 +197,8 @@ spec:
           emptyDir: {}
         - name: tmp-provision
           emptyDir: {}
-        # web: policy clients root keyring.json (the Metrics MCP keyring, web only)
+        # web: policy clients root keyring.json (the Metrics MCP keyring, web only), and for the database the application
+        # role's password and the CA's certificate ALONE: its Secret also holds the CA's private key.
         - name: secrets-web
           projected:
             defaultMode: 288 # 0440, decimal on purpose: YAML parsers disagree on a leading-zero octal
@@ -165,6 +213,27 @@ spec:
                   name: specpulse-hosted-metrics-mcp
                   items:
                     - { key: keyring.json, path: keyring.json }
+              - secret:
+                  name: sp-data-pg-role-app
+                  items:
+                    - { key: password, path: pg-password }
+              - secret:
+                  name: sp-data-pg-ca
+                  items:
+                    - { key: ca.crt, path: pg-ca.crt }
+        # migrate: the owner's password, in spite of the Secret's name, and the same certificate
+        - name: secrets-migrate
+          projected:
+            defaultMode: 288 # 0440
+            sources:
+              - secret:
+                  name: sp-data-pg-app
+                  items:
+                    - { key: password, path: pg-password }
+              - secret:
+                  name: sp-data-pg-ca
+                  items:
+                    - { key: ca.crt, path: pg-ca.crt }
         # provision: policy clients provision google_id google_secret
         - name: secrets-provision
           projected:

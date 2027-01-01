@@ -1,0 +1,555 @@
+---
+# DRAFT (relay VM-per-agent provider plan, stage S20c). DHCP and DNS for this host's agent VNet
+# (defaults/main.yml has the why; docs/runbooks/relay-agent-vnet-dns.md has what an apply does).
+# Not gated by its caller (ansible/relay-agent-host.yml): the default state, "off", runs the settings check and
+# nothing else. Not listed in ansible/site.yml.
+#
+# Only `dnsmasq-base` is installed: the program without a unit. The package `dnsmasq` starts dnsmasq.service on install,
+# which listens on every interface, those of the LAN included. That unit is masked all the same, BEFORE the install, for the day
+# somebody installs the other package.
+#
+# Everything that needs a package mirror is in the state `staged`, which the pull wrapper runs BEFORE it arms the dead-man timer
+# of the outer table. `present` runs under that timer: it asks for the packages and downloads nothing.
+- name: Check the agent VNet DNS settings
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vnet_dns_state in ['off', 'staged', 'present', 'absent']
+      - relay_agent_vnet_dns_unattended_mode in ['with-release', 'dnsmasq-only', 'host-policy']
+      - relay_agent_vnet_dns_version is string
+      - relay_agent_vnet_dns_version is match('^([0-9][A-Za-z0-9.+~:-]*)?$')
+      - relay_agent_vnet_dns_version == '' or relay_agent_vnet_dns_unattended_mode == 'with-release'
+      - relay_agent_vnet_dns_vnets is iterable
+      - relay_agent_vnet_dns_vnets is not string
+      - relay_agent_vnet_dns_vnets | reject('match', '^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$') | list | length == 0
+      - relay_agent_vnet_dns_rebind_ok_domains is iterable
+      - relay_agent_vnet_dns_rebind_ok_domains is not string
+      - relay_agent_vnet_dns_rebind_ok_domains | length >= 1
+      - >-
+        relay_agent_vnet_dns_rebind_ok_domains
+        | reject('match', '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?([.][a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$')
+        | list | length == 0
+      - relay_agent_vnet_dns_forward_max | int >= 1
+      - relay_agent_vnet_dns_forward_max | int <= 10000
+      - relay_agent_vnet_dns_check_path is match('^/[A-Za-z0-9/._-]+$')
+    fail_msg: >-
+      relay_agent_vnet_dns_state={{ relay_agent_vnet_dns_state | to_json }},
+      relay_agent_vnet_dns_unattended_mode={{ relay_agent_vnet_dns_unattended_mode | to_json }},
+      relay_agent_vnet_dns_version={{ relay_agent_vnet_dns_version | to_json }},
+      relay_agent_vnet_dns_vnets={{ relay_agent_vnet_dns_vnets | to_json }},
+      relay_agent_vnet_dns_rebind_ok_domains={{ relay_agent_vnet_dns_rebind_ok_domains | to_json }},
+      relay_agent_vnet_dns_forward_max={{ relay_agent_vnet_dns_forward_max | to_json }}:
+      need a state of off, staged, present or absent, a known unattended mode, a Debian version in quotes or an empty one
+      (a version only in the mode with-release), plain interface names, at least one
+      lower-case domain with a dot, and a forward cap of 1 to 10000
+    quiet: true
+  tags: [relay_agent_vnet_dns]
+
+# An unset interface must stop here: dnsmasq without an `interface` line serves every interface of the host.
+- name: Check that the one interface to serve is set, and is not the LAN's
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vnet_dns_interface is defined
+      - relay_agent_vnet_dns_interface is string
+      - relay_agent_vnet_dns_interface is match('^[a-z][a-z0-9]{0,7}$')
+      - relay_agent_vnet_dns_interface is not match('^(vmbr|fwbr|fwpr|fwln|tap|veth|bond|eth|en|lo|thunderbolt|tbt)')
+      - relay_agent_vnet_dns_vnets | difference([relay_agent_vnet_dns_interface]) | length == 0
+      - relay_agent_vnet_dns_cidr is defined
+      - relay_agent_vnet_dns_cidr is match('^([0-9]{1,3}[.]){3}0/24$')
+      - relay_agent_vnet_dns_gateway is defined
+      - relay_agent_vnet_dns_range is defined
+      - relay_agent_vnet_dns_range | length == 2
+      - >-
+        ([relay_agent_vnet_dns_gateway] + relay_agent_vnet_dns_range)
+        | reject('match', '^' ~ (relay_agent_vnet_dns_cidr | regex_replace('0/24$', '') | regex_escape) ~ '[0-9]{1,3}$')
+        | list | length == 0
+      - relay_agent_vnet_dns_vmids is defined
+      - relay_agent_vnet_dns_vmids | length >= 1
+    fail_msg: >-
+      relay_agent_vnet_dns_interface, _cidr, _gateway and _range must be this host's `vnet`, `cidr`, `gateway` and DHCP
+      range in kubernetes/infra/relay-agent-sdn/vnets.yaml, relay_agent_vnet_dns_vmids the VMIDs of identity.yaml, and
+      relay_agent_vnet_dns_vnets may name no other interface. ansible/relay-agent-host.yml sets them all
+    quiet: true
+  when: relay_agent_vnet_dns_state != 'off'
+  tags: [relay_agent_vnet_dns]
+
+# `absent` removes the mask of the default unit, so a mask that somebody else wrote must not become this role's without a
+# word. The check program tells whether the role ran here: it is written before the mask, and `absent` removes both. So the
+# look comes before the check program is installed.
+- name: Look for a unit file at the default unit's path, and for a trace of this role
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  loop:
+    - /etc/systemd/system/dnsmasq.service
+    - "{{ relay_agent_vnet_dns_check_path }}"
+  register: relay_agent_vnet_dns_before
+  when: relay_agent_vnet_dns_state == 'staged'
+  tags: [relay_agent_vnet_dns]
+
+- name: Refuse a mask or a unit file this role did not write
+  ansible.builtin.assert:
+    that:
+      - >-
+        not relay_agent_vnet_dns_before.results[0].stat.exists
+        or (relay_agent_vnet_dns_before.results[1].stat.exists
+            and relay_agent_vnet_dns_before.results[0].stat.lnk_source | default('') == '/dev/null')
+    fail_msg: >-
+      /etc/systemd/system/dnsmasq.service exists on {{ inventory_hostname }} and this role did not write it. Its state
+      `absent` removes the mask it wrote, so it takes over no other one. Find out who put it there and what for
+      (docs/runbooks/relay-agent-vnet-dns.md, "Preconditions"); without the package `dnsmasq` it holds no unit.
+    quiet: true
+  when: relay_agent_vnet_dns_state == 'staged'
+  tags: [relay_agent_vnet_dns]
+
+- name: Install the read-only listener check
+  ansible.builtin.copy:
+    src: relay-agent-vnet-dns-check.py
+    dest: "{{ relay_agent_vnet_dns_check_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when: relay_agent_vnet_dns_state in ['staged', 'present']
+  tags: [relay_agent_vnet_dns]
+
+- name: Staged -- mask the default unit and install the packages; the only block that downloads
+  when: relay_agent_vnet_dns_state == 'staged'
+  tags: [relay_agent_vnet_dns]
+  block:
+    # The second letter says whether a package is there (`ii`, and `hi` for one on hold). Exit 1: dpkg does not know it.
+    - name: Read whether dnsmasq-base and unattended-upgrades are installed
+      ansible.builtin.command:
+        argv: [dpkg-query, -W, "-f=${db:Status-Abbrev}${Version}", "{{ item }}"]
+      loop:
+        - dnsmasq-base
+        - unattended-upgrades
+      register: relay_agent_vnet_dns_dpkg
+      changed_when: false
+      failed_when: relay_agent_vnet_dns_dpkg.rc not in [0, 1]
+      check_mode: false
+
+    - name: Read whether this role wrote the unattended-upgrades whitelist
+      ansible.builtin.stat:
+        path: /etc/apt/apt.conf.d/52relay-agent-vnet-dns
+      register: relay_agent_vnet_dns_whitelist
+
+    - name: Record what was installed before this run
+      ansible.builtin.set_fact:
+        relay_agent_vnet_dns_had_dnsmasq: "{{ relay_agent_vnet_dns_dpkg.results[0].stdout is match('^.i') }}"
+        relay_agent_vnet_dns_had_unattended: "{{ relay_agent_vnet_dns_dpkg.results[1].stdout is match('^.i') }}"
+
+    # A whitelist narrows what unattended-upgrades may touch. On a host that already had a policy of its own
+    # that would be a silent regression, so the role stops and the operator chooses (defaults/main.yml). And `with-release`
+    # says that nothing updates dnsmasq by itself: the role cannot say that of a policy it did not write.
+    - name: Refuse to narrow an unattended-upgrades policy this role did not write
+      ansible.builtin.assert:
+        that:
+          - not (relay_agent_vnet_dns_had_unattended | bool) or relay_agent_vnet_dns_whitelist.stat.exists
+        fail_msg: >-
+          unattended-upgrades is already installed on {{ inventory_hostname }} and
+          /etc/apt/apt.conf.d/52relay-agent-vnet-dns is absent. Read its policy (the runbook, precondition 4),
+          then set relay_agent_vnet_dns_unattended_mode to host-policy for this host, or remove the package
+          deliberately.
+        quiet: true
+      when: relay_agent_vnet_dns_unattended_mode != 'host-policy'
+
+    # Either file: a stage of `dnsmasq-only` can have been cut off between the two. Both other modes ask: in `host-policy` the
+    # strict whitelist would go on narrowing the host's own policy.
+    - name: Look for the settings of a daily run that this role wrote
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /etc/apt/apt.conf.d/52relay-agent-vnet-dns
+        - /etc/apt/apt.conf.d/21relay-agent-vnet-dns-periodic
+      register: relay_agent_vnet_dns_daily
+      when: relay_agent_vnet_dns_unattended_mode != 'dnsmasq-only'
+
+    - name: Refuse another mode where this role has set up the daily run
+      ansible.builtin.assert:
+        that:
+          - relay_agent_vnet_dns_daily.results | selectattr('stat.exists') | list | length == 0
+        fail_msg: >-
+          {{ inventory_hostname }} is in the mode dnsmasq-only:
+          {{ relay_agent_vnet_dns_daily.results | selectattr('stat.exists') | map(attribute='item') | join(', ') }}. The change to
+          {{ relay_agent_vnet_dns_unattended_mode }} needs the state absent first (docs/runbooks/relay-agent-vnet-dns.md,
+          "Updates of dnsmasq").
+        quiet: true
+      when: relay_agent_vnet_dns_unattended_mode != 'dnsmasq-only'
+
+    - name: Require unattended-upgrades where the host's own policy is to cover dnsmasq
+      ansible.builtin.assert:
+        that:
+          - relay_agent_vnet_dns_had_unattended | bool
+        fail_msg: >-
+          relay_agent_vnet_dns_unattended_mode is host-policy but unattended-upgrades is not installed on
+          {{ inventory_hostname }}: dnsmasq would get no security upgrades.
+        quiet: true
+      when: relay_agent_vnet_dns_unattended_mode == 'host-policy'
+
+    # `apt-get install` upgrades what it is asked for. So it is asked only for what this host does not have, and for
+    # dnsmasq-base in the version this release names, when the host has another one. Mostly that is nothing.
+    - name: Record what this run asks apt for
+      ansible.builtin.set_fact:
+        relay_agent_vnet_dns_wanted: >-
+          {{ ([] if relay_agent_vnet_dns_had_dnsmasq | bool
+                    and relay_agent_vnet_dns_version in ['', relay_agent_vnet_dns_dpkg.results[0].stdout[3:]]
+              else ['dnsmasq-base' ~ ('=' if relay_agent_vnet_dns_version else '') ~ relay_agent_vnet_dns_version])
+             + (['unattended-upgrades'] if relay_agent_vnet_dns_unattended_mode == 'dnsmasq-only'
+                                           and not relay_agent_vnet_dns_had_unattended | bool else []) }}
+
+    # apt-get and not ansible's module `apt`: on a host without python3-apt the module installs that package first, by itself,
+    # and nobody has asked what this changes.
+    - name: Refresh the package lists
+      ansible.builtin.command:  # noqa: command-instead-of-module
+        argv: [apt-get, update]
+      register: relay_agent_vnet_dns_lists
+      until: relay_agent_vnet_dns_lists.rc == 0
+      retries: 5
+      delay: 12
+      changed_when: false
+      when: relay_agent_vnet_dns_wanted | length > 0
+
+    # Read-only (--simulate), and in no language of the host. With exit 100 apt refuses by itself (an older version, a package on
+    # hold, a version that the mirror does not have): the next task says that together with what to do.
+    - name: Simulate the install
+      ansible.builtin.command:  # noqa: command-instead-of-module
+        argv: "{{ ['apt-get', 'install', '--simulate', '-y', '--no-install-recommends'] + relay_agent_vnet_dns_wanted }}"
+      environment:
+        LC_ALL: C
+      register: relay_agent_vnet_dns_simulate
+      changed_when: false
+      failed_when: relay_agent_vnet_dns_simulate.rc not in [0, 100]
+      check_mode: false
+      when: relay_agent_vnet_dns_wanted | length > 0
+
+    # A hypervisor: a package that is there is neither upgraded nor removed by the way, also not as a dependency. The one
+    # exception is dnsmasq-base, to exactly the version this release names. The steps have to match apt's own sums, so an
+    # answer that is not understood is a refusal too.
+    - name: Refuse an install that changes what this host has
+      ansible.builtin.assert:
+        that:
+          - relay_agent_vnet_dns_simulate.rc == 0
+          - relay_agent_vnet_dns_changes | length == 0
+          - >-
+            relay_agent_vnet_dns_simulate.stdout_lines
+            | select('match', '^' ~ relay_agent_vnet_dns_named | length ~ ' upgraded, ' ~ relay_agent_vnet_dns_new | length
+                              ~ ' newly installed, 0 to remove and [0-9]+ not upgraded[.]$') | list | length == 1
+        fail_msg: >-
+          Nothing was installed on {{ inventory_hostname }}. For {{ relay_agent_vnet_dns_wanted | join(' ') }} apt would change
+          what this host has, or it refuses (`E:`: an older version, a package on hold, a version that the mirror does not
+          have), or its answer is not understood. `Inst NAME [the version it has] (the version it would get)`
+          is a change, `Remv NAME [the version it has]` a removal. An upgrade of the host is a decision of its own. The next
+          run of relay-agent-host-pull asks again (docs/runbooks/relay-agent-vnet-dns.md, "Updates of dnsmasq"). apt says:
+          {{ ((relay_agent_vnet_dns_changes or relay_agent_vnet_dns_simulate.stdout_lines)
+              + relay_agent_vnet_dns_simulate.stderr_lines) | to_json }}
+        quiet: true
+      vars:
+        relay_agent_vnet_dns_new: "{{ relay_agent_vnet_dns_simulate.stdout_lines | select('match', '^Inst [^ ]+ [(]') | list }}"
+        relay_agent_vnet_dns_named: >-
+          {{ relay_agent_vnet_dns_simulate.stdout_lines
+             | select('match', '^Inst dnsmasq-base [^ ]+ [(]' ~ relay_agent_vnet_dns_version | regex_escape ~ ' ') | list }}
+        relay_agent_vnet_dns_changes: >-
+          {{ relay_agent_vnet_dns_simulate.stdout_lines
+             | select('match', '^(Inst|Remv|Purg) |^[0-9]+ not fully installed or removed')
+             | reject('in', relay_agent_vnet_dns_new + relay_agent_vnet_dns_named) | list }}
+      when: relay_agent_vnet_dns_wanted | length > 0
+
+    # A symlink to /dev/null is what `systemctl mask` writes. Written as a file so that it works before the
+    # unit exists, and so that a regular file already at this path (somebody's override) fails the task
+    # instead of being replaced.
+    - name: Mask the default dnsmasq.service before the package is installed
+      ansible.builtin.file:
+        src: /dev/null
+        dest: /etc/systemd/system/dnsmasq.service
+        state: link
+        force: false
+      register: relay_agent_vnet_dns_mask
+
+    # Not a handler: the next task reads the mask back.
+    - name: Reload systemd so the mask is in force  # noqa: no-handler
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: relay_agent_vnet_dns_mask is changed
+
+    # Exit status 1 with "masked" is the answer wanted here.
+    - name: Read back that dnsmasq.service is masked
+      ansible.builtin.command:  # noqa: command-instead-of-module
+        argv: [systemctl, is-enabled, dnsmasq.service]
+      register: relay_agent_vnet_dns_masked
+      changed_when: false
+      failed_when: relay_agent_vnet_dns_masked.stdout | trim != 'masked'
+      check_mode: false
+      when: not (ansible_check_mode and relay_agent_vnet_dns_mask is changed)
+
+    # Before the first install nothing may hold port 53 or 67 on the host: a listener there means an assumption
+    # of this stage is wrong, and the install stops before it adds a second one.
+    - name: Require that nothing listens on 53 or 67 before the first install
+      ansible.builtin.command:
+        argv: ["{{ relay_agent_vnet_dns_check_path }}"]
+      changed_when: false
+      when:
+        - not (relay_agent_vnet_dns_had_dnsmasq | bool)
+        - not ansible_check_mode
+
+    # The two files come BEFORE the package they limit: apt ignores them without it, and it never runs without them. They are
+    # also the record that this role installed it, so a stage that is cut off anywhere here goes on the next time.
+    - name: Keep dnsmasq under unattended security upgrades, and nothing else
+      when: relay_agent_vnet_dns_unattended_mode == 'dnsmasq-only'
+      block:
+        # These two start the daily run. With one of them off the settings below do nothing, and nothing would say so.
+        # is-enabled ends with 1 when none is enabled, and with 4 for a unit that is not there.
+        - name: Read whether apt's two timers are enabled
+          ansible.builtin.command:  # noqa: command-instead-of-module
+            argv: [systemctl, is-enabled, apt-daily.timer, apt-daily-upgrade.timer]
+          register: relay_agent_vnet_dns_timers
+          changed_when: false
+          failed_when: relay_agent_vnet_dns_timers.rc not in [0, 1, 4]
+          check_mode: false
+
+        - name: Refuse a daily run that no timer starts
+          ansible.builtin.assert:
+            that:
+              - relay_agent_vnet_dns_timers.stdout_lines == ['enabled', 'enabled']
+            fail_msg: >-
+              On {{ inventory_hostname }} apt-daily.timer and apt-daily-upgrade.timer are
+              {{ relay_agent_vnet_dns_timers.stdout_lines | join(' and ') }}. The mode dnsmasq-only needs both enabled, or dnsmasq gets
+              no update. This role turns on no timer of the host (docs/runbooks/relay-agent-vnet-dns.md, precondition 4).
+            quiet: true
+
+        # The entries are regular expressions matched from the start of the name, hence the anchors.
+        # Strict: a dependency that is not on the list is not pulled in. No reboot, ever, from this.
+        - name: Limit unattended-upgrades to dnsmasq
+          ansible.builtin.copy:
+            dest: /etc/apt/apt.conf.d/52relay-agent-vnet-dns
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              // Managed by ansible (role: relay_agent_vnet_dns). This host runs unattended-upgrades for dnsmasq
+              // only: it serves DHCP and DNS to the agent VNet. docs/runbooks/relay-agent-vnet-dns.md (ailab).
+              Unattended-Upgrade::Package-Whitelist { "^dnsmasq$"; "^dnsmasq-base$"; };
+              Unattended-Upgrade::Package-Whitelist-Strict "true";
+              Unattended-Upgrade::Automatic-Reboot "false";
+
+        - name: Turn the daily unattended-upgrades run on
+          ansible.builtin.copy:
+            dest: /etc/apt/apt.conf.d/21relay-agent-vnet-dns-periodic
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              // Managed by ansible (role: relay_agent_vnet_dns). Sorted after 20auto-upgrades so it wins.
+              APT::Periodic::Update-Package-Lists "1";
+              APT::Periodic::Unattended-Upgrade "1";
+
+    # What the simulation showed, a moment later: every package of its `Inst` lines, each as NAME=VERSION. When the package lists
+    # are other ones by now, apt fails and upgrades nothing by the way. The dependencies count as installed by hand then, which
+    # only `apt autoremove` looks at. --no-remove is what the module `apt` calls fail_on_autoremove. The
+    # service's program notices that dnsmasq's file is another one, and starts it again: an update needs nobody.
+    - name: Install what is missing
+      ansible.builtin.command:  # noqa: command-instead-of-module
+        argv: >-
+          {{ ['apt-get', 'install', '-y', '--no-install-recommends', '--no-remove', '-o', 'DPkg::Lock::Timeout=60']
+             + (relay_agent_vnet_dns_simulate.stdout_lines | select('match', '^Inst ') | map('regex_replace', '^Inst ', '')
+                | map('regex_replace', '( [^ (]+)? [(]', '=') | map('regex_replace', ' .*$', '') | list) }}
+      environment:
+        LC_ALL: C
+        DEBIAN_FRONTEND: noninteractive
+      changed_when: true
+      when: relay_agent_vnet_dns_wanted | length > 0
+
+- name: Present -- run this host's own service, with the packages that are there
+  when: relay_agent_vnet_dns_state == 'present'
+  tags: [relay_agent_vnet_dns]
+  block:
+    - name: Read whether the packages are there
+      ansible.builtin.command:
+        argv: [dpkg-query, -W, "-f=${db:Status-Abbrev}", "{{ item }}"]
+      loop: "{{ ['dnsmasq-base'] + ([] if relay_agent_vnet_dns_unattended_mode == 'with-release' else ['unattended-upgrades']) }}"
+      register: relay_agent_vnet_dns_packages
+      changed_when: false
+      failed_when: relay_agent_vnet_dns_packages.rc not in [0, 1]
+      check_mode: false
+
+    - name: Require the packages, and download nothing
+      ansible.builtin.assert:
+        that:
+          - relay_agent_vnet_dns_packages.results | map(attribute='stdout') | reject('match', '^.i') | list | length == 0
+        fail_msg: >-
+          Not every package is installed on {{ inventory_hostname }}
+          ({{ relay_agent_vnet_dns_packages.results | map(attribute='item') | join(', ') }}). This converge may run under the
+          dead-man timer of the outer table, so it installs nothing: the pull wrapper's phase `stage` does, before the timer
+          is armed (docs/runbooks/relay-agent-host-pull.md). The next run of relay-agent-host-pull stages again.
+        quiet: true
+
+    - name: Ensure the directory of the service's settings
+      ansible.builtin.file:
+        path: /etc/relay-agent-vnet-dns
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the program that runs dnsmasq and knows each VM's address
+      ansible.builtin.copy:
+        src: relay-agent-vnet-dns.py
+        dest: /usr/local/sbin/relay-agent-vnet-dns
+        owner: root
+        group: root
+        mode: "0755"
+      register: relay_agent_vnet_dns_program
+
+    - name: Write which VMID has which address
+      ansible.builtin.copy:
+        content: |
+          {{ {'interface': relay_agent_vnet_dns_interface, 'gateway': relay_agent_vnet_dns_gateway, 'node': inventory_hostname,
+              'range': relay_agent_vnet_dns_range, 'vmids': relay_agent_vnet_dns_vmids} | to_json }}
+        dest: /etc/relay-agent-vnet-dns/config.json
+        owner: root
+        group: root
+        mode: "0644"
+      register: relay_agent_vnet_dns_addresses
+
+    # A file that dnsmasq does not understand never takes the place of one it does.
+    - name: Write dnsmasq's configuration
+      ansible.builtin.template:
+        src: dnsmasq.conf.j2
+        dest: /etc/relay-agent-vnet-dns/dnsmasq.conf
+        owner: root
+        group: root
+        mode: "0644"
+        validate: /usr/sbin/dnsmasq --test --conf-file=%s
+      register: relay_agent_vnet_dns_conf
+
+    - name: Write the unit
+      ansible.builtin.template:
+        src: relay-agent-vnet-dns.service.j2
+        dest: /etc/systemd/system/relay-agent-vnet-dns.service
+        owner: root
+        group: root
+        mode: "0644"
+      register: relay_agent_vnet_dns_unit
+
+    # The unit needs the outer table's unit, which the play has converged before this role. It waits for the bridge by
+    # itself, so it is started on a host whose VNet does not exist yet: the SDN apply that makes it needs no second release.
+    # Not at boot while the table is on trial: after a power cycle inside the trial there is no table to serve behind.
+    - name: Run the service now and at every boot
+      ansible.builtin.systemd:
+        name: relay-agent-vnet-dns.service
+        enabled: "{{ not (relay_agent_vnet_dns_table_on_trial | bool) }}"
+        daemon_reload: true
+        state: >-
+          {{ 'restarted' if (relay_agent_vnet_dns_program is changed or relay_agent_vnet_dns_addresses is changed
+                             or relay_agent_vnet_dns_conf is changed or relay_agent_vnet_dns_unit is changed)
+             else 'started' }}
+
+    # The stage's read-back, at every converge: the default unit masked and idle, 53 and 67 held by this host's own service
+    # on the named VNet only (or by nothing while its bridge is not there), the configuration as it must be, and no SDN zone
+    # that asks Proxmox for DHCP. The service needs a moment for its first start.
+    - name: Check the listeners and the configuration
+      ansible.builtin.command:
+        argv: >-
+          {{ [relay_agent_vnet_dns_check_path, '--interface', relay_agent_vnet_dns_interface]
+             + (relay_agent_vnet_dns_vnets | map('regex_replace', '^', '--vnet=') | list) }}
+      register: relay_agent_vnet_dns_checked
+      until: relay_agent_vnet_dns_checked.rc == 0
+      retries: 6
+      delay: 5
+      changed_when: false
+      when: not ansible_check_mode
+
+- name: Absent -- the rollback, refused while the VNet is there
+  when: relay_agent_vnet_dns_state == 'absent'
+  tags: [relay_agent_vnet_dns]
+  block:
+    - name: Read whether the bridge of the agent VNet is still there
+      ansible.builtin.stat:
+        path: "/sys/class/net/{{ relay_agent_vnet_dns_interface }}/bridge"
+      register: relay_agent_vnet_dns_bridge
+
+    - name: Refuse the removal while a VM could still need an address
+      ansible.builtin.assert:
+        that:
+          - not relay_agent_vnet_dns_bridge.stat.exists
+        fail_msg: >-
+          {{ relay_agent_vnet_dns_interface }} exists on {{ inventory_hostname }}: a VM on it would have no DHCP and no DNS.
+          Take the VNet away first (docs/runbooks/relay-agent-sdn.md).
+        quiet: true
+
+    - name: Read whether the unit is there
+      ansible.builtin.stat:
+        path: /etc/systemd/system/relay-agent-vnet-dns.service
+      register: relay_agent_vnet_dns_unit
+
+    - name: Stop the service for good
+      ansible.builtin.systemd:
+        name: relay-agent-vnet-dns.service
+        state: stopped
+        enabled: false
+      when: relay_agent_vnet_dns_unit.stat.exists
+
+    # dnsmasq-base stays: it has no unit and no listener, and it may have been there before.
+    - name: Remove the service's files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/relay-agent-vnet-dns.service
+        - /etc/relay-agent-vnet-dns/dnsmasq.conf
+        - /etc/relay-agent-vnet-dns/config.json
+        - /etc/relay-agent-vnet-dns
+        - /usr/local/sbin/relay-agent-vnet-dns
+
+    - name: Read whether this role wrote the unattended-upgrades whitelist
+      ansible.builtin.stat:
+        path: /etc/apt/apt.conf.d/52relay-agent-vnet-dns
+      register: relay_agent_vnet_dns_whitelist
+
+    # Only where the whitelist file is this role's: on a host-policy host the package was there before. dpkg removes this one
+    # package and refuses when another one needs it; apt would remove the other one too.
+    - name: Remove unattended-upgrades where this role installed it
+      ansible.builtin.command:
+        argv: [dpkg, --purge, unattended-upgrades]
+      changed_when: true
+      when: relay_agent_vnet_dns_whitelist.stat.exists
+
+    - name: Remove the apt settings of this role
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/apt/apt.conf.d/52relay-agent-vnet-dns
+        - /etc/apt/apt.conf.d/21relay-agent-vnet-dns-periodic
+
+    - name: Read the default unit's mask
+      ansible.builtin.stat:
+        path: /etc/systemd/system/dnsmasq.service
+        follow: false
+      register: relay_agent_vnet_dns_mask
+
+    # The trace that `staged` looks for. A release it refused for somebody else's mask is taken back with this state, and that
+    # mask must be there after it.
+    - name: Read whether this role ran here
+      ansible.builtin.stat:
+        path: "{{ relay_agent_vnet_dns_check_path }}"
+      register: relay_agent_vnet_dns_trace
+
+    - name: Remove the mask of dnsmasq.service
+      ansible.builtin.file:
+        path: /etc/systemd/system/dnsmasq.service
+        state: absent
+      register: relay_agent_vnet_dns_unmask
+      when:
+        - relay_agent_vnet_dns_trace.stat.exists
+        - relay_agent_vnet_dns_mask.stat.exists
+        - relay_agent_vnet_dns_mask.stat.islnk | default(false)
+        - relay_agent_vnet_dns_mask.stat.lnk_source | default('') == '/dev/null'
+
+    - name: Reload systemd after removing the units
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: relay_agent_vnet_dns_unmask is changed or relay_agent_vnet_dns_unit.stat.exists
+
+    - name: Remove the listener check
+      ansible.builtin.file:
+        path: "{{ relay_agent_vnet_dns_check_path }}"
+        state: absent

@@ -1,0 +1,12 @@
+# Managed by ansible (role: relay_agent_vm). The parity probe's directories (tasks/probe.yml). Every path is on
+# the /run tmpfs, so nothing here outlives a boot. No file is created: the directories are empty until the
+# probe Job of the cluster writes a request through the guest agent, which acts as root.
+#   request   what the Job writes. Root only.
+#   result    what the Job reads back. Root only: the guest agent reads it, nobody else in the guest does.
+#   work      the checked probe and its configuration. Root writes, the agent user's group reads.
+#   out       what the probe printed and how it ended. The agent user's.
+d {{ relay_agent_vm_probe_dir }} 0755 root root -
+d {{ relay_agent_vm_probe_dir }}/request 0700 root root -
+d {{ relay_agent_vm_probe_dir }}/result 0700 root root -
+d {{ relay_agent_vm_probe_dir }}/work 0750 root {{ relay_agent_vm_group }} -
+d {{ relay_agent_vm_probe_dir }}/out 0700 {{ relay_agent_vm_user }} {{ relay_agent_vm_group }} -

@@ -1,0 +1,55 @@
+# THE HEAT PUMP IS REACHABLE FROM THE nibe NAMESPACE ONLY. The heat pump's local API is 192.168.30.250:8443, a Wi-Fi
+# client in the UniFi IoT zone, VLAN 30. Networking's firewall rule (Infra -> IoT; dst 192.168.30.250/32 tcp 8443;
+# replies by Return; with the owner's own yes) admits node addresses, because pod egress leaves a node SNATed to it.
+#
+# THE FIREWALL RULE MUST ADMIT ONLY THE THREE AGENT NODES, 192.168.2.47, .48 and .49 (talos-agent-node-1..3), where the
+# app's pods are pinned (apps/nibe/helmrelease.yaml). NEVER the control planes .41-.43, and never relay-worker-1 .52.
+#
+# This policy is the in-cluster half: every Cilium endpoint OUTSIDE the nibe namespace is denied ANY traffic to the
+# heat pump's address, whatever other policy allows (Cilium evaluates egressDeny before every allow). Inside nibe, the
+# chart's own NetworkPolicy admits only the app's pods, to port 8443 only.
+#
+# enableDefaultDeny false, both directions: this policy only subtracts. Without it, selecting every endpoint with an
+# egress-side rule would put every pod of the cluster into egress default-deny (Cilium's default for a policy with
+# rules in a direction), i.e. a cluster-wide egress outage. With it, an endpoint keeps exactly the allows it had.
+#
+# THE KUBELET'S PROBES AND LIFECYCLE HOOKS, in every namespace: admission-guards.yaml, nibe-heat-pump-probe-hosts,
+# refuses a probe or hook whose host is anything but localhost or an IP address, and refuses the heat pump's address
+# (this policy's CIDR, which a test holds equal to that rule's).
+#
+# NOT CLAIMED: what leaves a node with the node's own address without being a pod endpoint, namely host-network pods and
+# the nodes' own processes (kubelet, containerd and its image pulls, Talos). They are cluster-administrator trust. On the
+# agent nodes (read 2026-12-31) the host-network pods are those of five DaemonSets: kube-system/cilium,
+# kube-system/cilium-envoy, kube-system/csi-nfs-node, monitoring/kube-prometheus-stack-prometheus-node-exporter and
+# trident/trident-node-linux. The other host-network workloads (cloud-power-wol, cilium-operator, csi-nfs-controller,
+# metallb-speaker) have no toleration of the agent nodes' taint (dedicated=agent:NoSchedule), so they run elsewhere. A
+# new host-network pod on an agent node needs that toleration and a namespace whose Pod Security allows host networking
+# (kube-system, cloud-power, local-path-storage, metallb-system, monitoring, node-fstrim, trident, velero). The heat
+# pump's API also needs its credential, which only the app holds (the owner enters it in the app's settings; the app
+# keeps it encrypted on its volume).
+#
+# ALSO EXCLUDED: tofu-controller and tofu-controller-proof (ADR 0052). No cluster-wide policy may select the in-cluster
+# applier's two namespaces; scripts/tests/test_tofu_controller.py accepts this exclusion form only with both names in the
+# NotIn list. Both namespaces are in egress default-deny, with only the API server, source-controller, the runner and
+# DNS open (apps/tofu-controller/networkpolicy.yaml), so they do not reach the heat pump either.
+#
+# Must be live BEFORE the firewall opens (nibe-operator is not suspended for that reason). Remove it only together
+# with that firewall rule. A change here is a cluster-wide policy change: tell the operator before it merges, and
+# right after it applies, check with Hubble that ordinary egress of a few namespaces is unchanged
+# (`hubble observe --verdict DROPPED --since 5m`); rollback = revert this file.
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: nibe-heat-pump-only-from-nibe
+spec:
+  endpointSelector:
+    matchExpressions:
+      - key: k8s:io.kubernetes.pod.namespace
+        operator: NotIn
+        values: [nibe, tofu-controller, tofu-controller-proof] # the last two: see ALSO EXCLUDED above
+  enableDefaultDeny:
+    egress: false
+    ingress: false
+  egressDeny:
+    - toCIDR:
+        - 192.168.30.250/32

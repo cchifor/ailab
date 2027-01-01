@@ -1,0 +1,179 @@
+# The parity probe, R0 (relay#1051; docs/runbooks/relay-agent-jobs.md, "The parity probe").
+# `relay_agent_vm_job.py probe`, from the generated ConfigMap. A CronJob: this file keeps its name.
+#
+# R0 of the release plan: "a Proxmox VM gives dev-worker parity". When the image the build Job published and the test VM
+# the applier's pool object clones from it are there (in the build pool, with the `relay-image-digest=` word of THAT
+# image in its description), a run starts the VM and asks its guest to run the parity probe of the image's own relay release
+# with the configuration it writes there, and reads the verdict back through its file read. Twice: first the network rows (what
+# the VM must reach and what it must not, probe-network.json), between two readings of the host's counters; then, when they
+# held, the tools of the image. Then the drill. It stores all of it in ConfigMap relay-agent-vm-parity-r0 and
+# powers the VM off, also when anything failed. Exit 0 only when the network, the counters and the drill passed; whether the
+# tools did is in the record (`tools`), and stops nothing. The test VM holds no
+# secret; it is destroyed by the next plan after a commit sets test_vm_enabled to false.
+#
+# The request names the sha256 that probe-config.yaml pins (`relay`), and the guest runs no other file. While that pin is
+# empty, because no relay release is pinned, a run ends 0 with `probe_waiting`, `probe_not_pinned` and asks nobody.
+#
+# IT RUNS ON A SCHEDULE, every 5 minutes, SO THAT
+#   * a start that the heat of the host forbids needs no commit: the run ends 0 (`probe_waiting`) and the next one asks
+#     again. The same for an image, a plan or a VM that is not there yet, and for a host that has not applied the release
+#     that names this run (`probe.host_release`). None of them uses up one of the run's attempts. A heat STOP is another
+#     matter: nothing starts again before a reviewed commit acknowledges it;
+#   * NO TEST VM RUNS UNWATCHED FOR MORE THAN EIGHT MINUTES. The run that probes holds the lease `test` in ConfigMap
+#     relay-agent-vm-watch (the R1 gate too). A run that gets the lease and finds the VM up knows that nobody watches it,
+#     and powers it off before anything else.
+# One run at a time drives the VM because of that lease and not of `concurrencyPolicy`: a run whose node died would
+# block a `Forbid` for as long as the cluster remembers it.
+#
+# ONE VERDICT PER `probe_run` of probe-config.yaml (site.yaml `runs.probe`), which kustomize writes into
+# RELAY_AGENT_JOB_RUN_ID. A run that has its verdict is not made again, and one that was cut off `max_attempts` times
+# before its verdict is not tried again (`probe_closed`): a new value of `runs.probe` is. The run that got a bad verdict,
+# or was cut off, fails, which is the alert; its Job object stays for a week. The later runs end 0.
+#
+# READ THE VERDICT (dev worker, read-only):
+#   platform kubectl -n relay-agent-vm logs -l app.kubernetes.io/name=relay-agent-vm-parity-probe --tail=50
+#   platform kubectl -n relay-agent-vm get configmap relay-agent-vm-parity-r0 -o yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: relay-agent-vm-parity-probe
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/name: relay-agent-vm-parity-probe
+    app.kubernetes.io/part-of: relay-agent-jobs
+spec:
+  schedule: "2-59/5 * * * *" # between two runs of the image build
+  concurrencyPolicy: Allow # the lease decides, see above
+  startingDeadlineSeconds: 120
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      # The four clocks of a run and a stop that takes its time: test_relay_agent_jobs_manifests adds them up. A run takes about
+      # fourteen minutes. (An end by this deadline still powers the test VM off: the driver is told by SIGTERM.)
+      activeDeadlineSeconds: 2400
+      ttlSecondsAfterFinished: 604800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: relay-agent-vm-parity-probe
+            app.kubernetes.io/part-of: relay-agent-jobs
+            relay-agent-jobs/reaches: proxmox
+        spec:
+          serviceAccountName: relay-agent-parity-probe
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          # A clean power-off of the test VM is given two minutes.
+          terminationGracePeriodSeconds: 180
+          enableServiceLinks: false
+          hostNetwork: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          initContainers:
+            # kubectl is one static binary: copied out of the image the estate already pins.
+            - name: kubectl
+              image: docker.io/alpine/k8s:1.34.13@sha256:4011c68d73de6803987509ad1ab9520124a27e31484e3f0e45f95a74ecac7a45
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "-ec", 'cp "$(command -v kubectl)" /tools/kubectl']
+              volumeMounts:
+                - { name: tools, mountPath: /tools }
+              resources:
+                requests: { cpu: 10m, memory: 32Mi }
+                limits: { memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                privileged: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+            # The token goes from the ESO Secret onto the memory-backed volume, and only that volume is
+            # mounted into the container that talks to Proxmox. The value is never an argument or a variable.
+            - name: token
+              image: mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
+              imagePullPolicy: IfNotPresent
+              command:
+                - python3
+                - -B
+                - -c
+                - |
+                  import os
+                  data = open("/secret/pve_api_token", "rb").read()
+                  fd = os.open("/run/relay-agent-token/pve-vm", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o400)
+                  os.write(fd, data)
+                  os.close(fd)
+              volumeMounts:
+                - { name: pve-vm-secret, mountPath: /secret, readOnly: true }
+                - { name: token, mountPath: /run/relay-agent-token }
+              resources:
+                requests: { cpu: 10m, memory: 32Mi }
+                limits: { memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                privileged: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+          containers:
+            - name: probe
+              image: mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
+              imagePullPolicy: IfNotPresent
+              command: [python3, -u, -B, /scripts/relay_agent_vm_job.py, probe, --config, /config/jobs.json]
+              env:
+                - { name: PATH, value: "/tools:/usr/local/bin:/usr/bin:/bin" }
+                - { name: PYTHONDONTWRITEBYTECODE, value: "1" }
+                # Replaced with probe_run by kustomize. `unset` is refused by the driver.
+                - { name: RELAY_AGENT_JOB_RUN_ID, value: unset }
+              volumeMounts:
+                - { name: scripts, mountPath: /scripts, readOnly: true }
+                - { name: config, mountPath: /config, readOnly: true }
+                - { name: tools, mountPath: /tools, readOnly: true }
+                - { name: token, mountPath: /run/relay-agent-token, readOnly: true }
+                - { name: image, mountPath: /image, readOnly: true }
+              resources:
+                requests: { cpu: 10m, memory: 48Mi }
+                limits: { cpu: 200m, memory: 192Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                privileged: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+          volumes:
+            - name: scripts
+              configMap:
+                name: relay-agent-jobs-scripts
+                defaultMode: 0555
+            - name: config
+              configMap:
+                name: relay-agent-jobs-config
+            # What the image build published. Mounted whole, so that a key that is not there yet is a missing
+            # file the driver waits for, not a pod that cannot start.
+            - name: image
+              configMap:
+                name: relay-agent-vm-image
+            - name: tools
+              emptyDir:
+                sizeLimit: 128Mi
+            # Memory-backed: the driver refuses a token file on any other file system.
+            - name: token
+              emptyDir:
+                medium: Memory
+                sizeLimit: 1Mi
+            - name: pve-vm-secret
+              secret:
+                secretName: relay-agent-iac-pve-vm
+                defaultMode: 0440
+                items:
+                  - { key: pve_api_token, path: pve_api_token }

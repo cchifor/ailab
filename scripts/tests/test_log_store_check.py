@@ -129,12 +129,35 @@ class PolicyShape(unittest.TestCase):
             "k8s:io.kubernetes.pod.namespace": "loki-push",
             "k8s:io.cilium.k8s.policy.serviceaccount": "loki-push-gateway",
             "app.kubernetes.io/name": "loki-push-gateway"}}])
-        self.assertEqual(writers[2]["fromEntities"], ["world", "remote-node", "host"])
+        self.assertEqual(writers[2]["fromEntities"], ["world", "remote-node"])
         self.assertTrue(check.outside_writers(self.doc["spec"]))  # so nothing is attested while the interim rule is there
         for writer in writers:  # writing does not include reading
             self.assertFalse(allowed(writer, "GET", "/loki/api/v1/query?query=x"))
             self.assertFalse(allowed(writer, "POST", "/loki/api/v1/delete"))
             self.assertFalse(allowed(writer, "POST", "/otlp/v1/logs"))
+
+    def test_no_rule_names_the_node_itself(self):
+        # The kubelet's readiness probe of loki-0 (GET /ready on 3100) comes from the node. Cilium admits the node's
+        # own traffic outside the rules; naming `host` in an HTTP rule would put the probe behind the proxy.
+        for rule in self.rules:
+            self.assertNotIn("host", rule.get("fromEntities", []), rule)
+            self.assertNotIn("all", rule.get("fromEntities", []), rule)
+
+    def test_the_lan_readers_may_query_and_do_nothing_else(self):
+        (lan,) = [r for r in self.rules if r.get("fromEntities") and not check.admits_push(r)]
+        self.assertEqual(lan["fromEntities"], ["world", "remote-node"])
+        for path in ("/loki/api/v1/query?query=x", "/loki/api/v1/query_range?query=x&start=1&end=2&limit=5000",
+                     "/loki/api/v1/query_range"):
+            self.assertTrue(allowed(lan, "GET", path), path)
+        for method, path in (("POST", PUSH), ("GET", "/loki/api/v1/labels"), ("GET", "/loki/api/v1/tail?query=x"),
+                             ("POST", "/loki/api/v1/query_range"), ("POST", "/loki/api/v1/delete?query=x"),
+                             ("GET", "/config"), ("POST", "/flush"), ("GET", "/loki/api/v1/query_rangeX")):
+            self.assertFalse(allowed(lan, method, path), (method, path))
+        # The reader this rule is for: every Loki path it calls is admitted.
+        reader = ROOT / "scripts/relay_agent_trial_check.py"
+        if reader.exists():
+            for path in set(re.findall(r'"(/loki/api/v1/[\w/]+)"', reader.read_text(encoding="utf-8"))):
+                self.assertTrue(allowed(lan, "GET", path + "?query=x"), path)
 
     def test_readers_keep_the_requests_they_make_and_get_no_other(self):
         gatus = {e["name"]: e["url"] for e in yaml.safe_load(yaml.safe_load(

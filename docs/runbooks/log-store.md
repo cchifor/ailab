@@ -7,13 +7,16 @@ Loki runs as one pod, `monitoring/loki-0`. Four parts belong to it:
 | The policy: who may write and who may read, by method and path | `kubernetes/apps/infrastructure/monitoring/loki-networkpolicy.yaml` |
 | The check: every 5 minutes, is the reviewed policy in force? | `kubernetes/apps/infrastructure/log-store-check/` (Flux Kustomization `log-store-check`) |
 | The gateway: takes the journals of the reviewer machines, with a credential | `kubernetes/apps/infrastructure/loki-push-gateway/` (Flux Kustomization `loki-push-gateway`) |
-| The interim Service for a machine that has not moved to the gateway yet, push only | `kubernetes/apps/infrastructure/monitoring/loki-lan.yaml` |
+| The interim Service: the push of a machine that has not moved to the gateway yet, and the two query paths for readers on the LAN | `kubernetes/apps/infrastructure/monitoring/loki-lan.yaml` |
 
 **Context for every command:** `kubectl --context admin@ai`, repo root as CWD.
 
 ## Read the logs
 
 In Grafana: Explore, data source Loki. A program that reads needs a rule of its own ("Add a reader").
+
+While `loki-lan` exists, a program on the LAN may also query through its port (`GET /loki/api/v1/query` and
+`query_range` only); `scripts/relay_agent_trial_check.py` does. That rule goes with the Service.
 
 ## The attestation
 

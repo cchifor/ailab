@@ -1,0 +1,27 @@
+# Pairing a VM site by a reviewed commit: the collector (relay issue 1051; docs/runbooks/relay-agent-automation.md, "Pairing a
+# site by a commit"). Path and picture: kubernetes/apps/relay-agent-pairing.
+#
+# SHIPPED SUSPENDED, AND THIS LINE IS THE SWITCH of the whole path: while it says true the review workflow reads nothing and
+# proposes nothing. The change that turns it on (R2) comes after the agent's namespace exists, gives the approver in
+# kubernetes/apps/relay-agent-pairing/approver.yaml and includes kubernetes/components/relay-vm-site-approvals in the hub's
+# overlay; `scripts/relay_agent_pairing.py check` refuses one without the others.
+#
+# dependsOn relay-agent-release: its namespace, its default-deny policy and the report that serves the result.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: relay-agent-pairing
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 5m
+  dependsOn:
+    - name: relay-agent-release
+  sourceRef:
+    kind: GitRepository
+    name: relay-agent-verified # signed by the forge: relay-agent-source.yaml
+  path: ./kubernetes/apps/relay-agent-pairing
+  prune: true
+  wait: false
+  suspend: true

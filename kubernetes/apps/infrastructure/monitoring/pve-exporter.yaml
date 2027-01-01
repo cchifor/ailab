@@ -74,7 +74,7 @@ spec:
     - port: metrics
       path: /pve
       params:
-        target: ["192.168.0.2"] # any Proxmox cluster member; returns cluster-wide pve_*
+        target: ["192.168.2.3"] # any Proxmox cluster member; returns cluster-wide pve_*. ai-node2 on Infra (C2)
         cluster: ["1"]
         node: ["1"]
       interval: 60s

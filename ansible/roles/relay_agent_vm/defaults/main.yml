@@ -1,0 +1,166 @@
+---
+# DRAFT (relay VM-per-agent provider plan, stages S17a, S17b and D13). Nothing here has run on a host or in CI.
+#
+# The Relay agent VM image: what an Ubuntu 24.04 machine needs before it is sealed into the template every agent
+# VM is cloned from (relay repository, docs/plans/2026-12-25-vm-provider/plan.md, section A4 "Guest contract").
+# A subset of the dev_worker role, installed from the same tool manifest, plus the relay repository's guest units.
+# The role is applied to a BUILD machine by the image build job (plan S18a), never to a host of the inventory:
+# ansible/relay-agent-vm-image.yml, docs/runbooks/relay-agent-vm-image.md.
+#
+# It installs: the base packages, Docker CE with buildx and Compose (data-root below the cache path, the address
+# pool pinned), tmux, Node, Claude Code, Codex, Pi, the language toolchains and Kubernetes clients of the
+# manifest, the AppArmor profiles of bubblewrap and of Playwright's Chromium, Playwright's OS libraries,
+# qemu-guest-agent, the kernel-panic reboot setting, the guest units and the guest side of the parity probe (a path unit and its runner).
+# D13 (the adopted design of 2026-12-25) adds: zram swap at half of memory and no disk swap, the cache path
+# (and, for an image with a cache disk, its mount by label), the hub's CA, and a network configuration of the
+# role's own, because cloud-init is purged.
+# It installs NO sshd, ttyd, Caddy or cloudflared, no OpenBao client and no `cred` helper, no cloud-init, no user
+# key and no credential, and it fails if it finds one.
+# It does not seal the image (machine-id, logs, apt lists): that is the build job's last step (S18a).
+
+# ---- the dev_worker role's files this role reads (one copy of each, in that role) ----
+# The tool manifest of ailab #2660: every version, package name, URL and checksum below comes from it.
+relay_agent_vm_tool_manifest_path: "{{ role_path }}/../dev_worker/files/tool-manifest.json"
+# The checker that compares a machine with the manifest; installed in the image as `tools-parity`.
+relay_agent_vm_tools_parity_source: "{{ role_path }}/../../../scripts/tools-parity.py"
+# The AppArmor profile that lets /usr/bin/bwrap create user namespaces (Codex's sandbox), and Pi's launcher.
+relay_agent_vm_bwrap_profile_source: "{{ role_path }}/../dev_worker/files/apparmor-bwrap-userns"
+relay_agent_vm_pi_wrapper_source: "{{ role_path }}/../dev_worker/files/qwen-pi-bin"
+
+# ---- the user the guest units run as ----
+# The relay repository's units name the user and group `relay` and assume the image created them
+# (deploy/vm-guest/README.md, "What the image must provide"). The uid and gid are fixed, not system-allocated:
+# files on a workspace volume outlive the instance, so every image version must give this user the same
+# numbers. 2000 is a PROPOSED value, not a decision; once a workspace volume exists it cannot change.
+relay_agent_vm_user: relay
+relay_agent_vm_group: relay
+relay_agent_vm_uid: 2000
+relay_agent_vm_gid: 2000
+relay_agent_vm_home: /home/relay
+# Per-user npm prefix, as on a dev-worker, so that tools-parity.py finds claude and codex where the manifest says.
+relay_agent_vm_npm_dir: .npm-global
+# Docker and Compose are a parity requirement and need the daemon's socket. Membership of `docker` is root in
+# the guest, which the guest contract already assumes ("guest code is root").
+relay_agent_vm_user_in_docker_group: true
+
+# ---- the workspace volume ----
+# The mount point of the relay repository's workspace.mount. The role never formats or mounts anything.
+relay_agent_vm_workspace_mount: /workspace
+
+# ---- the cache path and the cache disk (plan A4 and D13) ----
+# Docker's data-root is <relay_agent_vm_cache_mount>/docker in every image. What is mounted there is this
+# switch:
+#   false  (the default, and the FIRST VERSION: the template module's `cache_disk_gb` is null, and the relay
+#          repository's releases.md moves the cache disk to R3.) No mount unit, and docker.service waits for no
+#          disk: the cache path is a directory of the root disk and Docker starts on it.
+#   true   The template has a cache disk (`scsi2`, cloned and destroyed with the instance). The role installs
+#          and enables the mount unit, by label and by nothing else, like the workspace, and docker.service
+#          requires that mount: a clone whose disk has no such label gets no cache mount and its Docker does
+#          not start; it never falls back to the root disk.
+# One switch, one image: the image check refuses an image that has half of either form. The role NEVER
+# formats: the labelled file system is made once on the template's disk by the build wrapper
+# (scripts/relay-agent-vm-build-guest.sh, step `cache-disk`), which is also what knows whether the build
+# machine has that disk and must hand `true` over when it does.
+relay_agent_vm_cache_disk: false
+# The mount point, the label and the options are PROPOSED values: the plan names none of them.
+# tasks/preflight.yml keeps the mount point to lower-case letters, digits and `_`, so that the unit's name is
+# the path with `-` for `/` and needs no escaping.
+relay_agent_vm_cache_mount: /cache
+# At most 16 characters (the ext4 limit).
+relay_agent_vm_cache_label: relay-cache
+relay_agent_vm_cache_fstype: ext4
+# discard: the disk is thin with discard (plan A4), and an instance lives for one generation, shorter than
+# fstrim.timer's week, so freed layers go back to the thin pool as they are freed.
+relay_agent_vm_cache_mount_options: "noatime,discard"
+
+# ---- memory (plan A4: "zram swap sized at half of memory and no disk swap"; `virtio_balloon` kept) ----
+# Kernel packages a real build adds (relay_agent_vm_kernel_checks; a container has no kernel of its own). Ubuntu's cloud
+# image has its kernel without zram: linux-modules-<kernel> has none, linux-modules-extra-<kernel> has
+# kernel/drivers/block/zram/zram.ko.zst, and virtio_balloon is built into the kernel (read on 2026-12-26 from the pinned
+# image's package list and the two packages of 6.8.0-155). By the name of the kernel that RUNS on the build machine, no
+# metapackage: linux-image-extra-virtual follows the newest kernel, and tasks/memory.yml asks the running one.
+# tests/base-image-kernel.py compares this list with the package list of the pinned image.
+relay_agent_vm_kernel_extra_packages: ["linux-modules-extra-{{ ansible_facts['kernel'] }}"]
+
+# ---- the state of Ubuntu's archives ----
+# The UTC time of snapshot.ubuntu.com that the packages of Ubuntu's image are brought to, 20261224T000000Z, or `none`: nothing is
+# upgraded (tasks/apt_snapshot.yml). The build hands over what the build VM was given, and apt has been told of it before the role runs:
+# the role checks that the two agree. The site decides it: `image.apt_snapshot` of kubernetes/infra/relay-agent-identity/site.yaml.
+relay_agent_vm_apt_snapshot: none
+
+# ---- the hub's CA (plan A4, "Non-secret data": site-wide values are baked into the site's template) ----
+# Controller-local file with the public CA certificates that verify the hub and the Router for an agent VM. The role
+# puts it where a relay release looks for it (vars/main.yml, relay_agent_vm_guest_site_content). Empty stops the
+# role. ansible/relay-agent-vm-image.yml takes it from the one place it is decided, `hub.ca_file` of
+# kubernetes/infra/relay-agent-identity/site.yaml.
+# THERE IS NO SITE FILE with the hub's address or the site's id: nothing in a relay release reads one, a VM's
+# enrolment brings both.
+relay_agent_vm_hub_ca_source: ""
+
+# ---- the network, without cloud-init ----
+# The Ubuntu cloud image gets its network configuration from cloud-init at each boot. cloud-init is purged
+# (tasks/exclusions.yml), so the role lays down its own: DHCP for IPv4 on every `en*` interface, no IPv6
+# configuration. No address is set here or anywhere in the role: the agent subnets are allocated in
+# docs/network-plan.md, and the host's DHCP server hands the address out.
+# optional: boot does not wait for the network (the secretless test template of plan S22 has no NIC).
+# PROPOSED; a unit that needs the network must retry, as relay-bootstrap.service does.
+relay_agent_vm_network_optional: true
+# The DHCP client identifies itself by its MAC address, not by a DUID derived from the machine id. PROPOSED.
+relay_agent_vm_network_dhcp_identifier_mac: true
+
+# ---- Docker ----
+# dockerd's default-address-pools, pinned as plan A4 says and as the dev_worker role documents for the fleet
+# guest (docs/runbooks/dev-workers.md, "Docker address pools"). 10.251.0.0/16 is guest-internal, behind NAT.
+# tasks/docker.yml refuses an empty list and a pool that overlaps relay_agent_vm_docker_pool_forbidden_cidrs
+# (vars/main.yml) or relay_agent_vm_segment_cidr.
+relay_agent_vm_docker_address_pools:
+  - {base: 10.251.0.0/16, size: 24}
+# One more range no Docker pool may overlap. Empty = none. The agent subnets are NOT typed here: they are
+# allocated in docs/network-plan.md with kubernetes/infra/relay-agent-sdn/vnets.yaml, and
+# scripts/tests/test_relay_agent_network.py compares each of them with the pool above before a merge. A guest
+# whose Docker pool held its own segment could not reach its gateway from a container.
+relay_agent_vm_segment_cidr: ""
+# BuildKit's garbage collector, the dev_worker role's values (its defaults/main.yml explains them). NOT resized
+# for the cache disk: on the `default` profile's 30 GiB disk a 20GB free floor leaves the build cache about
+# 10 GB less the images. Without a cache disk the same floor is taken from the root disk, which also holds the
+# system. The owner decides (docs/runbooks/relay-agent-vm-image.md, "Proposed values").
+relay_agent_vm_buildkit_gc_max_used: "20GB"
+relay_agent_vm_buildkit_gc_min_free: "20GB"
+relay_agent_vm_buildkit_gc_reserved: "2GB"
+# `features.containerd-snapshotter` in daemon.json. false keeps images and layers below data-root, on the
+# cache path. Without the key a NEW installation of a recent Docker Engine may use the containerd image
+# store, whose content is under /var/lib/containerd on the root disk -- not where the plan puts it. The
+# dev-workers' daemon.json has no such key (they are upgraded installations). UNVERIFIED on the Docker version
+# the build installs; null = do not write the key. docs/runbooks/relay-agent-vm-image.md, "What is not proved".
+relay_agent_vm_docker_containerd_snapshotter: false
+
+# ---- kernel panic ----
+# Seconds before a panicked kernel reboots itself (the dev_worker role's value and reason). On an agent VM the
+# template's reboot action turns a guest reboot into a host-visible stop (plan S18b, owner decision O3).
+relay_agent_vm_kernel_panic_timeout: 10
+relay_agent_vm_kernel_panic_on_oops: 0
+
+# ---- Pi ----
+# The same layout as on a dev-worker, so the manifest's probes find it: <root>/releases/<pi>-node<node>, and
+# <root>/current pointing at it.
+relay_agent_vm_pi_root: /opt/qwen-pi
+
+# ---- the relay release (relay repository, deploy/vm-guest/README.md, "Guest artifact") ----
+# Controller-local directory that `scripts/relay_agent_guest_units.py unpack` made of the pinned release: release.json,
+# the release's own list of paths, owners, modes and hashes, and files/, their content. Empty stops the role. The
+# relay repository owns the files; this repository pins them all by ONE digest (ansible/relay-agent-vm-image-inputs.yml),
+# which `unpack` has compared before this role sees a byte. None of them is a secret.
+relay_agent_vm_release_dir: ""
+
+# ---- the parity probe ----
+# Seconds the probe may run in the guest before the service manager kills it with everything it started; the
+# runner then records `probe_timeout`. Longer than whoever asks waits for an answer
+# (kubernetes/apps/relay-agent-jobs/probe-config.yaml), so that the guest never ends a probe that is still waited for. The
+# comparison is part of the Job's change: scripts/tests/test_relay_agent_vm_image.py makes it in a tree that has the Job.
+relay_agent_vm_probe_timeout_s: 4800
+
+# ---- steps that need the machine's own kernel ----
+# true on a build VM. false in the containerised converge check, which has neither the host's AppArmor nor its
+# own sysctl: the two AppArmor profiles are then parsed but not loaded, neither they nor bubblewrap are exercised, and
+# the sysctl file is written but not applied. Never false for a real image build.
+relay_agent_vm_kernel_checks: true

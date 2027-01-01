@@ -309,6 +309,22 @@ Record applied commit, reviewed plan summary, gateway range, node identity, exte
 allocatable resources and preflight report hashes. Update this document's pending status only
 from that evidence. The existing spike's S1–S9 receipts remain a separate requirement.
 
+**Taking the worker out for a while** (`started` / `on_boot` on its `relay_worker_nodes` entry; first
+use: C2, 2026-12-30, about 1.5 h while ai-node3 moves to the Infra VLAN, `docs/runbooks/infra-zone-move.md`):
+1. Relay is told first. Drain it, `talosctl shutdown` (an ACPI stop does not stop Talos), and wait for
+   `qm status` to say stopped.
+2. Set `started = false` and `on_boot = false` in `relay-workers.auto.tfvars` of the ONE checkout whose
+   state is applied that day (C2: the state copy on dev-operator), and apply with
+   `-target='proxmox_virtual_environment_vm.relay_worker["relay-worker-1"]'`: one in-place update.
+3. Back: set both to `true` (or remove them), the same targeted apply, then uncordon.
+
+The off state lives only in that gitignored file. Any apply from another checkout, without it, plans
+the VM started again, so nobody else applies agent-nodes while the worker is off. Every apply in that
+window is targeted at the VM. An untargeted one would also plan
+`talos_machine_configuration_apply.relay_worker`, which already differs from the live node, against a
+stopped node, and that apply would fail. `stop_on_destroy` only matters for a destroy, and
+`prevent_destroy` still refuses one; powering off is an update, not a destroy.
+
 ## Operator rollout record, 2026-11-08
 
 Every step above ran on 2026-11-08 from the operator workstation. Raw evidence lives outside git in

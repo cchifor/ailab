@@ -1,0 +1,61 @@
+# The two controllers of the Relay agent VM applier (relay#1051): one of them wants 0 replicas while the applier is switched on.
+# The emergency stop leaves it so, and a stop has no end of its own: this alert reminds of it until the way back is done.
+# What to do: docs/runbooks/relay-agent-applier.md, "The emergency stop". Fixtures: relay-agent-controller-rules.test.yaml.
+#
+# SWITCHED ON: the unit that brings both controllers (kubernetes/apps/clusters/ai/relay-agent-iac.yaml) is in the cluster and is not
+# suspended. While it is suspended, as it ships, the alert is silent.
+#
+# NO ANSWER IS NOT "ALL WELL". With the unit on, a controller of which nothing says how many replicas it wants alerts as well. When
+# kube-state-metrics says nothing about any unit, this one counts as on for one more day after it was last seen on. When others are
+# reported and this one is not, the applier was taken down, and a missing controller does not alert.
+# A controller that is there and wants 0 alerts unless the unit is seen suspended: also when the unit is gone and left it behind.
+#
+# Each of the two namespaces has one Deployment, its controller, and the rule reads the namespace: the controller's name may
+# stand only in the applier's own files (scripts/tests/test_tofu_controller.py). A second Deployment there would count as well.
+#
+# WHERE IT GOES (the routes are in kube-prometheus-stack.yaml): the phone from 06:00 to 20:00 UTC only, every four hours, and the
+# operators' stream at any hour. The phone shows the summary and nothing else, cut at 240 bytes (ntfy.yaml).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: relay-agent-controller
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: relay-agent-controller
+      rules:
+        - alert: RelayAgentControllerStopped
+          expr: |
+            (
+              min by (namespace) (
+                kube_deployment_spec_replicas{namespace=~"relay-agent-(sdn|vm)-controller"}
+              ) == 0
+                unless on ()
+              gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac", suspended="true"}
+            )
+            or
+            (
+              (
+                absent(kube_deployment_spec_replicas{namespace="relay-agent-sdn-controller"})
+                  or
+                absent(kube_deployment_spec_replicas{namespace="relay-agent-vm-controller"})
+              )
+                and on ()
+              (
+                gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac", suspended!="true"}
+                  or
+                (
+                  max_over_time(gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac", suspended!="true"}[1d])
+                    unless on ()
+                  gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system"}
+                )
+              )
+            )
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "No hurry, and nothing to do at night. By day, tell the operator: a controller of the Relay agent VMs is stopped ({{ $labels.namespace }}), or nothing says that it runs. Until it runs again, their set-up takes no change."
+            description: "For 30m the controller's Deployment in {{ $labels.namespace }} has wanted 0 replicas, or nothing has said how many it wants, while the applier of the Relay agent VMs is switched on. This controller plans and applies nothing meanwhile. After an emergency stop that is right until the clearing has merged: look whether it has, and then take the way back. Without a stop, look at `kubectl -n {{ $labels.namespace }} get deployment,helmrelease`: a Deployment that wants 0 was stopped by somebody, a missing one has its reason in the Ready condition of the HelmRelease, and if both are well, kube-state-metrics does not report them. Runbook: docs/runbooks/relay-agent-applier.md \"The emergency stop\"."

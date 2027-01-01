@@ -59,10 +59,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # is silently ignored. Mirrors cloudlab scripts/wol.py - keep the two in step (a test compares
 # them when the sibling checkout is present). cloud1 targets enp12s0 (`:62` is its dark igc twin,
 # corrected in cloudlab 2026-09-06); cloud2 is the TRX40 board it was rebuilt on 2026-09-04.
+# The addresses are the hosts' Infra (VLAN 2) management addresses since 2026-12-31 (C3,
+# docs/runbooks/infra-zone-move.md H); they were 192.168.0.20-.22 on Home.
 NODES = [
-    {"name": "cloud1", "ip": "192.168.0.20", "mac": "00:e2:59:01:a6:63"},
-    {"name": "cloud2", "ip": "192.168.0.21", "mac": "b4:2e:99:a8:a3:a7"},
-    {"name": "cloud3", "ip": "192.168.0.22", "mac": "34:97:f6:31:a3:95"},
+    {"name": "cloud1", "ip": "192.168.2.20", "mac": "00:e2:59:01:a6:63"},
+    {"name": "cloud2", "ip": "192.168.2.21", "mac": "b4:2e:99:a8:a3:a7"},
+    {"name": "cloud3", "ip": "192.168.2.22", "mac": "34:97:f6:31:a3:95"},
 ]
 
 MODE = os.environ.get("MODE", "api").strip().lower()
@@ -113,7 +115,7 @@ ALLOWED_ORIGINS = {o.strip().rstrip("/") for o in
 
 # Pinned Proxmox cert fingerprints, "node=AA:BB:...,node2=...". These hosts carry the PVE
 # self-signed cluster certificate and there is no internal CA to validate against, so without
-# pinning a LAN host could ARP-spoof 192.168.0.2x, present any certificate, and harvest the
+# pinning a LAN host could ARP-spoof 192.168.2.2x, present any certificate, and harvest the
 # Authorization header. Pinning FAILS CLOSED: an unpinned or mismatched node is never sent the
 # token. Re-pin after `pvecm updatecerts` or any cert regeneration - the value is exactly what
 # `GET /api2/json/nodes` reports as ssl_fingerprint.
@@ -130,15 +132,22 @@ ALLOW_FROM = [
     for c in os.environ.get(
         "ALLOW_FROM",
         "10.244.0.0/16,192.168.0.41/32,192.168.0.42/32,192.168.0.43/32,"
-        "192.168.0.47/32,192.168.0.48/32,192.168.0.49/32,127.0.0.1/32",
+        "192.168.0.47/32,192.168.0.48/32,192.168.0.49/32,"
+        # C2 (docs/runbooks/infra-zone-move.md): the nodes' Infra addresses, beside the Home ones while they move.
+        "192.168.2.41/32,192.168.2.42/32,192.168.2.43/32,192.168.2.47/32,192.168.2.48/32,192.168.2.49/32,"
+        "127.0.0.1/32",
     ).split(",")
     if c.strip()
 ]
 
 # 255.255.255.255 is the important one: it maps to an ff:ff:ff:ff:ff:ff frame that every NIC on the
-# segment sees regardless of subnet mask - and the cloud nodes are /23 while ailab is /24, so a
-# single directed broadcast would NOT cover both.
-BROADCASTS = ["255.255.255.255", "192.168.0.255", "192.168.1.255"]
+# segment sees regardless of subnet mask. Since C2/C3 (2026-12-30/31) the sender's node and the cloud
+# hosts are all on Infra, 192.168.2.0/24, so 192.168.2.255 is the directed broadcast of the sender's
+# own subnet: it leaves as the same layer-2 broadcast on VLAN 2, whatever the route for the limited
+# broadcast picks. Nothing else: the Home broadcasts (192.168.0.255, 192.168.1.255) are not on-link
+# from Infra, so each wake sent them to the gateway, where the Infra -> Home block dropped them. A
+# wake from Home is cloudlab scripts/wol.py on the workstation, which sends the Home broadcasts.
+BROADCASTS = ["255.255.255.255", "192.168.2.255"]
 WOL_PORTS = (9, 7)
 
 _confirms = {}

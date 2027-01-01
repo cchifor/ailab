@@ -55,6 +55,16 @@
     openbao_agent_sink_readers: "{{ dev_worker_users | map(attribute='name') | list }}"
     openbao_agent_unit_description: "OpenBao agent (dev-worker credential plumbing)"
 
+# Before every task below that runs it (the vault check, the platform probe, the kubeconfig
+# pre-flight): on a fresh host it is not there yet (dev-worker-5 and -6, 2026-12-28).
+- name: Install the cred helper
+  ansible.builtin.copy:
+    src: cred
+    dest: /usr/local/bin/cred
+    owner: root
+    group: root
+    mode: "0755"
+
 # Destination directories for the kubeconfig templates, for EVERY dev_worker_users entry. These
 # must exist BEFORE the agent starts or restarts: a template whose destination directory is missing
 # is a render failure, and exit_on_retry_failure turns that into a dead agent. (~/.tep is no longer
@@ -84,9 +94,26 @@
 # ~/.git-credentials down with it (error_on_missing_key + exit_on_retry_failure). So: reachable and
 # all three fields readable => render; reachable and any field missing => no stanza, retry next run;
 # unreachable => stop.
+#
+# One exception: a host whose agent has never been VERIFIED here: no agent.hcl.last-good and no
+# readable sink token. openbao_switch.yml alone writes agent.hcl.last-good: it seeds it from an
+# agent.hcl already in place when a switch starts, and rewrites it after a verified switch. A fresh
+# host has neither, and `cred` has no token to read with until the switch first starts the agent, so
+# the check could never pass there. It keys on last-good, not on agent.hcl: a first switch that fails
+# and rolls back leaves its agent.hcl behind with the agent dead (dev-worker-5/6, 2026-12-28). The
+# check then prints "deferred" and passes; the probe is skipped and the platform fields count as
+# absent for this run. That drops no verified stanza, as this host has never had a verified config;
+# the next converge (the runbook runs a new host twice), with the agent running, probes them. A host
+# with agent.hcl.last-good (every worker that ever passed a switch) or a sink token stays fail-closed.
 - name: Check that the vault is reachable under this host's own AppRole
-  ansible.builtin.command:
-    cmd: /usr/local/bin/cred list
+  ansible.builtin.shell: |
+    if [ ! -e /etc/openbao-agent/agent.hcl.last-good ] && [ ! -r {{ dev_worker_openbao_sink_token | quote }} ]; then
+      echo "deferred: no verified bao agent on this host yet (no sink token), so the platform probe is skipped; the next converge runs it"
+      exit 0
+    fi
+    exec /usr/local/bin/cred list
+  args:
+    executable: /bin/bash
   register: dev_worker_cred_list
   changed_when: false
   # Read-only, so it runs in CHECK MODE too. Skipping it there would make the fact false on a fully
@@ -119,22 +146,112 @@
   changed_when: false
   failed_when: dev_worker_platform_probe.rc not in [0, 90]
   check_mode: false # read-only; see the task above
-  when: dev_worker_cred_list is succeeded
+  when:
+    - dev_worker_cred_list is succeeded
+    - dev_worker_cred_list.stdout is not search('^deferred')
 
 - name: Record whether this host has its platform credentials yet
   ansible.builtin.set_fact:
-    # NOT cacheable on purpose (see the block comment above).
+    # NOT cacheable on purpose (see the block comment above). A skipped probe (the vault check
+    # deferred: the agent has not been verified on this host yet) has no rc, so the fields count as
+    # absent for this run.
     dev_worker_platform_fields_present: >-
       {{ (dev_worker_platform_probe.rc | default(1)) == 0 }}
 
+# Deferred, whether the KV has the fields is NOT known (nothing was read), so the message must not
+# say it lacks them.
 - name: Report that platform access is not provisioned yet on this host
   ansible.builtin.debug:
     msg: >-
+      {% if dev_worker_cred_list.stdout is search('^deferred') %}
+      The platform probe was skipped on {{ inventory_hostname }}: its bao agent has not run verified
+      here yet (no agent.hcl.last-good, no sink token), so whether af/dev-workers/{{ inventory_hostname }}
+      has the platform_* fields is not known. The agent will render no platform credentials this run;
+      the next converge, with the agent running, probes them.
+      {% else %}
       af/dev-workers/{{ inventory_hostname }} has no platform_* fields yet
       ({{ dev_worker_platform_probe.stdout | default('probe skipped') }}); the agent will render no
       platform credentials this run. Check openbao-platform-pg-sync / openbao-k8stoken-sync in the
       cluster, then re-run with -t openbao — docs/runbooks/dev-worker-platform-access.md.
+      {% endif %}
   when: not dev_worker_platform_fields_present | bool
+
+# ---- GitHub login for gh and git (per host: dev_worker_github_token_from_openbao) -----------------
+# The owner's GitHub token in this slot's own document, rendered as each user's ~/.config/gh/hosts.yml
+# (templates/github-hosts.ctmpl.j2). The same question as the platform probe above, asked only where
+# host_vars turn the login on, and with the same answers: readable => the stanza renders; the vault
+# answers but the field is not there => no stanza this run (and github_credential.yml removes a login the
+# agent rendered before), and a converge after the seed lands renders it; vault unreachable => stop.
+# Deferred on a host whose agent has never been verified, like the platform probe. One more refusal: a
+# value that is not token-shaped (exit 92) stops the play; the template escapes the value anyway (toJSON),
+# this keeps a value that is no GitHub token off the host. The value never leaves this shell: `cred get`
+# prints it into a variable, and ansible registers only what the script echoes.
+- name: Probe this host's github_token KV field (shape checked, value never printed)
+  ansible.builtin.shell: |
+    host="$(hostname -s)"
+    if tok="$(/usr/local/bin/cred get "$host" github_token 2>/dev/null)"; then
+      # Every GitHub token format (ghp_, gho_, ghu_, github_pat_) is [A-Za-z0-9_].
+      case "$tok" in
+        '' | *[!A-Za-z0-9_]*) echo "github_token in af/dev-workers/$host is empty or not token-shaped: not rendered" >&2; exit 92 ;;
+      esac
+      echo present
+      exit 0
+    fi
+    # As in the platform probe: a list that still succeeds proves the vault is answering, so the
+    # field really is absent; a list that now fails is an outage.
+    if /usr/local/bin/cred list >/dev/null 2>&1; then
+      echo "missing:github_token"
+      exit 90
+    fi
+    echo "vault-unreachable-while-reading:github_token"
+    exit 91
+  args:
+    executable: /bin/bash
+  register: dev_worker_github_probe
+  changed_when: false
+  failed_when: dev_worker_github_probe.rc not in [0, 90]
+  check_mode: false # read-only, like the platform probe
+  when:
+    - dev_worker_github_token_from_openbao | bool
+    - dev_worker_cred_list is succeeded
+    - dev_worker_cred_list.stdout is not search('^deferred')
+
+- name: Record whether the agent renders this host's GitHub login
+  ansible.builtin.set_fact:
+    # NOT cacheable, for the platform fact's reason: it says what the vault holds RIGHT NOW. A skipped
+    # probe (the login is off here, or the vault check deferred) has no rc.
+    dev_worker_github_token_present: >-
+      {{ (dev_worker_github_token_from_openbao | bool) and (dev_worker_github_probe.rc | default(1)) == 0 }}
+
+- name: Report that the GitHub login is not rendered yet on this host
+  ansible.builtin.debug:
+    msg: >-
+      {% if dev_worker_cred_list.stdout is search('^deferred') %}
+      The github_token probe was skipped on {{ inventory_hostname }}: its bao agent has not run verified
+      here yet. The agent renders no GitHub login this run; the next converge probes the field.
+      {% else %}
+      af/dev-workers/{{ inventory_hostname }} has no github_token yet
+      ({{ dev_worker_github_probe.stdout | default('probe skipped') }}); the agent renders no
+      ~/.config/gh/hosts.yml this run, and one it rendered before is removed. Seed it
+      (docs/runbooks/openbao-dev-workers.md, "GitHub login (per host)"), then re-run with -t openbao.
+      {% endif %}
+  when:
+    - dev_worker_github_token_from_openbao | bool
+    - not dev_worker_github_token_present | bool
+
+# Before the switch starts or restarts the agent: it would create a missing destination directory
+# itself, as root. Made on every converge where the login is on, whether or not the field is there yet.
+- name: Ensure each user's ~/.config/gh exists, user-owned
+  ansible.builtin.file:
+    path: "{{ item.home }}/.config/gh"
+    state: directory
+    owner: "{{ item.name }}"
+    group: "{{ item.name }}"
+    mode: "0700"
+  loop: "{{ dev_worker_users }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: dev_worker_github_token_from_openbao | bool
 
 # DUPLICATED from packages.yml on purpose — the same pattern the old SOPS credential path used. The documented rollout is `-t openbao`, which does NOT run packages.yml, so without this an
 # existing worker gets the helper and the credentials and then fails at first use with "psql is not
@@ -240,14 +357,6 @@
   loop_control:
     label: "{{ item.name }}"
 
-- name: Install the cred helper
-  ansible.builtin.copy:
-    src: cred
-    dest: /usr/local/bin/cred
-    owner: root
-    group: root
-    mode: "0755"
-
 # The shared role still notifies its topics (pr_reviewer restarts from them), but on a dev worker the
 # agent is restarted only by a TASK inside openbao_switch.yml's guarded block, so a failed restart is
 # rolled back like any other failure (a handler's failure is not rescued). This is how that task
@@ -303,6 +412,11 @@
 - name: Point git at the read-only credential helper
   ansible.builtin.import_tasks: git_credential_helper.yml
 
+# After the switch, so the agent already runs this run's config: git's github.com helper where the
+# agent renders the GitHub login, and removing a hosts.yml it rendered where it renders none any more.
+- name: GitHub login for git, and its removal where it is off
+  ansible.builtin.import_tasks: github_credential.yml
+
 # credentials.yml and codex.yml already own these directories; repeated here (like herdr.yml repeats
 # linger/getent) so a `-t openbao` run does not depend on a task file its tag excludes. blockinfile
 # creates the files below but not their parents.
@@ -347,6 +461,16 @@
 
       NEVER print credential values into the conversation, logs, or files — use names/lengths when
       discussing them. Git credentials for git.chifor.me are already provisioned; just use git.
+      {% if dev_worker_github_token_present | default(false) | bool %}
+
+      ## GitHub (github.com): the owner's own login
+
+      `gh`, and `git` on https://github.com, are already logged in as `{{ dev_worker_github_user }}`: the
+      owner's own GitHub account, with broad scopes. The local bao agent renders `~/.config/gh/hosts.yml`
+      from `cred` name `{{ inventory_hostname }}` field `github_token`, so never run `gh auth login`,
+      `logout`, `refresh` or `setup-git` here, and never print the token. A repository that lives on
+      git.chifor.me still takes its pushes and PRs there; its github.com copy is a push mirror.
+      {% endif %}
 
       ## Gitea (git.chifor.me): three tokens, three jobs
 

@@ -3,8 +3,8 @@
 # (Ubiquiti UACC, AQC113/atlantic -> enp99s0) is a DIRECT 10G link to the QNAP eth1 (10.55.1.0/24),
 # and talos-cp3's k8s CSI traffic is forwarded+SNATed onto it by the storage_router role. So the
 # SNAT reconcile (storage-router.sh + 30s self-heal timer) MUST stay rendered for the current
-# storage_iface here. node1/2 remain build-ready/deferred (storage_router default false) — they use
-# the native Thunderbolt tbtbr0 bridge and have no SNAT cutover yet. See docs/decisions/
+# storage_iface here. node1/2 run the same reconcile over thunderbolt0 (live since 2026-06-15, in their host_vars since
+# C2). See docs/decisions/
 # 0011-k8s-csi-over-thunderbolt.md and docs/runbooks/dev-workers.md / network-plan.md.
 #
 # Real YAML boolean (not an -e string) so `when: storage_router_enabled | default(false)` stays a
@@ -50,3 +50,41 @@ pve_grub_cmdline_linux_default: "quiet thunderbolt.host_reset=false pcie_aspm=of
 # lockdown [none]), which the unsigned ec_su_axb35 module needs. All three fans verified controllable on this
 # host the same day (fan1/fan2 ~1,500 rpm at 20% and ~4,750 at 100%; fan3 541 / 2,450 rpm, left on the EC curve).
 pve_ec_fan_enabled: true
+
+# ---- Relay agent VM provider, host tier (relay issue 1051; docs/runbooks/relay-agent-host-pull.md) ----------
+# This host converges ITSELF from a signed release tag (roles/relay_agent_host_pull, ansible/relay-agent-host.yml).
+# What it then does is decided here, by pull request, and every switch is OFF until one flips it. Nothing is
+# applied from a workstation or from CI. The playbook turns these into the state variables of the roles; the
+# zone and the VNet come from kubernetes/infra/relay-agent-sdn/vnets.yaml and are never repeated here.
+#   off | present | absent. `absent` is the teardown.
+relay_agent_host_vnet_dns_state: "present"   # dnsmasq for the agent VNet (role relay_agent_vnet_dns)
+relay_agent_host_outer_filter_state: "present" # the nftables outer table (role relay_agent_outer_filter)
+# true for R0 only: the test VM's Job may have this host take the outer table away for up to three minutes, to prove that
+# the deadline stop then stops the VM (docs/runbooks/relay-agent-outer-filter.md, "The drill"). It goes on with the table or
+# after it, and off again before the first VM that holds a credential (acts 41 and 42 of
+# docs/runbooks/relay-agent-automation.md).
+relay_agent_host_outer_drill: true
+relay_agent_host_sdn_guard_state: "present"  # the local guard of an SDN apply (role relay_agent_sdn_guard)
+relay_agent_host_build_seed_state: "present" # the build VM's cloud-init snippet (role relay_agent_vm_build_seed)
+# The deadline stop timer, and with it the watch over the outer table (role relay_agent_vm_deadline_stop): on exactly where
+# the table is, so no agent network comes without them.
+relay_agent_host_deadline_stop_enabled: "{{ relay_agent_host_outer_filter_state == 'present' }}"
+# Its unit gets no IP packet through: the proof that it needs neither the cluster nor a token (the R1 gate's deadline step).
+relay_agent_vm_deadline_stop_ip_deny: true
+
+# Minutes between the notice of a change to this host's network and the change. The notice is the Prometheus alert
+# HostNetworkChange, raised from a metric this host writes; it needs no address and no credential here. Never below
+# 10: the wrapper enforces the floor itself, and adds the time an alert takes to be delivered.
+relay_agent_host_notice_minutes: 10
+
+# The local health check after a network change (and what the SDN guard reads).
+# talos-cp3 runs on this host: VMID 4003 in kubernetes/infra/variables.tf (control_planes.cp3).
+relay_agent_host_pull_health_control_plane_vmid: 4003
+# The mount points whose answer proves this host's storage links: the QNAP share, which holds the disk of the
+# control-plane VM above (docs/decisions/0043-talos-control-plane-disks-on-qnap-nfs.md records the mount).
+relay_agent_host_pull_health_storage_paths: [/mnt/pve/qnap-nfs]
+
+# The storage the build seed goes to is storage.image of kubernetes/infra/relay-agent-identity/identity.yaml; the
+# playbook reads it there. The owner bootstrap creates it with both content types, so nothing is added here.
+# true lets the seed role add the `snippets` and `import` content types to that storage. A reviewed decision.
+relay_agent_vm_build_seed_manage_content: false

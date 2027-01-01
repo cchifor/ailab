@@ -1,0 +1,21 @@
+# TEARDOWN of the SDN workspace: stage 3 of ../vm/kustomization.yaml, which says how a stage is approved and cleared.
+# Inert until kubernetes/apps/clusters/ai/relay-agent-iac-sdn.yaml points its `path` here.
+#
+# Preconditions: stages 1 and 2 are applied (no guest names a VNet), the 10-minute notice is given and every host's
+# SDN guard is ready, as for an apply. The approval automation holds the last two.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../sdn
+patches:
+  # ---- stage 3: the SDN ------------------------------------------------------------------------------
+  - target:
+      group: infra.contrib.fluxcd.io
+      kind: Terraform
+      name: relay-agent-sdn
+      namespace: relay-agent-sdn
+    patch: |
+      - { op: add, path: /spec/destroy, value: true }
+      - { op: replace, path: /spec/approvePlan, value: "" }
+      - { op: replace, path: /metadata/annotations/relay-agent-iac~1approved-spec-sha256, value: "" }
+      - { op: replace, path: /metadata/annotations/relay-agent-iac~1spec-sha256, value: "dee8098b5b47c1e7202e01d524430d7cbaf64fdf992ad9ea48f8e65821a96d62" }

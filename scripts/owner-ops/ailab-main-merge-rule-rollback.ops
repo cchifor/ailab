@@ -1,0 +1,9 @@
+# ailab-main-merge-rule-rollback: the inverse of ailab-main-merge-rule.ops, the same nine fields back to what they were on
+# 2026-12-26: every account with write access may merge into cchifor/ailab `main` again, no check is required, chifor and
+# gitea_admin may push to it directly, and an approval of every account with write access counts again.
+#   scripts/gitea-owner-op.sh scripts/owner-ops/ailab-main-merge-rule-rollback.ops             # dry run
+#   scripts/gitea-owner-op.sh scripts/owner-ops/ailab-main-merge-rule-rollback.ops --execute
+# It restores the lists the read-out before the act must have shown. It undoes no other change of the rule.
+# To get ONE pull request in, the owner does not need it: docs/runbooks/owner-credentials.md, "The owner's merge override".
+# scopes: write:repository
+PATCH /repos/cchifor/ailab/branch_protections/main ailab-main-merge-rule-rollback.json 200

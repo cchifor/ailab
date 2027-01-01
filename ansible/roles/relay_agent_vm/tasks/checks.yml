@@ -1,0 +1,223 @@
+---
+# The two checks the plan's success measures name, installed IN the image so that the build job (S18a) runs
+# them again on the built image and the parity probe (S52, S53) finds `tools-parity` on PATH:
+#   * relay-agent-vm-image-check: none of the excluded packages, units, commands, keys or credentials is there,
+#     and what the guest contract needs is (files/relay-agent-vm-image-check.py);
+#   * tools-parity --check: every manifest tool the image takes is present at the manifest's version, and each harness
+#     program the relay release names a version of at exactly that one.
+- name: The image's check directory
+  ansible.builtin.file:
+    path: /usr/local/lib/relay-agent-vm
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: The tool manifest as this image was built from it, the release's harness versions in it
+  ansible.builtin.copy:
+    dest: /usr/local/lib/relay-agent-vm/tool-manifest.json
+    owner: root
+    group: root
+    mode: "0644"
+    content: "{{ relay_agent_vm_manifest | combine({'tools': relay_agent_vm_tools}) | to_nice_json }}\n"
+
+- name: The manifest's checker
+  ansible.builtin.copy:
+    src: "{{ relay_agent_vm_tools_parity_source }}"
+    dest: /usr/local/lib/relay-agent-vm/tools-parity.py
+    owner: root
+    group: root
+    mode: "0644"
+
+# `tools-parity --check` on PATH, as the relay repository's fleet-parity probe calls it. It carries the image's
+# own skip list: the manifest tools vars/main.yml excludes.
+- name: The tools-parity command
+  ansible.builtin.template:
+    src: tools-parity.j2
+    dest: /usr/local/bin/tools-parity
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: The image check and its settings
+  ansible.builtin.copy:
+    src: relay-agent-vm-image-check.py
+    dest: /usr/local/sbin/relay-agent-vm-image-check
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: The image check's settings (the lists of vars/main.yml)
+  ansible.builtin.copy:
+    dest: /usr/local/lib/relay-agent-vm/image-check.json
+    owner: root
+    group: root
+    mode: "0644"
+    content: "{{ relay_agent_vm_image_check_settings | to_nice_json }}\n"
+  vars:
+    relay_agent_vm_image_check_settings:
+      excluded_packages: "{{ relay_agent_vm_excluded_packages }}"
+      excluded_units: "{{ relay_agent_vm_excluded_units }}"
+      units_off: "{{ relay_agent_vm_units_off }}"
+      excluded_commands: "{{ relay_agent_vm_excluded_commands }}"
+      excluded_users: "{{ relay_agent_vm_excluded_users }}"
+      excluded_home_paths: "{{ relay_agent_vm_excluded_home_paths }}"
+      excluded_system_paths: "{{ relay_agent_vm_excluded_system_paths }}"
+      absent_paths: "{{ relay_agent_vm_absent_paths }}"
+      required_packages: "{{ relay_agent_vm_tools['qemu-guest-agent'].packages + ['systemd-zram-generator', 'netplan.io'] }}"
+      user: "{{ relay_agent_vm_user }}"
+      group: "{{ relay_agent_vm_group }}"
+      uid: "{{ relay_agent_vm_uid | int }}"
+      gid: "{{ relay_agent_vm_gid | int }}"
+      cache_disk: "{{ relay_agent_vm_cache_disk | bool }}"
+      cache_mount: "{{ relay_agent_vm_cache_mount }}"
+      cache_mount_unit: "{{ relay_agent_vm_cache_mount_unit }}"
+      cache_label: "{{ relay_agent_vm_cache_label }}"
+      zram_size: "{{ relay_agent_vm_zram_size }}"
+      kernel_modules: "{{ relay_agent_vm_kernel_modules }}"
+      # false only in the containerised converge check, which has no kernel of its own: the image check then
+      # does not look for the modules' files.
+      kernel_checks: "{{ relay_agent_vm_kernel_checks | bool }}"
+      netplan_file: "{{ relay_agent_vm_netplan_file }}"
+      docker_address_pools: "{{ relay_agent_vm_docker_address_pools }}"
+      probe_dir: "{{ relay_agent_vm_probe_dir }}"
+      probe_units: "{{ relay_agent_vm_probe_units }}"
+      probe_root_prefix: "{{ relay_agent_vm_probe_root_prefix }}"
+      release_record: "{{ relay_agent_vm_release_record }}"
+      release_not_installed: "{{ relay_agent_vm_release_not_installed }}"
+      hub_ca_file: "{{ relay_agent_vm_guest_site_content['hub-ca'].path }}"
+      release_drop_ins: >-
+        {{ relay_agent_vm_harness_units | map('regex_replace', '^', '/etc/systemd/system/')
+           | map('regex_replace', '$', '.d/' ~ relay_agent_vm_toolchain_drop_in) | list }}
+      guest_programs: "{{ relay_agent_vm_guest_programs }}"
+      harness_programs: "{{ relay_agent_vm_harness_programs + (relay_agent_vm_search_programs | map(attribute='name') | list) }}"
+      search_programs: "{{ relay_agent_vm_search_programs }}"
+      harness_program_dirs: "{{ relay_agent_vm_harness_program_dirs }}"
+      browser_dirs: "{{ relay_agent_vm_browser_dirs }}"
+
+# Before the checks: the build is over, so the guard that kept package installs from starting services goes.
+# The image check fails on an image that still has it (no service would start from a later package install). On every
+# tag, because the guard is laid down on every tag (main.yml).
+- name: Remove the build's service-start guard
+  ansible.builtin.file:
+    path: /usr/sbin/policy-rc.d
+    state: absent
+  changed_when: false
+  tags: [always]
+
+# The same for the setting that held apt to one state of Ubuntu's archives: nothing below installs a package.
+- name: Remove the build's setting of apt
+  ansible.builtin.file:
+    path: "{{ relay_agent_vm_apt_setting }}"
+    state: absent
+  changed_when: false
+  tags: [always]
+
+# systemd breaks an ordering cycle by dropping one of its jobs, which can be any unit of the boot: a workspace.mount
+# without `nofail` cost systemd-tmpfiles-setup.service, and with it every directory below /run/relay. The boot itself
+# says little about it, so the order is worked out here, from the files, by systemd's own code. Nothing is started.
+- name: Work out the boot's order
+  ansible.builtin.command:
+    argv: [systemd-analyze, verify, --man=no, multi-user.target]
+  register: relay_agent_vm_boot_order
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+# Its exit status is also 1 for what is no cycle, such as a unit that names a program the image leaves out.
+- name: Refuse an image whose units are in an ordering cycle
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_boot_order.rc in [0, 1]
+      - relay_agent_vm_boot_order.stderr is not search('ordering cycle|to break')
+    fail_msg: >-
+      The units of this image cannot be ordered, so systemd would drop some of them at boot:
+      {{ relay_agent_vm_boot_order.stderr_lines | default(['systemd-analyze did not run']) | select('search', 'cycle|to break') | join(' | ') }}
+      (A relay release from before `nofail` in deploy/vm-guest/workspace.mount has this.)
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Run the image check
+  ansible.builtin.command:
+    argv: [/usr/local/sbin/relay-agent-vm-image-check]
+  register: relay_agent_vm_image_check
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: The image check's report
+  ansible.builtin.debug:
+    msg: "{{ relay_agent_vm_image_check.stdout_lines }}"
+  when: not ansible_check_mode
+
+- name: Stop on a failed image check
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_image_check.rc == 0
+      - relay_agent_vm_image_check.stdout is search('(?m), 0 failed$')
+    fail_msg: "relay-agent-vm-image-check failed; its report is above."
+    quiet: true
+  when: not ansible_check_mode
+
+# As the relay user: the manifest's probes look in that user's ~/.npm-global. The checker prints the version it
+# extracts and nothing else of a command's output.
+- name: Run the manifest check (tools-parity --check) as the relay user
+  ansible.builtin.command:
+    argv: [runuser, -u, "{{ relay_agent_vm_user }}", --, env, "HOME={{ relay_agent_vm_home }}", /usr/local/bin/tools-parity, --check]
+    chdir: /
+  register: relay_agent_vm_manifest_check
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: The manifest check's report
+  ansible.builtin.debug:
+    msg: "{{ relay_agent_vm_manifest_check.stdout_lines }}"
+  when: not ansible_check_mode
+
+- name: Stop unless the manifest check reports 0 failed
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_manifest_check.rc == 0
+      - relay_agent_vm_manifest_check.stdout is search('(?m), 0 failed$')
+    fail_msg: "tools-parity --check failed; its report is above."
+    quiet: true
+  when: not ansible_check_mode
+
+# `fd` is no tool of the manifest, so nothing above has started it: the image check compares the version of its package, and
+# that a file of the name is there. Here it is what Pi will run: the relay user, and the guest launcher's PATH.
+- name: Start fd as the guest launcher would find it
+  ansible.builtin.command:
+    argv:
+      - runuser
+      - -u
+      - "{{ relay_agent_vm_user }}"
+      - --
+      - env
+      - -i
+      - "HOME={{ relay_agent_vm_home }}"
+      - "PATH={{ relay_agent_vm_harness_program_dirs | join(':') }}"
+      - timeout
+      - "30"
+      - fd
+      - --version
+    chdir: /
+  register: relay_agent_vm_fd
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Stop unless fd starts and is not older than Pi needs
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_fd.rc == 0
+      - >-
+        relay_agent_vm_fd.stdout | regex_search('[0-9]+[.][0-9]+([.][0-9]+)?') | default('0', true)
+        is version(relay_agent_vm_fd_minimum, '>=')
+    fail_msg: >-
+      The fd on the guest launcher's PATH does not start, or is older than {{ relay_agent_vm_fd_minimum }}: exit status
+      {{ relay_agent_vm_fd.rc }}, it says '{{ relay_agent_vm_fd.stdout | default('', true) | truncate(80) }}'.
+    quiet: true
+  vars:
+    relay_agent_vm_fd_minimum: "{{ (relay_agent_vm_search_programs | selectattr('name', 'eq', 'fd') | first).minimum }}"
+  when: not ansible_check_mode

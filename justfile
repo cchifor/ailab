@@ -42,9 +42,10 @@ node-exporter:
 perf:
     cd {{ansible_dir}} && ansible-playbook site.yml --tags performance
 
-# Ansible: converge LVM thin-pool zeroing on the Proxmox hosts (pve_thin_pool_zero; OFF on node1/2 only).
-# The change reloads the pool online (a brief guest I/O pause): ONE host at a time, e.g.
-# `just thinpool --limit ai-node1` (docs/runbooks/node-maintenance.md "Thin-pool zeroing").
+# Ansible: converge the LVM thin pool's zeroing (pve_thin_pool_zero; OFF on node1/2 only) and discards mode
+# (pve_thin_pool_discards; nopassdown on all three) on the Proxmox hosts. A change reloads the pool online (a brief
+# guest I/O pause): ONE host at a time, e.g. `just thinpool --limit ai-node2` (docs/runbooks/node-maintenance.md
+# "Thin-pool zeroing" and "Thin-pool discards").
 thinpool *args:
     cd {{ansible_dir}} && ansible-playbook site.yml --tags thinpool {{args}}
 
@@ -72,16 +73,47 @@ nfs-disk-gate *args:
 storage-link-watch *args:
     cd {{ansible_dir}} && ansible-playbook site.yml --tags storage_link_watch {{args}}
 
-# Ansible: start onboot LXCs whose NFS bind-mount source was late at boot (power-cut race with the QNAP)
-autostart:
-    cd {{ansible_dir}} && ansible-playbook site.yml --tags autostart
+# THERE IS NO APPLY RECIPE for the relay-agent host roles (relay_agent_vm_deadline_stop, relay_agent_vnet_dns,
+# relay_agent_outer_filter, relay_agent_sdn_guard, relay_agent_vm_build_seed): each Proxmox host converges
+# itself from a signed release tag (ansible/relay-agent-host.yml, run on the host by its own pull timer), and
+# the Proxmox API objects are applied in the cluster from merged main (docs/runbooks/relay-agent-automation.md).
+# What is left for a person to run is this one recipe. It reads files: no network, no credential, no plan.
+# Every validator's `check`, every relay-agent unit test, `bash -n` and the behaviour tests of the shell files,
+# a YAML parse, and `tofu fmt -check` when tofu is installed.
+# READ-ONLY: every offline check of the Relay agent VM automation (relay VM provider, relay#1051).
+relay-agent-offline-check:
+    bash scripts/relay-agent-offline-check.sh
+
+# DRAFT, READ-ONLY: the offline checks of the SDN module for the agent VNets (relay VM provider plan S20b).
+# Reads files; no credential, no API, no `tofu init`, no plan. `tofu validate` against the locked provider is
+# CI's (.gitea/workflows/relay-agent-sdn.yaml) and the operator's (docs/runbooks/relay-agent-sdn.md).
+relay-agent-sdn-check:
+    python scripts/edge/agent_pins.py check
+    python scripts/relay_agent_sdn.py check
+    python -m unittest scripts.tests.test_relay_agent_sdn
+    bash scripts/tests/test-relay-agent-sdn-deadman.sh
+    tofu -chdir=kubernetes/infra/relay-agent-sdn fmt -check -diff
+
+# DRAFT, READ-ONLY: the offline checks of the firewall-as-code module (relay VM provider plan S21b). Reads
+# files; no credential, no API, no `tofu init`, no plan (docs/runbooks/relay-agent-vm-firewall.md).
+relay-agent-firewall-check:
+    python scripts/edge/agent_pins.py check
+    python scripts/relay_agent_firewall.py check
+    python -m unittest scripts.tests.test_relay_agent_firewall
+    tofu -chdir=kubernetes/infra/relay-agent-firewall fmt -check -diff
+
+# Ansible: start onboot guests whose NFS storage was late at boot (power-cut race with the QNAP). It takes effect at
+# the next boot. ONE host at a time, `--check --diff` first: `just autostart --limit ai-node1 --check --diff`.
+autostart *args:
+    cd {{ansible_dir}} && ansible-playbook site.yml --tags autostart {{args}}
 
 # Ansible: connectivity check
 ping:
     cd {{ansible_dir}} && ansible pve_nodes -m ping
 
 # Ansible: provision/refresh the self-hosted GitHub Actions runner VMs (cchifor/platform pool).
-# Create the VMs first (tofu -chdir=kubernetes/infra/runners apply) + the github-runner SOPS secret.
+# Create the VMs first (OpenTofu, one runner per apply from its saved plan: docs/runbooks/ci-runners.md §3)
+# + the github-runner SOPS secret.
 # Dedicated playbook (not site.yml), so a full `just net` never touches the runner VMs.
 # See docs/runbooks/ci-runners.md.
 # Extra args pass through (`just runners --tags github_runner_retire --check --diff`, `-l ci-runner-1`).
@@ -104,24 +136,95 @@ gitea-runners:
 ping-gitea-runners:
     cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" ansible gitea_runners -m ping
 
-# Ansible: the opportunistic Gitea runners on the CLOUDLAB cluster (cloud-ci-N, ADR 0032): base
-# toolchain (no GitHub agent) + act_runner. Create the VMs first (../cloudlab `just ci-runners-apply`).
-# Extra args pass through (`just cloud-runners --check --diff`, `-l cloud-ci-1`, `--syntax-check`).
-cloud-runners *args:
+# Ansible: configure + register the cloud-ci pool, the opportunistic Gitea runners cloud-ci-N on the
+# CLOUDLAB cluster (ADR 0032): base toolchain (no GitHub agent) + act_runner. The VMs themselves are
+# created by cloudlab's tofu first (../cloudlab `just ci-runners-plan <name>`, then `just ci-runners-apply <name>`,
+# which applies only that saved plan: one runner per apply. C1 moves a runner to the Lab VLAN only once its name is in
+# cloudlab's lab_vlan_guests, by its own PR: docs/runbooks/dev-workers.md, "VLAN move (C1)"). The pool's one name is
+# `cloud-ci` (docs/runbooks/ci-runners.md, "Naming"); `cloud-runners` is the old name of this recipe and
+# stays as an alias. Extra args pass through (`just cloud-ci --check --diff`, `-l cloud-ci-1`, `--syntax-check`).
+cloud-ci *args:
     cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey       ansible-playbook cloud-runners.yml {{args}}
+alias cloud-runners := cloud-ci
 
-# Ansible: connectivity check for the cloudlab runner VMs (offline at night by design)
-ping-cloud-runners:
+# Ansible: connectivity check for the cloud-ci pool (powered off when cloud-power's Auto OFF is enabled)
+ping-cloud-ci:
     cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" ansible cloud_gitea_runners -m ping
+alias ping-cloud-runners := ping-cloud-ci
 
+# A saved plan is applied only while it is current: the plan recipe writes <name>.tfplan.meta beside <name>.tfplan
+# (the commit, the working tree and the time the plan run starts), and the apply recipe refuses the plan unless the
+# commit and the working tree are the same now and the plan is younger than this many minutes.
+tfplan_max_age_min := "30"
+# The working tree as the meta records it: tracked changes by content, untracked files by name.
+tfplan_tree := "{ git status --porcelain=v1 --untracked-files=all -z; git diff --no-ext-diff --no-textconv --no-color --binary HEAD; } | sha256sum | cut -d' ' -f1"
+
+# The guard refuses when this checkout has no current state: since 2026-12-27 it lives on dev-worker-4
+# (docs/runbooks/dev-workers.md, "State and known plan lines").
+# ONE VM per apply, from a saved plan: the known plan lines, and C1 (a worker moves to the Lab VLAN once its name is in
+# lab_vlan_guests, kubernetes/infra/dev-workers/lab-vlan.tf; its move is that PR, then these two recipes for it;
+# docs/runbooks/dev-workers.md, "VLAN move (C1)").
+# `dev-workers-plan <name>` plans proxmox_virtual_environment_vm.dev_worker["<name>"], saves the plan as
+# kubernetes/infra/dev-workers/<name>.tfplan with <name>.tfplan.meta beside it (both gitignored) and shows it;
+# `dev-workers-apply <name>` applies that saved file and nothing else, and removes both once the apply has started,
+# whether it succeeds, fails or is interrupted. It refuses without them, and refuses a stale plan: one planned at
+# another commit, from a working tree that has changed since, or more than tfplan_max_age_min minutes ago. Then plan
+# again and read it. With no name the plan is the whole module and saves nothing; there is no whole-module apply recipe.
 # OpenTofu: plan/apply ONLY the dev-worker VMs (separate state from runners + Talos).
-dev-workers-plan:
-    tofu -chdir=kubernetes/infra/dev-workers plan
-dev-workers-apply:
-    tofu -chdir=kubernetes/infra/dev-workers apply
+dev-workers-plan name="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bash scripts/require-tofu-state.sh kubernetes/infra/dev-workers
+    name={{quote(name)}}
+    if [ -z "$name" ]; then
+      exec tofu -chdir=kubernetes/infra/dev-workers plan
+    fi
+    [[ "$name" =~ ^dev-(worker-[0-9]+|operator)$ ]] || { echo "dev-workers-plan: '$name' is not a dev_worker_nodes name (dev-worker-N, dev-operator)" >&2; exit 2; }
+    plan="kubernetes/infra/dev-workers/$name.tfplan"
+    # An older saved plan never outlives a new plan run, even a failed one.
+    rm -f -- "$plan" "$plan.meta"
+    # What dev-workers-apply checks the plan against, read before the plan starts.
+    commit=$(git rev-parse HEAD)
+    status=$(git status --porcelain=v1 --untracked-files=all)
+    [ -z "$status" ] && clean=yes || clean=no
+    tree=$({{tfplan_tree}})
+    planned_at=$(date +%s)
+    tofu -chdir=kubernetes/infra/dev-workers plan -target="proxmox_virtual_environment_vm.dev_worker[\"$name\"]" -out="$name.tfplan"
+    plan_sha256=$(sha256sum < "$plan" | cut -d' ' -f1)
+    printf 'commit=%s\nclean=%s\ntree=%s\nplanned_at=%s\nplan_sha256=%s\n' "$commit" "$clean" "$tree" "$planned_at" "$plan_sha256" > "$plan.meta"
+    exec tofu -chdir=kubernetes/infra/dev-workers show "$name.tfplan"
+# OpenTofu: apply ONE dev-worker VM's saved plan (`just dev-workers-plan <name>` first, and read it).
+dev-workers-apply name:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bash scripts/require-tofu-state.sh kubernetes/infra/dev-workers
+    name={{quote(name)}}
+    [[ "$name" =~ ^dev-(worker-[0-9]+|operator)$ ]] || { echo "dev-workers-apply: '$name' is not a dev_worker_nodes name (dev-worker-N, dev-operator); there is no whole-module apply" >&2; exit 2; }
+    plan="kubernetes/infra/dev-workers/$name.tfplan"
+    [ -f "$plan" ] || { echo "dev-workers-apply: no saved plan $plan: run 'just dev-workers-plan $name' and read it first" >&2; exit 2; }
+    stale() { echo "dev-workers-apply: refusing the saved plan $plan: $1. Run 'just dev-workers-plan $name' again, read it, then apply it." >&2; exit 2; }
+    [ -f "$plan.meta" ] || stale "it has no $plan.meta, which 'just dev-workers-plan $name' writes with it"
+    meta() { sed -n "s/^$1=//p" "$plan.meta"; }
+    [ "$(meta plan_sha256)" = "$(sha256sum < "$plan" | cut -d' ' -f1)" ] || stale "$plan.meta was written for another plan"
+    head=$(git rev-parse HEAD)
+    [ "$(meta commit)" = "$head" ] || stale "it was planned at commit $(meta commit), and the checkout is at $head now"
+    tree=$({{tfplan_tree}})
+    [ "$(meta tree)" = "$tree" ] || stale "the working tree has changed since it was planned (it was $([ "$(meta clean)" = yes ] && echo clean || echo 'not clean') then)"
+    planned_at=$(meta planned_at)
+    [[ "$planned_at" =~ ^[0-9]+$ ]] || stale "$plan.meta has no plan time"
+    age=$(( $(date +%s) - planned_at ))
+    [ "$age" -ge 0 ] || stale "its plan time is in the future"
+    [ "$age" -lt $(( {{tfplan_max_age_min}} * 60 )) ] || stale "it is $(( age / 60 )) minutes old, and the limit is {{tfplan_max_age_min}}"
+    # From here the saved plan is spent, however the apply ends: applied, failed or interrupted, the plan and its meta
+    # are removed, so a retry is a new plan, read first (docs/runbooks/dev-workers.md, VLAN move step 7).
+    trap 'rm -f -- "$plan" "$plan.meta"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    tofu -chdir=kubernetes/infra/dev-workers apply "$name.tfplan"
 
 # Ansible: provision/refresh the interactive dev-worker VMs (Claude Code + Codex).
-# Create the VMs first (just dev-workers-apply). Dedicated playbook (not site.yml).
+# Create the VMs first (just dev-workers-plan <name>, then just dev-workers-apply <name>). Dedicated playbook (not site.yml).
 # See docs/runbooks/dev-workers.md.
 dev-workers:
     cd {{ansible_dir}} && SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey \
@@ -130,6 +233,14 @@ dev-workers:
 # Ansible: connectivity check for the dev-worker VMs
 ping-dev-workers:
     cd {{ansible_dir}} && ansible dev_workers -m ping
+
+# The operator VM's own playbook, never part of `just dev-workers`: it is not a dev-worker slot and gets
+# none of the fleet features. Preview first: just dev-operator --check --diff
+# (docs/runbooks/dev-workers.md, "The operator VM").
+# Ansible: provision/refresh the operator VM (dev-operator; inventory group operators)
+dev-operator *args:
+    cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey \
+      ansible-playbook dev-operator.yml {{args}}
 
 # Ansible: the relay-bus agent skill (Relay v0.9.0+) for the dev-workers' agent user. Opt-in per host
 # (relay_agent_skill_enabled) and never part of `just dev-workers`. Needs the release's two skill assets
@@ -320,7 +431,7 @@ edge-dns-guards-test:
 edge-callers-audit *args:
     python scripts/edge/audit-cluster-callers.py {{args}}
 
-# Smoke every registry host through the VIP 192.168.0.51 with SNI/Host set, from a LAN host.
+# Smoke every registry host through the VIP (the registry's `vip`) with SNI/Host set, from a LAN host.
 # `just edge-smoke --as untrusted` from a pod or other non-trusted source expects 403 for every
 # host that is not direct.
 edge-smoke *args:
@@ -328,7 +439,7 @@ edge-smoke *args:
 
 # The renderer's and the reconciler's unit tests, and the docker runtime fixture (the pinned Caddy).
 edge-test:
-    python -m unittest scripts.tests.test_edge_render scripts.tests.test_edge_gateway scripts.tests.test_estate_provision_matrix scripts.tests.test_edge_audit_callers
+    python -m unittest scripts.tests.test_edge_render scripts.tests.test_edge_gateway scripts.tests.test_estate_provision_matrix scripts.tests.test_edge_audit_callers scripts.tests.test_agent_pins
     python scripts/tests/edge_runtime.py
 
 # The home gateway (UniFi) half: kubernetes/edge/gateway.yaml + the lan_dns hosts. `plan` prints the

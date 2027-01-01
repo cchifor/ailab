@@ -1,0 +1,130 @@
+# What a runner pod of the Relay agent VM applier reaches BEYOND the runner of the no-op proof. The rest is in
+# controller-sdn.yaml and controller-vm.yaml, generated from the reviewed controller: the default-deny that selects
+# EVERY pod of the four namespaces, the controller's own reach, the gRPC ingress of the runner from the one controller of
+# its pair, and kube-apiserver. NetworkPolicies add up, so this file only adds:
+#
+#   the Proxmox API  TCP 8006 on ONE reviewed CIDR. THE CIDR IS NOT IN THIS FILE: the literal below is a
+#                    placeholder that is not a CIDR, and kustomization.yaml replaces it with `pve_api_cidr` of
+#                    site/site-values.yaml. Unset, or applied without kustomize, the API server refuses the object
+#                    and nothing is applied;
+#   the provider     THE REVIEWED PATH OF THE PROVIDER INTO THE RUNNER (a condition of ADR 0052): registry.opentofu.org
+#                    answers where bpg/proxmox is, the archive comes from the release assets of github.com. By exact
+#                    NAME (Cilium toFQDNs), TCP 443, nothing else on the internet. Names say where it may come from;
+#                    WHAT it may be is the committed .terraform.lock.hcl of each module: `tofu init` refuses an archive
+#                    with another hash, and `upgradeOnInit: false` keeps it to that version. toFQDNs needs Cilium's DNS
+#                    proxy to see the lookups, hence the `rules.dns` on the CoreDNS rule. UNPROVED HERE: no policy in
+#                    this repository uses toFQDNs yet. If the proxy is not enabled the download fails and no plan runs:
+#                    closed, and visible in the first init.
+#   DNS              the same four names and the cluster's own, and no other (ADR 0052, condition 11). This is the ONE
+#                    allowance of port 53: the instances in controller-sdn.yaml and controller-vm.yaml have none, because
+#                    Cilium turns an allowance without names, beside this one, into "every name" (pkg/policy/rule.go,
+#                    v1.19.8). `**.` is any depth below the name.
+#
+# Any other workload placed here (the Jobs of kubernetes/apps/relay-agent-jobs live in relay-agent-vm) starts with no
+# network and must bring its own allowance. A runner does NOT reach the source-controller: the controller downloads the
+# artifact and uploads it to the runner over the gRPC connection.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: relay-agent-iac-runner
+  namespace: relay-agent-sdn
+  labels:
+    app.kubernetes.io/part-of: relay-agent-iac
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: tf-runner } }
+  policyTypes: [Egress]
+  egress:
+    # egress[0]: the Proxmox API. kustomization.yaml addresses this item BY INDEX: keep it first.
+    - to:
+        - ipBlock: { cidr: "UNSET-pve-api-cidr" }
+      ports: [{ port: 8006, protocol: TCP }]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: relay-agent-iac-runner-provider
+  namespace: relay-agent-sdn
+  labels:
+    app.kubernetes.io/part-of: relay-agent-iac
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: tf-runner
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - { port: "53", protocol: ANY }
+          rules:
+            # Only these names may be LOOKED UP: module code could write what it has read into any other one. The
+            # resolver walks the search list first, and the names below cluster.local never leave CoreDNS.
+            dns:
+              - matchPattern: "**.cluster.local"
+              - matchName: registry.opentofu.org
+              - matchName: github.com
+              - matchName: objects.githubusercontent.com
+              - matchName: release-assets.githubusercontent.com
+    - toFQDNs:
+        - matchName: registry.opentofu.org
+        - matchName: github.com
+        - matchName: objects.githubusercontent.com
+        - matchName: release-assets.githubusercontent.com
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: relay-agent-iac-runner
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-iac
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: tf-runner } }
+  policyTypes: [Egress]
+  egress:
+    # egress[0]: the Proxmox API. kustomization.yaml addresses this item BY INDEX: keep it first.
+    - to:
+        - ipBlock: { cidr: "UNSET-pve-api-cidr" }
+      ports: [{ port: 8006, protocol: TCP }]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: relay-agent-iac-runner-provider
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-iac
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: tf-runner
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - { port: "53", protocol: ANY }
+          rules:
+            # Only these names may be LOOKED UP: module code could write what it has read into any other one. The
+            # resolver walks the search list first, and the names below cluster.local never leave CoreDNS.
+            dns:
+              - matchPattern: "**.cluster.local"
+              - matchName: registry.opentofu.org
+              - matchName: github.com
+              - matchName: objects.githubusercontent.com
+              - matchName: release-assets.githubusercontent.com
+    - toFQDNs:
+        - matchName: registry.opentofu.org
+        - matchName: github.com
+        - matchName: objects.githubusercontent.com
+        - matchName: release-assets.githubusercontent.com
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }

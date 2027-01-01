@@ -1,0 +1,43 @@
+# The release signer of the Proxmox host tier, and the read-only report the forge's workflows read (relay
+# issue 1051; docs/runbooks/relay-agent-automation.md, "The release signature" and "Approving a plan").
+# Reconciled by clusters/ai/relay-agent-release.yaml.
+#
+#   owner's release tag -> mirror -> signer (this tree) -> report -> release workflow -> <tag>.sig -> hosts
+#   pending plan -> change-notice CronJob (relay-agent-jobs) -> report -> plan-review workflow -> pull request
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - site-values.yaml
+  - rbac.yaml
+  - bootstrap-accounts.yaml
+  - networkpolicy.yaml
+  - results.yaml
+  - host-signer-cronjob.yaml
+  - report-server.yaml
+configMapGenerator:
+  # Content-hashed name: a changed script is a changed pod. Byte-identical COPIES of scripts/ (kustomize cannot
+  # load a file from outside this directory); scripts/tests/test_relay_agent_release_manifests.py fails on any
+  # drift. The generator does not inherit a namespace.
+  - name: relay-agent-release-scripts
+    namespace: relay-agent-release
+    files:
+      - relay_agent_host_signer.py
+      - relay_agent_host_release.py
+      - relay_agent_host_facts.py
+replacements:
+  - source: { kind: ConfigMap, name: relay-agent-release-site, fieldPath: data.signing_key_name }
+    targets:
+      - select: { kind: CronJob, name: relay-agent-host-signer }
+        fieldPaths:
+          - spec.jobTemplate.spec.template.spec.containers.[name=sign].env.[name=SIGNING_KEY_NAME].value
+  - source: { kind: ConfigMap, name: relay-agent-release-site, fieldPath: data.release_tag_pattern }
+    targets:
+      - select: { kind: CronJob, name: relay-agent-host-signer }
+        fieldPaths:
+          - spec.jobTemplate.spec.template.spec.containers.[name=sign].env.[name=RELEASE_TAG_PATTERN].value
+  - source: { kind: ConfigMap, name: relay-agent-release-site, fieldPath: data.release_mirror_url }
+    targets:
+      - select: { kind: CronJob, name: relay-agent-host-signer }
+        fieldPaths:
+          - spec.jobTemplate.spec.template.spec.containers.[name=sign].env.[name=RELEASE_MIRROR_URL].value

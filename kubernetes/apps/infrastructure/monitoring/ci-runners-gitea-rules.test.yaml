@@ -1,0 +1,412 @@
+# `promtool test rules` fixtures for ci-runners-gitea-rules.yaml (run by scripts/rules-lint.sh, which picks
+# up any <rule>.test.yaml sibling). Each case pairs a firing runner with silent twins: the deliberate
+# stops, a cloud runner paused for a planned OFF, a quarantined runner, a stale observation.
+# Expected annotations are rendered from the rule file with the fixture labels.
+rule_files:
+  - ci-runners-gitea-rules.yaml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    name: up but offline in Gitea fires after 15m; a draining runner and a BuildKit-held one do not
+    input_series:
+      - series: 'up{job="ci-runner-node", instance="192.168.0.14:9100", nodename="ci-runner-1"}'
+        values: 1+0x40
+      - series: 'up{job="ci-runner-node", instance="192.168.0.15:9100", nodename="ci-runner-2"}'
+        values: 1+0x40
+      - series: 'up{job="ci-runner-cloud", cloud_host="cloud1", instance="192.168.0.32:9100", nodename="cloud-ci-1"}'
+        values: 1+0x40
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-1", runner_id="9"}'
+        values: 0+0x40
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-2", runner_id="10"}'
+        values: 0+0x40
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-1", runner_id="20"}'
+        values: 0+0x40
+      - series: 'gitea_runner_cleanup_drain_pending{job="ci-runner-node", instance="192.168.0.15:9100"}'
+        values: 1+0x40
+      - series: 'gitea_runner_buildkit_runner_held{job="ci-runner-cloud", cloud_host="cloud1", nodename="cloud-ci-1", instance="192.168.0.32:9100"}'
+        values: 1+0x40
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x40
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CIRunnerOfflineInGitea
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: CIRunnerOfflineInGitea
+        exp_alerts:
+          - exp_labels:
+              job: ci-runner-node
+              instance: 192.168.0.14:9100
+              nodename: ci-runner-1
+              severity: warning
+            exp_annotations:
+              summary: CI runner ci-runner-1 is up but offline in Gitea
+              description: 'The VM ci-runner-1 (192.168.0.14:9100) answers on :9100, but Gitea has not heard from its act_runner for over 15 minutes, so it takes no job. Check `systemctl status gitea-act-runner` and `journalctl -u gitea-act-runner -n 50` on the VM; docs/runbooks/ci-runners.md.'
+      - eval_time: 40m
+        alertname: CIRunnerNotRegisteredInGitea
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: CIRunnerUnmonitored
+        exp_alerts: []
+
+  - interval: 1m
+    name: a watchdog pod roll does not reset a pending clock (review of #2800)
+    input_series:
+      - series: 'up{job="ci-runner-node", instance="192.168.0.14:9100", nodename="ci-runner-1"}'
+        values: 1+0x40
+      # The old pod's series end with a staleness marker at 9m; the new pod (another IP) first observes
+      # at 11m. Read plainly, the gauges and the gate would be empty at 9m and 10m, and the alert would
+      # restart its 15 minutes at 11m and fire only at 26m.
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-1", runner_id="9"}'
+        values: 0+0x8 stale
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x8 stale
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.11:8080", runner="ci-runner-1", runner_id="9"}'
+        values: _x11 0+0x29
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.11:8080"}'
+        values: _x11 660+60x29
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CIRunnerOfflineInGitea
+        exp_alerts:
+          - exp_labels:
+              job: ci-runner-node
+              instance: 192.168.0.14:9100
+              nodename: ci-runner-1
+              severity: warning
+            exp_annotations:
+              summary: CI runner ci-runner-1 is up but offline in Gitea
+              description: 'The VM ci-runner-1 (192.168.0.14:9100) answers on :9100, but Gitea has not heard from its act_runner for over 15 minutes, so it takes no job. Check `systemctl status gitea-act-runner` and `journalctl -u gitea-act-runner -n 50` on the VM; docs/runbooks/ci-runners.md.'
+      - eval_time: 20m
+        alertname: CIRunnerStatusStale
+        exp_alerts: []
+
+  - interval: 1m
+    name: a frozen observation gates the per-runner alerts off and raises CIRunnerStatusStale
+    # With fresh data, ci-runner-1 would be offline in Gitea (fires at 15m), ci-runner-4 not registered
+    # and cloud-ci-16 unmonitored (both at 30m). The observation freezes at 5m, so the gate closes at 11m
+    # and none fires. The last two are `A unless B ... and gate`: the gate applies to the whole (review).
+    input_series:
+      - series: 'up{job="ci-runner-node", instance="192.168.0.14:9100", nodename="ci-runner-1"}'
+        values: 1+0x40
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-1", runner_id="9"}'
+        values: 0+0x40
+      - series: 'up{job="ci-runner-node", instance="192.168.0.17:9100", nodename="ci-runner-4"}'
+        values: 1+0x40
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-16", runner_id="102"}'
+        values: 1+0x40
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x5 300+0x35
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: CIRunnerOfflineInGitea
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: CIRunnerNotRegisteredInGitea
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: CIRunnerUnmonitored
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: CIRunnerStatusStale
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: CIRunnerStatusStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: 'Gitea runner status is 25m 0s old: the stale-runner alerts are blind'
+              description: 'ci-rerun-watchdog has not completed an observation of the org runners and jobs for over 10 minutes, so the alerts in ci-runners-gitea-rules.yaml cannot fire. Read `kubectl --context admin@ai -n ci-rerun-watchdog logs deploy/ci-rerun-watchdog | grep -E ''runner status|scan aborted''`.'
+
+  - interval: 1m
+    name: a VM with no registration, a registration with no VM, and two rows under one name
+    input_series:
+      - series: 'up{job="ci-runner-node", instance="192.168.0.17:9100", nodename="ci-runner-4"}'
+        values: 1+0x80
+      - series: 'up{job="ci-runner-cloud", cloud_host="cloud1", instance="192.168.0.39:9100", nodename="cloud-ci-6"}'
+        values: 1+0x80
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-16", runner_id="102"}'
+        values: 1+0x80
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-6", runner_id="24"}'
+        values: 0+0x80
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-6", runner_id="99"}'
+        values: 1+0x80
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x80
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CIRunnerNotRegisteredInGitea
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: CIRunnerUnmonitored
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: CIRunnerNotRegisteredInGitea
+        exp_alerts:
+          - exp_labels:
+              job: ci-runner-node
+              instance: 192.168.0.17:9100
+              nodename: ci-runner-4
+              severity: warning
+            exp_annotations:
+              summary: CI runner ci-runner-4 is up but has no Gitea registration
+              description: 'ci-runner-4 (192.168.0.17:9100) answers on :9100, but no org runner named ci-runner-4 exists in Gitea. Either the registration was deleted or the runner registered under another name (the names must match: docs/runbooks/ci-runners.md, "Naming"). Re-register it with the converge (`just gitea-runners` or `just cloud-ci -l ci-runner-4`).'
+      - eval_time: 40m
+        alertname: CIRunnerUnmonitored
+        exp_alerts:
+          - exp_labels:
+              nodename: cloud-ci-16
+              severity: warning
+            exp_annotations:
+              summary: Gitea runner cloud-ci-16 takes jobs but is not monitored
+              description: 'cloud-ci-16 is online in Gitea but is in neither runner scrape job, so it has no node alerts and no Grafana panel. Add its address with `hostname: cloud-ci-16` to ci-runners-node.yaml (ci-runner-N) or ci-runners-cloud.yaml (cloud-ci-N), per docs/network-plan.md.'
+      - eval_time: 40m
+        alertname: CIRunnerOfflineInGitea
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: CIRunnerDuplicateRegistration
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: CIRunnerDuplicateRegistration
+        exp_alerts:
+          - exp_labels:
+              runner: cloud-ci-6
+              severity: warning
+            exp_annotations:
+              summary: 2 Gitea runner registrations are named cloud-ci-6
+              description: More than one org runner is registered as cloud-ci-6. Keep the one that is online and delete the others in Gitea (Org settings, Actions, Runners).
+
+  - interval: 1m
+    name: idle with eligible work fires; a busy runner and a paused one do not; a job past the cap fires
+    input_series:
+      - series: 'ci_rerun_watchdog_runner_eligible_queued_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-5", runner_id="12"}'
+        values: 2+0x30
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-5", runner_id="12"}'
+        values: 1+0x30
+      - series: 'ci_rerun_watchdog_runner_disabled{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-5", runner_id="12"}'
+        values: 0+0x30
+      - series: 'ci_rerun_watchdog_runner_running_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-5", runner_id="12"}'
+        values: 0+0x30
+      - series: 'ci_rerun_watchdog_runner_eligible_queued_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-6", runner_id="15"}'
+        values: 2+0x30
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-6", runner_id="15"}'
+        values: 1+0x30
+      - series: 'ci_rerun_watchdog_runner_disabled{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-6", runner_id="15"}'
+        values: 0+0x30
+      - series: 'ci_rerun_watchdog_runner_running_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-6", runner_id="15"}'
+        values: 1+0x30
+      - series: 'ci_rerun_watchdog_runner_eligible_queued_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-9", runner_id="16"}'
+        values: 2+0x30
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-9", runner_id="16"}'
+        values: 1+0x30
+      - series: 'ci_rerun_watchdog_runner_disabled{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-9", runner_id="16"}'
+        values: 1+0x30
+      - series: 'ci_rerun_watchdog_runner_running_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-9", runner_id="16"}'
+        values: 0+0x30
+      - series: 'ci_rerun_watchdog_runner_oldest_running_job_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-10", runner_id="17"}'
+        values: 18000+0x30
+      - series: 'ci_rerun_watchdog_runner_oldest_running_job_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-6", runner_id="15"}'
+        values: 7200+0x30
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x30
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CIRunnerIdleWhileJobsQueued
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: CIRunnerIdleWhileJobsQueued
+        exp_alerts:
+          - exp_labels:
+              runner: ci-runner-5
+              runner_id: '12'
+              severity: warning
+            exp_annotations:
+              summary: CI runner ci-runner-5 is idle while 2 job(s) it can run wait
+              description: 'Gitea shows ci-runner-5 (id 12) online, not paused and running nothing, while queued jobs it carries the labels for have waited for 15 minutes. It polls but takes no work. Restart it in a job gap (`sudo systemctl restart gitea-act-runner`) and read `journalctl -u gitea-act-runner` for fetch errors.'
+      - eval_time: 3m
+        alertname: CIRunnerJobStuck
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: CIRunnerJobStuck
+        exp_alerts:
+          - exp_labels:
+              runner: ci-runner-10
+              runner_id: '17'
+              severity: warning
+            exp_annotations:
+              summary: CI runner ci-runner-10 has run one job for 5h 0m 0s
+              description: 'A job on ci-runner-10 (id 17) has been in progress for longer than the 4h30m job timeout plus 15 minutes, so act_runner did not stop it and the runner takes no other work. Cancel the job in Gitea, then check `journalctl -u gitea-act-runner` on the VM.'
+
+  - interval: 1m
+    name: paused with eligible work and the VM up fires after 2h; a cloud runner paused for a planned OFF (VM down) does not
+    input_series:
+      - series: 'ci_rerun_watchdog_runner_disabled{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-3", runner_id="13"}'
+        values: 1+0x150
+      - series: 'ci_rerun_watchdog_runner_eligible_queued_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-3", runner_id="13"}'
+        values: 1+0x150
+      - series: 'up{job="ci-runner-node", instance="192.168.0.16:9100", nodename="ci-runner-3"}'
+        values: 1+0x150
+      - series: 'ci_rerun_watchdog_runner_disabled{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-2", runner_id="23"}'
+        values: 1+0x150
+      - series: 'ci_rerun_watchdog_runner_eligible_queued_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-2", runner_id="23"}'
+        values: 1+0x150
+      - series: 'up{job="ci-runner-cloud", cloud_host="cloud1", instance="192.168.0.37:9100", nodename="cloud-ci-2"}'
+        values: 0+0x150
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x150
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: CIRunnerPausedWhileJobsQueued
+        exp_alerts: []
+      - eval_time: 130m
+        alertname: CIRunnerPausedWhileJobsQueued
+        exp_alerts:
+          - exp_labels:
+              runner: ci-runner-3
+              runner_id: '13'
+              severity: warning
+            exp_annotations:
+              summary: CI runner ci-runner-3 is paused in Gitea while jobs it can run wait
+              description: 'ci-runner-3 (id 13) is disabled in Gitea, its VM is up, and queued jobs it could take have waited through 2 hours of it. For a cloud-ci runner, check the cloud-power phase (`kubectl --context admin@ai -n cloud-power logs deploy/cloud-power`); otherwise resume it in Gitea (Site/Org settings, Actions, Runners) or quarantine it properly.'
+
+  - interval: 1m
+    name: an offline unmonitored registration is an orphan after 24h; a quarantined one is not
+    input_series:
+      # Nobody is on the real quarantine list (its expr is an empty set), so the fixture supplies the
+      # recorded series itself: ci-runner-99 is a made-up runner, quarantined.
+      - series: 'ci_runner:quarantined{nodename="ci-runner-99", reason="fixture: out for a host memory test"}'
+        values: 1+0x1500
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-99", runner_id="99"}'
+        values: 0+0x1500
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-19", runner_id="104"}'
+        values: 0+0x1500
+      # A Gitea blip at 10h: no observation for 11 minutes. It closes the 5-minute gate but not the
+      # 30-minute one the 24h rule uses, so the pending clock is not reset (review of #2800).
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x600 36000+0x10 36720+60x888
+    alert_rule_test:
+      - eval_time: 1200m
+        alertname: CIRunnerOrphanRegistration
+        exp_alerts: []
+      - eval_time: 1460m
+        alertname: CIRunnerOrphanRegistration
+        exp_alerts:
+          - exp_labels:
+              nodename: cloud-ci-19
+              severity: warning
+            exp_annotations:
+              summary: Gitea runner cloud-ci-19 is registered, offline and unmonitored
+              description: 'cloud-ci-19 is an org runner in Gitea, offline, in no scrape job and not on the quarantine list (ci_runner:quarantined in ci-runners-gitea-rules.yaml). Either delete the registration (a retired runner) or bring the runner back with its Endpoints address. If it is deliberately out of the pool, add it to the quarantine list with the reason.'
+      - eval_time: 1460m
+        alertname: CIRunnerQuarantinedOnline
+        exp_alerts: []
+
+  - interval: 1m
+    name: an orphan on a frozen observation stays silent once the 30-minute gate closes
+    input_series:
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-19", runner_id="104"}'
+        values: 0+0x1500
+      # Frozen at 5m: the 30-minute gate closes at 36m, long before the 24h for: is reached.
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x5 300+0x1495
+    alert_rule_test:
+      - eval_time: 1460m
+        alertname: CIRunnerOrphanRegistration
+        exp_alerts: []
+
+  - interval: 1m
+    name: a quarantined runner polling Gitea again fires CIRunnerQuarantinedOnline, not CIRunnerUnmonitored
+    input_series:
+      # The made-up quarantined runner of the orphan case above (the real list is empty).
+      - series: 'ci_runner:quarantined{nodename="ci-runner-99", reason="fixture: out for a host memory test"}'
+        values: 1+0x45
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-99", runner_id="99"}'
+        values: 0+0x5 1+0x40
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x45
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: CIRunnerQuarantinedOnline
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: CIRunnerQuarantinedOnline
+        exp_alerts:
+          - exp_labels:
+              nodename: ci-runner-99
+              reason: 'fixture: out for a host memory test'
+              severity: warning
+            exp_annotations:
+              summary: Quarantined runner ci-runner-99 is online in Gitea and can take jobs
+              description: 'ci-runner-99 is quarantined (fixture: out for a host memory test) but polls Gitea again, so it can be handed jobs. Pause it in Gitea now. Lift the quarantine only through ci-runners-gitea-rules.yaml, together with its Endpoints address.'
+      - eval_time: 45m
+        alertname: CIRunnerUnmonitored
+        exp_alerts: []
+
+  # The cases above inject ci_runner:quarantined, so this one evaluates the REAL recording expression. It pins
+  # the list as empty: adding an entry fails here, and the fix is to list that entry's nodename and reason
+  # labels below, which also catches a typo in the label_replace pair.
+  - interval: 1m
+    name: the real quarantine list evaluates to its entries (none since cloud-ci-9 was retired)
+    input_series:
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x5
+    promql_expr_test:
+      - expr: ci_runner:quarantined
+        eval_time: 2m
+        exp_samples: []
+
+  - interval: 1m
+    name: the last runner going offline with work queued pages after 10m; a label nobody carries warns after 30m
+    input_series:
+      - series: 'ci_rerun_watchdog_queued_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 3+0x50
+      - series: 'ci_rerun_watchdog_unschedulable_queued_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 1+0x50
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-1", runner_id="9"}'
+        values: 1+0x10 0+0x40
+      - series: 'ci_rerun_watchdog_runner_disabled{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-1", runner_id="9"}'
+        values: 0+0x50
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x50
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: CIRunnerPoolDown
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: CIRunnerPoolDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: No CI runner is online in Gitea while 3 job(s) wait
+              description: 'Gitea reports no org runner online and unpaused, and jobs are queued, so no CI runs at all. Check the ci-runner VMs (`just ping-runners`, `qm status 4101` on ai-node1), Gitea''s runner list, and whether every runner was paused (cloud-power, an operator).'
+      - eval_time: 25m
+        alertname: CIJobsQueuedNoRunnerCanTake
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: CIJobsQueuedNoRunnerCanTake
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: 1 queued CI job(s) have no online org runner with their labels
+              description: 'For 30 minutes, queued org jobs have asked for a label set that no online, unpaused org runner carries, so they will wait forever. Find them in Gitea (Org, Actions, status queued) and compare their runs-on with the labels of the runners: a wrong label in a workflow, or the only runners that carry it offline or paused. Only org runners are compared: a job meant for a repo-scoped or instance-level runner counts here too.'
+
+  - interval: 1m
+    name: a watchdog that scans but never publishes the observation fires CIRunnerStatusMissing
+    input_series:
+      - series: 'ci_rerun_watchdog_last_scan_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x40
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CIRunnerStatusMissing
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: CIRunnerStatusMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: 'ci-rerun-watchdog publishes no Gitea runner status: the stale-runner alerts are blind'
+              description: 'ci-rerun-watchdog is scraped but exports no ci_rerun_watchdog_runners_observed_timestamp_seconds, so no alert in ci-runners-gitea-rules.yaml can fire. Either the pod runs an app.py older than the runner-status export (check the ci-rerun-watchdog-app ConfigMap hash on the Deployment), or every observation fails (ci_rerun_watchdog_runner_observe_errors_total by stage).'

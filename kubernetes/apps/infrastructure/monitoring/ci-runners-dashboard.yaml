@@ -1,0 +1,411 @@
+# "CI Runners": every Gitea Actions runner of the estate on one page, by its one name (docs/runbooks/
+# ci-runners.md, "Naming"), in both pools: the 24/7 ci-runner-N (job="ci-runner-node") and the
+# opportunistic cloud-ci-N on cloudlab (job="ci-runner-cloud", ADR 0032). The table joins four views of
+# each runner on that name, so a runner missing from one of them shows as a blank or red cell instead of
+# a missing row: Proxmox (pve_up + pve_guest_info, both clusters; a VM stopped by design reads
+# "stopped"), the scrape (up), Gitea (ci-rerun-watchdog's runner-status gauges, through the recording
+# rules in ci-runners-gitea-rules.yaml), and the quarantine list (ci_runner:quarantined, with its reason).
+# The alerts on the same data are in ci-runners-gitea-rules.yaml, ci-runners-rules.yaml and
+# ci-runners-cloud-rules.yaml. The fleet-wide row is on "AI Lab Fleet" (reporting-dashboard.yaml).
+# Hand-written (not generated). Provisioned via the Grafana sidecar (grafana_dashboard label).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-runners-dashboard
+  namespace: monitoring
+  labels:
+    grafana_dashboard: "1"
+data:
+  ci-runners.json: |
+    {
+      "title": "CI Runners",
+      "uid": "ailab-ci-runners",
+      "tags": ["ci", "runners", "gitea"],
+      "timezone": "browser",
+      "schemaVersion": 39,
+      "refresh": "1m",
+      "time": { "from": "now-24h", "to": "now" },
+      "graphTooltip": 1,
+      "links": [
+        { "title": "AI Lab Fleet", "type": "link", "url": "/d/ailab-reporting", "keepTime": true }
+      ],
+      "templating": {
+        "list": [
+          {
+            "name": "DS_PROMETHEUS",
+            "type": "datasource",
+            "query": "prometheus",
+            "label": "Datasource",
+            "current": {},
+            "hide": 0,
+            "refresh": 1
+          }
+        ]
+      },
+      "panels": [
+        {
+          "id": 1,
+          "type": "stat",
+          "title": "VMs up (scraped)",
+          "description": "Runner VMs whose node_exporter answers, both pools. Red only at 0: no runner VM at all.",
+          "gridPos": { "x": 0, "y": 0, "w": 3, "h": 4 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none", "decimals": 0,
+              "thresholds": { "mode": "absolute", "steps": [ { "color": "red", "value": null }, { "color": "green", "value": 1 } ] }
+            },
+            "overrides": []
+          },
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+          "targets": [
+            { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "instant": true,
+              "expr": "count(up{job=~\"ci-runner-node|ci-runner-cloud\"} == 1) or vector(0)" }
+          ]
+        },
+        {
+          "id": 2,
+          "type": "stat",
+          "title": "Online in Gitea",
+          "description": "Runner names with a registration Gitea calls online (ci_runner:gitea_online:max).",
+          "gridPos": { "x": 3, "y": 0, "w": 3, "h": 4 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none", "decimals": 0,
+              "thresholds": { "mode": "absolute", "steps": [ { "color": "red", "value": null }, { "color": "green", "value": 1 } ] }
+            },
+            "overrides": []
+          },
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+          "targets": [
+            { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "instant": true,
+              "expr": "sum(ci_runner:gitea_online:max)" }
+          ]
+        },
+        {
+          "id": 3,
+          "type": "stat",
+          "title": "Runners down",
+          "description": "A ci-runner target down, or a cloud-ci one down while its cloudlab host is up (a cluster power-off is not a runner down).",
+          "gridPos": { "x": 6, "y": 0, "w": 3, "h": 4 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none", "decimals": 0,
+              "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 1 }, { "color": "red", "value": 3 } ] }
+            },
+            "overrides": []
+          },
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+          "targets": [
+            { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "instant": true,
+              "expr": "count((up{job=\"ci-runner-node\"} == 0) or (up{job=\"ci-runner-cloud\"} == 0 and on (cloud_host) cloud_host:up == 1)) or vector(0)" }
+          ]
+        },
+        {
+          "id": 4,
+          "type": "stat",
+          "title": "Jobs running",
+          "gridPos": { "x": 9, "y": 0, "w": 3, "h": 4 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none", "decimals": 0,
+              "thresholds": { "mode": "absolute", "steps": [ { "color": "blue", "value": null } ] }
+            },
+            "overrides": []
+          },
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+          "targets": [
+            { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "instant": true,
+              "expr": "sum(max by (runner, runner_id) (ci_rerun_watchdog_runner_running_jobs))" }
+          ]
+        },
+        {
+          "id": 5,
+          "type": "stat",
+          "title": "Jobs queued",
+          "description": "Org jobs Gitea has ready and waiting for a runner (status queued). Jobs held by needs or concurrency are not counted.",
+          "gridPos": { "x": 12, "y": 0, "w": 3, "h": 4 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none", "decimals": 0,
+              "thresholds": { "mode": "absolute", "steps": [ { "color": "blue", "value": null } ] }
+            },
+            "overrides": []
+          },
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+          "targets": [
+            { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "instant": true,
+              "expr": "max(ci_rerun_watchdog_queued_jobs)" }
+          ]
+        },
+        {
+          "id": 6,
+          "type": "stat",
+          "title": "Oldest queued job",
+          "gridPos": { "x": 15, "y": 0, "w": 3, "h": 4 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s", "decimals": 0,
+              "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 900 }, { "color": "red", "value": 1800 } ] }
+            },
+            "overrides": []
+          },
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+          "targets": [
+            { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "instant": true,
+              "expr": "max(ci_rerun_watchdog_oldest_queued_job_seconds)" }
+          ]
+        },
+        {
+          "id": 7,
+          "type": "stat",
+          "title": "Queued, no runner can take",
+          "description": "Queued jobs whose runs-on labels no online, unpaused runner carries (CIJobsQueuedNoRunnerCanTake).",
+          "gridPos": { "x": 18, "y": 0, "w": 3, "h": 4 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none", "decimals": 0,
+              "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ] }
+            },
+            "overrides": []
+          },
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+          "targets": [
+            { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "instant": true,
+              "expr": "max(ci_rerun_watchdog_unschedulable_queued_jobs)" }
+          ]
+        },
+        {
+          "id": 8,
+          "type": "stat",
+          "title": "Gitea status age",
+          "description": "Age of ci-rerun-watchdog's last runner observation. Over 10 minutes, every Gitea-side runner alert is blind (CIRunnerStatusStale).",
+          "gridPos": { "x": 21, "y": 0, "w": 3, "h": 4 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s", "decimals": 0,
+              "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 300 }, { "color": "red", "value": 600 } ] }
+            },
+            "overrides": []
+          },
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "none", "textMode": "auto" },
+          "targets": [
+            { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "instant": true,
+              "expr": "time() - max(ci_rerun_watchdog_runners_observed_timestamp_seconds)" }
+          ]
+        },
+        {
+          "id": 9,
+          "type": "table",
+          "title": "Every runner",
+          "description": "One row per runner name, from four sources joined on it. Proxmox: the VM's state on either cluster (a VM stopped by design reads stopped). Scraped: its node_exporter (blank = in no scrape job: no node alerts, no panels). Gitea: online and paused, from ci-rerun-watchdog. Quarantine: ci_runner:quarantined with the reason. A blank cell is a source that does not know the runner.",
+          "gridPos": { "x": 0, "y": 4, "w": 24, "h": 14 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": {
+              "custom": { "align": "center", "cellOptions": { "type": "auto" }, "filterable": true },
+              "thresholds": { "mode": "absolute", "steps": [ { "color": "transparent", "value": null } ] }
+            },
+            "overrides": [
+              { "matcher": { "id": "byName", "options": "Runner" }, "properties": [ { "id": "custom.align", "value": "left" }, { "id": "custom.width", "value": 140 } ] },
+              { "matcher": { "id": "byName", "options": "Quarantine" }, "properties": [ { "id": "custom.align", "value": "left" } ] },
+              { "matcher": { "id": "byName", "options": "Proxmox" }, "properties": [
+                { "id": "custom.cellOptions", "value": { "type": "color-text" } },
+                { "id": "mappings", "value": [ { "type": "value", "options": { "1": { "text": "running", "color": "green", "index": 0 }, "0": { "text": "stopped", "color": "blue", "index": 1 } } } ] }
+              ] },
+              { "matcher": { "id": "byName", "options": "Scraped" }, "properties": [
+                { "id": "custom.cellOptions", "value": { "type": "color-text" } },
+                { "id": "mappings", "value": [
+                  { "type": "value", "options": { "1": { "text": "up", "color": "green", "index": 0 }, "0": { "text": "down", "color": "red", "index": 1 } } },
+                  { "type": "special", "options": { "match": "null", "result": { "text": "not scraped", "color": "orange", "index": 2 } } }
+                ] }
+              ] },
+              { "matcher": { "id": "byName", "options": "Gitea" }, "properties": [
+                { "id": "custom.cellOptions", "value": { "type": "color-text" } },
+                { "id": "mappings", "value": [
+                  { "type": "value", "options": { "1": { "text": "online", "color": "green", "index": 0 }, "0": { "text": "offline", "color": "red", "index": 1 } } },
+                  { "type": "special", "options": { "match": "null", "result": { "text": "not registered", "color": "orange", "index": 2 } } }
+                ] }
+              ] },
+              { "matcher": { "id": "byName", "options": "Paused" }, "properties": [
+                { "id": "custom.cellOptions", "value": { "type": "color-text" } },
+                { "id": "mappings", "value": [ { "type": "value", "options": { "1": { "text": "paused", "color": "orange", "index": 0 }, "0": { "text": "no", "color": "text", "index": 1 } } } ] }
+              ] },
+              { "matcher": { "id": "byName", "options": "Longest job" }, "properties": [ { "id": "unit", "value": "s" }, { "id": "decimals", "value": 0 } ] },
+              { "matcher": { "id": "byName", "options": "Root disk" }, "properties": [
+                { "id": "unit", "value": "percent" }, { "id": "decimals", "value": 0 },
+                { "id": "custom.cellOptions", "value": { "type": "color-text" } },
+                { "id": "thresholds", "value": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 80 }, { "color": "red", "value": 92 } ] } }
+              ] }
+            ]
+          },
+          "options": { "showHeader": true, "cellHeight": "sm", "footer": { "show": false }, "sortBy": [ { "displayName": "Runner", "desc": false } ] },
+          "targets": [
+            { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "instant": true, "format": "table",
+              "expr": "max by (nodename, node) (label_replace(pve_up{id=~\"qemu/.*\"} * on (id) group_left (name, node) pve_guest_info{name=~\"ci-runner-[0-9]+|cloud-ci-[0-9]+\"}, \"nodename\", \"$1\", \"name\", \"(.+)\"))" },
+            { "refId": "B", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "instant": true, "format": "table",
+              "expr": "max by (nodename) (up{job=~\"ci-runner-node|ci-runner-cloud\", nodename!=\"\"})" },
+            { "refId": "C", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "instant": true, "format": "table",
+              "expr": "ci_runner:gitea_online:max" },
+            { "refId": "D", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "instant": true, "format": "table",
+              "expr": "max by (nodename) (label_replace(ci_rerun_watchdog_runner_disabled, \"nodename\", \"$1\", \"runner\", \"(.+)\"))" },
+            { "refId": "E", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "instant": true, "format": "table",
+              "expr": "max by (nodename) (label_replace(ci_rerun_watchdog_runner_running_jobs, \"nodename\", \"$1\", \"runner\", \"(.+)\"))" },
+            { "refId": "F", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "instant": true, "format": "table",
+              "expr": "max by (nodename) (label_replace(ci_rerun_watchdog_runner_oldest_running_job_seconds, \"nodename\", \"$1\", \"runner\", \"(.+)\"))" },
+            { "refId": "G", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "instant": true, "format": "table",
+              "expr": "max by (nodename) (100 * (1 - node_filesystem_avail_bytes{job=~\"ci-runner-node|ci-runner-cloud\", mountpoint=\"/\"} / node_filesystem_size_bytes{job=~\"ci-runner-node|ci-runner-cloud\", mountpoint=\"/\"}))" },
+            { "refId": "H", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "instant": true, "format": "table",
+              "expr": "max by (nodename, reason) (ci_runner:quarantined)" }
+          ],
+          "transformations": [
+            { "id": "merge", "options": {} },
+            { "id": "organize", "options": {
+              "excludeByName": { "Time": true, "Value #H": true },
+              "indexByName": { "nodename": 0, "node": 1, "Value #A": 2, "Value #B": 3, "Value #C": 4, "Value #D": 5, "Value #E": 6, "Value #F": 7, "Value #G": 8, "reason": 9 },
+              "renameByName": {
+                "nodename": "Runner", "node": "Host", "Value #A": "Proxmox", "Value #B": "Scraped", "Value #C": "Gitea",
+                "Value #D": "Paused", "Value #E": "Jobs running", "Value #F": "Longest job", "Value #G": "Root disk",
+                "reason": "Quarantine"
+              }
+            } }
+          ]
+        },
+        {
+          "id": 10,
+          "type": "timeseries",
+          "title": "Online in Gitea, by pool",
+          "gridPos": { "x": 0, "y": 18, "w": 8, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": { "unit": "none", "decimals": 0, "min": 0, "custom": { "drawStyle": "line", "fillOpacity": 10, "showPoints": "never", "stacking": { "mode": "none" } } },
+            "overrides": []
+          },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+          "targets": [
+            { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "legendFormat": "{{pool}} online",
+              "expr": "sum by (pool) (label_replace(ci_runner:gitea_online:max, \"pool\", \"$1\", \"nodename\", \"(ci-runner|cloud-ci)-.*\"))" },
+            { "refId": "B", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "legendFormat": "{{pool}} taking jobs (online, not paused)",
+              "expr": "sum by (pool) (label_replace(ci_runner:gitea_schedulable:max, \"pool\", \"$1\", \"nodename\", \"(ci-runner|cloud-ci)-.*\"))" }
+          ]
+        },
+        {
+          "id": 11,
+          "type": "timeseries",
+          "title": "Jobs: running, queued, and queued with no runner for them",
+          "gridPos": { "x": 8, "y": 18, "w": 8, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": { "unit": "none", "decimals": 0, "min": 0, "custom": { "drawStyle": "line", "fillOpacity": 10, "showPoints": "never", "stacking": { "mode": "none" } } },
+            "overrides": []
+          },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+          "targets": [
+            { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "legendFormat": "running",
+              "expr": "sum(max by (runner, runner_id) (ci_rerun_watchdog_runner_running_jobs))" },
+            { "refId": "B", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "legendFormat": "queued",
+              "expr": "max(ci_rerun_watchdog_queued_jobs)" },
+            { "refId": "C", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "legendFormat": "queued, no runner can take",
+              "expr": "max(ci_rerun_watchdog_unschedulable_queued_jobs)" }
+          ]
+        },
+        {
+          "id": 12,
+          "type": "timeseries",
+          "title": "Oldest queued job, longest running job",
+          "gridPos": { "x": 16, "y": 18, "w": 8, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s", "min": 0,
+              "custom": { "drawStyle": "line", "fillOpacity": 0, "showPoints": "never", "stacking": { "mode": "none" }, "thresholdsStyle": { "mode": "dashed" } },
+              "thresholds": { "mode": "absolute", "steps": [ { "color": "transparent", "value": null }, { "color": "red", "value": 17100 } ] }
+            },
+            "overrides": []
+          },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+          "targets": [
+            { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "legendFormat": "oldest queued",
+              "expr": "max(ci_rerun_watchdog_oldest_queued_job_seconds)" },
+            { "refId": "B", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "legendFormat": "longest running (stuck past the red line: CIRunnerJobStuck)",
+              "expr": "max(ci_rerun_watchdog_runner_oldest_running_job_seconds)" }
+          ]
+        },
+        {
+          "id": 13,
+          "type": "timeseries",
+          "title": "CPU % per runner",
+          "gridPos": { "x": 0, "y": 26, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": { "unit": "percent", "min": 0, "max": 100, "custom": { "drawStyle": "line", "fillOpacity": 0, "showPoints": "never", "stacking": { "mode": "none" } } },
+            "overrides": []
+          },
+          "options": { "legend": { "displayMode": "list", "placement": "right" }, "tooltip": { "mode": "multi", "sort": "desc" } },
+          "targets": [
+            { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "legendFormat": "{{nodename}}",
+              "expr": "100 * (1 - avg by (nodename) (rate(node_cpu_seconds_total{job=~\"ci-runner-node|ci-runner-cloud\", mode=\"idle\"}[5m])))" }
+          ]
+        },
+        {
+          "id": 14,
+          "type": "timeseries",
+          "title": "Root disk used % per runner",
+          "gridPos": { "x": 12, "y": 26, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent", "min": 0, "max": 100,
+              "custom": { "drawStyle": "line", "fillOpacity": 0, "showPoints": "never", "stacking": { "mode": "none" }, "thresholdsStyle": { "mode": "dashed" } },
+              "thresholds": { "mode": "absolute", "steps": [ { "color": "transparent", "value": null }, { "color": "orange", "value": 80 }, { "color": "red", "value": 92 } ] }
+            },
+            "overrides": []
+          },
+          "options": { "legend": { "displayMode": "list", "placement": "right" }, "tooltip": { "mode": "multi", "sort": "desc" } },
+          "targets": [
+            { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "legendFormat": "{{nodename}}",
+              "expr": "max by (nodename) (100 * (1 - node_filesystem_avail_bytes{job=~\"ci-runner-node|ci-runner-cloud\", mountpoint=\"/\"} / node_filesystem_size_bytes{job=~\"ci-runner-node|ci-runner-cloud\", mountpoint=\"/\"}))" }
+          ]
+        },
+        {
+          "id": 15,
+          "type": "timeseries",
+          "title": "Memory % per runner",
+          "gridPos": { "x": 0, "y": 34, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": { "unit": "percent", "min": 0, "max": 100, "custom": { "drawStyle": "line", "fillOpacity": 0, "showPoints": "never", "stacking": { "mode": "none" } } },
+            "overrides": []
+          },
+          "options": { "legend": { "displayMode": "list", "placement": "right" }, "tooltip": { "mode": "multi", "sort": "desc" } },
+          "targets": [
+            { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "legendFormat": "{{nodename}}",
+              "expr": "max by (nodename) (100 * (1 - node_memory_MemAvailable_bytes{job=~\"ci-runner-node|ci-runner-cloud\"} / node_memory_MemTotal_bytes{job=~\"ci-runner-node|ci-runner-cloud\"}))" }
+          ]
+        },
+        {
+          "id": 16,
+          "type": "timeseries",
+          "title": "Jobs running per runner (Gitea)",
+          "description": "In-progress org jobs per runner, as Gitea assigns them. A runner that stays at 0 while jobs queue is CIRunnerIdleWhileJobsQueued.",
+          "gridPos": { "x": 12, "y": 34, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": { "unit": "none", "decimals": 0, "min": 0, "custom": { "drawStyle": "line", "lineInterpolation": "stepAfter", "fillOpacity": 0, "showPoints": "never", "stacking": { "mode": "none" } } },
+            "overrides": []
+          },
+          "options": { "legend": { "displayMode": "list", "placement": "right" }, "tooltip": { "mode": "multi", "sort": "desc" } },
+          "targets": [
+            { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "legendFormat": "{{nodename}}",
+              "expr": "max by (nodename) (label_replace(ci_rerun_watchdog_runner_running_jobs, \"nodename\", \"$1\", \"runner\", \"(.+)\"))" }
+          ]
+        }
+      ]
+    }

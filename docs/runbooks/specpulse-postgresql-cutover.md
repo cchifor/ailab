@@ -161,20 +161,22 @@ last line: treat that as a failure of the step that began last.
 **For the window of 27 December 2026 only: the operator's ruling of 2026-12-26.** The day of normal runs after PIN
 cannot be had before 06:00 UTC. For this window, and for no later one, it is replaced by three proofs:
 
-1. PIN is merged by 01:45 UTC, so that the site's roll (8 to 10 minutes) has ended before Velero's daily backup of
-   02:00: the backup of the site's volume in the night of the move is the one that must be whole;
+1. PIN is merged by 01:15 UTC, so that the site's roll has ended well before Velero's daily backup of 02:00: the
+   backup of the site's volume in the night of the move is the one that must be whole. The roll takes 8 to 10 minutes
+   from the moment Flux applies the commit, and Flux first has to fetch it (it looks every minute) and to reconcile
+   `apps`; the hour was 01:45 until a review of PIN found that it counted the roll alone;
 2. `PREFLIGHT_OK` and `SOURCE_OK`;
 3. the weekly run of 04:00 UTC has ended normally on the new image: the call at 05:45 UTC reads it.
 
 Where proof 2 comes from is decided by the look at the file, which refuses on a Sunday from 02:00 to 05:00 UTC
 (`SOURCE_FAILED step=window`, "A Sunday" below); `specpulse-preflight-r1` has no such window:
 
-- **PIN merged by 01:30 UTC:** `PREFLIGHT_OK`, and `SOURCE_OK` from `specpulse-source-r1`, both at PIN.
-- **PIN merged between 01:30 and 01:45 UTC:** `PREFLIGHT_OK` at PIN, and `SOURCE_OK` from `specpulse-source-r2` at COPY
-  OFF, which the move waits for anyway. A `SOURCE_FAILED` there means no MOVE: nothing more is merged, and the window
-  is over.
-- **PIN not merged by 01:45 UTC:** no-go for 06:00 UTC. The move then goes with a full day of runs, on Monday or
+- **PIN merged by 01:15 UTC:** `PREFLIGHT_OK`, and `SOURCE_OK` from `specpulse-source-r1`, both at PIN, before 02:00.
+- **PIN not merged by 01:15 UTC:** no-go for 06:00 UTC. The move then goes with a full day of runs, on Monday or
   later.
+- If `specpulse-source-r1` all the same runs after 02:00 and ends with `SOURCE_FAILED step=window`, that is no fault:
+  the look is then `specpulse-source-r2` at COPY OFF, which the move waits for anyway. A `SOURCE_FAILED` there means no
+  MOVE: nothing more is merged, and the window is over.
 
 The fallback, 10:00 to 12:00 UTC, goes only on the same three proofs. The window is
 announced as 06:00 to 09:00 UTC: the three hours of "Days before", step 6. The site is down from MOVE until SWITCH has
@@ -227,7 +229,7 @@ later window.
   the way on is the same Job with the next number, after 05:00.
 - **The site's own weekly analysis begins at 04:00. No roll of the site is merged between 04:00 and the end of that
   run, PIN included**: a PIN that slips into those hours waits until the run has ended. (For the window of
-  27 December 2026 the ruling above is stricter: a PIN that is not merged by 01:45 is no-go for 06:00.)
+  27 December 2026 the ruling above is stricter: a PIN that is not merged by 01:15 is no-go for 06:00.)
 - **Why: a roll that cuts the run leaves its lease behind.** The restarted site does not clear it, and no waiting ends
   it: by the product's code a stale lease is taken over, and the run that was cut off closed, only when the next
   analysis begins. Until then both looks end with `SOURCE_FAILED step=idle` and the line `the lease is held, though
@@ -677,6 +679,11 @@ done seconds=<n>` and `step pages: done seconds=<n>` of the move, `restored in <
 rehearsal. A Job that failed has no `END`: the second command has the times of its pod. The worker writes the seconds on
 the issue. They are the figures for a second window and for the hosted workspace's move.
 
+**`step schema` over 300 s: the move goes on, it is under its limit of 900 s; the figure is reported to the owner
+before the hosted move, which waits for a look if it is over 300 s.** That step holds one statement that empties every
+table, and how long it takes is a matter of the storage: nobody has measured it on the cluster, and the move itself is
+the first measurement. The line to read is `step schema: done seconds=<n>`, in the same output.
+
 | Over the bound | What is seen | Which gate fails, and the rule |
 |---|---|---|
 | MOVE, in `figures` or `pages` or before | `MOVE_FAILED step=<name> exit=143` at 108 minutes, with the note that it ended itself | there is no `MOVE_OK`, so no SWITCH. The one rule: BACK BEFORE SWITCH. Nothing is lost, and the target stays as it is |
@@ -705,7 +712,7 @@ cause afterwards, and for the pull request of the second try:
 |---|---|---|
 | 1. nothing done | `step=preflight` | the lines above it name the check |
 | 2. stopped, no whole copy | `step=stop` or `step=copy` | `not drained` twice: an unfinished backfill holds the work. After BACK, let it end |
-| 3. schema, no rows | `step=schema` or `step=load` | the load is one transaction. Broken off in the middle it leaves no row |
+| 3. schema, no rows | `step=schema` or `step=load` | the load is one transaction. Broken off in the middle it leaves no row. `QueryCanceled` in `the look at the seeds`: the storage was too slow for the emptying; BACK BEFORE SWITCH, and the figure goes to the owner |
 | 4. loaded | `step=post`, `step=index` | the rows are there, not verified |
 | 5. loaded, not equal | `step=verify exit=1`, and the log counts differences | the target is not the copy. Find the cause before any second try |
 | 6. verified, not open | `step=open` | |
@@ -931,9 +938,40 @@ SWITCH the way back is BACK BEFORE SWITCH, never a revert.
 ## A pin during the move
 
 **The image pin, `move.sh` and `checks.py` are frozen from the merge of MOVE until the Jobs of the move are out of
-Git, and the pull request that takes them out comes before any pin.** That pull request is the last one of "The days
-after", or step 1 of a way back; if a pin cannot wait for it, the pin's own pull request takes the finished Jobs out of
-`kubernetes/apps/specpulse-move/kustomization.yaml` first.
+the list that Flux applies, and the pull request that takes them out comes before any pin.** That pull request is the
+last one of "The days after", or step 1 of a way back; if a pin cannot wait for it, the pin's own pull request takes
+the finished Jobs out of `kubernetes/apps/specpulse-move/kustomization.yaml` first.
+
+**No Job is listed since the pin of application #263 (2026-12-28), which could not wait.** The move had ended on
+2026-12-27 with `MOVE_OK`, `COMPARE_OK` and `RESUME_OK`, and those lines are on the record of the move. The pin's pull
+request took the five finished Jobs out of the list: the preflight, the look at the file, the move, the comparison and
+the resume. Flux prunes their objects, with their pods and logs. Their files stay in Git until the tidying, and
+`backup.yaml` stays in the list ("The days after", 3). So that pin ran no Job, and neither does a later pin or a
+re-pin of an earlier digest. Two tests keep the list without a Job: `test_no_job_is_listed` in
+`scripts/tests/test_specpulse_move.py`, and `scripts/tests/test-specpulse-move-render.sh` on what kustomize builds. A
+pull request that lists a Job again, as TIDY and a way back do, changes them, and the freeze holds again for as long
+as its Job is listed.
+
+**A Job that is listed again runs under the image that is pinned at that time**, not under the one it was rehearsed
+with. So before the pull request that lists it is merged, two things are required:
+
+1. The render test (`scripts/tests/test-specpulse-move-render.sh`) and the contract tests
+   (`scripts/tests/test_specpulse_move.py`) with that pin. Neither of them runs the image.
+2. **A rehearsal under that pin**, because no test shows what the image's commands do: the Job's mode of `move.sh`,
+   run with the pinned image against a throwaway PostgreSQL server with TLS and a copy of the data, never against the
+   site's database. There is no step-by-step procedure for it here; the run of 2026-12-26 under "The window"
+   (`Measured on 2026-12-26`) is the form to follow. "The restore rehearsal" is something else: it proves dump and
+   restore with the server's image, and runs none of the application's commands.
+
+- Since application #262, which the image of the #263 pin has, `specpulse db <subcommand>` and
+  `migrate --for-import` refuse a PostgreSQL server on another host unless the environment has `PGSSLMODE=verify-full`.
+  Every Job file in `kubernetes/apps/specpulse-move/` that names the server already sets `PGSSLMODE` to `verify-full`
+  and sets `PGSSLROOTCERT`: `preflight-job.yaml`, `move-job.yaml`, `compare-job.yaml` and `resume-job.yaml`.
+  `source-job.yaml` names no server. `test_every_job_keeps_the_contract` in `scripts/tests/test_specpulse_move.py`
+  holds the environment of each of the five files, listed or not, to exactly what its mode needs, these two included.
+- The prepared way-back pull requests were written while the site ran the image of the move (digest prefix
+  `c77f6d23`), and they no longer merge cleanly. Whoever takes up one that is still open rebases it and runs the same
+  tests first.
 
 Why: Flux replaces a Job whose template has changed, and a replaced Job runs again
 (`kustomize.toolkit.fluxcd.io/force: enabled`, the repository's guard for every Job that Flux applies). The image is

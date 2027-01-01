@@ -32,12 +32,14 @@ browser ──▶ Cloudflare Access ──▶ cloudflared ──▶ dsh Service 
 
 `dsh` can reach CoreDNS, SearXNG, the Kubernetes API, and public IPv4 HTTP(S) destinations — the
 last is also its only model path (llm-router's public hostname; see "Models: llm-router").
-Private ranges remain excluded from *direct* web egress. A separate
-`dsh-operator-ssh` NetworkPolicy allows TCP 22 to the explicitly approved operator hosts listed
-below. Since 2026-09-18 those exclusions bound only the pod's direct connections, not what the
-agent can reach: see the next section.
+Private ranges remain excluded from *direct* web egress. dsh's SSH path is closed (owner
+decision of 2026-12-26). Those exclusions are the boundary of the pod's direct connections. The cluster-admin binding it had
+from 2026-09-18 until ailab#2761 is the next section.
 
 ### Kubernetes access
+
+> **Ended (owner decision of 2026-12-26).** The binding is gone ([dsh-k8s-admin.md](dsh-k8s-admin.md)). What follows is the record
+> until dsh is retired.
 
 The pod's ServiceAccount `dsh-k8s-admin` is bound to the built-in **`cluster-admin`** ClusterRole
 (`k8s-admin.yaml`, ADR 0025), and `kubectl` v1.31.4 is on the agent's PATH, installed by the
@@ -156,6 +158,9 @@ blocks; the DeepSeek row comes back with the patch row gone.
 ---
 
 ## Git access to the forge
+
+> **dsh is replaced (owner decision, 2026-12-26).** Its access to the repositories ends in a step of its own
+> ([dsh-k8s-admin.md](dsh-k8s-admin.md)). What follows is the record until dsh is retired.
 
 > **`dsh-team-conductor` lives at `cchifor/dsh-team-conductor` since 2026-09-18** (transferred by the
 > operator from the restricted `dsh` user, which could not initiate a transfer itself: a restricted
@@ -511,7 +516,7 @@ with Codex access (device login is what the CLI offers a headless host). The log
 refresh-token family can ever exist:
 
 ```
-ssh c4@192.168.0.25
+ssh c4@192.168.3.25
 sudo -n -u codexrun4 HOME=/home/codexrun4 setsid nohup /usr/bin/codex login --device-auth \
     > /tmp/seat-d-login.log 2>&1 < /dev/null &
 sleep 10 && cat /tmp/seat-d-login.log          # URL + one-time code; sign in as realjaynesage@gmail.com
@@ -531,8 +536,8 @@ seat b. No seat is staged any more; `pr_reviewer_llm_seats_staged` is `[]`.
 Check without showing tokens:
 
 ```bash
-ssh c4@192.168.0.25 'sudo systemctl status dsh-codex-publisher.timer --no-pager'
-ssh c4@192.168.0.25 'sudo journalctl -u dsh-codex-publisher.service -n 10 --no-pager'
+ssh c4@192.168.3.25 'sudo systemctl status dsh-codex-publisher.timer --no-pager'
+ssh c4@192.168.3.25 'sudo journalctl -u dsh-codex-publisher.service -n 10 --no-pager'
 kubectl --context admin@ai -n dsh get externalsecret dsh-credentials
 kubectl --context admin@ai -n ai get externalsecret litellm-chatgpt-auth
 # the textfile, through Prometheus (labels and numbers only, never a value):
@@ -564,6 +569,14 @@ credential at all.
 
 ## Dedicated operator SSH
 
+> **dsh's SSH path is closed (owner decision of 2026-12-26).** Carry out "To revoke access", at the end of this section, on
+> each host listed there before this runbook is deleted.
+>
+> The reviewers moved to the Lab VLAN 3 on 2026-12-30 (`192.168.3.24` / `.25`, C1), and the move gave them new host keys.
+> `DSH_OPERATOR_SSH_KNOWN_HOSTS` was not migrated to those addresses, and will not be: the path is closed, and the
+> reviewers' ufw admits no SSH from the cluster's zone (#2996). The example below therefore fails host-key verification,
+> by design. Its address is updated only as a record. Removing the example and the field is a follow-up.
+
 Provisioned on 2026-09-17 in the existing **`af/dsh/credentials`** KV-v2 document:
 
 | Field | Purpose |
@@ -573,8 +586,8 @@ Provisioned on 2026-09-17 in the existing **`af/dsh/credentials`** KV-v2 documen
 | `DSH_OPERATOR_SSH_KNOWN_HOSTS` | Verified host keys; trust provenance below |
 
 The public-key fingerprint is `SHA256:JXbAxiKLrZeKEbqHOHFTNV1cAIsdJLPcrt5WVZNPHSs`.
-The public key is authorized on **reviewer-1 (`192.168.0.24`)**, **reviewer-2
-(`192.168.0.25`)**, and all eight active runner hosts, explicitly selected by the operator:
+The public key is authorized on **reviewer-1 (`192.168.3.24`)**, **reviewer-2
+(`192.168.3.25`)**, and all eight active runner hosts, explicitly selected by the operator:
 
 | Runner | Address |
 |---|---|
@@ -585,10 +598,10 @@ The public key is authorized on **reviewer-1 (`192.168.0.24`)**, **reviewer-2
 | ci-runner-5 | `192.168.0.18` |
 | ci-runner-6 | `192.168.0.19` |
 | ci-runner-9 | `192.168.0.31` |
-| ci-runner-10 | `192.168.0.23` |
+| ci-runner-10 | `192.168.0.23` (retired 2026-12-27, kept here as a record; once VM 4110 is destroyed the key is gone with its disk and this host needs no revocation step) |
 
-These ten addresses are the only destinations allowed by `operator-ssh-networkpolicy.yaml`,
-on TCP 22 only. Retired runners and hypervisor hosts are not included.
+These ten addresses were the only destinations that `operator-ssh-networkpolicy.yaml` allowed,
+on TCP 22 only. Retired runners (except ci-runner-10, kept above as a record) and hypervisor hosts are not included.
 
 Host keys were obtained over SSH connections verified against the workstation's existing
 known-host entries, except ci-runner-3: its saved entries were stale. Its current Ed25519 key
@@ -638,7 +651,7 @@ variables, so shell commands must read the mounted files. For example, inside DS
   cp /dsh-credentials/DSH_OPERATOR_SSH_KNOWN_HOSTS "$sshdir/known_hosts"
   ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$sshdir/known_hosts" -i "$sshdir/key" \
-    "$(cat /dsh-credentials/DSH_OPERATOR_SSH_USER)@192.168.0.24" id
+    "$(cat /dsh-credentials/DSH_OPERATOR_SSH_USER)@192.168.3.24" id
 )
 ```
 
@@ -651,86 +664,35 @@ verify that the mounted credential authenticates, and then remove the previous p
 
 ---
 
-## The conductor validator image pin on ci-runner-1
+## The conductor validator image pin on ci-runner-1 (removed in C1, 2026-12-30)
 
-`ci-runner-1` (`192.168.0.14`) permanently runs one container that does nothing:
-**`dsh-conductor-image-pin`** — `/bin/sleep` as UID 65532, `--network=none`, read-only root, all
-capabilities dropped, 16 MiB memory (swap equal), 0.01 CPU, 4 PIDs, no mounts, no log driver. Its
-only purpose is to keep the conductor's validation image
-`sha256:318b8ae52ecf3656a602ba9edcc29d2130728a5f2ea9ac5ece2658df77fda39d` referenced, so neither
-runner cleanup on that host can prune it. IaC: `ansible/roles/dsh_validator_pin/` +
-`ansible/dsh-validator-pin.yml` + `ansible/host_vars/ci-runner-1.yml`; unit tests in
-`scripts/tests/test_dsh_validator_pin.py` (they run in the broker-inventory CI job).
+`ci-runner-1` ran a sleeping container, `dsh-conductor-image-pin`, from 2026-09. It kept the
+conductor's validation image `sha256:318b8ae52ecf3656a602ba9edcc29d2130728a5f2ea9ac5ece2658df77fda39d`
+referenced, so neither runner cleanup pruned it. dsh is retired (owner decision 2026-12-26), and the pin
+goes with `ci-runner-1`'s move to the Lab VLAN 3 (C1):
+- `ansible/dsh-validator-pin-remove.yml` stops and removes the timer, the unit, the container and the
+  script;
+- `host_vars/ci-runner-1.yml` no longer extends the cleanup exclusion or the GitHub reclaim keep-list;
+- the pin role, its playbook and `scripts/tests/test_dsh_validator_pin.py` are deleted. Git history has
+  them, for a restore. The reclaim keep-list tests that file also held, for roles that stay, are now in
+  `scripts/tests/test_runner_reclaim_keep_list.py`.
 
-**Why a sleeping container.** The conductor (`cchifor/dsh-team-conductor`, `ops/validation/`) runs
-its test suite on this host through the operator SSH identity above: a root-owned helper
-(`/usr/local/sbin/dsh-validation-helper`) and policy (`/etc/dsh-validation/policy.json`) start a
-throwaway container from an image pinned by **local image ID**, which the policy refuses to
-substitute with a tag. That image is **untagged and idle between validations**, and two things on
-this shared host delete exactly that:
-
-- `gitea-runner-cleanup.sh` (§3) runs `docker image prune -af --filter until=<24h>` on every
-  sweep (timer, ~15 min) — an unused image older than a day is gone at the next tick. The
-  previous pinned image went missing that way (rebuilt and re-archived 2026-09-18; the ceremony
-  is `ops/validation/IMAGE-RECOVERY-EVIDENCE.md` in that repo).
-- the co-located **GitHub** agent's `runner-reclaim.sh` (`ExecStartPre` of
-  `actions.runner.cchifor-platform.service`, so every boot and every ephemeral cycle) does
-  `docker rm -f` on **every** container and then `docker image prune -f`.
-
-A running container makes the image "in use" for both prunes. The container itself is kept out of
-both removal paths by two host-only variables in `host_vars/ci-runner-1.yml`, which extend the
-fleet defaults with the exact space-prefixed name ` /dsh-conductor-image-pin$` (both scripts match
-`<image> <name>`, case-insensitively): `gitea_runner_cleanup_infra_exclude_re` for the Gitea reap
-and `github_runner_reclaim_keep_re` for the GitHub reclaim (empty fleet-wide, so the ephemeral
-contract is unchanged everywhere else). The Gitea value is a literal copy of the role default plus
-the pin — `test_dsh_validator_pin.py` fails CI if the default ever diverges from it.
-
-**Reconciliation is a timer, not just boot.** `dsh-conductor-image-pin.service` is a plain
-oneshot (no `RemainAfterExit`) run at boot and every 5 min by `dsh-conductor-image-pin.timer`: two
-inspects when the pin is healthy; `docker start` if it was stopped; a checksum-verified restore
-from the archive plus `docker run` if the image or the container is gone. Anything else on the
-reserved name — wrong image, any isolation field off — is refused and left untouched, with the
-failing field names in the journal. So `systemctl is-active` is NOT the health signal; the container
-is (below).
-
-**The helper, policy and image are NOT in ailab** — the agent installed them by hand under
-`dsh-operator` sudo, and the conductor repo's own `IAC-ADOPTION.md` lists a proper `dsh_validation`
-role as proposed work. This role codifies only the retention. Two consequences:
-
-- `image-pin.py` restores a missing image from `/var/lib/dsh-validation/images/<id>.tar`
-  (root-owned 0600, `docker save` output) only when the file's size and SHA-256 match the constants
-  in the script, and refuses otherwise. **A rebuilt VM has no archive**, so on such a host the unit
-  fails at every tick (`journalctl -u dsh-conductor-image-pin`: `Image retention refused: …`) until
-  the image is rebuilt and re-archived on the dsh side; that is fail-closed and expected, not a
-  bug in the role. Rebuilding the image changes its ID, and the archive with it: bump `IMAGE`,
-  `ARCHIVE_SHA` and `ARCHIVE_SIZE` in the script in the same change that rebinds the host policy.
-- The real fix is to push the image to `registry.chifor.me` and pin the host policy by registry
-  digest, which makes local pruning harmless and survives a rebuild; it needs the helper to pull by
-  digest, a dsh-side change. Until then this pin is the retention.
-
-**Apply / verify / rollback** (from WSL, `ansible/` dir, `ANSIBLE_CONFIG` explicit — see
-`ci-runners.md` § Troubleshooting for why):
+Apply, while `ci-runner-1` is disabled in Gitea and idle (from WSL, `ansible/` dir, `ANSIBLE_CONFIG` explicit):
 
 ```bash
-ansible-playbook runners.yml -l ci-runner-1            # FIRST: renders runner-reclaim.sh with the keep-list
-ansible-playbook dsh-validator-pin.yml                 # refuses any other host, and refuses until the line above ran
-ssh ubuntu@192.168.0.14 'sudo docker ps --filter name=dsh-conductor-image-pin --format "{{.Names}} {{.Status}}";
-  systemctl list-timers dsh-conductor-image-pin.timer --no-pager | head -2;
-  sudo journalctl -u dsh-conductor-image-pin -n 1 --no-pager -o cat;
-  grep INFRA_EXCLUDE /etc/gitea-runner-cleanup.env; grep "^KEEP_RE" /usr/local/bin/runner-reclaim.sh'
+ansible-playbook dsh-validator-pin-remove.yml
+ansible-playbook gitea-runners.yml -l ci-runner-1      # writes the fleet default exclusion again
+ssh ubuntu@<ci-runner-1> 'sudo docker ps -a --filter name=dsh-conductor-image-pin --format "{{.Names}}";
+  systemctl list-unit-files "dsh-conductor-image-pin*" --no-legend; grep INFRA_EXCLUDE /etc/gitea-runner-cleanup.env'
 ```
 
-The pin play asserts the host, refuses while `/usr/local/bin/runner-reclaim.sh` lacks the
-keep-list (the GitHub reclaim would otherwise undo it at its next cycle), installs the script and
-units, runs the unit (so a squatter on the reserved name fails the play BEFORE any exemption is
-written), then rewrites the one env line — refusing if the file holds anything but the fleet base
-or the composed value, or more than one assignment of the key in any shell spelling. A second run is a no-op for the container (`"created": false,
-"started": false` in the journal); the `restarted` task still reports changed because it is the
-"reconcile now". The normal `just gitea-runners` / `just runners` renders keep both exemptions
-through `host_vars/ci-runner-1.yml`. Rollback: `systemctl disable --now dsh-conductor-image-pin.timer
-dsh-conductor-image-pin.service`, `docker rm -f dsh-conductor-image-pin`, delete
-`host_vars/ci-runner-1.yml` and re-render both runner roles on the host; leave the archive and the
-image alone.
+Done when the first two print nothing and the env line reads `"buildkit|buildx"`.
+
+With the pin gone, the image is no longer kept from the runners' prunes: the Gitea cleanup removes it
+once it is unused for a day. Still on the host, for the dsh retirement to take item by item with the
+owner: the hand-installed `/usr/local/sbin/dsh-validation-helper`, its policy in `/etc/dsh-validation`,
+the image archive under `/var/lib/dsh-validation/images`, and the `dsh-operator` login. The archive
+restores the image (`docker load`) if it is ever needed again.
 
 ---
 

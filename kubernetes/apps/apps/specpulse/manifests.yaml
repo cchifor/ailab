@@ -68,6 +68,17 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+    # The PostgreSQL server's pods (their namespace AND their labels), on the port they listen on.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: "specpulse"
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgresql
+      ports:
+        - protocol: TCP
+          port: 5432
 ---
 # Source: specpulse/templates/serviceaccount.yaml
 # The pod talks to no Kubernetes API: no token is mounted.
@@ -86,8 +97,8 @@ metadata:
 automountServiceAccountToken: false
 ---
 # Source: specpulse/templates/configmap-scripts.yaml
-# The init containers' scripts (files/), mounted read-only at /opt/specpulse/scripts in every container that
-# runs one and in the server's, so `kubectl exec ... -- sh /opt/specpulse/scripts/backup.sh` also works there.
+# The init containers' scripts (files/), mounted read-only at /opt/specpulse/scripts. The one that copies an SQLite file
+# is left out: run by hand it would copy the file from before the move and report a backup.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -159,263 +170,6 @@ data:
     done
     echo "prepare: $copied file(s) copied into $SPECPULSE_KEY_DIR (0700, files 0600)"
     
-  backup.sh: |
-    # An app-consistent backup of the specpulse database, kept on the data volume, and the restore of an uploaded copy.
-    #
-    # `specpulse backup` copies the database through SQLite's online backup API (a read-only connection; the copy is
-    # written to an owner-only temporary file beside the target, then renamed), so the copy is consistent even while the
-    # server runs, unlike a file-level copy of the live database, which can be torn. The backup API copies pages without
-    # validating them, so every new copy must pass `PRAGMA quick_check` before anything is pruned: a copy that fails is
-    # deleted and the script exits non-zero with the older copies untouched. A copy byte-identical to the newest one
-    # (nothing changed since; for example an init container retried) is not kept, so retries never rotate the history
-    # away. The copies land in $SPECPULSE_BACKUP_DIR (0700) as specpulse-<UTC time>.db (0600); only the newest
-    # $SPECPULSE_BACKUP_KEEP of those timestamped names are kept, and any other file there (a hand-made copy, an
-    # unreadable database set aside) is never pruned.
-    #
-    # Every run that has something to copy or restore is serialised with the others: it holds an exclusive lock on
-    # $SPECPULSE_BACKUP_DIR/.lock (flock(1), from util-linux, an essential package of the image's Debian base) from before
-    # it looks at the copies until it exits, across the choice of a name, the copy, its check, the cleanup, the retention
-    # and the restore. So the init container, the pre-backup hook and an on-demand exec started in the same second never
-    # pick the same name, and one run's retention never meets another's copy. The lock belongs to the open file (this shell
-    # and the commands it starts): it ends with the run, also with a killed one, so it never goes stale. A run waits for it
-    # at most $SPECPULSE_BACKUP_LOCK_WAIT seconds, then exits non-zero with nothing changed (the hook waits half its
-    # timeout, so it gives up before the hook does).
-    #
-    # A new copy is written under a temporary name of its own in that directory (.specpulse-new.XXXXXXXX), checked and
-    # compared there, and only then renamed (atomically, in one directory) to its timestamped name, which no file has: the
-    # current second, or the next free one when it is taken. A run that fails removes only its own temporary file, never a
-    # timestamped copy it did not make. Under the lock no other run is alive, so a temporary file found there was left by a
-    # run that was killed: it is removed.
-    #
-    # The chart's `backup` init container runs it before the `migrate` init container applies a forward-only
-    # migration: every upgrade has a pre-migration copy. The pre-backup hook and `kubectl exec ... -- sh
-    # /opt/specpulse/scripts/backup.sh` run it in the server container. A failure exits non-zero, so the init container
-    # stops the pod from starting (fail closed).
-    #
-    # Restore (only with SPECPULSE_RESTORE set, which only the init container sets): a file at that path, uploaded while
-    # the server ran, is read through SQLite into a fresh owner-only copy that must pass `PRAGMA integrity_check`
-    # (exactly "ok") and hold the schema_migrations table; otherwise nothing changes, the upload stays for the operator
-    # and the script exits non-zero. Then the current database gets its routine copy; when it cannot be copied (an
-    # unreadable database), it is moved aside (its -wal and -shm first) as specpulse-unreadable-<UTC time>.db in the
-    # backups directory and never deleted. Then any -wal and -shm left at the database's path are removed, even when the
-    # database file itself is missing (SQLite would replay a leftover WAL into the restored database), the fresh copy
-    # takes its place, and the upload is removed.
-    #
-    # Environment:
-    #   SPECPULSE_DB                the database (default /data/specpulse.db); absent on a first start: nothing to back up
-    #   SPECPULSE_BACKUP_DIR        the directory of the copies (default /data/backups)
-    #   SPECPULSE_BACKUP_KEEP       how many timestamped copies to keep (default 5, at least 1)
-    #   SPECPULSE_BACKUP_LOCK_WAIT  how many seconds to wait for the lock another run holds (default 60; 0: do not wait)
-    #   SPECPULSE_RESTORE           optional: the path of a copy to restore (the chart: /data/restore.db)
-    set -eu
-    umask 077
-    
-    db=${SPECPULSE_DB:-/data/specpulse.db}
-    dir=${SPECPULSE_BACKUP_DIR:-/data/backups}
-    keep=${SPECPULSE_BACKUP_KEEP:-5}
-    lock_wait=${SPECPULSE_BACKUP_LOCK_WAIT:-60}
-    restore=${SPECPULSE_RESTORE:-}
-    case "$keep" in
-        '' | *[!0-9]*)
-            echo "backup: SPECPULSE_BACKUP_KEEP must be a whole number" >&2
-            exit 2
-            ;;
-    esac
-    if [ "$keep" -lt 1 ]; then
-        echo "backup: SPECPULSE_BACKUP_KEEP must be at least 1" >&2
-        exit 2
-    fi
-    case "$lock_wait" in
-        '' | *[!0-9]*)
-            echo "backup: SPECPULSE_BACKUP_LOCK_WAIT must be a whole number of seconds" >&2
-            exit 2
-            ;;
-    esac
-    lock="$dir/.lock"
-    
-    stamp() { date -u +%Y%m%dT%H%M%SZ; }
-    
-    # Take the lock (see the top), or exit non-zero with nothing changed. File descriptor 9 stays open on the lock file
-    # until this shell exits; the commands it starts inherit it, so the lock outlives no process of this run.
-    serialise() {
-        # 00700: see prepare.sh (GNU chmod keeps an inherited set-group-ID bit unless the mode has the extra leading zero).
-        if ! mkdir -p "$dir" || ! chmod 00700 "$dir"; then
-            echo "backup: cannot create $dir (0700); nothing was changed" >&2
-            exit 1
-        fi
-        if ! command -v flock > /dev/null 2>&1; then
-            echo "backup: flock (util-linux) is missing, and a run is never unserialised; nothing was changed" >&2
-            exit 1
-        fi
-        exec 9>> "$lock"
-        if ! flock -w "$lock_wait" 9; then
-            echo "backup: waited $lock_wait s for $lock, which another backup or restore holds; nothing was changed" >&2
-            exit 1
-        fi
-        for partial in "$dir"/.specpulse-new.* "$dir"/..specpulse-new.*; do
-            if [ -e "$partial" ]; then
-                rm -f -- "$partial"
-                echo "backup: removed $partial, left by a run that was killed"
-            fi
-        done
-    }
-    
-    # A name in $dir for the prefix, at the current second (the next second when one is taken). Only under the lock: no
-    # other run can take the name before this one renames its copy to it.
-    fresh_name() {
-        name="$dir/$1-$(stamp).db"
-        while [ -e "$name" ]; do
-            sleep 1
-            name="$dir/$1-$(stamp).db"
-        done
-        printf '%s' "$name"
-    }
-    
-    # Exit 0 when the database passes the pragma (exactly one row "ok") and, with "migrated", holds schema_migrations.
-    # The file is opened read-only and immutable: no lock, no -wal or -shm file is created next to it.
-    check() {
-        python3 - "$@" <<'PY'
-    import sqlite3
-    import sys
-    from pathlib import Path
-    
-    path, pragma, *need = sys.argv[1:]
-    try:
-        conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
-        try:
-            rows = conn.execute(f"PRAGMA {pragma}").fetchall()
-            migrated = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").fetchone()
-        finally:
-            conn.close()
-    except sqlite3.Error as exc:
-        sys.exit(f"backup: {path} fails {pragma} ({type(exc).__name__})")
-    if rows != [("ok",)]:
-        sys.exit(f"backup: {path} fails {pragma} ({len(rows)} problem(s))")
-    if "migrated" in need and migrated is None:
-        sys.exit(f"backup: {path} has no schema_migrations table: not a specpulse database")
-    PY
-    }
-    
-    # The timestamped copies, oldest first (the glob expands in name order); nothing else in $dir matches.
-    newest_copy() {
-        newest=""
-        for copy in "$dir"/specpulse-[0-9]*T[0-9]*Z.db; do
-            if [ -e "$copy" ]; then newest=$copy; fi
-        done
-        printf '%s' "$newest"
-    }
-    
-    prune() {
-        set -- "$dir"/specpulse-[0-9]*T[0-9]*Z.db
-        if [ ! -e "$1" ]; then
-            set --
-        fi
-        while [ "$#" -gt "$keep" ]; do
-            rm -f -- "$1" "$1-wal" "$1-shm"
-            echo "backup: removed the older copy $1"
-            shift
-        done
-    }
-    
-    # One routine copy of the current database (under the lock): written to a temporary file of this run, checked, kept
-    # unless identical to the newest copy, renamed to a free timestamped name, then pruned. Returns non-zero, with only its
-    # own temporary file removed and nothing pruned, when the copy cannot be made or fails its check.
-    copy_current() {
-        previous=$(newest_copy)
-        if ! partial=$(mktemp "$dir/.specpulse-new.XXXXXXXX"); then
-            echo "backup: cannot create a temporary file in $dir" >&2
-            return 1
-        fi
-        # --replace: the temporary file exists (mktemp made it, empty and 0600, so that its name is this run's alone).
-        if ! specpulse backup --db "$db" --to "$partial" --replace; then
-            rm -f -- "$partial"
-            return 1
-        fi
-        if ! check "$partial" quick_check; then
-            rm -f -- "$partial"
-            echo "backup: the new copy failed its check and was deleted; nothing was pruned" >&2
-            return 1
-        fi
-        if [ -n "$previous" ] && cmp -s "$partial" "$previous"; then
-            rm -f -- "$partial"
-            echo "backup: unchanged since $previous; no new copy"
-            return 0
-        fi
-        target=$(fresh_name specpulse)
-        if ! mv -- "$partial" "$target"; then
-            rm -f -- "$partial"
-            echo "backup: cannot rename the new copy to $target; nothing was pruned" >&2
-            return 1
-        fi
-        echo "backup: copied $db to $target"
-        prune
-    }
-    
-    if { [ -n "$restore" ] && [ -e "$restore" ]; } || [ -e "$db" ]; then
-        serialise
-    fi
-    if [ -n "$restore" ] && [ -e "$restore" ]; then
-        fresh="$db.restoring"
-        discard_staging() {
-            rm -f -- "$fresh" "$fresh-wal" "$fresh-shm" "$fresh-journal"
-        }
-        discard_staging
-        if ! specpulse backup --db "$restore" --to "$fresh"; then
-            discard_staging
-            echo "backup: $restore cannot be read as a database; nothing was restored (the upload stays)" >&2
-            exit 1
-        fi
-        if ! check "$fresh" integrity_check migrated; then
-            discard_staging
-            echo "backup: $restore is damaged or not a specpulse database; nothing was restored (the upload stays)" >&2
-            exit 1
-        fi
-        # A backup can predate a revocation. Fence restored service identities before
-        # replacing the database. Only the operator can supply a new external epoch.
-        if ! python3 - "$fresh" <<'PY'
-    import sqlite3
-    import sys
-    from contextlib import closing
-    try:
-        from specpulse.server_plugins.metrics_mcp.restore import RestoreError, prepare
-    except ImportError:
-        raise SystemExit("backup: incompatible restore image, use the matching specpulse image and chart") from None
-    try:
-        with closing(sqlite3.connect(sys.argv[1])) as db:
-            prepare(db)
-    except RestoreError as error:
-        raise SystemExit(f"backup: {error}") from None
-    except sqlite3.Error:
-        raise SystemExit("backup: invalid staged database or restore metadata") from None
-    PY
-        then
-            discard_staging
-            echo "backup: cannot prepare the restored copy (the upload stays)" >&2
-            exit 1
-        fi
-        if [ -e "$db" ] && ! copy_current; then
-            aside=$(fresh_name specpulse-unreadable)
-            # -wal and -shm first: a move cut short never leaves the main file beside a WAL that is not its own.
-            for suffix in -wal -shm ""; do
-                if [ -e "$db$suffix" ]; then mv -f "$db$suffix" "$aside$suffix"; fi
-            done
-            echo "backup: $db could not be copied; it is kept aside as $aside" >&2
-        fi
-        # Always, even without a database file: SQLite would replay a leftover WAL into the restored database.
-        rm -f "$db-wal" "$db-shm"
-        mv -f "$fresh" "$db"
-        rm -f "$restore" "$restore-wal" "$restore-shm"
-        echo "backup: restored $db from $restore"
-    elif [ -e "$db" ]; then
-        if ! copy_current; then
-            echo "backup: no copy of $db was made" >&2
-            exit 1
-        fi
-    else
-        echo "backup: $db does not exist yet (a first start); nothing to back up"
-    fi
-    
   github-token.sh: |
     # The `github-token` init container of the specpulse chart: when the Secret holds the key `github-token`, store it in
     # the database's encrypted secret store (`specpulse secret set github_token`, Fernet with SPECPULSE_SECRET_KEY) on
@@ -474,7 +228,7 @@ data:
     billing = "included"
 ---
 # Source: specpulse/templates/pvc.yaml
-# The data volume: the SQLite database (one writer), the clones, /data/home and /data/backups. ReadWriteOnce, or
+# The data volume: the clones and /data/home; the database is on the PostgreSQL server. ReadWriteOnce, or
 # ReadWriteOncePod where the CSI driver supports it (no second pod can mount it, not even on the same node).
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -536,7 +290,7 @@ metadata:
     app.kubernetes.io/part-of: specpulse
     app.kubernetes.io/managed-by: Helm
 spec:
-  # One SQLite writer: exactly one pod, and Recreate stops the old pod before the new one opens the database.
+  # Exactly one pod, and Recreate: the old pod is gone before `migrate` of the new one changes the schema.
   replicas: 1
   revisionHistoryLimit: 3
   strategy:
@@ -551,13 +305,8 @@ spec:
         app.kubernetes.io/name: specpulse
         app.kubernetes.io/instance: specpulse
       annotations:
-        checksum/scripts: 0f4a986453669210ca9fe7018de5ef2faed8fe7d7daa85f449766ac641d80e9c
+        checksum/scripts: 5eb2b9722dff009bf2c6f91e1706ddff468173362ef51e76faca8a23f5ec4c25
         checksum/seats: 7530d247fbd1e1c0e9f26ef805067a36f666b128a88c4bb1255ef8ac237d2b67
-        # Before each volume backup: the app-consistent backup in the server container (exits non-zero on failure).
-        pre.hook.backup.velero.io/container: specpulse
-        pre.hook.backup.velero.io/command: '["env","SPECPULSE_DB=/data/specpulse.db","SPECPULSE_BACKUP_DIR=/data/backups","SPECPULSE_BACKUP_KEEP=5","SPECPULSE_BACKUP_LOCK_WAIT=60","sh","/opt/specpulse/scripts/backup.sh"]'
-        pre.hook.backup.velero.io/on-error: Continue
-        pre.hook.backup.velero.io/timeout: "120s"
     spec:
       serviceAccountName: specpulse
       automountServiceAccountToken: false
@@ -619,51 +368,8 @@ spec:
             - name: seats
               mountPath: /mnt/seats
               readOnly: true
-        # An app-consistent copy of the database before the server (and its migrations) starts; then, when a copy was
-        # uploaded to /data/restore.db, the restore.
-        - name: backup
-          image: REGISTRY_PLACEHOLDER/specpulse/specpulse@sha256:DIGEST_PLACEHOLDER
-          imagePullPolicy: IfNotPresent
-          command: ["sh", "/opt/specpulse/scripts/backup.sh"]
-          env:
-            - name: SPECPULSE_DB
-              value: /data/specpulse.db
-            - name: SPECPULSE_BACKUP_DIR
-              value: /data/backups
-            - name: SPECPULSE_BACKUP_KEEP
-              value: "5"
-            - name: SPECPULSE_RESTORE
-              value: /data/restore.db
-          securityContext:
-            runAsNonRoot: true
-            runAsUser: 10001
-            runAsGroup: 10001
-            privileged: false
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop:
-                - ALL
-            seccompProfile:
-              type: RuntimeDefault
-          resources:
-            limits:
-              cpu: "1"
-              memory: 192Mi
-            requests:
-              cpu: 50m
-              memory: 128Mi
-          volumeMounts:
-            - name: data
-              mountPath: /data
-            - name: tmp
-              mountPath: /tmp
-            - name: scripts
-              mountPath: /opt/specpulse/scripts
-              readOnly: true
-        # Applies the database migrations, after the pre-start copy (and a restore) and before the server starts. No probe
-        # watches an init container, so a long migration is never cut off by the server's startup probe. It reads no
-        # secret and runs no script: the data volume, and /tmp for SQLite's temporary files.
+        # Applies the database migrations as the role that owns the schema, before the server starts, and gives the other
+        # roles their rights. The owner's password is mounted here and in no other container.
         - name: migrate
           image: REGISTRY_PLACEHOLDER/specpulse/specpulse@sha256:DIGEST_PLACEHOLDER
           imagePullPolicy: IfNotPresent
@@ -671,7 +377,20 @@ spec:
           args:
             - migrate
             - --db
-            - /data/specpulse.db
+            - "postgresql://POSTGRESQL_HOST_PLACEHOLDER:5432/specpulse?user=specpulse_owner"
+            - --db-password-file
+            - /run/specpulse-db/owner/password
+            - --access
+            - "specpulse_app=application"
+            - --access
+            - "specpulse_dump=dump"
+          env:
+            - name: SPECPULSE_PG_PREVIEW
+              value: "1"
+            - name: PGSSLMODE
+              value: "verify-full"
+            - name: PGSSLROOTCERT
+              value: /run/specpulse-db/ca/ca.crt
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -692,18 +411,31 @@ spec:
               cpu: 50m
               memory: 128Mi
           volumeMounts:
-            - name: data
-              mountPath: /data
             - name: tmp
               mountPath: /tmp
-        # Stores the Secret's github-token (when present) in the encrypted secret store, after the backup.
+            - name: db-owner
+              mountPath: /run/specpulse-db/owner
+              readOnly: true
+            - name: db-ca
+              mountPath: /run/specpulse-db/ca
+              readOnly: true
+        # Stores the Secret's github-token (when present) in the encrypted secret store, after `migrate`.
         - name: github-token
           image: REGISTRY_PLACEHOLDER/specpulse/specpulse@sha256:DIGEST_PLACEHOLDER
           imagePullPolicy: IfNotPresent
           command: ["sh", "/opt/specpulse/scripts/github-token.sh"]
           env:
             - name: SPECPULSE_DB
-              value: /data/specpulse.db
+              value: "postgresql://POSTGRESQL_HOST_PLACEHOLDER:5432/specpulse?user=specpulse_app"
+            # The path of the file, never the password: `secret set` takes it as it takes --db-password-file.
+            - name: SPECPULSE_DB_PASSWORD_FILE
+              value: /run/specpulse-db/application/password
+            - name: SPECPULSE_PG_PREVIEW
+              value: "1"
+            - name: PGSSLMODE
+              value: "verify-full"
+            - name: PGSSLROOTCERT
+              value: /run/specpulse-db/ca/ca.crt
             - name: SPECPULSE_GITHUB_TOKEN_FROM
               value: /mnt/github-token/github-token
             - name: SPECPULSE_SECRET_KEY
@@ -741,6 +473,12 @@ spec:
             - name: github-token
               mountPath: /mnt/github-token
               readOnly: true
+            - name: db-application
+              mountPath: /run/specpulse-db/application
+              readOnly: true
+            - name: db-ca
+              mountPath: /run/specpulse-db/ca
+              readOnly: true
       containers:
         - name: specpulse
           image: REGISTRY_PLACEHOLDER/specpulse/specpulse@sha256:DIGEST_PLACEHOLDER
@@ -749,7 +487,9 @@ spec:
           args:
             - serve
             - --db
-            - /data/specpulse.db
+            - "postgresql://POSTGRESQL_HOST_PLACEHOLDER:5432/specpulse?user=specpulse_app"
+            - --db-password-file
+            - /run/specpulse-db/application/password
             - --data-dir
             - /data
             - --host
@@ -775,9 +515,12 @@ spec:
               value: "on"
             - name: SPECPULSE_SEATS_FILE
               value: /run/specpulse/keys/seats.toml
-            # `kubectl exec ... -- sh /opt/specpulse/scripts/backup.sh` keeps as many copies as the init container.
-            - name: SPECPULSE_BACKUP_KEEP
-              value: "5"
+            - name: SPECPULSE_PG_PREVIEW
+              value: "1"
+            - name: PGSSLMODE
+              value: "verify-full"
+            - name: PGSSLROOTCERT
+              value: /run/specpulse-db/ca/ca.crt
           startupProbe:
             httpGet:
               path: /healthz
@@ -794,7 +537,8 @@ spec:
             failureThreshold: 3
           livenessProbe:
             httpGet:
-              path: /healthz
+              # Without the database: a restart does not bring back a server that is away.
+              path: /livez
               port: http
             periodSeconds: 30
             timeoutSeconds: 10
@@ -830,7 +574,35 @@ spec:
             - name: scripts
               mountPath: /opt/specpulse/scripts
               readOnly: true
+            - name: db-application
+              mountPath: /run/specpulse-db/application
+              readOnly: true
+            - name: db-ca
+              mountPath: /run/specpulse-db/ca
+              readOnly: true
       volumes:
+        - name: db-application
+          secret:
+            secretName: "specpulse-postgresql-application"
+            defaultMode: 288 # 0440: the pod's fsGroup reads it
+            items:
+              - key: "password"
+                path: password
+        - name: db-owner
+          secret:
+            secretName: "specpulse-postgresql-owner"
+            defaultMode: 288 # 0440: the pod's fsGroup reads it
+            items:
+              - key: "password"
+                path: password
+        # Only the certificate: the Secret of a CA can hold its private key too.
+        - name: db-ca
+          secret:
+            secretName: "specpulse-postgresql-ca"
+            defaultMode: 288 # 0440
+            items:
+              - key: ca.crt
+                path: ca.crt
         - name: data
           persistentVolumeClaim:
             claimName: specpulse-data

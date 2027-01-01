@@ -173,7 +173,8 @@ class TrustRootsTest(unittest.TestCase):
             source = spec["sourceRef"]
             key = f"{source['kind']}/{source.get('namespace', namespace)}/{source['name']}"
             trusted.add(key)
-            if key == "GitRepository/flux-system/flux-system":  # ailab itself, through its GitHub mirror
+            # ailab itself, through its GitHub mirror; the second one takes main only with the forge's signature
+            if key in ("GitRepository/flux-system/flux-system", "GitRepository/flux-system/relay-agent-verified"):
                 continue
             found.setdefault(key, set()).add(name)
         listed = r4_sources()
@@ -189,6 +190,7 @@ class TrustRootsTest(unittest.TestCase):
         gitea = "ssh://git@gitea-ssh.gitea.svc.cluster.local:2222/cchifor"
         self.assertEqual({key: urls.get(key) for key in trusted}, {
             "GitRepository/flux-system/flux-system": "https://github.com/cchifor/ailab.git",
+            "GitRepository/flux-system/relay-agent-verified": "https://github.com/cchifor/ailab.git",
             "GitRepository/flux-system/trueswarm-admin": f"{gitea}/trueswarm-admin.git",
             "GitRepository/flux-system/cloudlab": f"{gitea}/cloudlab.git",
             "GitRepository/flux-system/muse-stream": f"{gitea}/muse-stream.git",
@@ -211,7 +213,6 @@ class TrustRootsTest(unittest.TestCase):
         self.assertEqual(roles, {
             ("ClusterRole", None, "crd-controller-flux-system"): "clusters/ai/flux-system/gotk-components.yaml",
             ("ClusterRole", None, "flux-edit-flux-system"): "clusters/ai/flux-system/gotk-components.yaml",
-            ("ClusterRole", None, "headlamp-flux-safeops"): "apps/headlamp/rbac-flux.yaml",
         })
         # flux-edit-flux-system aggregates into the built-in admin and edit, so a binding to either is a grant too.
         flux_edit = next(d for _, d in objects if d.get("kind") == "ClusterRole"
@@ -230,17 +231,14 @@ class TrustRootsTest(unittest.TestCase):
         def accounts(namespace: str, *names: str) -> set[tuple[str, str, str]]:
             return {("ServiceAccount", namespace, name) for name in names}
 
-        self.assertEqual(bindings, {  # Flux's own controllers, then dsh and Headlamp
+        self.assertEqual(bindings, {  # Flux's own controllers, and nobody else
             ("ClusterRoleBinding", None, "cluster-reconciler-flux-system"):
                 ("cluster-admin", accounts("flux-system", "kustomize-controller", "helm-controller")),
             ("ClusterRoleBinding", None, "crd-controller-flux-system"):
                 ("crd-controller-flux-system", accounts("flux-system", "kustomize-controller", "helm-controller",
                                                         "source-controller", "notification-controller")),
-            ("ClusterRoleBinding", None, "dsh-k8s-admin"): ("cluster-admin", accounts("dsh", "dsh-k8s-admin")),
-            ("ClusterRoleBinding", None, "headlamp-flux-safeops"):
-                ("headlamp-flux-safeops", accounts("headlamp", "headlamp")),
         })
-        self.assertTrue({"headlamp-flux-safeops", "flux-edit-flux-system", "dsh-k8s-admin"} <= named(r4()))
+        self.assertIn("flux-edit-flux-system", named(r4()))
 
     def test_the_flux_system_patches_refuse_remote_bases_and_name_no_missing_account(self):
         objects, _ = manifests()

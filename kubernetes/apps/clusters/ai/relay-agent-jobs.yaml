@@ -1,0 +1,36 @@
+# The in-cluster Jobs of the Relay agent VM provider (relay#1051; docs/runbooks/relay-agent-jobs.md):
+# the image build driver, the parity probe (R0), the R1 gate and the change notice. They reach the build
+# and test VMs through the Proxmox API and the guest agent, never through SSH and never through a host.
+#
+# DEDICATED Kustomization, wait:false, the s2s-phase4-probe reasoning: a FAILED Job here is a verdict to
+# read, never something that may gate a layer.
+#
+# dependsOn relay-agent-iac, THE BASE UNIT ONLY: it makes the namespaces, the default-deny policies and the ESO Secret
+# with the applier's VM token. Not the two workspace units, whose Terraform objects these Jobs read: the SDN unit is
+# not Ready while its plan waits, and the change notice must run exactly then. A Job that reads an object that is not
+# there yet says so and ends. Nothing here applies anything: no Job holds a privilege on a Terraform object beyond
+# `get`.
+#
+# SHIPPED SUSPENDED, and switched on in one change with the workspace units, after the owner bootstrap: two of its Jobs mount
+# the token that the bootstrap makes, and before it their pods would only wait.
+# Of the site values, only an empty `pve_api_cidr` makes the server refuse the tree; the others unset say so in the Jobs.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: relay-agent-jobs
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 5m
+  dependsOn:
+    - name: relay-agent-iac
+    # The namespace and the ConfigMap the change notice writes the approval report into.
+    - name: relay-agent-release
+  sourceRef:
+    kind: GitRepository
+    name: relay-agent-verified # signed by the forge: relay-agent-source.yaml
+  path: ./kubernetes/apps/relay-agent-jobs
+  prune: true
+  wait: false
+  suspend: false

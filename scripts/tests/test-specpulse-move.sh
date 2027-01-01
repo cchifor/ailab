@@ -16,7 +16,8 @@
 #   8. no password, no key and nothing of the site's data in an argument, a log or a termination message, and the site's
 #      key in the environment of the commands that need it only.
 #   9. what a hosted workspace has and the private site has not (MOVE_FILE): the look at the file, the room and the
-#      administrator before the window, the spare copy that is taken away for its room, the window that is over.
+#      administrator before the window, the spare copy that is taken away for its room, the window that is over; and the
+#      mark that names the database's workspace (TENANT), without which the stub refuses every command, as the site would.
 #  10. `source`, the look at the file's side beside the running site, where the script has that mode: it writes nothing,
 #      and each thing it refuses: the weekly backup's time, a missing or foreign file, no administrator, no room, work that
 #      runs, waits or holds the lease, an unfinished backfill, no copy of the site's own backup, one that is too old, and
@@ -42,7 +43,11 @@ WORK="$(mktemp -d)"
 trap 'chmod -R u+w "$WORK"; rm -rf "$WORK"' EXIT
 FILE="${1:-specpulse.db}"
 HOSTED=() # the environment that the Jobs of apps/specpulse-hosted-move add
-if [ $# -gt 0 ]; then HOSTED=(MOVE_FILE="$FILE" SPARE_COPY=off-the-volume.db WINDOW_START="$(date -u +%Y%m%dT%H%M%SZ)"); fi
+export REALM=""
+if [ $# -gt 0 ]; then
+  REALM="sp-$(printf '%032d' 7)"
+  HOSTED=(MOVE_FILE="$FILE" SPARE_COPY=off-the-volume.db WINDOW_START="$(date -u +%Y%m%dT%H%M%SZ)" TENANT="$REALM:1")
+fi
 export REAL_CHECKS="$SOURCE/checks.py" ST="" PYTHONDONTWRITEBYTECODE=1
 OWNER_WORD=owner-word-4d1f APPLICATION_WORD=application-word-77a0 KEY_WORD=site-key-9c3e
 export CANARY=a-value-of-a-row-51b2
@@ -69,6 +74,13 @@ db="$(option --db "$@")" to="$(option --to "$@")"
 target="$(cat "$ST/target")"
 refuse() { echo "error: refused by the stub ($key, target $target)"; exit 2; }
 case "$db" in *@*) refuse ;; esac
+# Whose database it is: the owner's commands compare it with what they are told, and a hosted one is never nobody's.
+if [ "$target" = empty ]; then rm -f "$ST/tenant"; fi # everything of the owner's is gone
+given="$(option --tenant "$@")" marker="$(cat "$ST/tenant" 2> /dev/null || true)"
+case "$key" in
+  migrate | "db "*) [ "$given" = "$marker" ] || refuse; if [ "$key" != migrate ] && [ -n "$REALM" ]; then [ -n "$marker" ] || refuse; fi ;;
+  *) [ -z "$given" ] || refuse ;;
+esac
 case "$key" in *app | *plan | *unwritten | "db "*) ;; *) case "$db" in /*) [ -e "$db" ] || refuse ;; esac ;; esac
 case "$db$to" in
   *postgresql:*) [ -s "$(option --db-password-file "$@")" ] || refuse ;;
@@ -147,12 +159,20 @@ elif argv[0] == "writes":  # as the real one: the role's default first, then the
         (st / "hanging").touch()
         time.sleep(60)
     (st / "old-sessions").unlink(missing_ok=True)
+elif argv[0] == "mark":
+    marker, wanted = st / "tenant", os.environ["TENANT"]
+    if (st / "target").read_text().strip() == "empty" or marker.exists() and marker.read_text().strip() != wanted:
+        sys.exit(1)
+    marker.write_text(wanted + "\n")
 elif argv[0] == "drop":
+    (st / "tenant").unlink(missing_ok=True)
     (st / "target").write_text("empty\n")
 elif argv[0] == "pages":
     with (st / "with-key").open("a") as file:
         print("pages" if os.environ.get("SPECPULSE_SECRET_KEY") else "pages without a key", file=file)
     db = argv[argv.index("--db") + 1]
+    if os.environ["REALM"] and not db.startswith("/") and (st / "tenant").read_text().strip() != os.environ["TENANT"]:
+        sys.exit(1)
     if db.startswith("/"):
         pathlib.Path(db + "-wal").touch()
     other = (st / "differ").exists() and (st / "differ").read_text().strip() == "pages" and not db.startswith("/")
@@ -233,11 +253,15 @@ clean() { # nothing secret and nothing of the site's data where it can be read
   for word in "$OWNER_WORD" "$APPLICATION_WORD" "$KEY_WORD" "$CANARY"; do
     if grep -qF -- "$word" "$ST/argv" "$ST/log" "$ST/term"; then no "'$word' is in an argument or a log"; fi
   done
+  if [ -n "$REALM" ] && grep -qF -- "$REALM" "$ST/log" "$ST/term"; then no "the workspace's id is in a log"; fi
   if grep -vE '^(runs|runs app|pages)$' "$ST/with-key"; then no "a command got the site's key without need"; fi
   if [ -n "$(ls -A "$ST/tmp")" ] && grep -rqF -- "$CANARY" "$ST/tmp"; then no "data was left in the temporary directory"; fi
   [ "$(cat "$ST/data/.pre-roll-1/file")" = untouched ] || no "an older directory was touched"
 }
 
+all() { # all <the marks of the private site>: a hosted workspace has the one of its database too, from the schema on
+  if [ -z "$REALM" ]; then echo "$1"; else echo "${1/schema stop/schema stop tenant}"; fi
+}
 marks() { (cd "$ST/data/before-postgresql/m1" 2> /dev/null && ls ./*.done 2> /dev/null | sed 's|^./||; s|\.done$||' | sort | xargs) || true; }
 aside() { # the old file is in the move's directory, and nothing is in its old place
   [ -s "$(D)/specpulse-live.db" ] || no "the old file is not set aside"
@@ -278,9 +302,14 @@ checks pages --now NOW --db COPY
 checks pages --now NOW --db postgresql://db.invalid:5432/specpulse?user=specpulse_app --password-file RUN/application/password
 db verify --unwritten --to postgresql://db.invalid:5432/specpulse?user=specpulse_owner --db-password-file RUN/owner/password
 WANTED
+if [ -n "$REALM" ]; then
+  sed -i "/--for-import/a checks mark
+    /^db /s/\$/ --tenant $REALM:1/
+    /^db open /s/\$/ --moved-from DATA\/specpulse.db/" "$WORK/wanted"
+fi
 grep -v '^checks digest$' "$ST/argv" | sed "s|$(D)/specpulse.db|COPY|; s|$ST/data/$FILE|DATA/specpulse.db|; s|$ST/data|DATA|; s|$ST/run|RUN|; s|--now [^ ]*|--now NOW|" > "$ST/found"
 diff "$WORK/wanted" "$ST/found" || no "the commands or their order are others"
-[ "$(marks)" = "aside copy figures index load open pages post proof schema stop verify" ] || no "marks: $(marks)"
+[ "$(marks)" = "$(all "aside copy figures index load open pages post proof schema stop verify")" ] || no "marks: $(marks)"
 aside
 (cd "$(D)" && sha256sum --quiet -c SHA256SUMS) || no "the old file or the copy is not what was noted"
 for kept in specpulse.db specpulse-live.db SHA256SUMS target.begun open.begun pages.now pages.sha256 move.ok; do [ -s "$(D)/$kept" ] || no "$kept is missing"; done
@@ -297,6 +326,7 @@ job 1 "MOVE_FAILED step=preflight exit=2" move RESET=m1
 
 try() { # try <the stub's name of the command> <its exit code> <the step> <the steps that ended before>
   local key="$1" code="$2" at="$3" before="$4"
+  if [ "$at" != tenant ]; then before="$(all "$before")"; fi
   world "'$key' fails with $code"
   printf '%s\n%s\n' "$key" "$code" > "$ST/fail"
   job 1 "MOVE_FAILED step=$at exit=$code" move
@@ -317,6 +347,7 @@ try "work stop" 2 stop ""
 try "work drain" 2 stop ""
 try backup 2 copy "stop"
 try migrate 2 schema "copy stop"
+if [ -n "$REALM" ]; then try "checks mark" 1 tenant "copy schema stop"; fi
 try "db export" 1 load "copy schema stop"
 try "db post-load" 1 post "copy load schema stop"
 try "db rebuild-fulltext" 1 index "copy load post schema stop"
@@ -342,6 +373,11 @@ lost stop backup
 lost copy migrate
 lost schema "db export"
 lost schema "db post-load"
+if [ -n "$REALM" ]; then
+  lost schema "checks mark"
+  lost tenant "db export"
+  lost tenant "db open"
+fi
 lost load "db post-load"
 lost post "db rebuild-fulltext"
 lost index "db verify"
@@ -656,10 +692,12 @@ for state in empty waiting loaded verified; do # nothing is open yet
   job 1 "RESUME_FAILED step=status exit=1" resume
 done
 echo empty > "$ST/target"
-printf 'checks site\n1\n' > "$ST/fail" # the site's server never signs in: nothing else is asked
-job 1 "COMPARE_FAILED step=site exit=1" compare
-[ "$(tail -n 1 "$ST/argv")" = "checks site --wait 300" ] || no "it asked on: $(tail -n 1 "$ST/argv")"
-job 1 "COMPARE_FAILED step=site exit=2" compare SITE_WAIT=soon
+if [ -z "$REALM" ]; then # the hosted workspace's copy has no such wait: its service holds no session between its looks
+  printf 'checks site\n1\n' > "$ST/fail" # the site's server never signs in: nothing else is asked
+  job 1 "COMPARE_FAILED step=site exit=1" compare
+  [ "$(tail -n 1 "$ST/argv")" = "checks site --wait 300" ] || no "it asked on: $(tail -n 1 "$ST/argv")"
+  job 1 "COMPARE_FAILED step=site exit=2" compare SITE_WAIT=soon
+fi
 job 1 "COMPARE_FAILED step=writes exit=1" compare
 echo refuse > "$ST/writes"
 job 1 "COMPARE_FAILED step=roles exit=1" compare
@@ -726,6 +764,26 @@ aside
 echo "an empty database of a command that missed the file" > "$ST/data/$FILE"
 job 0 BACK_OK back ACCEPT_LOSS=41
 [ "$(cat "$(D)"/made-anew-*.db)" = "an empty database of a command that missed the file" ] || no "the file made anew is gone"
+grep -qF "$CANARY" "$ST/data/$FILE" || no "the old file is not in its place"
+
+world "the way back with ACCEPT_LOSS unknown: only for a count that cannot be had"
+job 0 "MOVE_OK id=m1 sha256=*" move
+job 0 RESUME_OK resume
+echo 41 > "$ST/generation"
+job 1 "BACK_FAILED step=loss exit=3" back ACCEPT_LOSS=unknown # the server counts: the word stands for no number
+grep -qF "LOSS 41 transactions" "$ST/log" || no "the count is not told"
+[ -e "$ST/stopped" ] || no "work goes on in the old file"
+aside
+printf 'checks written\n1\n' > "$ST/fail" # the server does not answer, and that is accepted
+job 0 BACK_OK back ACCEPT_LOSS=unknown
+grep -qF "LOSS unknown transactions" "$ST/log" || no "a count that cannot be had is not unknown"
+grep -qF "$CANARY" "$ST/data/$FILE" || no "the old file is not in its place"
+[ ! -e "$ST/stopped" ] || no "work is still stopped in the old file"
+
+world "the way back with ACCEPT_LOSS unknown, and the server is back and counts nothing"
+job 0 "MOVE_OK id=m1 sha256=*" move
+job 0 BACK_OK back ACCEPT_LOSS=unknown # nothing is lost, so nothing has to be accepted: the value is not looked at
+grep -qF "LOSS 0 transactions" "$ST/log" || no "the count was not asked, or is not told"
 grep -qF "$CANARY" "$ST/data/$FILE" || no "the old file is not in its place"
 
 world "compare finds a difference"
@@ -969,6 +1027,29 @@ room() { # room <free bytes>: what `df` says
 }
 
 if [ ${#HOSTED[@]} -gt 0 ]; then
+  world "a database that is marked for another workspace, or with another generation"
+  for other in "sp-$(printf '%032d' 8):1" "$REALM:2"; do
+    printf 'checks mark\n1\n' > "$ST/fail"
+    job 1 "MOVE_FAILED step=* exit=1" move
+    rm -f "$ST/fail"
+    echo "$other" > "$ST/tenant"
+    job 1 "MOVE_FAILED step=tenant exit=1" move
+    [ "$(cat "$ST/tenant")" = "$other" ] || no "the mark was changed"
+    rm "$ST/tenant"
+  done
+  job 0 "MOVE_OK id=m1 sha256=*" move
+  rm "$ST/tenant" # and a mark that is gone is seen before the owner's word, and by the resume itself
+  job 1 "COMPARE_FAILED step=pages exit=1" compare
+  job 1 "RESUME_FAILED step=pages exit=1" resume
+  [ ! -e "$ST/resumed" ] || no "work was resumed on a database that is nobody's"
+
+  world "a workspace's name that is none"
+  for bad in "" "$REALM" "$REALM:" "$REALM:0" "$REALM:x" "x$REALM:1" "$REALM
+:1"; do
+    for mode in preflight move compare resume; do job 1 "*_FAILED step=start exit=2" "$mode" TENANT="$bad"; done
+  done
+  [ ! -s "$ST/argv" ] || no "it ran something"
+
   world "the look at the file before the window"
   chmod -R a-w "$ST/data" # it writes nothing
   job 0 PREFLIGHT_OK preflight MOVE_ID=

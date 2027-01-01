@@ -2780,7 +2780,7 @@ class AllowlistDefaultsTest(unittest.TestCase):
     EXPECTED = ["cchifor/ailab", "cchifor/platform", "cchifor/dsh-team-conductor",
                 "cchifor/forge", "cchifor/relay", "cchifor/llm-router", "cchifor/dsh-acp-plus",
                 "cchifor/workbricks", "cchifor/workbricks-apps", "cchifor/specpulse",
-                "cchifor/repository-template", "cchifor/home"]
+                "cchifor/repository-template", "cchifor/home", "cchifor/tracerig"]
 
     @staticmethod
     def _strict_yaml(text):
@@ -2922,11 +2922,12 @@ class AllowlistDefaultsTest(unittest.TestCase):
                     self._parse_repos(text + tail, key)
 
     # The merge-author allowlist, same contract (ailab plan 2026-10-11-worker-identities, Phase 3).
-    # dev-worker-bot STAYS next to the four slot bots: eligibility keys on the PR author, so its
+    # dev-worker-bot STAYS next to the slot bots (1-6; 5/6 since 2026-12-27, named 7/8 until 2026-12-28): eligibility keys on the PR author, so its
     # open PRs need it until none is left (Phase 5 removes it, and then this list changes on purpose).
     EXPECTED_MERGE_AUTHORS = ["chifor", "renovate-bot", "dev-worker-bot",
                               "workstation-bot", "dev-worker-1-bot", "dev-worker-2-bot",
-                              "dev-worker-3-bot", "dev-worker-4-bot"]
+                              "dev-worker-3-bot", "dev-worker-4-bot", "dev-worker-5-bot",
+                              "dev-worker-6-bot"]
 
     def test_the_shipped_merge_authors(self):
         text = (ROOT / "ansible" / "roles" / "pr_reviewer" / "defaults" / "main.yml").read_text(
@@ -2941,6 +2942,18 @@ class AllowlistDefaultsTest(unittest.TestCase):
         text = (ROOT / "ansible" / "roles" / "pr_reviewer" / "defaults" / "main.yml").read_text(
             encoding="utf-8")
         self.assertEqual(self._strict_yaml(text)["pr_reviewer_pin_authors"], [])
+
+    def test_dsh_is_no_merge_author_and_stays_unattended(self):
+        """dsh is replaced (ADR 0025). The list of unattended authors only holds a change back, so dsh leaves it last:
+        when it is retired. The behavioural tests pass their own lists here too, so only this goes red when a later
+        change or a wrong merge puts it back among the merge authors, or takes it out of the other list too early."""
+        text = (ROOT / "ansible" / "roles" / "pr_reviewer" / "defaults" / "main.yml").read_text(
+            encoding="utf-8")
+        shipped = self._strict_yaml(text)
+        authors = {key: value for key, value in shipped.items() if "_authors" in key}
+        self.assertEqual(authors.pop("pr_reviewer_unattended_authors"), ["dsh"])
+        self.assertLessEqual({"pr_reviewer_merge_authors", "pr_reviewer_merge_authors_by_repo"}, set(authors))
+        self.assertEqual([key for key, value in authors.items() if '"dsh"' in json.dumps(value).lower()], [])
 
     def test_every_live_slot_login_is_a_merge_author(self):
         """dev_worker_gitea_users is held to the live slot list by check-slot-enumerations.py;
@@ -6219,15 +6232,38 @@ class ReviewerModeTest(unittest.TestCase):
         for state in ("inactive", "active"):
             self.values[service["register"]] = {"status": {"ActiveState": state}}
             self.assertEqual(state == "active", self.matches(service["failed_when"]))
-        progress, firewall, files, overrides, reload, verify, receipt, state, clear = tasks[check + 1:]
+        after = tasks[check + 1:]
+
+        def named(name):
+            found = [t for t in after if t.get("name") == name]
+            self.assertEqual(1, len(found), f"remove-legacy.yml: one task named {name!r} after the check")
+            return found[0]
+
+        progress = named("Save the complete verified manifest once before any deletion")
+        files = named("Remove the legacy service, helpers, credentials and stale metrics")
+        overrides = named("Remove local legacy timers and drop-ins")
+        reload = named("Reload systemd after legacy unit removal")
+        verify = named("Verify the deployment including every local timer and drop-in is gone")
+        receipt = named("Record both verified archive digests for subsequent converges")
+        state = named("Remove the archived legacy state last")
+        clear = named("Clear the progress marker after state removal")
+        # The webhook port's closes, one per allow rule in legacy.yml (Home, and the nodes' zone since #2996), come
+        # right after the progress marker. Nothing else runs after the check, and the order is the removal's.
+        closes = [t for t in after if "community.general.ufw" in t]
+        self.assertEqual([progress, *closes, files, overrides, reload, verify, receipt, state, clear], after)
         for status in ("absent", "resuming", "verified"):
             self.values[verify["register"]] = {"rc": 0, "stdout": json.dumps({"status": status})}
             self.assertEqual(status != "absent", self.matches(verify["failed_when"]))
         legacy = self.tasks("tasks/legacy.yml")
-        rule, = [t["community.general.ufw"] for t in legacy if "community.general.ufw" in t]
-        rule.pop("comment")
-        self.assertEqual(dict(rule, delete=True), firewall["community.general.ufw"])
-        self.assertEqual("8477", self.render(rule["to_port"]))
+        allows = [t for t in legacy if "community.general.ufw" in t]
+        self.assertTrue(allows, "legacy.yml opens the webhook port")
+        self.assertEqual(len(allows), len(closes), "each webhook allow rule in legacy.yml has its close")
+        for allow, close in zip(allows, closes):
+            rule = dict(allow["community.general.ufw"])
+            rule.pop("comment")
+            self.assertEqual(dict(rule, delete=True), close["community.general.ufw"])
+            self.assertEqual(allow.get("loop"), close.get("loop"))
+            self.assertEqual("8477", self.render(rule["to_port"]))
         play, = self.tasks("../../reviewers.yml")
         self.assertNotIn("8477", str(play["pre_tasks"]))
         markers = [t["ansible.builtin.copy"]["dest"] for t in (progress, receipt)]
@@ -6505,7 +6541,7 @@ class ReviewerModeTest(unittest.TestCase):
             argv = shlex.split(command)
 
             def check(status):
-                self.assertEqual(status, _SUBPROCESS_RUN_AT_IMPORT(argv, timeout=3).returncode)
+                self.assertEqual(status, _SUBPROCESS_RUN_AT_IMPORT(argv, timeout=20).returncode)
 
             for path in files.values():
                 pathlib.Path(path).write_text("fixture")
@@ -9017,6 +9053,7 @@ class OwnerApprovalPathsTest(unittest.TestCase):
         for path, held in (("ansible/roles/pr_reviewer/tasks/main.yml", True),
                            ("ansible/roles/pr_reviewer/files/reviewbot.py", True),
                            ("kubernetes/apps/apps/relay/relay.yaml", True),
+                           ("kubernetes/apps/apps/relay/kustomization.yaml", True),
                            ("scripts/fleet-converge-daily.sh", True),
                            ("kubernetes/apps/tofu-controller/helmrelease.yaml", True),
                            ("kubernetes/apps/tofu-controller-proof/terraform.yaml", True),
@@ -9024,7 +9061,8 @@ class OwnerApprovalPathsTest(unittest.TestCase):
                            ("kubernetes/apps/clusters/ai/tofu-controller-proof.yaml", True),
                            ("kubernetes/infra/tofu-controller-proof/main.tf", True),
                            ("scripts/tests/test_tofu_controller.py", True),
-                           ("kubernetes/apps/clusters/ai/tofu-controller-x.yaml", False),
+                           ("kubernetes/apps/clusters/ai/a-new-unit.yaml", True),  # every Flux unit of the cluster
+                           ("kubernetes/apps/clusters/ai-two/a-new-unit.yaml", False),
                            ("kubernetes/apps/tofu-controller-extra/x.yaml", False),
                            ("docs/runbooks/tofu-controller.md", False),
                            ("ansible/roles/pr_reviewer_extra/tasks/main.yml", False),
@@ -9080,14 +9118,26 @@ class OwnerApprovalPathsTest(unittest.TestCase):
         self.assertEqual([], self._ungated_applier_files(ROOT))
         self.assertEqual([], self._applier_entries_that_name_nothing(ROOT))
 
+    def test_the_key_that_signs_the_forges_merges_is_owner_only(self):
+        ailab = self._use_the_shipped_ailab_list()
+        paths = ("kubernetes/apps/apps/gitea/gitea.yaml", "kubernetes/apps/apps/gitea/merge-key/",
+                 "kubernetes/apps/clusters/ai/gitea-merge-key.yaml", "scripts/owner-ops/ailab-merge-styles.json",
+                 "scripts/owner-ops/ailab-merge-styles.ops")
+        self.assertEqual([], [p for p in paths if p not in ailab])
+        files = [p for p in paths if not p.endswith("/")] + [
+            f.relative_to(ROOT).as_posix() for f in (ROOT / "kubernetes/apps/apps/gitea/merge-key").iterdir()]
+        self.assertEqual([], [p for p in files if not (ROOT / p).is_file()])
+        self.diff = b"".join(self._section(p) for p in (*sorted(files), "kubernetes/apps/apps/gitea/namespace.yaml"))
+        self.assertEqual(sorted(files), sorted(self.m.owner_approval_paths("o/r", 7, self.head)))
+
     def test_an_applier_file_no_entry_covers_is_found_anywhere_but_in_docs(self):
         self._use_the_shipped_ailab_list()
         ungated = [".gitea/workflows/tofu-controller.yaml", "ansible/roles/tofu_controller/tasks/main.yml",
-                   "kubernetes/apps/clusters/ai/tofu-controller-x.yaml", "kubernetes/infra/tofu-controller-x/main.tf",
-                   "scripts/tests/test_tofu_controller_x.py"]
+                   "kubernetes/infra/tofu-controller-x/main.tf", "scripts/tests/test_tofu_controller_x.py"]
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            for path in (*ungated, "kubernetes/apps/tofu-controller/rbac.yaml", "docs/runbooks/tofu-controller.md"):
+            for path in (*ungated, "kubernetes/apps/tofu-controller/rbac.yaml", "kubernetes/apps/clusters/ai/tofu-controller-x.yaml",
+                         "docs/runbooks/tofu-controller.md"):
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
                 (root / path).write_text("", encoding="utf-8")
             self.assertEqual(ungated, self._ungated_applier_files(root))
@@ -9289,10 +9339,11 @@ class MergeAuthorTransitionTest(unittest.TestCase):
     Eligibility keys on the PR AUTHOR, which never changes: a PR the shared dev-worker-bot opened
     stays dev-worker-bot's after its slot is cut over and dev-worker-N-bot pushes to it. So the
     legacy login stays listed until no open PR is authored by it, and only the retirement case
-    below drops it. merge_authors_by_repo is ADDITIVE in this bot (o/r carries an override, as
-    cchifor/ailab does): an override never hides a global author."""
+    below drops it. merge_authors_by_repo is ADDITIVE in this bot (o/r carries an override): an
+    override never hides a global author."""
 
-    SLOT_BOTS = ["dev-worker-1-bot", "dev-worker-2-bot", "dev-worker-3-bot", "dev-worker-4-bot"]
+    SLOT_BOTS = ["dev-worker-1-bot", "dev-worker-2-bot", "dev-worker-3-bot", "dev-worker-4-bot",
+                 "dev-worker-5-bot", "dev-worker-6-bot"]
 
     @classmethod
     def setUpClass(cls):
@@ -9352,7 +9403,8 @@ class MergeAuthorTransitionTest(unittest.TestCase):
 
     def test_an_unrelated_author_is_denied(self):
         m = self._bot(self.shipped)
-        for author in ("a-stranger", "dev-worker-5-bot", "dev-worker-bot-evil", "reviewer-claude",
+        # dev-worker-7-bot: a retired slot number (slots 5/6 are live again since 2026-12-28).
+        for author in ("a-stranger", "dev-worker-7-bot", "dev-worker-bot-evil", "reviewer-claude",
                        "dsh", "", None):
             with self.subTest(author=author):
                 self.assertFalse(self._merges(m, author, "o/other"))

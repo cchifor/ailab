@@ -1,0 +1,9 @@
+---
+# For the role lint and the syntax check only (.gitea/workflows/relay-agent-host-tier.yaml). Never run against a
+# host: the role runs on a Proxmox host from ansible/relay-agent-host.yml, started by the host's own timer.
+- name: Lint target for the relay_agent_sdn_guard role
+  hosts: all
+  become: true
+  gather_facts: false
+  roles:
+    - role: relay_agent_sdn_guard

@@ -259,7 +259,7 @@ HOST = "dev-worker-3"
 FIELDS = {
     "platform_kubeconfig": json.dumps({
         "apiVersion": "v1", "kind": "Config", "current-context": "strive-ailab",
-        "clusters": [{"name": "ai", "cluster": {"server": "https://192.168.0.40:6443",
+        "clusters": [{"name": "ai", "cluster": {"server": "https://192.168.2.40:6443",
                                                 "certificate-authority-data": "Zm9v"}}],
         "contexts": [{"name": "strive-ailab",
                       "context": {"cluster": "ai", "user": "platform-dw3", "namespace": "strive-ailab"}}],

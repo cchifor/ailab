@@ -15,6 +15,12 @@ spec:
 ---
 # Announce the pool from the control-plane nodes only: the nodes that run the edge proxy. With
 # externalTrafficPolicy: Local MetalLB picks one of them that has a ready proxy pod.
+# C2 (docs/runbooks/infra-zone-move.md): and only from a CP on the Home subnet (the Talos node label
+# ailab.io/net-zone, kubernetes/infra/machine-config/controlplane.yaml.tftpl). A CP moved to the Infra VLAN
+# must not answer ARP for 192.168.0.51: it has no address on Home. ONE matchLabels with both labels: MetalLB
+# ORs the entries of nodeSelectors, so two entries would select every CP. MERGE ONLY AFTER every CP carries the
+# label (`kubectl --context admin@ai get nodes -L ailab.io/net-zone`): before that, no node matches and
+# 192.168.0.51 has no announcer.
 apiVersion: metallb.io/v1beta1
 kind: L2Advertisement
 metadata:
@@ -26,3 +32,32 @@ spec:
   nodeSelectors:
     - matchLabels:
         node-role.kubernetes.io/control-plane: ""
+        ailab.io/net-zone: home
+---
+# C2: the edge VIP on the Infra VLAN, 192.168.2.51 (same host number as 192.168.0.51), held beside the Home one
+# while the CPs move. Its own Service (apps/edge/proxy/services.yaml, edge-proxy-infra) names it; autoAssign off
+# as for the Home pool. The address is outside the Infra network's DHCP range (docs/network-plan.md).
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: edge-infra
+  namespace: metallb-system
+spec:
+  addresses:
+    - 192.168.2.51/32
+  autoAssign: false
+---
+# Announced only from a CP on the Infra VLAN. Until the first CP moves no node matches, so 192.168.2.51 is
+# allocated to its Service but not announced: inert.
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+metadata:
+  name: edge-infra
+  namespace: metallb-system
+spec:
+  ipAddressPools:
+    - edge-infra
+  nodeSelectors:
+    - matchLabels:
+        node-role.kubernetes.io/control-plane: ""
+        ailab.io/net-zone: infra
