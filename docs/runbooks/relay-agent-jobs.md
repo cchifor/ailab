@@ -649,11 +649,13 @@ python scripts/relay_agent_trial_check.py watch --site <installation id> --fleet
 Start it before the first click. It prints one line for each look at the hub: the agent's state, and whether the site is
 `offered` or what the hub names against it. **Wait for its line between two clicks**:
 
-- the pause has to be seen (`not offered: cluster-not-ready`) before it is ended, and the site has to be `offered` again before the
-  fleet is made. With the agent there the site is full, so `not offered` is right then, with other names;
-- **click "Remove" only after the line `the disk is on its holder: "Remove" may be clicked now`.** It comes in the second look that says
-  `stopped`, or in a later one. Without it the record has no word of the disk between the two clicks, and nothing brings that
-  back. When the log cannot be read, the line says so and the next look asks again. The hard end of the run goes before this.
+- pause the site only when the watch says so: a site that is not ready for another reason has the same word, so the record takes a
+  pause only when the site was `offered` before it and after it. The pause has to be seen (`not offered: cluster-not-ready`) before it is
+  ended, and the site has to be `offered` again before the fleet is made. With the agent there the site is full, so `not offered` is
+  right then, with other names;
+- write down the number of the agent's VM in Proxmox while it runs. **When the watch says that the agent is stopped, look at that VM and at
+  the holder of its disk before you click "Remove"**: the VM is gone, and the holder whose description has its number as `at` has the disk
+  as `scsi1`. No source that the record reads names the disk, and nothing brings this look back. The hard end of the run goes before it.
 
 `--ready-seconds` is another limit for "ready by minute 10" than eight minutes, when the plan got one. It belongs to the watch, so it
 stands before the run begins, and the record names it.
@@ -674,20 +676,25 @@ python scripts/relay_agent_trial_check.py record --in run2.jsonl --out run2.json
 This reads the log of the site's agent and of the Job that deletes its pod (`relay-agent-runtime.md`, "Run 2"), Proxmox's list of VMs
 and the Router's counter for that time, from Loki and Prometheus, and judges. It may be asked again; a record is never written over.
 
-- **A check is `passed`, `failed` or `not read`, and only a run in which everything passed has passed.**
+- **A check is `passed`, `failed` or `not read`, and only a run in which everything passed has passed.** Where the sources cannot tie two
+  things together the check is `not read`, and the record says in one sentence (`byHand`) what a person reads instead.
+- The run is one agent: the first one of the fleet, by its id and its generation. Another one, or the same one started anew, is no word on it.
 - `--tasks` is Proxmox's list of the deletes, for "exactly one delete was sent". No log or metric has it. Whoever may read
   the host saves it: `pvesh get /nodes/<node>/tasks --typefilter qmdestroy --output-format json`.
 - `--seen` is for what only the person sees, once for each: `refused-cluster-not-ready`,
   `approval-names-site-image-no-limit`, `compose-ran-its-test` (the task's `docker compose up` and its test ended well),
   `answer-holds-the-change`, `only-the-local-model` (the Router's own list of requests of this agent's key; the counter in
-  Prometheus has no key). The record says that a person said it.
+  Prometheus has no key), `disk-on-its-holder`. The record says that a person said it. The reports of the site's agent count the disks of
+  the whole site: one that has a VM or no disk while the agent is stopped makes `disk-on-its-holder` `failed`, whatever the person saw.
 - `ready-in-time` counts eight minutes, or `--ready-seconds`, from the last look without the agent. When the true time lies between
   two looks and the limit too, it is `not read`.
-- `recovery-of-this-delete` holds the operation of the Job's record against the one that the site's agent logged for the delete
-  between "Stop" and `stopped`. Another operation is `failed`: the Job's one deletion went to another remove. A Job that found no
-  line to act on, or none at all, is `not read`, here and in `agent-pod-replaced-once`: no clean-up failed, and none was seen.
+- `recovery-of-this-delete` passes only when the Job's operation is the one operation that the site's agent logged from the last look at the
+  running agent to `stopped`, with its result, and this agent and one VM were alone. The agent's log names neither the VM nor the kind of an
+  operation, so a second one in that time, another one in the Job's record, or a Job that found no line to act on is `not read`.
+- `agent-pod-replaced-once` needs one start of a pod with another name than the one the Job deleted, after the deletion. The same pod that starts
+  again is none. Without a pod in the Job's record it is `not read`: no clean-up failed, and none was seen.
 - `slot-free` holds against the slot whatever the hub names, except the limit of fleets, the general channel and the spent uses of the
-  policy: the fleet stays when its agent is removed.
+  policy: the fleet stays when its agent is removed. The slot has to be seen taken before (`slots-in-use`).
 - `onlyInCi` lists what no live run shows.
 
 ## The change notice
