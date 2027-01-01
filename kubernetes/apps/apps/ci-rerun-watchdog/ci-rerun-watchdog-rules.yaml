@@ -83,47 +83,52 @@ spec:
         # ---- scheduled runs of the default branch (app.py observe_scheduled_runs) ----
         # For the workflows in SCHEDULED_WORKFLOWS (deployment.yaml): the daily runs that test the default
         # branch as it stands. Gitea posts no commit status for a scheduled run, so a red one shows on no PR
-        # and no branch; these are its signal. Inputs are read through last_over_time(...[5m]) and max by
-        # their own labels, so a pod roll leaves no gap, and each alert is gated on the observation being
-        # under 30 minutes old (the gauges keep their last values while the reads fail;
-        # CIScheduledRunStatusStale says so instead).
+        # and no branch; these are its signal. Every series is keyed by (repo, workflow), and each workflow
+        # is read on its own, so one that cannot be read blinds only itself. Inputs are read through
+        # last_over_time(...[5m]) and max by (repo, workflow), so a pod roll leaves no gap, and each alert is
+        # gated on that workflow's last complete read being under 30 minutes old (its gauges keep their last
+        # values while its reads fail; CIScheduledRunStatusStale says so instead).
         #
         # The newest finished scheduled run of a listed workflow ended failure or cancelled. Clears when a
         # later scheduled run of that workflow succeeds, or a rerun of this one does. A run that is skipped
-        # or still live leaves the verdict where it was. Named in the phone routes (kube-prometheus-stack.yaml).
+        # or still live, a rerun of this one included, leaves the verdict where it was. The value is the run
+        # id, for the link. Named in the phone routes (kube-prometheus-stack.yaml).
         - alert: CIScheduledRunFailed
           expr: >-
-            max by (repo, workflow, run_id) (last_over_time(ci_rerun_watchdog_scheduled_run_failed[5m])) == 1
-              and on () (time() - max(last_over_time(ci_rerun_watchdog_scheduled_runs_observed_timestamp_seconds[30m])) < 1800)
+            max by (repo, workflow) (last_over_time(ci_rerun_watchdog_scheduled_run_id[5m]))
+              and on (repo, workflow) (max by (repo, workflow) (last_over_time(ci_rerun_watchdog_scheduled_run_failed[5m])) == 1)
+              and on (repo, workflow) (time() - max by (repo, workflow) (last_over_time(ci_rerun_watchdog_scheduled_run_observed_timestamp_seconds[30m])) < 1800)
           for: 5m
           labels: { severity: warning }
           annotations:
             summary: "The scheduled {{ $labels.workflow }} run of {{ $labels.repo }}'s default branch failed"
-            description: "The newest scheduled run of {{ $labels.workflow }} on the default branch of {{ $labels.repo }} ended failed or cancelled: https://git.chifor.me/{{ $labels.repo }}/actions/runs/{{ $labels.run_id }}. The branch as it stands does not pass this workflow. Read the failed job, fix it on the branch or rerun the run if the failure was the runner's; this clears when a scheduled run of the workflow succeeds."
+            description: >-
+              The newest scheduled run of {{ $labels.workflow }} on the default branch of {{ $labels.repo }} ended
+              failed or cancelled: https://git.chifor.me/{{ $labels.repo }}/actions/runs/{{ printf "%.0f" $value }}.
+              The branch as it stands does not pass this workflow. Read the failed job, fix it on the branch or
+              rerun the run if the failure was the runner's; this clears when a scheduled run of the workflow succeeds.
         # The listed workflows run daily. A newest finished scheduled run older than 27 hours (a day, plus
         # the queue and the run) means the schedule no longer runs, so the alert above cannot fire for it.
         # Operators' feed. A listed workflow that has never had a scheduled run has no series here yet.
         - alert: CIScheduledRunOverdue
           expr: >-
             time() - max by (repo, workflow) (last_over_time(ci_rerun_watchdog_scheduled_run_completed_timestamp_seconds[5m])) > 97200
-              and on () (time() - max(last_over_time(ci_rerun_watchdog_scheduled_runs_observed_timestamp_seconds[30m])) < 1800)
+              and on (repo, workflow) (time() - max by (repo, workflow) (last_over_time(ci_rerun_watchdog_scheduled_run_observed_timestamp_seconds[30m])) < 1800)
           for: 30m
           labels: { severity: warning }
           annotations:
             summary: "No scheduled {{ $labels.workflow }} run of {{ $labels.repo }} has finished for {{ $value | humanizeDuration }}"
             description: "The newest finished scheduled run of {{ $labels.workflow }} on the default branch of {{ $labels.repo }} is more than 27 hours old, and the workflow is listed as daily (SCHEDULED_WORKFLOWS in kubernetes/apps/apps/ci-rerun-watchdog/deployment.yaml). Check that its `schedule:` trigger is still on the default branch and that its runs are not stuck queued: https://git.chifor.me/{{ $labels.repo }}/actions?workflow={{ $labels.workflow }}"
-        # The observation stopped (it reads 2 hours back, so a stopped export still shows), or it never
-        # succeeded although workflows are listed. Both alerts above are gated off meanwhile. The watchdog
-        # being down altogether is CIRerunWatchdogMissing's.
+        # A listed workflow whose scheduled runs have not been read completely for 30 minutes, or ever: a
+        # renamed or deleted workflow file (404), its repo unreadable, or a search past its page bound. The two
+        # alerts above are gated off for that workflow meanwhile; the other workflows are unaffected. The
+        # watchdog being down altogether is CIRerunWatchdogMissing's.
         - alert: CIScheduledRunStatusStale
           expr: >-
-            time() - max(last_over_time(ci_rerun_watchdog_scheduled_runs_observed_timestamp_seconds[2h])) > 1800
-              or on () (
-                absent(ci_rerun_watchdog_scheduled_runs_observed_timestamp_seconds)
-                  and on () max(ci_rerun_watchdog_scheduled_workflows_listed) > 0
-              )
+            max by (repo, workflow) (last_over_time(ci_rerun_watchdog_scheduled_workflow_listed[5m])) == 1
+              unless on (repo, workflow) (time() - max by (repo, workflow) (last_over_time(ci_rerun_watchdog_scheduled_run_observed_timestamp_seconds[30m])) < 1800)
           for: 10m
           labels: { severity: warning }
           annotations:
-            summary: "ci-rerun-watchdog has not observed the scheduled runs for over 30 minutes"
-            description: "The scheduled-run observation has not completed for more than 30 minutes, so CIScheduledRunFailed cannot fire. ci_rerun_watchdog_scheduled_observe_errors_total by stage counts the failures; `kubectl --context admin@ai -n ci-rerun-watchdog logs deploy/ci-rerun-watchdog | grep 'scheduled runs'` names the call (a 404 is a listed workflow file that does not exist)."
+            summary: "ci-rerun-watchdog has not read the scheduled {{ $labels.workflow }} runs of {{ $labels.repo }} for over 30 minutes"
+            description: "The scheduled runs of {{ $labels.workflow }} in {{ $labels.repo }} have not been read completely for more than 30 minutes, so CIScheduledRunFailed cannot fire for it. ci_rerun_watchdog_scheduled_observe_errors_total counts the failed reads; `kubectl --context admin@ai -n ci-rerun-watchdog logs deploy/ci-rerun-watchdog | grep 'scheduled runs'` names the call (a 404 is a listed workflow file that does not exist)."
