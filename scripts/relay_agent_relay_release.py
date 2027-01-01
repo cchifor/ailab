@@ -173,6 +173,18 @@ def prepare(tree, release, digest, work, image=None):
     return paths, units.show(tree, work), runtime.pinned_release(tree)["agent_image"] is not None, pair, said
 
 
+def installers_part(release):
+    """What a person adds to either proposal: this repository's CI cannot read Relay's."""
+    return (f"**`relay-agent-offline-check` passes only with the objects that the installer of relay {release} applies.** CI has no access to "
+            f"Relay's repository, so a person makes that part: `python3 scripts/relay_agent_chart_contract.py generate --installer <checkout of "
+            f"relay at {release}>` (docs/runbooks/relay-agent-runtime.md, \"At each Relay release\").")
+
+
+# How what a person makes gets into it.
+BRANCH_OF_THEIRS = ("Do that on a branch of your own that starts from this one, and merge that one: this branch is the automation's, and its next run "
+                    "makes it anew without a commit of yours. Once main has the release, the automation closes this one by itself.")
+
+
 def pair_body(new, digest, said):
     older, newer = new["guest_image.release"], new["relay.version"]
     return "\n".join([
@@ -184,6 +196,7 @@ def pair_body(new, digest, said):
         f"the pair to the values that this merge records. The VM agent, its installer and what the release says of a VM site are all of {newer}. The next release that changes the guest asks for a new VM image as always, and the pair ends with it.", "",
         f"The pair is named in `{units.PAIR}`: `guest_release: {older}` with its guest artifact `{new['guest_image.artifact']}`, and the newer "
         f"release with its own, `{digest}`.", "",
+        f"{installers_part(newer)} {BRANCH_OF_THEIRS}", "",
         "Closing this without a merge declines this digest: it is not proposed again.", "", said])
 
 
@@ -199,9 +212,9 @@ def body(release, digest, shown, agent):
            "docs/keys/. It is good for the image and for the gates R0 and R1, and no agent can run from it."), "",
         "**`script-tests` passes only after a person has read the parity probe's three lists of targets at this release's commit** (named below; "
         "docs/runbooks/relay-agent-jobs.md, \"The network rows\"). That commit, and a list that changed, go into "
-        "`scripts/tests/test_relay_agent_network_rows.py`. Do that on a branch of your own that starts from this one, and merge that "
-        "one: this branch is the automation's, and its next run makes it anew without a commit of yours. Once main has the release, the "
-        "automation closes this one by itself.", "",
+        "`scripts/tests/test_relay_agent_network_rows.py`.", "",
+        *((installers_part(release), "") if agent else ()),
+        BRANCH_OF_THEIRS, "",
         "Closing this without a merge declines this digest: it is not proposed again.", "",
         "## What is in the guest artifact", "", review.fence(shown), ""])
 

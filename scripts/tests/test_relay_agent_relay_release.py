@@ -127,7 +127,8 @@ class Proposal(Case):
         for word in ("v0.31.0", digest, "/opt/relay/bin/relay-connector", "does not change what agents run from"):
             self.assertIn(word, pull["title"] + pull["body"])
         for word in ("`script-tests` passes only after a person has read", "`scripts/tests/test_relay_agent_network_rows.py`", f"\ncommit: {made.COMMIT}\n",
-                     "on a branch of your own that starts from this one", "its next run makes it anew without a commit of yours"):
+                     "generate --installer <checkout of relay at v0.31.0>`", "on a branch of your own that starts from this one",
+                     "its next run makes it anew without a commit of yours"):
             self.assertIn(word, pull["body"], "what a new guest asks of a person")
         changed = self.git("diff", "--name-only", "main", f"origin/{tool.BRANCH}").splitlines()
         self.assertEqual(sorted(changed), sorted((units.INPUTS, units.JOBS, runtime.GUEST_RELEASE)))
@@ -187,6 +188,7 @@ class Proposal(Case):
         text = self.forge.pulls[1]["body"]
         self.assertIn("**This release has no VM agent.**", text)
         self.assertNotIn("of its installer", text)
+        self.assertNotIn("generate --installer", text)
         self.merge()
         self.assertIn("main pins relay v0.30.0", self.run_it()[1])
         self.assertEqual(self.forge.open_branches(), [], "and it is not looked at again")
@@ -235,7 +237,8 @@ class Proposal(Case):
             pull = self.forge.pulls[max(self.forge.pulls)]
             self.assertEqual(pull["title"], "feat(relay-agent): agents of relay v0.31.0 run from the VM image of v0.30.0")
             for word in ("the yes to one pair", "No VM is built", f"`guest_release: v0.30.0` with its guest artifact `{pinned}`", digest,
-                         IMAGE["template_name"], "while main pins v0.30.0;",
+                         IMAGE["template_name"], "while main pins v0.30.0;", "generate --installer <checkout of relay at v0.31.0>`",
+                         "on a branch of your own that starts from this one",
                          f"differ between the two releases: {units.CONNECTOR}.**", "no check here can see that"):
                 self.assertIn(word, pull["body"])
             self.assertNotIn("test_relay_agent_network_rows", pull["body"], "the guest stays, and the probe with it")

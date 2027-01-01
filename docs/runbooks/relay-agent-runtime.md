@@ -102,7 +102,7 @@ the pin instead and says why, and a new image is built. The pair ends by itself 
 | `attempt`, after a restore, a denial or a lost key; `run`, when a Job gave up | **A person decides it** | One number in a pull request |
 | The site's public key | The installer | Pull request `relay-agent/site-approval` |
 | The approver's subject | The hub has it. The operator, once, with `approver` | An encrypted Secret |
-| The comparison with Relay's chart | [`generate`](#at-each-relay-release), from a private checkout | **By hand, once for each hub release.** Open: see below |
+| The comparison with Relay's chart | [`generate`](#at-each-relay-release), from a private checkout | **By hand: the chart's part once for each hub release, the installer's once for each release that the VM agent comes from.** Open: see below |
 | The policy to sign | Its pins by Relay's program `vm seed`, in the hub's image; its limits, its dates and the owner's id at the hub **by a decision of the owner** | `policy-request.json`, in a pull request that starts from the one with the approval. **By hand, once for each pairing.** Open: see below |
 | The policy's signature | The policy key | `policy.json`, in merge E |
 | `no_token_limit` | **The owner decides it** | One word in a pull request, before the pairing |
@@ -190,7 +190,7 @@ CI and refuses a switch that is on without what is in its row.
 | # | Switch | Where | It needs |
 | --- | --- | --- | --- |
 | 0 | The hub release, with everything below still off | the image in `kubernetes/apps/apps/relay/relay.yaml` | [that release](#which-relay-release), published. The hub's image has no signature: its digest comes from the release's receipt and is reviewed (`docs/runbooks/relay.md`). Signed are the images that the automation takes by themselves: the guest artifact, the VM agent, its installer and the worker image |
-| 1 | The hub's side | `relay-vm-sites` **and** `relay-vm-site-approvals` in the components of `kubernetes/apps/apps/relay/kustomization.yaml`, together, with the schedule of `.gitea/workflows/relay-agent-relay-release.yaml` | switch 0 with that release or a newer one; every input set; the agent's release not newer than the hub's; `scripts/relay-agent-chart-contract.json` from the hub's release |
+| 1 | The hub's side | `relay-vm-sites` **and** `relay-vm-site-approvals` in the components of `kubernetes/apps/apps/relay/kustomization.yaml`, together, with the schedule of `.gitea/workflows/relay-agent-relay-release.yaml` | switch 0 with that release or a newer one; every input set; the agent's release not newer than the hub's; `scripts/relay-agent-chart-contract.json`, its chart's part from the hub's release, its installer's part from the release of the VM agent |
 | 2 | The agent's side | `suspend: false` in `kubernetes/apps/clusters/ai/relay-agent-runtime.yaml` | 1. The same release in the installer. The guards (`kubernetes/apps/clusters/ai/relay-agent-guards.yaml`) on, with `Deny` in each rule of `vm-agent.yaml`, and the unit `relay-agent-iac` on: its Job makes the login that reads the Proxmox token, within a day after its script reached main, and [its log says so](#switch-2-the-agents-side). The node's VNet applied (`vnets.yaml`). And the R1 gate passed, which no script here can see |
 | 3 | Pairing | `suspend: false` in `kubernetes/apps/clusters/ai/relay-agent-pairing.yaml`, with [the approver](relay-agent-automation.md#the-approver) and the schedule of `.gitea/workflows/relay-agent-pairing-review.yaml`; then the approval that the automation proposes | 2. The hub of that release: an older one reads no approvals file. [The statement](#no-token-limit) about the token limit |
 | 4 | The policy | `policy.json`, and `relay-fleet-policy` in the hub's components | the site approved, and `policy-request.json` merged, of which `policy.json` is the signed form. The same release: its `vm seed` makes the policy that this hub accepts |
@@ -496,26 +496,37 @@ If the hub still does not start after this change, the reason is not on this pag
 ## At each Relay release
 
 The live hub is not the chart, so the two could drift. `scripts/relay-agent-chart-contract.json` holds a digest for each part of what the
-chart renders for this estate's values: names, variables, paths, ports, rights, limits. No line, name or value of Relay's
-repository is in it, because this repository is mirrored in public.
+chart renders for this estate's values: names, variables, paths, ports, rights, limits. It also holds one for each object that the installer
+applies. No line, name or value of Relay's repository is in it, because this repository is mirrored in public.
 
-**Whoever proposes the pull request that moves the hub's image runs this before**, in the same pull request:
+**The file has two parts, each from a release of its own. Whoever proposes one of these pull requests makes its part before the merge, in the
+same pull request**, and the other part stays as it is:
+
+| The pull request moves | The part | The release |
+| --- | --- | --- |
+| the hub's image | the chart's, `--relay` | the hub's |
+| the pinned guest, or names [a pair](#an-agent-that-is-newer-than-its-image) | the installer's, `--installer` | the one that the VM agent comes from: the pinned one, or the newer one of the pair |
 
 ```bash
 git -C <relay checkout> checkout v<release> && npm --prefix <relay checkout> ci
-python3 scripts/relay_agent_chart_contract.py generate --relay <relay checkout>
+python3 scripts/relay_agent_chart_contract.py generate --relay <relay checkout>        # for the hub's image
+python3 scripts/relay_agent_chart_contract.py generate --installer <relay checkout>    # for the guest or a pair
 ```
 
-It renders the chart with VM sites off and on, refuses a chart that changes anything else of the hub, writes the file,
-compares it with the manifests here, and lets Relay's installer read this estate's input (`plan`, which calls nothing). It also
-writes down the first release that knows [the statement](#no-token-limit) about the token limit, and a digest of each object that the
-installer applies. With these the objects are compared that `scripts/relay_agent_guards_measure.py` asks the admission rules about: when
-one differs, change `agent_objects` there, and the next measurement says whether the rules admit it.
-Repair each difference that it prints, or add it to `DELIBERATE` in the script with its reason. With the checkout it says what
-the chart has; without it, `check` only names the part that differs.
+Neither can be made while `vm-guest-release.json` has no values of the pinned release. The job `relay-agent-site-render` prints them on the
+pull request that moves the pin; the automation's own has them already.
 
-CI has no access to Relay, so it compares the manifests with the file (`check`), and refuses a hub with VM sites on whose
-release is not the file's. That is what makes the step impossible to forget.
+The chart's part renders the chart with VM sites off and on, and refuses a chart that changes anything else of the hub. It also writes down
+the first release that knows [the statement](#no-token-limit) about the token limit. The installer's part has the objects that
+`scripts/relay_agent_guards_measure.py` asks the admission rules about: when one differs, change `agent_objects` there, and the next
+measurement says whether the rules admit it. Both compare the result with the manifests here, and let Relay's installer read this estate's
+input (`plan`, which calls nothing).
+Repair each difference that it prints, or add it to `DELIBERATE` in the script with its reason. With the checkout it says what
+Relay has; without it, `check` only names the part that differs.
+
+CI has no access to Relay, so it compares the manifests with the file (`check`). It refuses the chart's part of another release once the hub
+has VM sites. It refuses the installer's once that is so, or once one of the rules over the VM agent refuses. Before that it prints which
+part is of another release, with the whole command. That is what makes the step impossible to forget.
 
 `scripts/tests/test-relay-vm-sites-render.sh` renders both sides with the real kustomize, on every pull request.
 

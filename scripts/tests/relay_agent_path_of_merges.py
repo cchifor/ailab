@@ -422,8 +422,18 @@ def logins(until):
     return lambda estate: estate.decide("bootstrap_login", "open_until", until)
 
 
+def installer_of(estate, version, commit):
+    """What `relay_agent_chart_contract.py generate --installer` writes in a checkout of that Relay release, whose installer applies the same
+    objects as the one before."""
+    document = json.loads(estate.read(runtime.CHART))
+    document["installer"].update(relay_release=version, relay_commit_sha256=hashlib.sha256(commit.encode("ascii")).hexdigest())
+    estate.write(runtime.CHART, runtime.pretty(document))
+
+
 def relay_release(estate):
     estate.release(True)
+    pin = yaml.safe_load(estate.read(guest_units.INPUTS))[guest_units.RELEASE_KEY]
+    installer_of(estate, pin["version"], pin["commit"])
 
 
 def host_switches(estate):
@@ -495,6 +505,7 @@ def newer_agent(estate):
     estate.write(guest_units.PAIR, guest_units.pair_text({
         "guest_release": made.VERSION, "guest_artifact": guest_units.pinned(estate.root), "agent_release": LATER, "agent_commit": commit,
         "agent_artifact": digest, "differs": "none"}))
+    installer_of(estate, LATER, commit)
     estate.tool("relay_agent_runtime", "guest", "--artifact", older, "--agent", newer)
     release, why = runtime.next_release(estate.root, built(estate))
     if release is None:

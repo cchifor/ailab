@@ -469,9 +469,10 @@ merge. `relay_agent_vm_segment_cidr` (empty) is for one more range the role itse
 (`scripts/relay_agent_relay_release.py`) takes the newest signed release in the registry that has one, does the five steps
 below on it, and opens the pull request `relay-agent/relay-release`, which the owner merges. What is pinned is never a tag:
 relay's tag `v<X.Y.Z>-<run>` is there from the push on, also for a run that failed afterwards, so the signature decides: a run
-without one waits, and the one before it is looked at. The release that the signed artifact names has to be the tag's. Two things
+without one waits, and the one before it is looked at. The release that the signed artifact names has to be the tag's. Three things
 are left to a person. Before the merge they read the three lists of targets of that release's parity probe again:
-`docs/runbooks/relay-agent-jobs.md`, "The network rows". What they write goes onto a branch of their own that starts from that pull
+`docs/runbooks/relay-agent-jobs.md`, "The network rows". They also make the installer's part of the comparison with Relay from that release
+([how](relay-agent-runtime.md#at-each-relay-release)). What they write goes onto a branch of their own that starts from that pull
 request, and that one is merged: the automation makes its own branch anew at its next run. And a release that names a version of
 Codex, Pi or Claude Code without a lock in the role is not proposed before that lock is on main: `scripts/relay-agent-vm-npm-lock.sh`.
 
@@ -674,8 +675,9 @@ repository variable `RELAY_AGENT_VM_UBUNTU_IMAGE` holds that image by digest, an
 1. Owner: the rows of [Proposed values](#proposed-values-not-decisions), the uid and gid first.
 2. Operator: the repository variable of [CI](#ci), set on 2026-12-31. The first run there, the plan's success measure for S17a and
    S17b, passed on 2026-12-30.
-3. Operator: a branch from the pull request `relay-agent/relay-release`, with the commit of the parity probe that was read; the owner merges
-   that one ([The relay release](#the-relay-release)). Only when the proposal keeps the image that stands does the owner merge it as it is.
+3. Operator: a branch from the pull request `relay-agent/relay-release`, with the commit of the parity probe that was read and the installer's
+   part of the comparison with Relay; the owner merges that one ([The relay release](#the-relay-release)). When the proposal keeps the image
+   that stands, the branch has the installer's part alone.
 4. Nothing for the hub's address or a site id: the image has neither. The hub's CA is `hub.ca_file` of `site.yaml`.
 5. Nothing for the cache disk: the first version has none. For a template with one, see
    [The cache disk is optional, and off](#the-cache-disk-is-optional-and-off).
