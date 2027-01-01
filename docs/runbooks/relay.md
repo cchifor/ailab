@@ -1209,18 +1209,26 @@ python scripts/relay-operator.py read-report <bus-uuid> <thread-uuid> --out <new
 ```
 
 THREAD is the last part of the thread's address in the console. The tool first reads the thread without its text.
-When not exactly one answer fits, it lists the answers' ids and times, opens nothing and ends; then add
-`--message <uuid>`. The rest is one `call`, with its grant and its revoke:
+Relay gives it the newest 100 messages. An answer is a direct message of a fleet agent to another message, and no request.
+When not exactly one answer fits, or the thread has older messages too, it lists the ids and times of the answers it saw,
+opens nothing and ends; then add `--message <uuid>`. An answer that is older than those 100 messages cannot be read this
+way. The rest is one `call`, with its grant and its revoke:
 
 1. It opens message text, as the console's **Show message text** does. Relay opens it for one person, one view and one
    whole bus, for ten minutes. The view here is a new random id that is written nowhere but in Relay's own event.
-2. It reads the text of that one message, and its report. A task's brief is not read.
+2. It reads the text of that one message, and its report. A task's brief is not read. Relay's record also has the start of
+   the message that is answered; the tool drops it.
 3. It closes the text again and asks for the report once more. Only when Relay refuses that is the report handed out.
+
+`NOT CONFIRMED CLOSED` means that the opening may still be there for this one view. The revoke at the end of the `call`
+takes the access away, and the opening itself ends after its ten minutes. If the tool itself is killed there is no revoke,
+and the reaper takes the membership away ([relay-operator-reaper.md](relay-operator-reaper.md)).
 
 Relay records the opening in Activity ("Showed message text on bus ..."), with the bus and the view. It does not record
 which message was read, nor the closing. The tool prints the ids, the size and the SHA-256 of the report, never its
 text, and Docker keeps no log of the container. The file is readable for you alone (on Windows, for whoever may read its
-directory). Put it outside of every repository, and delete it when the pull request is open. On any failure no file is left.
+directory). Put it outside of every repository, and delete it when the pull request is open. On any failure no file is
+left, unless the tool itself is killed or its terminal is closed: then the file can stay, most often empty. Delete it.
 
 **Revoking an unused agent (bus) key.** This is the console's Revoke (`DELETE /api/agent-keys/:id`,
 admin only). It closes the key's session and keeps its identity for history. Revoking removes

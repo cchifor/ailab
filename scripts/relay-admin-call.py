@@ -21,7 +21,8 @@ OPs (the allowlist; nothing else is reachable):
                                         one agent's answer in that thread with its report, as one JSON object on
                                         stdout. Only relay-operator.py's own `read-report` starts it, which puts
                                         that into a file. GET /api/conversations/buses/BUS/threads/THREAD (no text):
-                                        exactly one answer must fit, else nothing is opened. Then POST
+                                        exactly one answer must fit, else nothing is opened. An answer is a fleet
+                                        agent's direct message to another one, without an intent. Then POST
                                         .../buses/BUS/disclosure under a new random view id ("Show message text":
                                         one event in Activity), POST /api/conversations/messages/records for that one
                                         message, GET its attachment when it is a report; then DELETE .../disclosure,
@@ -347,31 +348,30 @@ def _coded(status, out) -> str:
 
 def find_answer(c: Client, bus: str, thread: str, message: str | None) -> dict:
     """The one answer of a thread on this bus, by what Relay tells of every message without its text: nothing is
-    opened for it. An answer is a readable message to another one, and not a person's."""
+    opened for it. An answer is a readable direct message of a fleet agent to another message, and asks for nothing: a
+    request, such as an agent's follow-up task, can be a reply too, and has an intent."""
     st, out = c.api("GET", f"/api/conversations/buses/{bus}/threads/{thread}")
     rows = out.get("messages") if isinstance(out, dict) else None
     if st != 200 or not isinstance(rows, list) or not all(isinstance(m, dict) for m in rows):
         raise Fail(f"read-report: the thread's messages: {_coded(st, out)}. Nothing was opened")
     found = [m for m in rows
              if m.get("status") == "current" and m.get("channelId") == bus and m.get("threadId") == thread
-             and isinstance(m.get("replyTo"), str) and isinstance(m.get("sender"), dict)
-             and m["sender"].get("kind") != "person" and UUID_RE.fullmatch(str(m.get("id"))) and epoch_s(m.get("createdAt"))]
+             and m.get("kind") == "direct" and m.get("intent", "unknown") is None and isinstance(m.get("replyTo"), str)
+             and isinstance(m.get("sender"), dict) and m["sender"].get("kind") == "fleet"
+             and UUID_RE.fullmatch(str(m.get("id"))) and epoch_s(m.get("createdAt"))]
     hits = [m for m in found if message in (None, m["id"])]
-    if len(hits) != 1:
+    more = out.get("nextCursor", "unknown") is not None  # Relay gives a thread's newest messages, and tells of older ones
+    if len(hits) != 1 or (more and message is None):  # one answer on this page is not the only one in the thread
         listed = "; ".join(f"{m['id']} at {m['createdAt']}, {m.get('size')} bytes" for m in found) or "none"
-        older = ", and the thread has older messages" if out.get("nextCursor") else ""
-        raise Fail(f"read-report: {len(hits)} answers fit, one is needed (--message ID). The thread's answers: {listed}"
-                   f"{older}. Nothing was opened")
+        older = " among the newest messages, and the thread has older ones" if more else ""
+        raise Fail(f"read-report: answers that fit: {len(hits)}{older}. Exactly one is needed (--message ID). "
+                   f"The answers seen: {listed}. Nothing was opened")
     return hits[0]
 
 
-def _opened(c: Client, bus: str, message: dict, view: dict) -> dict:
-    """Opens the bus's text for this one view, and reads this one message and its report."""
-    st, out = c.api("POST", f"/api/conversations/buses/{bus}/disclosure", {}, view)
-    if st != 200 or not isinstance(out, dict) or out.get("text") is not True:
-        raise Fail(f"read-report: the text was not opened: {_coded(st, out)}")
-    print(f"relay-admin-call: read-report: opened bus {bus}, at the latest until {_show(out.get('textUntil'))}",
-          file=sys.stderr)
+def _summary(c: Client, bus: str, message: dict, view: dict) -> str:
+    """The text of this one answer, which must have a report. Relay's record also has the start of the message that is
+    answered (`excerpt`, server/conversations/bus.ts). It is dropped here."""
     st, out = c.api("POST", "/api/conversations/messages/records", {"channelId": bus, "ids": [message["id"]], "text": True}, view)
     rows = out.get("records") if isinstance(out, dict) else None
     row = rows[0] if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else {}
@@ -379,18 +379,23 @@ def _opened(c: Client, bus: str, message: dict, view: dict) -> dict:
         raise Fail(f"read-report: the answer's text: {_coded(st, out)}, or it is not there")
     if row.get("attachment") != "report":  # a task's brief is not read, and an answer may have no report
         raise Fail("read-report: the answer has no report")
+    return row["body"]
+
+
+def _report(c: Client, bus: str, message: dict, view: dict) -> dict:
+    """The report of this one answer, with the scope of its task."""
     st, out = c.api("GET", f"/api/conversations/buses/{bus}/messages/{message['id']}/attachment", None, view)
     if (st != 200 or not isinstance(out, dict) or out.get("kind") != "report"
             or not isinstance(out.get("text"), str) or not isinstance(out.get("scope"), str)):
         raise Fail(f"read-report: the report: {_coded(st, out)}, or it is of another shape")
-    return {"version": 1, "kind": "relay-task-report", "threadId": message["threadId"], "messageId": message["id"],
-            "sentAt": round(epoch_s(message["createdAt"]) * 1000), "scope": out["scope"], "summary": row["body"],
-            "report": out["text"]}
+    return out
 
 
-def close_text(c: Client, bus: str, message: str, view: dict) -> str | None:
-    """Hides the bus's text again for this view, then asks for the report once more: only Relay's refusal for want of
-    an opening shows that it is closed. None when it is, else what was seen. Never raises."""
+def close_text(c: Client, bus: str, message: str, view: dict, is_report: bool) -> str | None:
+    """Hides the bus's text again for this view, then asks Relay whether it is closed. None when it is, else what was
+    seen. Never raises. When the message is known to have a report, it asks for that once more: only the refusal for want
+    of an opening counts. Else the attachment could be a task's brief, which is not read. Then it asks for the message's
+    record without any text, whose `text` says whether this view has an opening."""
     seen = "nothing"
     for _ in range(2):  # hiding twice does no harm
         try:
@@ -398,11 +403,17 @@ def close_text(c: Client, bus: str, message: str, view: dict) -> str | None:
         except (OSError, http.client.HTTPException):
             pass  # what the next read shows decides
         try:
-            st, out = c.api("GET", f"/api/conversations/buses/{bus}/messages/{message}/attachment", None, view)
+            if is_report:
+                st, out = c.api("GET", f"/api/conversations/buses/{bus}/messages/{message}/attachment", None, view)
+                closed = st == 403 and isinstance(out, dict) and out.get("code") == "disclosure_required"
+            else:
+                st, out = c.api("POST", "/api/conversations/messages/records",
+                                {"channelId": bus, "ids": [message], "text": False}, view)
+                closed = st == 200 and isinstance(out, dict) and out.get("text") is False
         except (OSError, http.client.HTTPException) as e:
             seen = _failure(e)
             continue
-        if st == 403 and isinstance(out, dict) and out.get("code") == "disclosure_required":
+        if closed:
             return None
         seen = _coded(st, out)
     return seen
@@ -414,16 +425,30 @@ def read_report(c: Client, bus: str, thread: str, message: str | None) -> dict:
     it is closed before anything is handed out."""
     found = find_answer(c, bus, thread, message)
     view = {"x-relay-view": str(uuid.uuid4())}
-    try:  # from here on the text may be open, also when the opening's own answer was lost
-        report = _opened(c, bus, found, view)
-    finally:
-        still = close_text(c, bus, found["id"], view)
-        print("relay-admin-call: read-report: " + ("closed again" if still is None else
-              f"NOT CONFIRMED CLOSED ({still}): it ends with this identity's membership, which is taken away next"),
+    # Until Relay has answered the opening, it may still carry it out, also after the DELETE and the read that follow it.
+    # So they do not show then that the text is closed. An HTTP 5xx can be a gateway's, and is no such answer.
+    unsure = "the opening got no answer"
+    is_report = False  # until Relay's record of the answer says so
+    try:  # from here on the text may be open
+        st, out = c.api("POST", f"/api/conversations/buses/{bus}/disclosure", {}, view)
+        unsure = f"the opening got {_coded(st, out)}" if st >= 500 else None
+        if st != 200 or not isinstance(out, dict) or out.get("text") is not True:
+            raise Fail(f"read-report: the text was not opened: {_coded(st, out)}")
+        print(f"relay-admin-call: read-report: opened bus {bus}, at the latest until {_show(out.get('textUntil'))}",
               file=sys.stderr)
+        summary = _summary(c, bus, found, view)
+        is_report = True
+        report = _report(c, bus, found, view)
+    finally:
+        still = close_text(c, bus, found["id"], view, is_report) or unsure
+        print("relay-admin-call: read-report: " + ("closed again" if still is None else
+              f"NOT CONFIRMED CLOSED ({still}): this identity loses access with its membership, which is taken away next; "
+              "the opening itself ends after its ten minutes"), file=sys.stderr)
     if still is not None:
         raise Fail("read-report: the report is not handed out, because its opening was not confirmed closed")
-    return report
+    return {"version": 1, "kind": "relay-task-report", "threadId": found["threadId"], "messageId": found["id"],
+            "sentAt": round(epoch_s(found["createdAt"]) * 1000), "scope": report["scope"], "summary": summary,
+            "report": report["text"]}
 
 
 def key_view(k) -> dict:

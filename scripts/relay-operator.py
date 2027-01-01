@@ -523,8 +523,8 @@ REPORT_KEYS = {"version", "kind", "threadId", "messageId", "sentAt", "scope", "s
 
 
 def read_report(bus: str, thread: str, message: str | None, out_path: str) -> int:
-    """One agent's answer with its report, into a new file that only this user can read. The text is on no terminal and
-    in no log: stdout has the ids, the size and the SHA-256."""
+    """One agent's answer with its report, into a new file that only this user can read (on Windows, whoever may read its
+    directory). The text is on no terminal and in no log: stdout has the ids, the size and the SHA-256."""
     for v in (bus, thread, message):
         if v is not None and not re.fullmatch(UUID, v):
             raise SystemExit("relay-operator: BUS, THREAD and --message must be lowercase UUIDs")
@@ -549,11 +549,11 @@ def read_report(bus: str, thread: str, message: str | None, out_path: str) -> in
             out.write(buf.getvalue())
             out.flush()
             os.fsync(out.fileno())
-            raw = doc["report"].encode("utf-8")
-            print(json.dumps({"threadId": doc["threadId"], "messageId": doc["messageId"], "reportBytes": len(raw),
-                              "reportSha256": hashlib.sha256(raw).hexdigest(), "file": out_path}))
-            done = True
-            return 0
+        raw = doc["report"].encode("utf-8")
+        print(json.dumps({"threadId": doc["threadId"], "messageId": doc["messageId"], "reportBytes": len(raw),
+                          "reportSha256": hashlib.sha256(raw).hexdigest(), "file": out_path}), flush=True)
+        done = True  # only now: the file is closed and its receipt is out
+        return 0
     finally:
         if not done:
             Path(out_path).unlink(missing_ok=True)
@@ -613,7 +613,8 @@ def main() -> int:
     if a.cmd == "call":
         if not a.op:
             p.error("call needs an OP")
-        if "read-report" in a.op:
+        # Behind an option the word is that option's value, as in `list-hosts --match read-report`; else the operation.
+        if any(w == "read-report" and not re.fullmatch("--[a-z][a-z-]*", before) for before, w in zip(["", *a.op], a.op)):
             p.error("read-report has its own command, which writes the text into a file and not to the terminal")
         return call(a.op)
     if a.cmd == "read-report":

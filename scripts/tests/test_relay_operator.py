@@ -2,6 +2,7 @@
 scope, the cleanup never raises, and the subject never enters SQL text. No kubectl, docker or network."""
 import importlib.util
 import io
+import os
 import pathlib
 import subprocess
 import sys
@@ -508,6 +509,36 @@ class ReadReport(ThroughCall):
         self.assertEqual(self.read(), 3)
         self.assertFalse(self.path.exists())
 
+    def test_nothing_is_kept_when_the_file_or_its_receipt_cannot_be_finished(self):
+        good = self.json.dumps(self.doc).encode()
+        full = OSError(28, "No space left on device")
+        opened = os.fdopen
+
+        class Unclosed:
+            """A file whose close fails, when everything was written."""
+            def __init__(self, *a):
+                self.file = opened(*a)
+
+            def __enter__(self):
+                return self.file
+
+            def __exit__(self, *_):
+                self.file.close()
+                raise full
+        self.answers(0, good)
+        with mock.patch.object(ro.os, "fdopen", Unclosed), self.assertRaises(OSError):
+            self.read()
+        self.assertFalse(self.path.exists())
+        self.assertNotIn("reportSha256", self.printed())  # no receipt for a file that is not there
+
+        class Unflushed(io.StringIO):
+            def flush(self):
+                raise full
+        self.answers(0, good)
+        with mock.patch.object(sys, "stdout", Unflushed()), self.assertRaises(OSError):
+            self.read()
+        self.assertFalse(self.path.exists())
+
     def test_a_file_that_is_there_stays_and_nothing_starts(self):
         self.path.write_text("mine")
         with self.assertRaises(SystemExit):
@@ -520,10 +551,20 @@ class ReadReport(ThroughCall):
         self.assertEqual((self.docker.call_count, self.revoke.call_count), (0, 0))
 
     def test_call_does_not_print_it_to_the_terminal(self):
-        for op in (["read-report", *self.IDS[:2]], ["--", "--relay", "https://relay.example", "read-report", *self.IDS[:2]]):
-            with mock.patch.object(sys, "argv", ["relay-operator.py", "call", *op]), self.assertRaises(SystemExit):
+        for op in (["read-report", *self.IDS[:2]], ["--", "read-report", *self.IDS[:2]],
+                   ["--", "--relay", "https://relay.example", "read-report", *self.IDS[:2]],
+                   ["--", "--relay=https://relay.example", "read-report", *self.IDS[:2]],
+                   ["--", "--relay", "read-report", "read-report", *self.IDS[:2]]):
+            with self.subTest(op), mock.patch.object(sys, "argv", ["relay-operator.py", "call", *op]), self.assertRaises(SystemExit):
                 ro.main()
         self.assertEqual((self.docker.call_count, self.revoke.call_count), (0, 0))
+
+    def test_call_takes_the_word_as_the_value_of_an_option(self):
+        for op in (["list-hosts", "--match", "read-report"], ["list-hosts", "--match=read-report"]):
+            self.answers(0, b"{}")
+            with self.subTest(op), mock.patch.object(sys, "argv", ["relay-operator.py", "call", *op]):
+                self.assertEqual(ro.main(), 0)
+                self.assertEqual(self.docker.call_args.args[0][-len(op):], op)
 
 
 if __name__ == "__main__":
