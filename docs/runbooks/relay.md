@@ -1093,7 +1093,7 @@ account with **no Relay membership at rest**:
    explicit User-Agent (Cloudflare refuses Python's default). The session cookie stays in memory;
    `/api/auth/me` must say `relay-operator (automation)` and `admin`;
 3. ONE call from the allowlist: `me`, `list-installations`, `get-installation ID`, `list-fleets`, `fleet-options`,
-   `enrollment-token ID [--ttl S]`, `list-agent-keys [--match TEXT]`,
+   `fleet-readiness ID`, `enrollment-token ID [--ttl S]`, `list-agent-keys [--match TEXT]`,
    `revoke-agent-key ID --expect-name NAME [--expect-host HOST]`, `get-holder-observation CONNECTOR`,
    `retire-holder-observation …`, `revoke-launch-profile …`, `revoke-router-binding …`,
    `list-hosts [--match TEXT]`,

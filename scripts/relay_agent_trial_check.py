@@ -4,16 +4,16 @@
 A person clicks in the product. This program reads beside it and writes one record with one line for each row of the run.
 It changes nothing. docs/runbooks/relay-agent-jobs.md, "The record of the run of the agent VM".
 
-    python scripts/relay_agent_trial_check.py watch  --site INSTALLATION_ID --fleet NAME --out NEW_FILE [--minutes 40]
-        before the first click until the agent is removed: the hub's fleets, and where a fleet can be made
+    python scripts/relay_agent_trial_check.py watch  --site INSTALLATION_ID --fleet NAME --out NEW_FILE [--minutes N] [--ready-seconds N]
+        before the first click until the agent is removed: the hub's fleets, and what it says of the site
     python scripts/relay_agent_trial_check.py record --in FILE --out NEW_FILE --route ROUTE [--tasks FILE] [--seen NAME ...]
         afterwards, as often as needed: reads the logs and the metrics of that time, and judges
 
-WHAT IT READS. The hub, through `relay-operator.py call list-fleets` and `call fleet-options`: each gives the automation
+WHAT IT READS. The hub, through `relay-operator.py call list-fleets` and `call fleet-readiness`: each gives the automation
 identity admin for the one call and takes it back, as every call of that script does. When it cannot confirm that, or did not
-take it back because its Lease was not surely its own any more, the watch ends at once. Loki and Prometheus, at the LAN ports
-the estate already has: the log of the site's agent, the VMs Proxmox has, the Router's requests. No credential, and nothing it
-writes holds one: ids, names, states and the hub's own words about a state, counts and times.
+take it back because its Lease was not surely its own any more, the watch ends at once. Loki and Prometheus, at the LAN ports the
+estate already has: the logs of the site's agent and of the recovery Job, the VMs Proxmox has, the Router's requests. No credential,
+and nothing it writes holds one: ids, names, states and the hub's own words about a state, counts and times.
 
 `passed`, `failed` OR `not read`. A row is as good as its worst check, and the run as its worst row. What was not read did not
 pass. An absence counts only when the same source showed the thing while it was there. What only a person sees is said by
@@ -39,6 +39,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 IDENTITY = ROOT / "kubernetes/infra/relay-agent-identity"
 PROMETHEUS_PORT, LOKI_PORT = 30090, 30310  # monitoring/prometheus-lan.yaml, loki-lan.yaml
 AGENT_LOG = '{namespace="relay-vm-agent",app="relay-vm-agent"}'
+# The Job that deletes the agent's pod once, while that deletes the run's VM (relay-agent-runtime.md, "Run 2").
+RECOVERY_LOG = '{namespace="relay-vm-agent",app="relay-vm-agent-recovery"}'
 # relay-operator.py: the revoke or the end of its SSO sessions was not confirmed.
 AUTHORITY_LEFT = (3, 5)
 # Its 7 is about its Lease, and has three meanings. With one of these words beside it nothing is left: the call was refused before it
@@ -50,19 +52,27 @@ GRANTED = "relay-operator: granted admin ("
 # Both, because it keeps the 4 also when the end of its SSO sessions was not confirmed. Whole lines, after the one that gave the admin:
 # what the admin tool printed stands there too.
 LOGOUT_SETTLED = {SETTLED[1], "relay-operator: Keycloak SSO sessions ended"}
-READY_SECONDS = 480  # from minute 2 (the approval) to minute 10
+READY_SECONDS = 480  # from minute 2 (the approval) to minute 10. Another limit is given to the watch, so before the run begins
 SETTLE_SECONDS = 150  # Proxmox's exporter is read every minute, and Proxmox's own list is behind by some seconds
 STEP = 30
 LOG_LIMIT = 5000  # Loki gives no more in one answer
 PASSED, FAILED, NOT_READ = "passed", "failed", "not read"
 UP = ("ready", "running")
 ENDED = ("failed", "held", "stopped", "stopping", "deleting", "deleted")
+# What the hub says of the site (relay, server/fleets/operator-readiness.ts). Of one that is paused it says this and no count. While the
+# site's agent is replaced nobody answers for the site: no count either, and another name, `independent-admission-unavailable`.
+PAUSED = "cluster-not-ready"
+# These block a fleet or a start, and say nothing of the slot. The policy allows one fleet, and that stays when its agent is removed.
+NOT_THE_SLOT = {"fleet-limit", "general-bus-required", "run-limit"}
 # Lines of the site's agent that need a person (relay, packages/vm-agent/README.md, "Log lines").
 ALARMS = ("admission_halted", "receipt_refused", "deadline_stop", "deadline_stop_failed", "deadline_stop_overdue",
           "config_rejected", "startup_rejected")
 # What only a person sees, and the row it belongs to.
 SEEN = {"refused-cluster-not-ready": "pause", "approval-names-site-image-no-limit": "create",
-        "answer-holds-the-change": "task", "only-the-local-model": "task"}
+        "compose-ran-its-test": "task", "answer-holds-the-change": "task", "only-the-local-model": "task"}
+# No row has these, and the record has to say so (relay, docs/plans/2026-12-25-vm-provider/releases.md, "The two runs").
+ONLY_IN_CI = ("a second redemption of the secret is refused", "the VM agent is replaced at each exact moment of a delete",
+              "a lost start answer, a shutdown of the guest and a replaced VM agent lead to no second start")
 
 
 # --- reading ---
@@ -76,10 +86,10 @@ def authority_left(code, said):
     return code in AUTHORITY_LEFT or (code == 7 or GRANTED in said) and not any(text in said for text in SETTLED)
 
 
-def operator(op):
+def operator(*op):
     """(the answer of one call or None, why not, whether the identity may still be admin). No time limit here: it would
     kill that script before it takes the admin back. It has limits of its own."""
-    done = subprocess.run([sys.executable, str(ROOT / "scripts/relay-operator.py"), "call", op], stdout=subprocess.PIPE,
+    done = subprocess.run([sys.executable, str(ROOT / "scripts/relay-operator.py"), "call", *op], stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, check=False)
     said = done.stderr.decode("utf-8", "replace")
     sys.stderr.write(said)
@@ -91,11 +101,11 @@ def operator(op):
         return None, "no JSON", False
 
 
-def reading(call=operator, now=time.time):
+def reading(site, call=operator, now=time.time):
     """One look at the hub, and whether the watch has to end."""
     look, stop = {}, False
-    for op, key in (("list-fleets", "fleets"), ("fleet-options", "installations")):
-        answer, why, stop = call(op)
+    for op, key in ((("list-fleets",), "fleets"), (("fleet-readiness", site), "installations")):
+        answer, why, stop = call(*op)
         look[key + "At"] = now()
         look[key] = answer.get(key) if isinstance(answer, dict) else None
         if not isinstance(look[key], list):
@@ -115,7 +125,8 @@ def get(base, path, **query):
 
 def where():
     """The addresses of Prometheus and Loki: their LAN ports on the first control plane, where kubernetes/infra/variables.tf has it."""
-    # Not at the top: only `record` needs that module and the files that it reads. It is beside this file, wherever that was started from.
+    # Not at the top: only a question to them needs that module and the files that it reads. It is beside this file, wherever that was
+    # started from.
     if (beside := str(ROOT / "scripts")) not in sys.path:
         sys.path.insert(0, beside)
     import relay_agent_network_rows as rows
@@ -128,7 +139,7 @@ def where():
 
 def sources(start, end, route, get=get):
     """The log and the metrics from `start` to `end`. What could not be read is None, and is said."""
-    prometheus, loki = where()
+    prometheus, _ = where()
     out = {"unread": {}}
     asked = {
         "vms": lambda: [[row["metric"]["id"], [float(at) for at, _ in row["values"]]] for row in get(
@@ -138,8 +149,8 @@ def sources(start, end, route, get=get):
         "requests": lambda: [[[float(at), float(n)] for at, n in row["values"]] for row in get(
             prometheus, "/api/v1/query_range", start=start, end=end, step=STEP,
             query=f'llm_router_requests_total{{job="llm-router",status="complete",route={json.dumps(route)}}}')],
-        "log": lambda: log_lines(get(loki, "/loki/api/v1/query_range", query=AGENT_LOG, start=int(start * 1e9),
-                                     end=int(end * 1e9), limit=LOG_LIMIT, direction="forward"))}
+        "log": lambda: agent_log(start, end, get),
+        "recovery": lambda: lines_of(RECOVERY_LOG, start, end, "result", "operation", "deleted", get=get)}
     for name, ask in asked.items():
         try:
             out[name] = ask()
@@ -148,8 +159,18 @@ def sources(start, end, route, get=get):
     return out
 
 
-def log_lines(streams):
-    """[time, pod, event, instances, volumes] of each line of the site's agent, in order. No other field is taken over."""
+def lines_of(query, start, end, *names, get=get):
+    return log_lines(get(where()[1], "/loki/api/v1/query_range", query=query, start=int(start * 1e9), end=int(end * 1e9),
+                         limit=LOG_LIMIT, direction="forward"), *names)
+
+
+def agent_log(start, end, get=get):
+    """[time, pod, event, instances, volumes, operation] of each line of the site's agent."""
+    return lines_of(AGENT_LOG, start, end, "instances", "volumes", "operationId", get=get)
+
+
+def log_lines(streams, *names):
+    """[time, pod, event, and these fields] of each line, in order. No other field is taken over."""
     lines = []
     if sum(len(stream["values"]) for stream in streams) >= LOG_LIMIT:  # of all streams together: each pod has one
         raise ValueError("more lines than one answer holds")
@@ -160,9 +181,13 @@ def log_lines(streams):
             except ValueError:
                 continue
             if isinstance(line, dict) and isinstance(line.get("event"), str):
-                lines.append([int(at) / 1e9, stream["stream"].get("pod"), line["event"], line.get("instances"),
-                              line.get("volumes")])
+                lines.append([int(at) / 1e9, stream["stream"].get("pod"), line["event"], *(line.get(name) for name in names)])
     return sorted(lines, key=lambda line: line[0])
+
+
+def on_its_holder(line):
+    """Whether this line is a report of the agent that has the disk and no VM."""
+    return line[2] == "inventory_reported" and line[3] == 0 and (line[4] or 0) >= 1
 
 
 # --- judging ---
@@ -173,8 +198,8 @@ class Run:
     def __init__(self, head, looks, read, tasks, seen, band):
         self.head, self.read, self.tasks, self.seen, self.band = head, read, tasks, seen, band
         self.fleets = [(look["fleetsAt"], self.fleet(look["fleets"])) for look in looks if look.get("fleets") is not None]
-        self.offers = [(look["installationsAt"], self.free(look["installations"])) for look in looks
-                       if look.get("installations") is not None]
+        self.sites = [(look["installationsAt"], site) for look in looks for site in look.get("installations") or []
+                      if site["installationId"] == head["site"]]
         agents = [(at, (fleet or {}).get("agents") or []) for at, fleet in self.fleets]
         states = [(at, found[0]["state"] if len(found) == 1 else None) for at, found in agents]
         self.states, first = states, next((i for i, (_, state) in enumerate(states) if state), None)
@@ -188,9 +213,11 @@ class Run:
     def fleet(self, fleets):
         return next((f for f in fleets if f["name"] == self.head["fleet"] and f["installationId"] == self.head["site"]), None)
 
-    def free(self, installations):
-        """Free places of the site. None: the hub does not offer it, as while it is paused. A full site is offered with 0."""
-        return next((i["available"] or 0 for i in installations if i["id"] == self.head["site"]), None)
+    def recovery(self):
+        """What the Job that deletes the agent's pod said last, and the operation it did that for, which an earlier line can have."""
+        said = self.read["recovery"] or []
+        return {"recovery": said[-1][3] or said[-1][2], "deleted": said[-1][5],
+                "operation": next((line[4] for line in reversed(said) if line[4]), None)} if said else {}
 
     def vms(self, start, end):
         """The site's agent VMs between two times. None: no word of Proxmox from that time."""
@@ -224,17 +251,18 @@ def no_vm(run, start, end):
 
 
 def pause(run):
-    # Up to the look that first shows the agent, and in it the first time in a row without an offer: a site whose agent is
-    # replaced during the stop is not offered either.
-    until = next((at for at, _ in run.offers if run.made and at >= run.made), run.head["until"])
-    offers = [(at, free) for at, free in run.offers if at <= until]
-    shut = [at for at, _ in next((list(group) for none, group in itertools.groupby(offers, lambda o: o[1] is None) if none), [])]
-    open_before = bool(shut) and any(free for at, free in offers if at < shut[0])
-    open_after = bool(shut) and any(free for at, free in offers if at > shut[-1])
+    # Up to the look that first shows the agent, and in it the first time in a row that the hub calls the site paused.
+    until = next((at for at, _ in run.sites if run.made and at >= run.made), run.head["until"])
+    sites = [(at, site) for at, site in run.sites if at <= until]
+    paused = itertools.groupby(sites, lambda one: PAUSED in one[1]["newFleetBlockers"])
+    shut = [at for at, _ in next((list(group) for said, group in paused if said), [])]
+    open_before = bool(shut) and any(site["availableForNewFleet"] for at, site in sites if at < shut[0])
+    open_after = bool(shut) and any(site["availableForNewFleet"] for at, site in sites if at > shut[-1])
     made = bool(shut) and any(fleet for at, fleet in run.fleets if at <= shut[-1])
     # One look asks for the fleets first: only the next look says what the pause left.
     after = next((not fleet for at, fleet in run.fleets if at > shut[0]), False) if shut else False
-    return {"offered-before": verdict(open_before), "not-offered-while-paused": verdict(bool(shut), why={"looks": len(shut)}),
+    return {"offered-before": verdict(open_before),
+            "not-offered-while-paused": verdict(bool(shut), why={"looks": len(shut), "named": PAUSED}),
             "offered-again": verdict(open_after), "no-fleet-made": verdict(after and not made, made),
             "no-vm-made": no_vm(run, shut[0] if shut else None, shut[-1] + STEP if shut else None)}
 
@@ -255,9 +283,9 @@ def ready(run):
     states = [state for at, state in run.states if state and (not run.ready or at < run.ready)]
     # A state that passes ends nothing, but a failed start that somebody repeated is no clean run.
     ended = "failed" if "failed" in states else states[-1] if states and not run.ready and states[-1] in ENDED else None
-    return {"ready-in-time": verdict(run.ready and not ended and most <= READY_SECONDS, ended or least > READY_SECONDS,
-                                     {"seconds": [round(least), round(most)], "limit": READY_SECONDS,
-                                      **({"state": ended} if ended else {})})}
+    limit = run.head["readySeconds"]
+    return {"ready-in-time": verdict(run.ready and not ended and most <= limit, ended or least > limit,
+                                     {"seconds": [round(least), round(most)], "limit": limit, **({"state": ended} if ended else {})})}
 
 
 def task(run):
@@ -282,16 +310,23 @@ def stop(run):
     out = {"hub-has-the-evidence": verdict(run.stopped, bad, {
         "state": bad or ("stopped" if run.stopped else None),
         "means": "the hub says stopped only after the complete evidence of the delete and the revocation of every key"})}
-    until = run.gone or run.head["until"]
+    until, job = run.gone or run.head["until"], run.recovery()
     if run.ready:
         begun = run.lines(run.running, until, "starting")
         known = run.lines(run.head["from"], run.running, "starting", "inventory_reported", "operation_result")
-        out["agent-pod-replaced-once"] = verdict(len(begun) == 1, known and len(begun) != 1, {"started": len(begun)})
+        # Nothing started, and the Job does not say that it deleted the pod: that is no failed clean-up, there was none to see.
+        out["agent-pod-replaced-once"] = verdict(len(begun) == 1, known and (begun or job.get("deleted")),
+                                                 {"started": len(begun), "deleted": job.get("deleted")})
+        # Both, because the last lines of a pod that is deleted can be missing. The one that takes its place logs the result.
+        sent = {line[5] for line in run.lines(run.ready, run.stopped or until, "destroy_sent", "operation_result")} - {None}
+        out["recovery-of-this-delete"] = verdict(job.get("operation") in sent, sent and job.get("operation"), {**job, "vms": sorted(run.ran())})
     else:
-        out["agent-pod-replaced-once"] = verdict(False)
-    reports = run.lines(run.stopped, until, "inventory_reported") if run.stopped else []
-    held = reports and reports[-1][3] == 0 and (reports[-1][4] or 0) >= 1
-    out["disk-on-its-holder"] = verdict(held, reports, {"instances": reports[-1][3], "volumes": reports[-1][4]} if reports else None)
+        out["agent-pod-replaced-once"] = out["recovery-of-this-delete"] = verdict(False)
+    # Up to the last look that still says stopped: what the agent reports after that is Remove's work.
+    still = max((at for at, state in run.states if state == "stopped"), default=None)
+    reports = run.lines(run.stopped, still, "inventory_reported") if run.stopped else []
+    shown = next(filter(on_its_holder, reports), reports[-1] if reports else None)
+    out["disk-on-its-holder"] = verdict(shown and on_its_holder(shown), shown, shown and {"instances": shown[3], "volumes": shown[4]})
     out["one-delete-sent"] = one_delete(run)
     return out
 
@@ -306,13 +341,15 @@ def one_delete(run):
 
 
 def remove(run):
-    offered = [free for at, free in run.offers if run.made and at < run.made and free]
-    after = [free for at, free in run.offers if run.gone and at > run.gone]
-    free = bool(offered and after) and (after[-1] or 0) >= offered[0]
+    # What blocks a start, without what says nothing of the slot. A site that gives no count says nothing of it either.
+    taken = [(at, sorted({*site["newFleetBlockers"], *site["firstAgentBlockers"]} - NOT_THE_SLOT)) for at, site in run.sites
+             if site["capacity"] is not None]
+    before = [names for at, names in taken if names and run.made and run.made <= at < (run.gone or run.head["until"])]
+    after = [names for at, names in taken if run.gone and at > run.gone]
     out = {"agent-gone": verdict(run.gone, run.made and not run.gone),
-           "slot-free": verdict(free, offered and after and not free, {
-               "before": offered[0] if offered else None, "after": after[-1] if after else None,
-               "means": "the hub frees the slot only after the revocation of the Router key"})}
+           "slot-free": verdict(before and after and not after[-1], after and after[-1], {
+               "before": before[0] if before else None, "after": after[-1] if after else None,
+               "means": "what blocks the next start. The hub frees the slot only after the revocation of the Router key"})}
     settled = run.gone and run.gone + SETTLE_SECONDS
     out["no-vm-left"] = no_vm(run, settled, settled and settled + 4 * STEP)
     return out
@@ -350,7 +387,25 @@ def agent_band():
     return range(lower, yaml.safe_load((IDENTITY / "site.yaml").read_text())["relay"]["agent_holders_from"])
 
 
-def watch(a, look=reading, sleep=time.sleep, now=time.time):
+def offer(site):
+    """The hub's word on the site, for the person who waits for it."""
+    names = dict.fromkeys(site["newFleetBlockers"] + site["firstAgentBlockers"])
+    return "offered" if site["availableForNewFleet"] else f"not offered: {', '.join(names)}"
+
+
+def seen_on_its_holder(log, start, end):
+    """Whether the agent reported the disk without a VM between these times, and the line for the person who waits for it."""
+    try:
+        seen = any(map(on_its_holder, log(start, end)))
+    except Exception as error:  # whatever came instead of the log: the looks at the hub go on
+        print(f"         the agent's log could not be read ({type(error).__name__}): do not click \"Remove\" yet", flush=True)
+        return False
+    print("         the disk is on its holder: \"Remove\" may be clicked now" if seen else
+          "         the agent has not reported the disk yet: do not click \"Remove\" yet", flush=True)
+    return seen
+
+
+def watch(a, look=reading, log=agent_log, sleep=time.sleep, now=time.time):
     end, asked = now() + a.minutes * 60, []
     # Ctrl-C ends the watch after the look. A call that runs gets it too and takes the admin back; it must not be killed.
     for number in (signal.SIGINT, signal.SIGTERM):
@@ -359,10 +414,10 @@ def watch(a, look=reading, sleep=time.sleep, now=time.time):
         def write(line):
             out.write(json.dumps(line) + "\n")
             out.flush()
-        write({"site": a.site, "fleet": a.fleet, "from": now()})
-        there = gone = 0
+        write({"site": a.site, "fleet": a.fleet, "from": now(), "readySeconds": a.ready_seconds})
+        there = gone = stopped = told = 0
         while now() < end and not asked:
-            line, stop_now = look()
+            line, stop_now = look(a.site)
             write(line)
             if stop_now:
                 print("the operator identity's admin was not confirmed as taken back: read the message above, and run "
@@ -373,8 +428,11 @@ def watch(a, look=reading, sleep=time.sleep, now=time.time):
             mine = [f for f in line["fleets"] or [] if f["name"] == a.fleet and f["installationId"] == a.site]
             states = [agent["state"] for f in mine for agent in f["agents"]]
             print(time.strftime("%H:%M:%S"), "fleets not read" if line["fleets"] is None else f"agent: {states or 'none'}",
-                  "places not read" if line["installations"] is None else
-                  f"places: {[i['available'] for i in line['installations'] if i['id'] == a.site] or 'not offered'}", flush=True)
+                  "site not read" if line["installations"] is None else " ".join(map(offer, line["installations"])), flush=True)
+            if states == ["stopped"] and not told:
+                # The record needs the disk seen between the two clicks: from the first look that says stopped to one that still does.
+                stopped = stopped or line["fleetsAt"]
+                told = line["fleetsAt"] > stopped and seen_on_its_holder(log, stopped, line["fleetsAt"])
             there = there or bool(states)
             # Two looks after the agent is gone, and time for Proxmox's exporter.
             gone = gone or (now() if there and line["fleets"] is not None and not states else 0)
@@ -398,10 +456,12 @@ def texts(one, *names):
 
 
 def of_the_watch(head, looks):
-    """Whether what `record` uses of --in has the types that the watch writes (relay, packages/contracts/fleets.ts). It is asked
-    before Loki and Prometheus are: a TypeError after it is a fault of this program, and no wrong file. A look without `fleets`
-    or `installations` is right: it was not read, and is judged so. Another name that is missing ends in a KeyError."""
-    if not objects([head, *looks]) or not all(isinstance(head.get(name), str) for name in ("site", "fleet")) or not number(head.get("from")):
+    """Whether what `record` uses of --in has the types that the watch writes (relay, packages/contracts: fleets.ts and
+    fleet-diagnostics.ts). It is asked before Loki and Prometheus are: a TypeError after it is a fault of this program, and no wrong
+    file. A look without `fleets` or `installations` is right: it was not read, and is judged so. Another name that is missing ends
+    in a KeyError."""
+    if not objects([head, *looks]) or not all(isinstance(head.get(name), str) for name in ("site", "fleet")) \
+            or not all(number(head.get(name)) for name in ("from", "readySeconds")):
         return False
     for look in looks:
         fleets, places = ([] if look.get(key) is None else look[key] for key in ("fleets", "installations"))
@@ -410,7 +470,10 @@ def of_the_watch(head, looks):
         agents = [fleet.get("agents", []) for fleet in fleets]
         if not (all(texts(fleet, "name", "installationId", "installation") for fleet in fleets) and all(map(objects, agents))
                 and all(texts(agent, "state", "template") for some in agents for agent in some)
-                and all(texts(place, "id") and (place.get("available") is None or number(place["available"])) for place in places)):
+                and all(texts(place, "installationId") for place in places)
+                and all(place[name] is None or number(place[name]) for place in places for name in ("capacity", "availableForNewFleet"))
+                and all(isinstance(place[name], list) and all(isinstance(one, str) for one in place[name])
+                        for place in places for name in ("newFleetBlockers", "firstAgentBlockers"))):
             return False
     return True
 
@@ -432,7 +495,8 @@ def record(a, read=sources):
     rows = judge(Run(head, looks, found, tasks, a.seen, agent_band()))
     result = worst(row["result"] for row in rows)
     whole_record = {"run": "agent-vm", "site": head["site"], "fleet": head["fleet"], "route": a.route, "from": round(head["from"]),
-                    "until": round(head["until"]), "looks": len(looks), "unread": found["unread"], "rows": rows, "verdict": result}
+                    "until": round(head["until"]), "readySeconds": head["readySeconds"], "looks": len(looks), "unread": found["unread"],
+                    "onlyInCi": ONLY_IN_CI, "rows": rows, "verdict": result}
     with open(a.out, "x", encoding="utf-8", newline="\n") as out:
         out.write(json.dumps(whole_record, indent=1) + "\n")
     for row in rows:
@@ -451,6 +515,7 @@ def main(argv=None):
     w.add_argument("--out", required=True)
     w.add_argument("--minutes", type=int, default=40)
     w.add_argument("--every", type=int, default=20, help="seconds between two looks")
+    w.add_argument("--ready-seconds", type=int, default=READY_SECONDS, help="seconds from the approval until the agent has to be ready")
     r = sub.add_parser("record")
     r.add_argument("--in", dest="watched", required=True)
     r.add_argument("--out", required=True)

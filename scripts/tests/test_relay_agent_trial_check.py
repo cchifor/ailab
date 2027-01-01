@@ -26,29 +26,41 @@ VM = "qemu/9100"
 PASSED, FAILED, NOT_READ = trial.PASSED, trial.FAILED, trial.NOT_READ
 
 
-def look(minute, state=None, places=1, fleet=None):
+def said_of_the_site(capacity, free, issues, launch=()):
+    return {"capacity": capacity, "availableForNewFleet": free, "newFleetBlockers": [*issues], "firstAgentBlockers": [*issues, *launch]}
+
+
+# What the hub's readiness says of the site in each state of the run (relay v0.31.5, server/fleets/operator-readiness.ts).
+FREE, TAKEN = said_of_the_site(1, 1, ()), said_of_the_site(1, 0, ["fleet-limit"], ["agent-limit", "slots-in-use"])
+PAUSED, REPLACED = (said_of_the_site(None, None, [name]) for name in ("cluster-not-ready", "independent-admission-unavailable"))
+REMOVED = said_of_the_site(1, 0, ["fleet-limit", "general-bus-required"])  # the agent is removed, its fleet stays
+
+
+def look(minute, state=None, place=None, fleet=None):
     """One look at the hub: the fleet with one agent in `state`, or none."""
     at = T0 + minute * 60
     agents = [{"id": "a", "name": "one", "state": state, "template": "vm"}] if state else []
     there = state is not None if fleet is None else fleet
     return {"fleetsAt": at, "fleets": [{"name": "trial", "installationId": SITE, "installation": "site", "agents": agents}] if there else [],
-            "installationsAt": at + 20, "installations": [{"id": SITE, "name": "site", "available": places}] if places is not None else []}
+            "installationsAt": at + 20, "installations": [{"installationId": SITE, "name": "site", **(place or (TAKEN if state else FREE))}]}
 
 
 def right():
     """What is read of a right run: 14 minutes, one look a minute and Proxmox's exporter every 30 seconds."""
-    looks = [look(0), look(1, places=None), look(2), look(3, "pending", 0), look(4, "starting", 0), look(5, "starting", 0),
-             look(6, "ready", 0), look(7, "running", 0), look(8, "ready", 0), look(9, "ready", 0), look(10, "stopping", 0),
-             look(11, "stopped", 0), look(12, "stopped", 0), look(13), look(14), look(16), look(18), look(19)]
+    looks = [look(0), look(1, place=PAUSED), look(2), look(3, "pending"), look(4, "starting"), look(5, "starting"), look(6, "ready"),
+             look(7, "running"), look(8, "ready"), look(9, "ready"), look(10, "stopping", REPLACED), look(11, "stopped"), look(12, "stopped"),
+             *(look(minute, place=REMOVED, fleet=True) for minute in (13, 14, 16, 18, 19))]
 
     def every(first, last):
         return [float(T0 + s) for s in range(first * 60, last * 60 + 1, 30)]
-    log = [[T0 - 0 + 5, "pod-1", "inventory_reported", 0, 0], [T0 + 330, "pod-1", "operation_result", None, None],
-           [T0 + 600, "pod-2", "starting", None, None], [T0 + 610, "pod-2", "inventory_reported", 1, 1],
-           [T0 + 700, "pod-2", "inventory_reported", 0, 1]]
+    log = [[T0 + 5, "pod-1", "inventory_reported", 0, 0, None], [T0 + 330, "pod-1", "operation_result", None, None, "create-1"],
+           [T0 + 598, "pod-1", "destroy_sent", None, None, "stop-1"], [T0 + 600, "pod-2", "starting", None, None, None],
+           [T0 + 602, "pod-2", "inventory_reported", 1, 1, None], [T0 + 610, "pod-2", "operation_result", None, None, "stop-1"],
+           [T0 + 700, "pod-2", "inventory_reported", 0, 1, None], [T0 + 770, "pod-2", "inventory_reported", 0, 0, None]]
     return {
         "looks": looks,
         "read": {"unread": {}, "log": log,
+                 "recovery": [[T0 + 598.5, "job", "deleting", None, "stop-1", None], [T0 + 599, "job", "recovery", "hit", "stop-1", True]],
                  "vms": [["qemu/9000", every(-5, 19)], ["qemu/9160", every(4, 19)], [VM, every(4, 10)]],
                  "requests": [[[at, 5.0 + (3 if at > T0 + 420 else 0)] for at in every(0, 19)]]},
         "tasks": [{"type": "qmdestroy", "id": "9100", "starttime": T0 + 605, "endtime": T0 + 611, "status": "OK"},
@@ -57,9 +69,14 @@ def right():
         "seen": list(trial.SEEN)}
 
 
-def checked(run):
+def without(run, *events, after=0):
+    """Takes these lines out of the log of the agent, from `after` on."""
+    run["read"]["log"] = [line for line in run["read"]["log"] if line[2] not in events or line[0] < after]
+
+
+def checked(run, limit=trial.READY_SECONDS):
     looks = run["looks"]
-    head = {"site": SITE, "fleet": "trial", "from": T0 - 60, "until": looks[-1]["installationsAt"]}
+    head = {"site": SITE, "fleet": "trial", "from": T0 - 60, "until": looks[-1]["installationsAt"], "readySeconds": limit}
     rows = trial.judge(trial.Run(head, looks, run["read"], run["tasks"], run["seen"], range(9100, 9160)))
     return {f"{row['row']}.{name}": check for row in rows for name, check in row["checks"].items()}
 
@@ -91,23 +108,24 @@ class Judge(unittest.TestCase):
             fleet["agents"] = fleet["agents"] * 2
 
         def slow(run):
-            run["looks"][6:6] = [look(12, "starting", 0)]
+            run["looks"][6:6] = [look(12, "starting")]
             for seen in run["looks"][7:]:
                 seen["fleetsAt"] += 600
                 seen["installationsAt"] += 600
         cases = {
-            "pause.no-fleet-made": at(1, "pending", places=None),
+            "pause.no-fleet-made": at(1, "pending", place=PAUSED),
             "pause.no-vm-made": lambda run: run["read"]["vms"].append(["qemu/9102", [T0 + 90.0]]),
             "create.one-agent-on-the-site": two_agents,
             "ready.ready-in-time": slow,
             "task.local-model-answered": lambda run: run["read"].update(requests=[[[T0 + 60.0 * n, 5.0] for n in range(19)]]),
-            "stop.hub-has-the-evidence": lambda run: [at(m, "held", places=0)(run) for m in (11, 12)] and run["looks"].__delitem__(slice(13, None)),
-            "stop.agent-pod-replaced-once": lambda run: run["read"]["log"].pop(2),
-            "stop.disk-on-its-holder": lambda run: run["read"]["log"][-1].__setitem__(4, 0),
+            "stop.hub-has-the-evidence": lambda run: [at(m, "held")(run) for m in (11, 12)] and run["looks"].__delitem__(slice(13, None)),
+            "stop.agent-pod-replaced-once": lambda run: without(run, "starting"),
+            "stop.recovery-of-this-delete": lambda run: [line.__setitem__(4, "create-1") for line in run["read"]["recovery"]],
+            "stop.disk-on-its-holder": lambda run: run["read"]["log"][-2].__setitem__(4, 0),
             "stop.one-delete-sent": lambda run: run["tasks"].append({**run["tasks"][0], "starttime": T0 + 640}),
-            "remove.slot-free": lambda run: [seen["installations"].clear() for seen in run["looks"][13:]],
+            "remove.slot-free": lambda run: [seen["installations"][0].update(TAKEN) for seen in run["looks"][13:]],
             "remove.no-vm-left": lambda run: run["read"]["vms"][2][1].append(T0 + 13 * 60 + 200.0),
-            "whole-run.agents-log-has-no-alarm": lambda run: run["read"]["log"].append([T0 + 800, "pod-2", "admission_halted", None, None]),
+            "whole-run.agents-log-has-no-alarm": lambda run: run["read"]["log"].append([T0 + 800, "pod-2", "admission_halted", None, None, None]),
         }
         for name, change in cases.items():
             with self.subTest(name):
@@ -153,11 +171,14 @@ class Judge(unittest.TestCase):
             "task.local-model-answered": lambda run: run["read"].update(requests=None),
             "stop.one-delete-sent": lambda run: run.update(tasks=None),
             "stop.agent-pod-replaced-once": lambda run: run["read"].update(log=None),
-            "stop.disk-on-its-holder": lambda run: run["read"].update(log=run["read"]["log"][:3]),
+            "stop.recovery-of-this-delete": lambda run: run["read"].update(log=None),
+            "stop.disk-on-its-holder": lambda run: without(run, "inventory_reported", after=T0 + 610),
+            "remove.slot-free": lambda run: [seen["installations"][0].update(REPLACED) for seen in run["looks"][13:]],
             "remove.no-vm-left": lambda run: run["looks"].__delitem__(slice(14, None)) or run["read"].update(
                 vms=[[name, [at for at in times if at < T0 + 800]] for name, times in run["read"]["vms"]]),
             "whole-run.agents-log-has-no-alarm": lambda run: run["read"].update(log=[]),
             "task.only-the-local-model": lambda run: run["seen"].remove("only-the-local-model"),
+            "task.compose-ran-its-test": lambda run: run["seen"].remove("compose-ran-its-test"),
         }
         for name, change in cases.items():
             with self.subTest(name):
@@ -169,11 +190,78 @@ class Judge(unittest.TestCase):
 
     def test_a_time_that_lies_between_two_looks_is_decided_only_when_both_ends_agree(self):
         def looks(*minutes):
-            return lambda run: run.update(looks=[look(0), look(1, places=None), look(2), look(3, "starting", 0),
-                                                 *(look(m, "starting", 0) for m in minutes[:-1]), look(minutes[-1], "ready", 0)])
+            return lambda run: run.update(looks=[look(0), look(1, place=PAUSED), look(2), look(3, "starting"),
+                                                 *(look(m, "starting") for m in minutes[:-1]), look(minutes[-1], "ready")])
         self.assertEqual(self.after(looks(9, 10))["ready.ready-in-time"], PASSED)
         self.assertEqual(self.after(looks(9, 11))["ready.ready-in-time"], NOT_READ)
         self.assertEqual(self.after(looks(11.5, 12))["ready.ready-in-time"], FAILED)
+        # The limit that the watch was given, and the record says it.
+        for limit, result in ((300, FAILED), (480, NOT_READ), (540, PASSED)):
+            run = right()
+            looks(9, 11)(run)
+            self.assertEqual(checked(run, limit)["ready.ready-in-time"], {"result": result, "why": {"seconds": [360, 540], "limit": limit}})
+
+    def test_a_site_whose_agent_is_replaced_is_no_paused_one(self):
+        self.assertEqual(self.after(lambda run: run["looks"][1]["installations"][0].update(REPLACED))["pause.not-offered-while-paused"], NOT_READ)
+        # Nor does a pause after the run began count for this row, as a person makes one after a fault.
+        def late(run):
+            run["looks"][1] = look(1)
+            run["looks"][12]["installations"][0].update(PAUSED)
+        self.assertEqual(self.after(late)["pause.not-offered-while-paused"], NOT_READ)
+
+    def test_the_slot_is_free_when_nothing_but_the_fleet_and_its_bus_blocks_the_next_start(self):
+        def after(*blockers):
+            return lambda run: [seen["installations"][0].update(said_of_the_site(1, 0, ["fleet-limit"], blockers)) for seen in run["looks"][13:]]
+        for blockers, result in ((("run-limit",), PASSED), ((), PASSED), (("slots-in-use",), FAILED), (("agent-limit",), FAILED),
+                                 (("pending-settlement",), FAILED), (("a-word-this-program-does-not-know",), FAILED)):
+            with self.subTest(blockers):
+                self.assertEqual(self.after(after(*blockers))["remove.slot-free"], result)
+        # The last look that has a count decides, and one without says nothing.
+        self.assertEqual(self.after(lambda run: run["looks"][-1]["installations"][0].update(REPLACED))["remove.slot-free"], PASSED)
+        self.assertEqual(self.after(lambda run: run["looks"][13]["installations"][0].update(TAKEN))["remove.slot-free"], PASSED)
+        # A slot that was never seen taken is not seen freed.
+        self.assertEqual(self.after(lambda run: [seen["installations"][0].update(REPLACED) for seen in run["looks"][3:13]])["remove.slot-free"], NOT_READ)
+
+    def test_a_recovery_that_had_nothing_to_act_on_is_no_failed_clean_up(self):
+        def job(result, operation=None, deleted=False):
+            return [[T0 + 900, "job", "recovery", result, operation, deleted]]
+        for recovery, started, replaced, tied in (
+                (job("no line"), 0, NOT_READ, NOT_READ), ([], 0, NOT_READ, NOT_READ), (None, 0, NOT_READ, NOT_READ),
+                (job("missed", "stop-1"), 0, NOT_READ, PASSED), (job("missed", "stop-1", True), 1, PASSED, PASSED),
+                (job("hit", "stop-1", True), 0, FAILED, PASSED), (job("no line"), 1, PASSED, NOT_READ),
+                # It was stopped before its record, or ended with a fault: what it was about to do is in the line before.
+                (right()["read"]["recovery"][:1], 1, PASSED, PASSED), (right()["read"]["recovery"][:1], 0, NOT_READ, PASSED),
+                ([right()["read"]["recovery"][0], [T0 + 599, "job", "refused", None, None, None]], 1, PASSED, PASSED)):
+            def change(run):
+                run["read"].update(recovery=recovery)
+                if not started:
+                    without(run, "starting")
+            with self.subTest(recovery, started=started):
+                got = self.after(change)
+                self.assertEqual((got["stop.agent-pod-replaced-once"], got["stop.recovery-of-this-delete"]), (replaced, tied))
+        self.assertEqual(self.after(lambda run: run["read"]["log"].append([T0 + 620, "pod-3", "starting", None, None, None]))[
+            "stop.agent-pod-replaced-once"], FAILED)
+
+    def test_the_record_ties_the_recovery_to_the_delete_of_the_runs_vm(self):
+        self.assertEqual(checked(right())["stop.recovery-of-this-delete"]["why"],
+                         {"recovery": "hit", "deleted": True, "operation": "stop-1", "vms": [9100]})
+        for event in ("destroy_sent", "operation_result"):  # one of the two is enough: a pod that is deleted may not get its last line out
+            self.assertEqual(self.after(lambda run: without(run, event))["stop.recovery-of-this-delete"], PASSED)
+        # Nothing but the create's result is left, and that is from before the agent was ready.
+        self.assertEqual(self.after(lambda run: without(run, "destroy_sent", "operation_result", after=T0 + 360))[
+            "stop.recovery-of-this-delete"], NOT_READ)
+
+    def test_the_disk_is_seen_between_the_two_clicks(self):
+        def report(at, volumes, instances=0):
+            return lambda run: run["read"].update(log=sorted([*run["read"]["log"], [T0 + at, "pod-2", "inventory_reported", instances, volumes, None]]))
+        for what, change, result in (
+                ("seen, and Remove right after the last look", report(719, 0), PASSED),
+                ("only reports from after Remove", lambda run: without(run, "inventory_reported", after=T0 + 650) or report(770, 0)(run), NOT_READ),
+                ("a report before Stopped", lambda run: without(run, "inventory_reported", after=T0 + 650) or report(655, 1)(run), NOT_READ),
+                ("the VM is still reported", lambda run: without(run, "inventory_reported", after=T0 + 650) or report(700, 1, 1)(run), FAILED),
+                ("Remove was clicked before a second look", lambda run: run["looks"].pop(12), NOT_READ)):
+            with self.subTest(what):
+                self.assertEqual(self.after(change)["stop.disk-on-its-holder"], result)
 
     def test_the_verdict_is_the_worst_row(self):
         self.assertEqual([trial.worst(r) for r in ([PASSED], [PASSED, NOT_READ], [NOT_READ, FAILED, PASSED])],
@@ -203,17 +291,18 @@ class Reading(unittest.TestCase):
             done = mock.Mock(returncode=code, stderr=said.encode(), stdout=b'{"status": 200, "fleets": [], "installations": []}')
             with self.subTest(code, said=said), mock.patch.object(trial.subprocess, "run", return_value=done) as run, \
                     contextlib.redirect_stderr(io.StringIO()) as err:
-                got, stop = trial.reading()
+                got, stop = trial.reading(SITE)
                 self.assertEqual((stop, run.call_count), (ends, 1 if ends else 2))
                 self.assertEqual(err.getvalue(), said * run.call_count)  # the person reads it, whatever it says
                 self.assertEqual(got["fleets"], [] if code == 0 else None)
                 self.assertNotIn("timeout", run.call_args.kwargs)  # it would kill the call before the admin is taken back
-                self.assertEqual(run.call_args.args[0][2:], ["call", "list-fleets" if ends else "fleet-options"])
+                self.assertEqual(run.call_args.args[0][2:], ["call", "list-fleets"] if ends else ["call", "fleet-readiness", SITE])
 
     def test_the_log_keeps_named_fields_of_the_agents_lines(self):
         streams = [{"stream": {"pod": "p"}, "values": [["2000000000", '{"event":"inventory_reported","instances":0,"volumes":1,"x":"SECRETIVE"}'],
                                                        ["1000000000", "no json"], ["1500000000", '{"event":"starting"}']]}]
-        self.assertEqual(trial.log_lines(streams), [[1.5, "p", "starting", None, None], [2.0, "p", "inventory_reported", 0, 1]])
+        self.assertEqual(trial.log_lines(streams, "instances", "volumes"),
+                         [[1.5, "p", "starting", None, None], [2.0, "p", "inventory_reported", 0, 1]])
         half = {"stream": {"pod": "p"}, "values": [["1", "x"]] * (trial.LOG_LIMIT // 2)}
         self.assertEqual(trial.log_lines([half, {**half, "values": half["values"][1:]}]), [])
         for full in ([{"stream": {}, "values": half["values"] * 2}], [half, half]):  # the limit is of the answer, not of a stream
@@ -229,7 +318,23 @@ class Reading(unittest.TestCase):
             self.assertIn('route="local \\"x\\""', query["query"])
             return [{"metric": {}, "values": [[1, "4"]]}]
         got = trial.sources(0, 9, 'local "x"', get)
-        self.assertEqual(got, {"unread": {"log": "OSError"}, "log": None, "vms": [[VM, [1.0]]], "requests": [[[1.0, 4.0]]]})
+        self.assertEqual(got, {"unread": {"log": "OSError", "recovery": "OSError"}, "log": None, "recovery": None, "vms": [[VM, [1.0]]],
+                               "requests": [[[1.0, 4.0]]]})
+
+    def test_each_log_is_asked_for_by_its_own_name_and_keeps_its_own_fields(self):
+        logs = {'{namespace="relay-vm-agent",app="relay-vm-agent"}': {
+                    "event": "destroy_sent", "operationId": "stop-1", "instances": 1, "volumes": 2, "x": "SECRETIVE"},
+                '{namespace="relay-vm-agent",app="relay-vm-agent-recovery"}': {
+                    "event": "recovery", "result": "hit", "operation": "stop-1", "deleted": True, "uid": "SECRETIVE"}}
+
+        def get(base, path, **query):
+            if base != trial.where()[1]:
+                return []
+            self.assertEqual((path, query["start"], query["end"]), ("/loki/api/v1/query_range", 5 * 10**9, 9 * 10**9))
+            return [{"stream": {"pod": "p"}, "values": [["6000000000", json.dumps(logs[query["query"]])]]}]
+        got = trial.sources(5, 9, "local", get)
+        self.assertEqual(got, {"unread": {}, "vms": [], "requests": [], "log": [[6.0, "p", "destroy_sent", 1, 2, "stop-1"]],
+                               "recovery": [[6.0, "p", "recovery", "hit", "stop-1", True]]})
 
     def test_the_two_sources_are_where_the_cluster_has_them(self):
         """The control planes move to another network, one after the other: the address is the one in the cluster's own file."""
@@ -249,23 +354,54 @@ class Commands(unittest.TestCase):
         self.dir = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         for number in (signal.SIGINT, signal.SIGTERM):
             self.addCleanup(signal.signal, number, signal.getsignal(number))
-        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.out = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.err = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
-    def watch(self, looks, stop=False, minutes=40, during=lambda: None):
+    def watch(self, looks, stop=False, minutes=40, during=lambda: None, log=lambda *_: []):
         clock, looks = [T0 - 5.0], iter(looks)
 
-        def one():
+        def one(site):
+            self.assertEqual(site, SITE)
             during()
             seen = next(looks)
             clock[0] = max(clock[0], seen["installationsAt"])
             return seen, stop
-        a = argparse.Namespace(site=SITE, fleet="trial", out=str(self.dir / "w"), minutes=minutes, every=10)
-        return trial.watch(a, one, lambda s: clock.__setitem__(0, clock[0] + s), lambda: clock[0])
+        a = argparse.Namespace(site=SITE, fleet="trial", out=str(self.dir / "w"), minutes=minutes, every=10, ready_seconds=470)
+        return trial.watch(a, one, log, lambda s: clock.__setitem__(0, clock[0] + s), lambda: clock[0])
+
+    def test_the_watch_says_once_when_remove_may_be_clicked(self):
+        """After the agent reported the disk between two looks that say stopped, and not when its log was not read."""
+        lines, asked = right()["read"]["log"], []
+
+        def log(start, end):
+            asked.append((start - T0, end - T0))
+            if len(asked) == 1:
+                raise AttributeError("no answer of Loki")
+            return [line for line in lines if start <= line[0] < end]
+        states = [(9, "ready"), (10, "stopping"), (11, "stopped"), (11.5, "stopped"), (11.6, "stopped"), (12, "stopped"), (12.5, "stopped")]
+        self.assertEqual(self.watch([look(minute, state) for minute, state in states], minutes=13, log=log), 1)
+        self.assertEqual(asked, [(660, 690), (660, 696), (660, 720)])
+        told = [line.strip() for line in self.out.getvalue().splitlines() if "Remove" in line]
+        self.assertEqual(told, ["the agent's log could not be read (AttributeError): do not click \"Remove\" yet",
+                                "the agent has not reported the disk yet: do not click \"Remove\" yet",
+                                "the disk is on its holder: \"Remove\" may be clicked now"])
+
+    def test_the_limit_of_ready_is_given_before_the_run_begins(self):
+        argv = ["watch", "--site", SITE, "--fleet", "trial", "--out", "x"]
+        with mock.patch.object(trial, "watch", side_effect=lambda a: a.ready_seconds):
+            self.assertEqual([trial.main(argv), trial.main([*argv, "--ready-seconds", "600"])], [480, 600])
+        with self.assertRaises(SystemExit):
+            trial.main(["record", "--in", "x", "--out", "y", "--route", "local", "--ready-seconds", "600"])
 
     def test_the_watch_ends_some_minutes_after_the_agent_is_gone_and_its_file_is_judged(self):
         run = right()
         self.assertEqual(self.watch([*run["looks"], *(None for _ in range(3))]), 0)
+        said = [line.split(" ", 1)[1] for line in self.out.getvalue().splitlines() if "Remove" not in line]
+        self.assertEqual([said[i] for i in (0, 1, 2, 6, 10, 13)], [
+            "agent: none offered", "agent: none not offered: cluster-not-ready", "agent: none offered",
+            "agent: ['ready'] not offered: fleet-limit, agent-limit, slots-in-use",
+            "agent: ['stopping'] not offered: independent-admission-unavailable",
+            "agent: none not offered: fleet-limit, general-bus-required"])
         (self.dir / "tasks").write_text(json.dumps(run["tasks"]))
         argv = ["record", "--in", str(self.dir / "w"), "--out", str(self.dir / "r"), "--route", "local", "--tasks", str(self.dir / "tasks")]
         seen = [part for name in trial.SEEN for part in ("--seen", name)]
@@ -273,6 +409,7 @@ class Commands(unittest.TestCase):
             self.assertEqual(trial.main(argv + seen), 0)
             got = json.loads((self.dir / "r").read_text())
             self.assertEqual((got["verdict"], [row["row"] for row in got["rows"]]), (PASSED, [name for name, _ in trial.ROWS]))
+            self.assertEqual((got["readySeconds"], got["onlyInCi"]), (470, [*trial.ONLY_IN_CI]))  # the limit is the one of the watch
             self.assertEqual(trial.main(argv + seen), 2)  # a record is never written over
             argv[4] = str(self.dir / "r2")
             self.assertEqual(trial.main(argv), 1)
@@ -301,7 +438,7 @@ class Commands(unittest.TestCase):
             code = trial.main(["record", "--in", str(self.dir / "w"), "--out", str(self.dir / "r"), "--route", "local", *tasks])
         return code, self.err.getvalue(), (self.dir / "r").exists()
 
-    HEAD = {"site": SITE, "fleet": "trial", "from": T0}
+    HEAD = {"site": SITE, "fleet": "trial", "from": T0, "readySeconds": 480}
 
     def test_a_file_of_another_form_is_refused(self):
         """With 2, without a record, and before Loki or Prometheus is asked."""
@@ -322,9 +459,11 @@ class Commands(unittest.TestCase):
                       change(fleets=""), change(installations=[1]), change(installations={}), change(installations=False),
                       change(fleet={"name": 7}), change(fleet={"installationId": None}), change(fleet={"installation": [1]}),
                       change(fleet={"agents": 7}), change(fleet={"agents": None}), change(fleet={"agents": {}}), change(fleet={"agents": [1]}),
-                      change(agent={"state": 7}), change(agent={"template": None}), change(place={"id": 7}), change(place={"available": "1"}),
-                      change(place={"available": True}), *([{**self.HEAD, name: value}, look(0)] for name, value in (
-                          ("from", "x"), ("from", True), ("from", None), ("from", -endless), ("site", 7), ("fleet", None)))):
+                      change(agent={"state": 7}), change(agent={"template": None}), change(place={"installationId": 7}), change(place={"capacity": "1"}),
+                      change(place={"availableForNewFleet": True}), change(place={"newFleetBlockers": None}), change(place={"newFleetBlockers": "x"}),
+                      change(place={"firstAgentBlockers": [7]}), *([{**self.HEAD, name: value}, look(0)] for name, value in (
+                          ("from", "x"), ("from", True), ("from", None), ("from", -endless), ("site", 7), ("fleet", None), ("readySeconds", "480"),
+                          ("readySeconds", None), ("readySeconds", endless)))):
             with self.subTest(lines):
                 code, said, left = self.record(*lines, read=read)
                 self.assertEqual((code, left), (2, False))
@@ -347,13 +486,14 @@ class Commands(unittest.TestCase):
         """The last look of a watch that had to end has no `installations`, and a call without an answer leaves None."""
         first = look(0)
         for last in ({"fleetsAt": T0 + 60, "fleets": None, "fleetsUnread": "exit 3"}, {"fleetsAt": T0 + 60}, {"fleetsAt": T0 + 60.5, "fleets": []},
-                     {**look(1), "installations": None, "installationsUnread": "no list"}, {**look(1), "installations": [{"id": SITE, "available": None}]}):
+                     {**look(1), "installations": None, "installationsUnread": "no list"}, look(1, place=PAUSED)):
             with self.subTest(last):
                 code, said, left = self.record(self.HEAD, first, last)
                 self.assertEqual((code, said, left), (1, "", True))
 
     def test_only_a_record_asks_where_the_cluster_is(self):
-        """The import, `--help` and the watch do without that file. A record without it ends with 2 and names it."""
+        """The import, `--help` and the watch do without that file, also when the watch cannot ask for the disk then. A record without it
+        ends with 2 and names it."""
         alone = subprocess.run([sys.executable, "-B", "-c", "import sys, relay_agent_trial_check; "
                                 "sys.exit(any(name in sys.modules for name in ('relay_agent_network_rows', 'agent_pins')))"],
                                cwd=ROOT / "scripts", check=False)
@@ -362,7 +502,8 @@ class Commands(unittest.TestCase):
             with self.assertRaises(SystemExit) as ended:
                 trial.main(["--help"])
             self.assertEqual(ended.exception.code, 0)
-            self.assertEqual(self.watch([look(m) for m in range(9)], minutes=5), 1)
+            self.assertEqual(self.watch([look(m, "stopped") for m in range(9)], minutes=5, log=trial.agent_log), 1)
+            self.assertIn("could not be read (ValueError)", self.out.getvalue())
             code, said, left = self.record(self.HEAD, look(0), read=trial.sources)
         self.assertEqual((code, left, len(said.splitlines())), (2, False, 1), said)
         self.assertIn("where Prometheus and Loki are: kubernetes/infra/not-there.tf: cannot be read", said)

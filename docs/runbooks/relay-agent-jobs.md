@@ -646,9 +646,19 @@ It runs where `scripts/relay-operator.py` runs, and needs no login of its own.
 python scripts/relay_agent_trial_check.py watch --site <installation id> --fleet <name of the new fleet> --out run2.jsonl
 ```
 
-Start it before the first click. It prints one line for each look at the hub. **Wait for its line between two clicks**: the
-pause has to be seen (`not offered`) before it is ended, and the site has to be offered again before the fleet is made. Each
-look is two calls of `relay-operator.py`, and each of them gives the automation identity admin and takes it back. When that
+Start it before the first click. It prints one line for each look at the hub: the agent's state, and whether the site is
+`offered` or what the hub names against it. **Wait for its line between two clicks**:
+
+- the pause has to be seen (`not offered: cluster-not-ready`) before it is ended, and the site has to be `offered` again before the
+  fleet is made. With the agent there the site is full, so `not offered` is right then, with other names;
+- **click "Remove" only after the line `the disk is on its holder: "Remove" may be clicked now`.** It comes in the second look that says
+  `stopped`, or in a later one. Without it the record has no word of the disk between the two clicks, and nothing brings that
+  back. When the log cannot be read, the line says so and the next look asks again. The hard end of the run goes before this.
+
+`--ready-seconds` is another limit for "ready by minute 10" than eight minutes, when the plan got one. It belongs to the watch, so it
+stands before the run begins, and the record names it.
+
+Each look is two calls of `relay-operator.py`, and each of them gives the automation identity admin and takes it back. When that
 cannot be confirmed the watch ends at once and says so. It does the same when a call did not take the admin back because its
 Lease was not surely its own any more: then run `relay-operator.py revoke`, but only once the Lease is free (`relay.md`). Only
 one such call runs at a time: another call of the operator during a look, such as the pause of the site, is refused with exit
@@ -661,17 +671,24 @@ python scripts/relay_agent_trial_check.py record --in run2.jsonl --out run2.json
   --tasks deletes.json --seen <name> ...
 ```
 
-This reads the log of the site's agent, Proxmox's list of VMs and the Router's counter for that time, from Loki and
-Prometheus, and judges. It may be asked again; a record is never written over.
+This reads the log of the site's agent and of the Job that deletes its pod (`relay-agent-runtime.md`, "Run 2"), Proxmox's list of VMs
+and the Router's counter for that time, from Loki and Prometheus, and judges. It may be asked again; a record is never written over.
 
 - **A check is `passed`, `failed` or `not read`, and only a run in which everything passed has passed.**
 - `--tasks` is Proxmox's list of the deletes, for "exactly one delete was sent". No log or metric has it. Whoever may read
   the host saves it: `pvesh get /nodes/<node>/tasks --typefilter qmdestroy --output-format json`.
 - `--seen` is for what only the person sees, once for each: `refused-cluster-not-ready`,
-  `approval-names-site-image-no-limit`, `answer-holds-the-change`, `only-the-local-model` (the Router's own list of
-  requests of this agent's key; the counter in Prometheus has no key). The record says that a person said it.
-- `ready-in-time` counts eight minutes from the last look without the agent. When the true time lies between two looks and
-  the limit too, it is `not read`.
+  `approval-names-site-image-no-limit`, `compose-ran-its-test` (the task's `docker compose up` and its test ended well),
+  `answer-holds-the-change`, `only-the-local-model` (the Router's own list of requests of this agent's key; the counter in
+  Prometheus has no key). The record says that a person said it.
+- `ready-in-time` counts eight minutes, or `--ready-seconds`, from the last look without the agent. When the true time lies between
+  two looks and the limit too, it is `not read`.
+- `recovery-of-this-delete` holds the operation of the Job's record against the one that the site's agent logged for the delete
+  between "Stop" and `stopped`. Another operation is `failed`: the Job's one deletion went to another remove. A Job that found no
+  line to act on, or none at all, is `not read`, here and in `agent-pod-replaced-once`: no clean-up failed, and none was seen.
+- `slot-free` holds against the slot whatever the hub names, except the limit of fleets, the general channel and the spent uses of the
+  policy: the fleet stays when its agent is removed.
+- `onlyInCi` lists what no live run shows.
 
 ## The change notice
 

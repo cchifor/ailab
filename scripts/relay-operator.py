@@ -16,8 +16,9 @@
                                      # surprise, one JSON line per item in NEW_FILE
 
 `call` OPs are relay-admin-call.py's allowlist (me, list-installations, get-installation ID, list-fleets, fleet-options,
-enrollment-token ID [--ttl S], list-agent-keys [--match TEXT], revoke-agent-key ID --expect-name NAME
-[--expect-host HOST], get-holder-observation CONNECTOR, retire-holder-observation CONNECTOR
+fleet-readiness ID, enrollment-token ID [--ttl S], list-agent-keys [--match TEXT],
+revoke-agent-key ID --expect-name NAME [--expect-host HOST], get-holder-observation CONNECTOR,
+retire-holder-observation CONNECTOR
 --holder --journal --observed-at --reason --operation-id, revoke-launch-profile ID REVISION --expect-name,
 revoke-router-binding ID --expect-name --expect-route --expect-revision [--expect-host] [--operation-id],
 list-hosts [--match TEXT], delete-host ID --expect-name NAME --expect-revision N --expect-last-seen TEXT|null
