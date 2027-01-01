@@ -202,7 +202,9 @@ kubectl --context admin@ai -n monitoring logs -l app.kubernetes.io/name=alloy --
    relying on the store within about two minutes, not only when the last time has run out. If there is no `closed_at`
    (the interim rule is there), nothing has to be emptied.
 2. Take the gateway away (above), then revert the commit that added the policy. Flux removes the policy, and every caller
-   works as before. A stopped check leaves its namespace, its rights and the ConfigMap behind; the operator's commands
-   remove them after the merge.
+   works as before. The revert also deletes the Flux Kustomization `log-store-check`, and Flux then removes what it
+   applied: the check, its namespace and its rights. The ConfigMap `strive-ailab/failure-source` stays
+   (`prune: disabled`), because the platform's reader mounts it; after step 1 it holds no time. Without step 1 its last
+   time runs out within 30 minutes.
 
 The operator has the commands, also for the case that cannot wait for the merge of the revert.
