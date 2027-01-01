@@ -68,8 +68,9 @@ NOTHING = {"version": 1, "epoch": 0}
 FILES = (policy.REQUEST, policy.SIGNED, policy.PUBLIC, policy.APPROVALS)
 MAX_BYTES = 256 * 1024
 #: The settings of the key, as the provision Job makes it. OpenBao says each of them of every key. An imported one was made elsewhere, so
-#: somebody else can have it.
-KEY = {"type": "ed25519", "exportable": False, "allow_plaintext_backup": False, "deletion_allowed": False, "imported_key": False}
+#: somebody else can have it. One that renews itself has another public half one day than the committed one; 0 seconds is never.
+KEY = {"type": "ed25519", "exportable": False, "allow_plaintext_backup": False, "deletion_allowed": False, "imported_key": False,
+       "auto_rotate_period": 0}
 
 Refusal = host.Refusal
 

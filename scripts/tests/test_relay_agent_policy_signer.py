@@ -371,7 +371,7 @@ class Sign(unittest.TestCase):
     def test_a_key_that_is_not_the_committed_one_signs_nothing(self):
         self.approve(sample.request())
         for setting, value in (("exportable", True), ("allow_plaintext_backup", True), ("deletion_allowed", True), ("imported_key", True),
-                               ("type", "ecdsa-p256")):
+                               ("type", "ecdsa-p256"), ("auto_rotate_period", 2592000)):
             self.bao.key = {setting: value}
             self.refuses(f"has another {setting} than the provision Job gives it", [self.LOGIN, self.KEY])
         # Somebody turned it: the newest version has another half.
