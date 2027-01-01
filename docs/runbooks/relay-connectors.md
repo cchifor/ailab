@@ -89,6 +89,10 @@ still has v0.31.3 works with the new hub.
    `"version": "0.31.4"`. `systemctl --user show relay-connector-<UUID>.service -p KillMode` says `KillMode=mixed`, and
    the tmux server is the one noted.
 
+   **The next worker begins only when all of this holds.** Otherwise stop, and converge no other worker: the connector
+   does not come back, it reports another version, or the tmux server is another one. In the last case look at the
+   agents on this worker first. Their sessions ended, also when the old names and screens are there again.
+
 Detaching and suspending inside a Full tmux view are not tried on a worker: a fault there ends every session on it. They
 are tried with the released file in a container with the workers' tmux, before the first worker is converged.
 
