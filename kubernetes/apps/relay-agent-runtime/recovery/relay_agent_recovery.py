@@ -6,16 +6,19 @@ agent finishes a delete that the one before it has sent, and sends no second one
 when Proxmox has accepted the delete, which the agent logs as `destroy_sent`, and ends with its evidence.
 
 THE EVIDENCE is the line `operation_result` of this operation with the `outcome` `succeeded`, and nothing else: the VM is gone. The same
-operation can have other ends before and after `destroy_sent`. The agent gets a delete for thirty seconds at a time, and when they are over
-it writes `unknown` with the code `offer-expired`, and goes on with the next offer. `failed` and `refused` do not say that the VM is gone
-either (relay, packages/vm-agent/README.md). So none of these keeps the pod, and none makes a miss of a hit.
+operation can have other ends before and after `destroy_sent`. The deletion of the pod makes one itself: its stop signal ends the agent's
+wait for the delete, and the agent writes `unknown` with the code `executor-fault` before it exits. And the agent gets a delete for thirty
+seconds at a time: when they are over it can write `unknown` with the code `offer-expired`, and goes on with the next offer. `failed` and
+`refused` do not say that the VM is gone either (relay, packages/vm-agent/README.md). So none of these keeps the pod, and none makes a miss
+of a hit.
 
 WHAT IT DOES, ONCE. It follows the log of the agent's pod from its own start on. At the first `destroy_sent` it asks for that pod's
 deletion, by name AND uid, with a grace of one second, and never for another one. The Deployment starts the replacement. The line
 `deleting` comes before the request, with the pod and the operation: a Job that is stopped there has said what it was about to send.
 
 ONE RECORD at the end, as a JSON line `recovery` with a `result`:
-    hit          the pod went before its evidence was there
+    hit          the pod went before its evidence was there. It does not say that the delete was sent once: the check `one-delete-sent`
+                 of scripts/relay_agent_trial_check.py does
     missed       the evidence came first, the pod had gone without this Job, or the time was over between the line and the deletion.
                  `deleted` says whether the Job's deletion was taken
     no line      the time was over and the line did not come. No pod was deleted

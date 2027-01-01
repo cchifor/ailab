@@ -35,8 +35,11 @@ def result(outcome, operation=DELETE, **more):
 
 
 EXPIRED = result("unknown", code="offer-expired")
-# Every end of a delete that does not say that the VM is gone (relay, packages/vm-agent/executor.ts, `halted`).
-OTHER_ENDS = (EXPIRED, result("unknown", code="operation-unresolved"), result("failed", code="operation-failed"),
+# What the agent writes when its pod is deleted while it waits for the end of a delete: the stop signal ends the wait (relay,
+# packages/vm-agent/daemon.ts, `sleep`; tests/vm-agent-daemon.test.ts has the same for a create).
+STOPPED = (result("unknown", code="executor-fault"), '{"event":"admission_halted","code":"stopped"}', '{"event":"exited","code":"stopped"}')
+# Ends of a delete that do not say that the VM is gone, at least one of each such outcome (relay, packages/vm-agent/executor.ts).
+OTHER_ENDS = (EXPIRED, STOPPED[0], result("unknown", code="operation-unresolved"), result("failed", code="operation-failed"),
               result("refused", code="provider-unobservable"))
 
 
@@ -79,6 +82,10 @@ class TheEvidence(unittest.TestCase):
         """The lines are those of the stop. They are of another operation, also the one that says `succeeded`."""
         self.assertEqual(run(A_SLOW_GUEST), (self.HIT, 1))
 
+    def test_the_end_that_the_deletion_itself_makes_is_a_hit(self):
+        """The pod is deleted while the agent waits for the end of the delete, and its last lines still get out."""
+        self.assertEqual(run(A_SLOW_GUEST, after=STOPPED), (self.HIT, 1))
+
     def test_an_offer_of_the_delete_that_ran_out_before_the_line_keeps_no_pod(self):
         """The agent takes the workspace disk off before the delete. When that takes longer than one offer, its end is `unknown`."""
         for end in OTHER_ENDS:
@@ -91,6 +98,11 @@ class TheEvidence(unittest.TestCase):
                 self.assertEqual(run(A_SLOW_GUEST, [end]), (self.HIT, 1))
             with self.subTest(end, when="after the deletion"):
                 self.assertEqual(run(A_SLOW_GUEST, after=[end]), (self.HIT, 1))
+
+    def test_the_end_of_another_operation_is_no_evidence_after_the_line(self):
+        other = result("succeeded", STOP)
+        self.assertEqual(run(A_SLOW_GUEST, [other]), (self.HIT, 1))
+        self.assertEqual(run(A_SLOW_GUEST, after=[other]), (self.HIT, 1))
 
     def test_the_vm_is_gone_before_the_deletion(self):
         for lines in ([result("succeeded")], [EXPIRED, result("succeeded")]):
