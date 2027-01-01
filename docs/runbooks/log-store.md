@@ -93,9 +93,11 @@ kubectl --context admin@ai -n monitoring logs -l app.kubernetes.io/name=alloy --
 
 **How.**
 
-1. Empty `closed_at` first, with the check stopped so that it writes no new time. The platform's failure reader then stops
-   relying on the store within about two minutes, not only when the last time has run out. If there is no `closed_at`
-   (the interim rule is there), nothing has to be emptied.
+1. Empty `closed_at` first, with the check stopped so that it writes no new time. Stopped means the Deployment
+   annotated `kustomize.toolkit.fluxcd.io/reconcile=disabled` first, then scaled to 0: without the annotation Flux scales
+   it back up at its next reconcile (a `kubectl patch` of `suspend` on the Kustomization is undone the same way). The
+   platform's failure reader then stops relying on the store within about two minutes, not only when the last time has
+   run out. If there is no `closed_at` (the interim rule is there), nothing has to be emptied.
 2. Revert the commit that added the policy. Flux removes the policy, and every caller works as before. The revert also
    deletes the Flux Kustomization `log-store-check`, and Flux then removes what it applied: the check, its namespace and
    its rights. The ConfigMap `strive-ailab/failure-source` stays (`prune: disabled`), because the platform's reader
