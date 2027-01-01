@@ -630,24 +630,29 @@ def suite(root):
 
 
 # What the long tests take along the whole path on a runner, four at once, all runs of a test together, in seconds. Only the
-# sharing hangs on it: a wrong number makes one part longer, and no test is lost. Measured on 27 December 2026, in three parts.
+# sharing hangs on it: a wrong number makes one part longer, and no test is lost. Each log ends with the numbers of its part. These
+# are the medians of five whole green runs of 1 January 2027, in five parts. A part takes a quarter of its sum and about two minutes.
 SECONDS = {
-    "test_relay_agent_owner_bootstrap": 5789,
-    "test_relay_agent_vm_job": 5076,
-    "test_relay_agent_plan_review": 4128,
-    "test_relay_agent_host_pull": 3019,
-    "test_relay_agent_site": 2109,
-    "test_relay_agent_guest_units": 1976,
-    "test_relay_agent_host_run": 1903,
-    "test_relay_agent_sdn_guard": 1534,
-    "test_relay_agent_iac_manifests": 831,
-    "test_relay_agent_iac_provision": 677,
-    "test_relay_agent_pairing": 631,
-    "test_relay_agent_guards": 381,
-    "test_relay_agent_vm_image": 330,
-    "test_relay_agent_network_change_alert": 230,
+    "test_relay_agent_vm_job": 5844,
+    "test_relay_agent_owner_bootstrap": 4419,
+    "test_relay_agent_plan_review": 3812,
+    "test_relay_agent_site": 3520,
+    "test_relay_agent_host_run": 2892,
+    "test_relay_agent_guest_units": 2496,
+    "test_relay_agent_host_pull": 2015,
+    "test_relay_agent_sdn_guard": 1333,
+    "test_relay_agent_iac_manifests": 884,
+    "test_relay_agent_pairing": 715,
+    "test_relay_agent_guards": 550,
+    "test_relay_agent_iac_provision": 530,
+    "test_relay_agent_ci_workflows": 363,
+    "test_relay_agent_vm_image": 294,
+    "test_relay_agent_network_change_alert": 247,
+    "test_relay_agent_outer_filter": 202,
+    "test_tofu_controller": 126,
+    "test_relay_agent_vm_build_vm": 125,
 }
-OTHER = 100  # a test that is not named above: a short one, or a new one
+OTHER = 20  # a test that is not named above: a short one, or a new one. The 33 short ones take 19 seconds each on average
 
 
 def share(names, seconds, part, parts):
