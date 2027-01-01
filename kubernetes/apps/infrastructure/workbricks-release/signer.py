@@ -4,8 +4,9 @@
 It runs as the Job of CronJob workbricks-image-signer (signer-cronjob.yaml), as ServiceAccount
 workbricks-image-signer, and never builds or runs Workbricks code beyond the pinned signing command. Each run:
 
-  1. reads the forge as the reader (C6), refuses unless that credential can read cchifor/workbricks but neither push
-     to it nor administer it, and refuses unless main's protection is no weaker than PROTECTION;
+  1. reads the forge as the reader (C6), over TLS verified against the ailab CA only (FORGE_URL, FORGE_CACERT),
+     refuses unless that credential can read cchifor/workbricks but neither push to it nor administer it, and refuses
+     unless main's protection is no weaker than PROTECTION;
   2. lists the newest LOOKBACK push runs of Workbricks' release.yml on main whose job `build` succeeded, and takes
      their IMAGE/MANIFEST lines (exactly one pair per unit, in UNITS order). Every listing is read to its end (listing):
      a page shorter than asked for is not the end;
@@ -175,10 +176,15 @@ class Forge:
     """Read-only Gitea access as the reader C6 (workbricks-release-reader, a token of scope read:repository only).
     The token never leaves this object."""
 
-    def __init__(self, base: str, token: str, opener=None):
+    def __init__(self, base: str, token: str, opener=None, cafile=None):
         self._api = base.rstrip("/") + "/api/v1"
         self._token = token
-        self._open = (opener or urllib.request.build_opener(_NoRedirect)).open
+        # TLS verified against `cafile` alone (the ailab CA, which signed the forge's in-cluster listener; a context
+        # given a cafile loads no system CA), the system CAs when None. An http base is for the tests' local servers
+        # only: main() refuses one before the token is read.
+        self._ctx = ssl.create_default_context(cafile=cafile)
+        self._open = (opener or urllib.request.build_opener(_NoRedirect,
+                                                            urllib.request.HTTPSHandler(context=self._ctx))).open
         # The repository answer carries the caller's own permissions on it (read:repository suffices; GET /user would
         # need read:user). A site admin reads admin: true on every repository, a writer push: true; both are refused.
         repo = self.api(f"/repos/{WORKBRICKS}")
@@ -672,7 +678,13 @@ def main() -> int:
         keys_dir = Path(e.get("SIGNER_KEYS", "/signer/keys"))
         key_paths = [keys_dir / f for f in KEY_FILES.values()]
         pinned = {k: pem_der((keys_dir / f).read_text(encoding="utf-8")) for k, f in KEY_FILES.items()}
-        forge = Forge(e["FORGE_URL"], Path(e["FORGE_TOKEN_FILE"]).read_text(encoding="utf-8").strip())
+        # The reader's token travels in every request, and what the forge answers decides what is signed: never over a
+        # channel the LAN could read or rewrite (ADR 0051, R7; docs/runbooks/workbricks-cell.md, condition 8).
+        require(e["FORGE_URL"].startswith("https://"), f"FORGE_URL {e['FORGE_URL']!r} is not https: the forge is read "
+                "over TLS only")
+        require(bool(e.get("FORGE_CACERT")), "FORGE_CACERT is not set: the forge is verified against the ailab CA only")
+        forge = Forge(e["FORGE_URL"], Path(e["FORGE_TOKEN_FILE"]).read_text(encoding="utf-8").strip(),
+                      cafile=e["FORGE_CACERT"])
 
         def sign_run(plan: dict, unsigned: list) -> list:
             require(e.get("PUBLISH_REGISTRY") == PUBLISH_REGISTRY,

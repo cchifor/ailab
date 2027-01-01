@@ -439,12 +439,21 @@ hold. Re-suspend it (`suspend: true`, a reviewed change) if one stops holding:**
    finds that release signed (`"skipped"`, its verifies pass) and exits 0. Condition 6 covers cosign's part of this
    (sign, attest and the verifies with every other packet dropped); this one adds the signer's own forge, registry
    and vault calls and the policy's real destinations. The unsuspend PR records both JSON lines.
-8. The signer reads the forge over an authenticated, encrypted channel: TLS to the forge (`FORGE_URL` on https,
-   verified against the ailab CA), or Cilium's WireGuard encryption of pod traffic. Today it reads runs, job logs,
-   PRs, reviews and main's branch protection from `http://gitea-http.gitea.svc.cluster.local:3000` in plain HTTP,
-   with the C6 token in the request. Pod traffic between nodes crosses the LAN unencrypted, so L2 access to the
-   nodes' segment (`192.168.0.0/23`, one L2 segment, `docs/network-plan.md`) is enough for a man in the middle: it
-   could present an unreviewed run as reviewed, and the signer would sign it (ADR 0051, R7).
+8. The signer reads the forge over an authenticated, encrypted channel: TLS to the forge, verified against the ailab
+   CA. Pod traffic between nodes crosses the LAN unencrypted (Cilium runs without encryption), so a plain-HTTP read
+   with the C6 token in the request would let anyone with L2 access to the nodes' segment present an unreviewed run
+   as reviewed, and the signer would sign it (ADR 0051, R7). The signer reads runs, job logs, PRs, reviews and main's
+   branch protection from the forge's in-pod TLS listener, `https://gitea-tls.gitea.svc.cluster.local:3443`
+   (`apps/gitea/internal-tls.yaml`, ailab#3025: a Caddy sidecar in the forge's pod with a certificate from
+   ClusterIssuer `ailab-ca`, proxying to the pod's loopback), with `FORGE_CACERT` the ailab root
+   (`ansible/roles/openbao_agent/files/ailab-root-ca.crt`; the CronJob mounts the ca.crt of a certificate the same
+   issuer made). `signer.py` refuses an http `FORGE_URL` or an empty `FORGE_CACERT` before it reads the token, and
+   trusts no system CA; the egress reaches the forge's pods on 3443 only. Check the listener before the signer
+   depends on it: `$K -n gitea get certificate gitea-tls` is Ready; with `$K -n gitea port-forward svc/gitea-tls
+   3443:3443` running, `curl -sS --cacert ansible/roles/openbao_agent/files/ailab-root-ca.crt --resolve
+   gitea-tls.gitea.svc.cluster.local:3443:127.0.0.1 -o /dev/null -w '%{http_code}\n'
+   https://gitea-tls.gitea.svc.cluster.local:3443/api/healthz` answers 200, and the same without `--cacert` fails
+   verification.
 9. ConfigMaps in `workbricks-release` come only from Flux (VAP `workbricks-release-configmaps`; `kube-root-ca.crt`
    also from the controller-manager's root-ca-cert-publisher): the signer's code and pinned keys are a ConfigMap,
    so whoever writes one there chooses what runs with the signing token. Check it is live: this must be refused

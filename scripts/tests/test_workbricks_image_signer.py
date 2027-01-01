@@ -794,7 +794,7 @@ class Manifests(unittest.TestCase):
             {"to": [peer("openbao", **{"app.kubernetes.io/name": "openbao", "component": "server"})],
              "ports": [{"port": 8200, "protocol": "TCP"}]},
             {"to": [peer("gitea", **{"app.kubernetes.io/name": "gitea", "app.kubernetes.io/instance": "gitea"})],
-             "ports": [{"port": 3000, "protocol": "TCP"}]},
+             "ports": [{"port": 3443, "protocol": "TCP"}]},
             # the registry LXC on Home and, for C2's move, on the Infra VLAN (same host number)
             {"to": [{"ipBlock": {"cidr": "192.168.0.36/32"}}, {"ipBlock": {"cidr": "192.168.2.36/32"}}],
              "ports": [{"port": 443, "protocol": "TCP"}]},
@@ -802,7 +802,42 @@ class Manifests(unittest.TestCase):
         # The pod's endpoints are those destinations.
         env = {e["name"]: e["value"] for e in self.pod["containers"][0]["env"]}
         self.assertEqual((env["FORGE_URL"], env["VAULT_ADDR"]),
-                         ("http://gitea-http.gitea.svc.cluster.local:3000", "https://openbao.openbao.svc:8200"))
+                         ("https://gitea-tls.gitea.svc.cluster.local:3443", "https://openbao.openbao.svc:8200"))
+        self.assertEqual(env["FORGE_CACERT"], env["VAULT_CACERT"], "the forge is verified against the ailab CA")
+
+    def test_the_forge_is_the_tls_listener_the_ailab_ca_certified(self):
+        """Condition 8: FORGE_URL is the forge's in-pod TLS listener (apps/gitea/internal-tls.yaml, ailab#3025): its
+        certificate names FORGE_URL's host alone and comes from ClusterIssuer ailab-ca, the issuer of the certificate
+        whose ca.crt FORGE_CACERT reads, so the signer trusts exactly the CA that certified the listener. The Service
+        answers on FORGE_URL's port and selects the pods the egress rule reaches."""
+        gitea = [d for d in yaml.safe_load_all((ROOT / "kubernetes" / "apps" / "apps" / "gitea" / "internal-tls.yaml")
+                                               .read_text(encoding="utf-8")) if d]
+        cert = [d for d in gitea if d["kind"] == "Certificate"][0]
+        svc = [d for d in gitea if d["kind"] == "Service"][0]
+        c = self.pod["containers"][0]
+        env = {e["name"]: e["value"] for e in c["env"]}
+        url = signer.urllib.parse.urlsplit(env["FORGE_URL"])
+        self.assertEqual((url.scheme, url.path), ("https", ""))
+        self.assertEqual(cert["spec"]["dnsNames"], [url.hostname])
+        self.assertEqual(url.hostname, f"{svc['metadata']['name']}.{svc['metadata']['namespace']}.svc.cluster.local")
+        self.assertEqual([p["port"] for p in svc["spec"]["ports"]], [url.port])
+        ailab_ca = {"name": "ailab-ca", "kind": "ClusterIssuer", "group": "cert-manager.io"}
+        self.assertEqual(cert["spec"]["issuerRef"], ailab_ca)
+        # FORGE_CACERT is ca.crt of the Secret mounted at its directory, which a credentials-unit Certificate from the
+        # same issuer makes (cert-manager writes the issuing CA there: for ailab-ca, the ailab root).
+        mounts = {m["mountPath"]: m["name"] for m in c["volumeMounts"]}
+        ca_dir, _, ca_file = env["FORGE_CACERT"].rpartition("/")
+        volume = [v for v in self.pod["volumes"] if v["name"] == mounts[ca_dir]][0]["secret"]
+        self.assertEqual({i["path"]: i["key"] for i in volume["items"]}, {ca_file: "ca.crt"})
+        (issuing,) = [d for d in self.docs["credentials/secrets.yaml"]
+                      if d["kind"] == "Certificate" and d["spec"]["secretName"] == volume["secretName"]]
+        self.assertEqual(issuing["spec"]["issuerRef"], ailab_ca)
+        # The egress reaches the listener's pods on its port alone; never the plain http port.
+        np = self.docs["signer-network-policy.yaml"][0]
+        gitea_ns = {"kubernetes.io/metadata.name": "gitea"}
+        (forge,) = [r for r in np["spec"]["egress"] if r["to"][0].get("namespaceSelector", {}).get("matchLabels") == gitea_ns]
+        self.assertEqual(forge["to"][0]["podSelector"]["matchLabels"], svc["spec"]["selector"])
+        self.assertEqual(forge["ports"], [{"port": svc["spec"]["ports"][0]["targetPort"], "protocol": "TCP"}])
 
     def test_the_cronjob_names_the_registry_the_signer_signs_for(self):
         """PUBLISH_REGISTRY (P1's `sign` requires it): the CronJob's value is signer.py's, the parent of every
@@ -832,8 +867,9 @@ class Manifests(unittest.TestCase):
             keys = producers[secret["secretName"]]
             items = {i["path"]: i["key"] for i in secret.get("items") or []}
             self.assertLessEqual(set(items.values()), keys, vol)
-            files = [path[len(mounts[vol]) + 1:] for path in env.values() if path.startswith(mounts[vol] + "/")]
-            self.assertEqual(len(files), 1, f"{vol}: exactly one variable names a file in it")
+            # VAULT_CACERT and FORGE_CACERT name the same file (the ailab CA): one file per volume, not one variable.
+            files = sorted({path[len(mounts[vol]) + 1:] for path in env.values() if path.startswith(mounts[vol] + "/")})
+            self.assertEqual(len(files), 1, f"{vol}: the variables name exactly one file in it")
             if items:
                 self.assertIn(files[0], items, f"{vol}: the file the pod reads is projected")
             self.assertIn(items.get(files[0], files[0]), keys, vol)
@@ -849,7 +885,8 @@ class Manifests(unittest.TestCase):
     def test_the_signer_mounts_what_it_reads(self):
         env = {e["name"]: e["value"] for e in self.pod["containers"][0]["env"]}
         mounts = [m["mountPath"] for m in self.pod["containers"][0]["volumeMounts"]]
-        for var in ("FORGE_TOKEN_FILE", "REGISTRY_PASSWORD_FILE", "VAULT_CACERT", "VAULT_JWT_FILE", "COSIGN"):
+        for var in ("FORGE_TOKEN_FILE", "FORGE_CACERT", "REGISTRY_PASSWORD_FILE", "VAULT_CACERT", "VAULT_JWT_FILE",
+                    "COSIGN"):
             self.assertTrue(any(env[var].startswith(m + "/") for m in mounts), var)
         gen = self.docs["kustomization.yaml"][0]["configMapGenerator"][0]
         self.assertEqual(gen["namespace"], "workbricks-release")
@@ -1443,6 +1480,21 @@ class Clients(unittest.TestCase):
         https = [h for h in handlers if isinstance(h, signer.urllib.request.HTTPSHandler)]
         self.assertEqual([h._context for h in https], [vault._ctx])
 
+    def test_the_forge_verifies_tls_against_the_ca_it_is_given_and_no_other(self):
+        """Condition 8: the forge's opener verifies the peer and its name, against the file given alone (here the
+        repository's copy of the ailab root, the CA the CronJob's FORGE_CACERT holds), never a system CA."""
+        ca = ROOT / "ansible" / "roles" / "openbao_agent" / "files" / "ailab-root-ca.crt"
+        with unittest.mock.patch.object(signer.Forge, "api", lambda self, path: {
+                "permissions": {"pull": True, "push": False, "admin": False}}):
+            forge = signer.Forge("https://gitea-tls.gitea.svc.cluster.local:3443", "t", cafile=str(ca))
+        handlers = forge._open.__self__.handlers
+        self.assertTrue(any(isinstance(h, signer._NoRedirect) for h in handlers))
+        https = [h for h in handlers if isinstance(h, signer.urllib.request.HTTPSHandler)]
+        self.assertEqual([h._context for h in https], [forge._ctx])
+        self.assertEqual((forge._ctx.verify_mode, forge._ctx.check_hostname), (signer.ssl.CERT_REQUIRED, True))
+        self.assertEqual([c["subject"] for c in forge._ctx.get_ca_certs()], [((("commonName", "ailab-root-ca"),),)],
+                         "the CA given, and no system CA")
+
     def test_the_registry_is_asked_for_images_and_indexes(self):
         seen = []
 
@@ -1597,14 +1649,14 @@ class Main(unittest.TestCase):
         """main's exit: 0 when every refusal is superseded by a newer signed run, 1 when one is not."""
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "token").write_text("t")
-            env = {"HOME": tmp, "SIGNER_KEYS": str(RELEASE / "keys"), "FORGE_URL": "http://forge.invalid",
-                   "FORGE_TOKEN_FILE": str(Path(tmp) / "token")}
+            env = {"HOME": tmp, "SIGNER_KEYS": str(RELEASE / "keys"), "FORGE_URL": "https://forge.invalid",
+                   "FORGE_TOKEN_FILE": str(Path(tmp) / "token"), "FORGE_CACERT": "/ca.crt"}
             for refused, want in (([{"run": RUN - 5, "why": "x", "supersededBy": RUN}], 0),
                                   ([{"run": RUN - 5, "why": "x", "supersededBy": RUN}, {"run": RUN, "why": "y"}], 1)):
                 def fill(forge, report, *args, refused=refused, **kw):
                     report["refused"] += copy.deepcopy(refused)
                 with self.subTest(want=want), unittest.mock.patch.dict(os.environ, env, clear=True), \
-                        unittest.mock.patch.object(signer, "Forge", lambda base, token: None), \
+                        unittest.mock.patch.object(signer, "Forge", lambda base, token, cafile: None), \
                         unittest.mock.patch.object(signer, "sign_backlog", fill), \
                         contextlib.redirect_stdout(io.StringIO()) as out:
                     code = signer.main()
@@ -1613,8 +1665,8 @@ class Main(unittest.TestCase):
     def test_a_run_whose_publish_registry_is_not_the_signers_fetches_and_signs_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "token").write_text("t")
-            base = {"HOME": tmp, "SIGNER_KEYS": str(RELEASE / "keys"), "FORGE_URL": "http://forge.invalid",
-                    "FORGE_TOKEN_FILE": str(Path(tmp) / "token")}
+            base = {"HOME": tmp, "SIGNER_KEYS": str(RELEASE / "keys"), "FORGE_URL": "https://forge.invalid",
+                    "FORGE_TOKEN_FILE": str(Path(tmp) / "token"), "FORGE_CACERT": "/ca.crt"}
             for value in (None, "registry.chifor.me", "registry.chifor.me/workbricks/sandbox", "evil.example/workbricks"):
                 env = base if value is None else {**base, "PUBLISH_REGISTRY": value}
 
@@ -1627,7 +1679,7 @@ class Main(unittest.TestCase):
                 def fetched(*a, **kw):
                     raise AssertionError("the pinned code was fetched")
                 with self.subTest(value=value), unittest.mock.patch.dict(os.environ, env, clear=True), \
-                        unittest.mock.patch.object(signer, "Forge", lambda base, token: None), \
+                        unittest.mock.patch.object(signer, "Forge", lambda base, token, cafile: None), \
                         unittest.mock.patch.object(signer, "fetch_pinned", fetched), \
                         unittest.mock.patch.object(signer, "sign_backlog", drive), \
                         contextlib.redirect_stdout(io.StringIO()) as out:
@@ -1635,6 +1687,27 @@ class Main(unittest.TestCase):
                 (refusal,) = json.loads(out.getvalue())["refused"]
                 self.assertEqual(code, 1)
                 self.assertIn("PUBLISH_REGISTRY is", refusal["why"])
+
+    def test_a_forge_that_is_not_https_or_has_no_ca_is_refused_before_the_token_is_read(self):
+        """Condition 8: the reader's token and the forge's answers never cross the LAN in plain, nor over a TLS
+        verified against anything but the CA given. Refused before the token file is opened (there is none here)."""
+        base = {"HOME": "/nonexistent", "SIGNER_KEYS": str(RELEASE / "keys"), "FORGE_TOKEN_FILE": "/nonexistent/token"}
+        for url, cacert, why in (
+                ("http://gitea-http.gitea.svc.cluster.local:3000", "/ca.crt",
+                 "FORGE_URL 'http://gitea-http.gitea.svc.cluster.local:3000' is not https: the forge is read over TLS "
+                 "only"),
+                ("https://gitea-tls.gitea.svc.cluster.local:3443", "",
+                 "FORGE_CACERT is not set: the forge is verified against the ailab CA only"),
+                ("https://gitea-tls.gitea.svc.cluster.local:3443", None,
+                 "FORGE_CACERT is not set: the forge is verified against the ailab CA only")):
+            made = []
+            env = {**base, "FORGE_URL": url, **({} if cacert is None else {"FORGE_CACERT": cacert})}
+            with self.subTest(url=url, cacert=cacert), unittest.mock.patch.dict(os.environ, env, clear=True), \
+                    unittest.mock.patch.object(signer, "Forge", lambda *a, **kw: made.append(a)), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                code = signer.main()
+            self.assertEqual((code, made), (1, []))
+            self.assertEqual(json.loads(out.getvalue())["refused"], [{"run": None, "why": why}])
 
 
 if __name__ == "__main__":

@@ -5,7 +5,9 @@
 #   1. Workbricks' publish_image.py has the build-push/sign split (P1) and release.yml on main: signer.py's PIN
 #      names P1's merge commit on main, and the CronJob names PUBLISH_REGISTRY, which P1's `sign` requires;
 #   2. the cell's ImageValidatingPolicy (PR ii) is live and refused an unsigned image;
-#   3. the runbook's other conditions hold (docs/runbooks/workbricks-cell.md), the offline cosign check among them.
+#   3. the forge is read over TLS (condition 8): FORGE_URL is the forge's in-pod TLS listener (apps/gitea/
+#      internal-tls.yaml), verified against the ailab CA alone, and the egress reaches that port only;
+#   4. the runbook's other conditions hold (docs/runbooks/workbricks-cell.md), the offline cosign check among them.
 #
 # Admission (admission-guards.yaml) admits exactly this shape: the CronJob from Flux, its Jobs from the
 # cronjob-controller (owner: this CronJob), their pods from the job-controller, and the pod's projected token from
@@ -81,7 +83,13 @@ spec:
                 - { name: PYTHONDONTWRITEBYTECODE, value: "1" }
                 - { name: COSIGN, value: /tools/cosign }
                 - { name: SIGNER_KEYS, value: /signer/keys }
-                - { name: FORGE_URL, value: "http://gitea-http.gitea.svc.cluster.local:3000" }
+                # The forge's in-pod TLS listener (apps/gitea/internal-tls.yaml, Service gitea-tls): TLS from this pod
+                # to the forge's own pod, verified against the ailab CA, so neither the C6 token nor the forge's answers
+                # cross the LAN in plain (condition 8; ADR 0051, R7). FORGE_CACERT is the same file as VAULT_CACERT:
+                # ca.crt of a certificate ClusterIssuer ailab-ca issued (credentials/secrets.yaml), which is the ailab
+                # root (ansible/roles/openbao_agent/files/ailab-root-ca.crt) that issued the listener's certificate too.
+                - { name: FORGE_URL, value: "https://gitea-tls.gitea.svc.cluster.local:3443" }
+                - { name: FORGE_CACERT, value: /openbao-ca/ca.crt }
                 - { name: FORGE_TOKEN_FILE, value: /secrets/forge/token }
                 - { name: REGISTRY_PASSWORD_FILE, value: /secrets/registry/password }
                 # The registry publish_image.py `sign` signs for (required since Workbricks P1); signer.py refuses a

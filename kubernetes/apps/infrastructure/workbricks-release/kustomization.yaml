@@ -14,7 +14,7 @@ resources:
   - serviceaccounts.yaml # workbricks-image-signer (C2) and release-secrets (C7), no automounted token
   - network-policy.yaml # default deny, both directions
   - admission-guards.yaml # who may create workloads and mint tokens here
-  - signer-network-policy.yaml # the signer's egress: DNS, OpenBao, the forge, the registry
+  - signer-network-policy.yaml # the signer's egress: DNS, OpenBao, the forge's TLS port, the registry
   - signer-cronjob.yaml # the signer, SUSPENDED until P1 is on Workbricks main and the cell's image policy is live
   # The cell image policy's negative-test Jobs, their ConfigMap, ServiceAccount, impersonation grant and API
   # egress (ADR 0051): shipped by THIS unit, because the guards above admit a Flux-written Job here only with
