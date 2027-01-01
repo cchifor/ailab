@@ -505,20 +505,28 @@ class ReadReport(ThroughCall):
         self.assertLess(argv.index("--log-driver"), argv.index(ro.IMAGE))
         self.assertEqual(self.revoke.call_count, 2)
 
-    def test_nothing_is_kept_when_anything_is_not_as_it_should_be(self):
+    def emptied(self):
+        """The command's file is still there, and empty. That is told, and nothing of an answer."""
+        self.assertEqual(self.path.read_bytes(), b"")
+        printed = self.printed()
+        self.assertIn(f"read-report: an empty file stays at {self.path}, or where it was moved; the next try needs a new name\n", printed)
+        for word in ("SECRETIVE", "reportSha256"):
+            self.assertNotIn(word, printed)
+
+    def test_the_file_is_empty_when_anything_is_not_as_it_should_be(self):
         good = self.json.dumps(self.doc).encode()
         for name, rc, stdout in (("the read failed", 2, b""), ("the logout failed after the read", 4, good), ("no JSON", 0, b"SECRETIVE"),
                                  ("less", 0, b'{"report": "SECRETIVE"}'), ("another report", 0, good.replace(b'"diff', b'["diff').replace(b'\\n"', b'\\n"]')),
                                  ("nothing", 0, b"")):
             with self.subTest(name):
+                self.fresh()
                 self.answers(rc, stdout)
                 self.assertEqual(self.read(), rc or 2)
-                self.assertFalse(self.path.exists())
-                self.assertNotIn("SECRETIVE", self.printed())
-        self.answers(0, good)
+                self.emptied()
+        self.fresh()
         self.revoke.side_effect = [ro.REVOKED, "1 memberships, 0 sessions"]
         self.assertEqual(self.read(), 3)
-        self.assertFalse(self.path.exists())
+        self.emptied()
 
     def test_a_field_that_is_not_as_it_should_be_is_named_and_its_value_is_not(self):
         foreign, half = "f" * 8 + "-0000-4000-8000-000000000001", "SECRETIVE \ud800"
@@ -536,23 +544,20 @@ class ReadReport(ThroughCall):
                         self.fresh()
                         self.answers(0, self.json.dumps({**self.doc, field: value}).encode())
                         self.assertEqual(self.read(*more), 2)
-                        self.assertFalse(self.path.exists())
-                        printed = self.printed()
-                        self.assertIn(f"wrong in the answer: {field}. Nothing is kept\n", printed)
-                        for word in ("SECRETIVE", foreign, "reportSha256"):
-                            self.assertNotIn(word, printed)
+                        self.emptied()
+                        self.assertIn(f"wrong in the answer: {field}\n", self.printed())
+                        self.assertNotIn(foreign, self.printed())
         with self.subTest("one more field"):
             self.fresh()
             self.answers(0, self.json.dumps({**self.doc, "SECRETIVE": 1}).encode())
             self.assertEqual(self.read(), 2)
-            self.assertFalse(self.path.exists())
-            self.assertIn("wrong in the answer: one that is not known. Nothing is kept\n", self.printed())
-            self.assertNotIn("SECRETIVE", self.printed())
+            self.emptied()
+            self.assertIn("wrong in the answer: one that is not known\n", self.printed())
         with self.subTest("no object"):  # each field is missed
             self.fresh()
             self.answers(0, b"[]")
             self.assertEqual(self.read(), 2)
-            self.assertIn("version, kind, threadId, messageId, sentAt, scope, summary, report. Nothing", self.printed())
+            self.assertIn("version, kind, threadId, messageId, sentAt, scope, summary, report\n", self.printed())
 
     def test_without_message_the_one_answer_that_is_there_is_taken(self):
         self.assertEqual(self.read(), 0)
@@ -576,13 +581,12 @@ class ReadReport(ThroughCall):
     def stays(self, by):
         """What was put there is as it was, the command's file is empty wherever it is, and both are told."""
         self.assertEqual((self.dir / "moved.json").read_bytes(), b"")
-        printed = self.printed()
         if by == "another file":
             self.assertEqual(self.path.read_text(), "mine")
         self.assertEqual(self.path.is_symlink(), by == "a link to the moved one")
         self.assertEqual(os.path.lexists(self.path), by != "nothing")
-        self.assertIn(f"{self.path} " + ("is not there any more" if by == "nothing" else "was replaced meanwhile, and stays"), printed)
-        self.assertIn(f"moved or removed (inode {(self.dir / 'moved.json').stat().st_ino}), and is empty\n", printed)
+        printed = self.printed()
+        self.assertIn(f"an empty file stays at {self.path}, or where it was moved", printed)
         for word in ("SECRETIVE", "reportSha256"):
             self.assertNotIn(word, printed)
         for path in self.dir.iterdir():
@@ -619,71 +623,90 @@ class ReadReport(ThroughCall):
                         else:
                             self.assertEqual(self.read(), 2)
                     self.assertEqual(fsync.called, not when.endswith("call"))  # nothing is written into a file that was moved
+                    why = "is not there any more" if by == "nothing" else "is another file by now"
+                    self.assertEqual(f"stopped: {self.path} {why}\n" in self.printed(), when in ("a good call", "the writing"))
                     self.stays(by)
 
-    def test_it_is_closed_before_it_is_removed(self):
-        """Windows removes no open file."""
-        seen, opened, unlink = [], [], os.unlink
-        real = os.open
-
-        def opens(path, *a, **k):
-            fd = real(path, *a, **k)
-            opened.extend([fd] if str(path) == str(self.path) else [])
-            return fd
-
-        def removes(path, *a, **k):
-            if str(path) == str(self.path):
-                with self.assertRaises(OSError):
-                    os.fstat(opened[0])
-                seen.append(path)
-            return unlink(path, *a, **k)
-        self.answers(2, b"")
-        with mock.patch.object(ro.os, "open", opens), mock.patch.object(ro.os, "unlink", removes):
-            self.assertEqual(self.read(), 2)
-        self.assertEqual((len(opened), len(seen), self.path.exists()), (1, 1, False))
-
-    def test_a_file_that_cannot_be_told_or_removed_stays_and_that_is_said(self):
-        fstat, stat = os.fstat, os.stat
+    @unittest.skipIf(sys.platform == "win32", "an open file is neither renamed nor removed there")
+    def test_a_file_that_comes_after_the_last_look_stays(self):
+        """Nothing is removed, so there is no moment between a look and a removal."""
+        stat = os.stat
 
         class Unflushed(io.StringIO):
             def flush(self):
                 raise OSError(28, "the receipt's flush")
+        for looks in (1, 2, 3):  # before the call, before the writing, before the receipt
+            with self.subTest(looks=looks):
+                self.fresh()
+                seen = []
+
+                def looked(path, *a, **k):
+                    found = stat(path, *a, **k)
+                    if str(path) == str(self.path):
+                        seen.append(path)
+                        if len(seen) == looks:
+                            self.meanwhile("another file")
+                    return found
+                if looks == 1:
+                    self.answers(2, b"")  # so there is no second look
+                with mock.patch.object(ro.os, "stat", looked):
+                    if looks == 3:
+                        with mock.patch.object(sys, "stdout", Unflushed()), self.assertRaises(OSError):
+                            self.read()
+                    else:
+                        self.assertEqual(self.read(), 2)
+                self.assertEqual(len(seen), 3 if looks == 2 else looks)
+                self.stays("another file")
+
+    def test_a_file_that_cannot_be_told_counts_as_another_one(self):
+        fstat, stat, sync, good = os.fstat, os.stat, os.fsync, self.json.dumps(self.doc).encode()
 
         def no_number(fd):  # a file system that gives its files none
             return os.stat_result([0 if i == 1 else v for i, v in enumerate(fstat(fd)[:10])])
 
-        def no_answer(path, *a, **k):
+        def refused(path, *a, **k):
             if str(path) == str(self.path):
                 raise PermissionError("SECRETIVE")
             return stat(path, *a, **k)
-        unknown = "it is not known whether {} is still this call's file, so it stays; this call's file is empty\n"
-        for name, patched, words in (
-                ("no number", mock.patch.object(ro.os, "fstat", no_number), unknown),
-                ("no answer", mock.patch.object(ro.os, "stat", no_answer), unknown),
-                ("not removed", mock.patch.object(ro.os, "unlink", side_effect=PermissionError("SECRETIVE")),
-                 "{} could not be removed (PermissionError); it is empty\n")):
-            with self.subTest(name):
-                self.fresh()
-                with patched, mock.patch.object(sys, "stdout", Unflushed()), self.assertRaises(OSError) as cm:
-                    self.read()
-                self.assertEqual(cm.exception.errno, 28)
-                self.assertEqual(self.path.read_bytes(), b"")
-                self.assertIn(words.format(self.path), sys.stderr.getvalue())
-                self.assertNotIn("SECRETIVE", sys.stderr.getvalue())
-        with self.subTest("no number, and all is well"):
-            self.fresh()
-            with mock.patch.object(ro.os, "fstat", no_number):
-                self.assertEqual(self.read(), 0)
-            self.assertEqual(self.json.loads(self.path.read_bytes()), self.doc)
-        with self.subTest("not emptied"):
-            self.fresh()
-            with mock.patch.object(ro.os, "ftruncate", side_effect=OSError(5, "SECRETIVE")), \
-                    mock.patch.object(ro.os, "unlink", side_effect=PermissionError), \
-                    mock.patch.object(sys, "stdout", Unflushed()), self.assertRaises(OSError):
-                self.read()
-            self.assertIn("could not be removed (PermissionError); it MAY STILL HOLD THE REPORT (OSError)\n", sys.stderr.getvalue())
+        for name, function, answer, why in (
+                ("no number", "fstat", no_number, "is on a file system that does not tell its files apart"),
+                ("refused", "stat", refused, "could not be looked at (PermissionError)")):
+            for since in ("the start", "the call", "the writing"):
+                with self.subTest(name, since=since):
+                    self.fresh()
+                    now = mock.patch.object(ro.os, function, answer)
 
-    def test_nothing_is_kept_when_the_file_or_its_receipt_cannot_be_finished(self):
+                    def docker(*a, **k):
+                        if since == "the call":
+                            now.start()
+                        return subprocess.CompletedProcess([], 0, stdout=good, stderr=b"")
+
+                    def synced(fd):
+                        sync(fd)
+                        if since == "the writing":
+                            now.start()
+                    self.docker.side_effect, calls = docker, self.docker.call_count
+                    if since == "the start":
+                        now.start()
+                    try:
+                        with mock.patch.object(ro.os, "fsync", side_effect=synced) as fsync:
+                            self.assertEqual(self.read(), 2)
+                    finally:
+                        now.stop()
+                    # Before the call it stops everything: no text is opened for a file that cannot be used.
+                    self.assertEqual((self.docker.call_count - calls, fsync.call_count), (since != "the start", since == "the writing"))
+                    self.assertIn(f"stopped: {self.path} {why}\n", self.printed())
+                    self.emptied()
+
+    def test_a_file_that_cannot_be_emptied_is_told(self):
+        self.answers(2, b"")
+        with mock.patch.object(ro.os, "ftruncate", side_effect=OSError(5, "SECRETIVE")):
+            self.assertEqual(self.read(), 2)
+        self.assertIn(f"read-report: the file at {self.path}, or where it was moved, MAY STILL HOLD THE REPORT (OSError)\n", self.printed())
+        for word in ("SECRETIVE", "an empty file stays"):
+            self.assertNotIn(word, self.printed())
+
+    def test_the_file_is_empty_when_it_or_its_receipt_cannot_be_finished(self):
         good = self.json.dumps(self.doc).encode()
         no_close, no_flush = OSError(28, "the file's close"), OSError(28, "the receipt's flush")
         opened = os.fdopen
@@ -704,17 +727,16 @@ class ReadReport(ThroughCall):
         with mock.patch.object(ro.os, "fdopen", Unclosed), self.assertRaises(OSError) as cm:
             self.read()
         self.assertIs(cm.exception, no_close)
-        self.assertFalse(self.path.exists())
-        self.assertNotIn("reportSha256", self.printed())  # no receipt for a file that is not there
+        self.emptied()  # and there is no receipt for it
 
         class Unflushed(io.StringIO):
             def flush(self):
                 raise no_flush
-        self.answers(0, good)
+        self.fresh()
         with mock.patch.object(sys, "stdout", Unflushed()), self.assertRaises(OSError) as cm:
             self.read()
         self.assertIs(cm.exception, no_flush)
-        self.assertFalse(self.path.exists())
+        self.emptied()
 
     def test_a_file_that_is_there_stays_and_nothing_starts(self):
         self.path.write_text("mine")

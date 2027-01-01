@@ -548,50 +548,41 @@ def _wrong_fields(doc, thread: str, message: str | None) -> str:
     return ", ".join([name for name, ok in right.items() if not ok] + (["one that is not known"] if set(doc) - set(right) else []))
 
 
-def _stands(path: str, held: int) -> str:
-    """What is at PATH now: "ours", the file that is open as HELD; "another" one; "nothing"; or "unknown", as on a file
-    system that gives its files no number. While ours is open, no other file gets its number."""
+def _is_there(path: str, held: int) -> bool:
+    """Whether the file that is open as HELD is the one at PATH now. Only a clear yes counts; otherwise it says why not.
+    While HELD is open, no other file gets its number."""
     try:
         ours, there = os.fstat(held), os.stat(path, follow_symlinks=False)
     except FileNotFoundError:
-        return "nothing"
-    except OSError:
-        return "unknown"
-    if ours.st_ino == 0:
-        return "unknown"
-    return "ours" if os.path.samestat(ours, there) else "another"
+        why = "is not there any more"
+    except OSError as e:
+        why = f"could not be looked at ({type(e).__name__})"
+    else:
+        if ours.st_ino == 0:
+            why = "is on a file system that does not tell its files apart"
+        elif os.path.samestat(ours, there):
+            return True
+        else:
+            why = "is another file by now"
+    print(f"relay-operator: read-report: stopped: {path} {why}", file=sys.stderr)
+    return False
 
 
-def _take_back(path: str, held: int) -> None:
-    """Empties the file that is open as HELD, wherever it is by now, and removes PATH only when that is this file. Windows
-    renames and removes no open file, so ours is closed before it is removed, and what is at PATH is asked before that."""
+def _empty(path: str, held: int) -> None:
+    """Empties the file that is open as HELD, wherever it is by now. Nothing is removed: what is at PATH could be another
+    file again by the time of the removal."""
     try:
         os.ftruncate(held, 0)
-        rest = "is empty"
+        said = f"an empty file stays at {path}, or where it was moved; the next try needs a new name"
     except OSError as e:
-        rest = f"MAY STILL HOLD THE REPORT ({type(e).__name__})"
-    found, said = _stands(path, held), None
-    if found == "unknown":
-        said = f"it is not known whether {path} is still this call's file, so it stays; this call's file {rest}"
-    elif found != "ours":
-        said = (f"{path} " + ("was replaced meanwhile, and stays" if found == "another" else "is not there any more")
-                + f"; this call's file was moved or removed (inode {os.fstat(held).st_ino}), and {rest}")
-    with contextlib.suppress(OSError):
-        os.close(held)
-    if found == "ours":
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
-        except OSError as e:
-            said = f"{path} could not be removed ({type(e).__name__}); it {rest}"
-    if said:
-        print(f"relay-operator: read-report: {said}", file=_SafeStream(sys.stderr))
+        said = f"the file at {path}, or where it was moved, MAY STILL HOLD THE REPORT ({type(e).__name__})"
+    print(f"relay-operator: read-report: {said}", file=_SafeStream(sys.stderr))
 
 
 def read_report(bus: str, thread: str, message: str | None, out_path: str) -> int:
     """One agent's answer with its report, into a new file that only this user can read (on Windows, whoever may read its
-    directory). The text is on no terminal and in no log: stdout has the ids, the size and the SHA-256."""
+    directory). The text is on no terminal and in no log: stdout has the ids, the size and the SHA-256. After a failure the
+    file is empty, and stays."""
     for v in (bus, thread, message):
         if v is not None and not re.fullmatch(UUID, v):
             raise SystemExit("relay-operator: BUS, THREAD and --message must be lowercase UUIDs")
@@ -603,6 +594,8 @@ def read_report(bus: str, thread: str, message: str | None, out_path: str) -> in
     try:
         # It is written and closed through a second descriptor. The first one stays open until the receipt is out.
         with os.fdopen(os.dup(held), "wb") as out:
+            if not _is_there(out_path, held):  # so nothing is granted where files cannot be told apart
+                return 2
             buf = io.BytesIO()
             rc = call(["read-report", bus, thread, *(["--message", message] if message else [])], sink=buf, report=True)
             if rc != 0:  # also when the text was read: a revoke that is not confirmed comes first
@@ -613,14 +606,14 @@ def read_report(bus: str, thread: str, message: str | None, out_path: str) -> in
                 doc = None
             wrong = _wrong_fields(doc, thread, message)
             if wrong:
-                print(f"relay-operator: read-report: wrong in the answer: {wrong}. Nothing is kept", file=sys.stderr)
+                print(f"relay-operator: read-report: wrong in the answer: {wrong}", file=sys.stderr)
                 return 2
-            if _stands(out_path, held) in ("another", "nothing"):  # `_take_back` says it
+            if not _is_there(out_path, held):  # nothing is written into a file that was moved
                 return 2
             out.write(json.dumps(doc).encode("ascii") + b"\n")  # what was checked, and nothing besides
             out.flush()
             os.fsync(out.fileno())
-        if _stands(out_path, held) in ("another", "nothing"):  # the receipt would name another file
+        if not _is_there(out_path, held):  # the receipt would name another file
             return 2
         raw = doc["report"].encode("utf-8")
         print(json.dumps({"threadId": doc["threadId"], "messageId": doc["messageId"], "reportBytes": len(raw),
@@ -629,10 +622,9 @@ def read_report(bus: str, thread: str, message: str | None, out_path: str) -> in
         return 0
     finally:
         if not done:
-            _take_back(out_path, held)
-        else:
-            with contextlib.suppress(OSError):  # what was written is on the disk since the first close
-                os.close(held)
+            _empty(out_path, held)
+        with contextlib.suppress(OSError):  # what was written is on the disk since the first close
+            os.close(held)
 
 
 def session(a) -> int:

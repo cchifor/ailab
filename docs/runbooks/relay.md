@@ -1227,10 +1227,10 @@ and the reaper takes the membership away ([relay-operator-reaper.md](relay-opera
 Relay records the opening in Activity ("Showed message text on bus ..."), with the bus and the view. It does not record
 which message was read, nor the closing. The tool prints the ids, the size and the SHA-256 of the report, never its
 text, and Docker keeps no log of the container. The file is readable for you alone (on Windows, for whoever may read its
-directory). Put it outside of every repository, and delete it when the pull request is open. On any failure no file is
-left, unless the tool itself is killed or its terminal is closed: then the file can stay, most often empty. Delete it.
-When something else stands at that path by then, the tool leaves it there, empties its own file wherever it was moved,
-and says so.
+directory). Put it outside of every repository, and delete it when the pull request is open. The tool removes no file. On
+any failure, also when it asks for `--message`, it empties its own file, wherever it was moved, and leaves it: take a new
+name for the next try, and delete the empty file. If the tool itself is killed or its terminal is closed, the file can
+still hold the report. Delete it.
 
 **Revoking an unused agent (bus) key.** This is the console's Revoke (`DELETE /api/agent-keys/:id`,
 admin only). It closes the key's session and keeps its identity for history. Revoking removes
