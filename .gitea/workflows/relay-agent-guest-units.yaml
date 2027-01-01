@@ -27,7 +27,7 @@
 # `relay_artifact` is null nothing is fetched, and the whole block must be null.
 #
 # IT CAN TURN RED WITHOUT A COMMIT: the VM agent's images are looked up by the commit of the pinned release, at every push. When they are
-# published or signed after the pin, main does not have them yet. The job then names the workflow whose pull request brings them.
+# published or signed after the pin, main does not have them yet. The job then names the workflow that prints the file with them.
 # Whether the release has them is not asked of the registry: the signing contract says so (scripts/relay-image-sign.py), and a release
 # that has to have them and is listed without them is red.
 #
@@ -76,9 +76,9 @@ jobs:
           work="$(mktemp -d)"
           trap 'rm -rf "${work}"' EXIT
           behind() {
-            echo "If the VM agent of the pinned relay release was published or signed after the pin: once it is signed, start the workflow" \
-              "relay-agent-relay-release and merge its pull request; with two signed images of one name the pin has to move to another release" \
-              "(docs/runbooks/relay-agent-vm-image.md, \"The relay release\")." >&2
+            echo "If the VM agent of the pinned relay release was published or signed after the pin: once it is signed, a pull request that" \
+              "touches vm-guest-release.json gets it printed by relay-agent-site-render; with two signed images of one name the pin has to move" \
+              "to another release (docs/runbooks/relay-agent-vm-image.md, \"The relay release\")." >&2
             exit 1
           }
           # Fails when the registry cannot be read. Fetches nothing while no digest is pinned, and there is then no

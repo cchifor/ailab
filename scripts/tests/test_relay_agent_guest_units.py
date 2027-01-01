@@ -1245,11 +1245,11 @@ class Workflow(Served):
         code, said = self.run_step()
         self.assertEqual((code, "is current" in said, self.changed()), (0, False, [self.SITE]), said)  # the next step prints it, and is red
 
-    def test_main_names_what_to_start_when_the_vm_agent_came_after_the_pin(self):
+    def test_main_names_what_to_do_when_the_vm_agent_came_after_the_pin(self):
         """Its images are looked up at every push. So main can turn red without a commit, and with it every release of the hosts."""
-        proposes = yaml.safe_load((WORKFLOW.parent / "relay-agent-relay-release.yaml").read_text(encoding="utf-8"))
-        self.assertIn("workflow_dispatch", proposes.get("on", proposes.get(True)))
-        way = f"start the workflow {proposes['name']} and merge its pull request"
+        prints = yaml.safe_load((WORKFLOW.parent / "relay-agent-site-render.yaml").read_text(encoding="utf-8"))
+        self.assertIn(self.SITE, prints["jobs"][prints["name"]]["env"]["RELEASE_INPUTS"].split())
+        way = f"a pull request that touches {self.SITE.rpartition('/')[2]} gets it printed by {prints['name']}"
         self.assertEqual(self.run_step()[0], 0)
         self.git(self.head, "commit", "-q", "-a", "-m", "the block")
         code, said = self.run_step(self.main)
@@ -1270,7 +1270,7 @@ class Workflow(Served):
         self.git(self.head, "commit", "-q", "-a", "-m", "as it was before the VM agent came")
         code, said = self.run_step(self.main)
         self.assertEqual((code, "-of none" in said, way in said), (1, True, True), said)
-        # Two images of one name are signed: that workflow finds the same two again, so the pin moves.
+        # Two images of one name are signed: that job finds the same two again, so the pin moves.
         both, signed = [tag, f"source-{made.COMMIT}-2"], ["sha256:" + digit * 64 for digit in "45"]
         for name in tool.AGENT_IMAGES:
             self.server.answers[f"{name}/tags/list"] = (200, json.dumps({"tags": both}).encode())

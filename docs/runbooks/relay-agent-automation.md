@@ -88,7 +88,8 @@ pinned on `main`. `scripts/relay_agent_host_facts.py` checks the form.
 
 ### The relay release, and the image built from it
 
-Nobody copies a digest from a release's receipt or from the cluster. Two pull requests, each merged by the owner:
+Nobody copies a digest from a release's receipt or from the cluster. Two pull requests propose them. The owner merges the second, and instead
+of the first a branch that starts from it, with [what a person adds](relay-agent-vm-image.md#the-relay-release):
 
 1. **`relay-agent/relay-release`**: what the *next* image is built from. `.gitea/workflows/relay-agent-relay-release.yaml`
    looks in the estate's registry for the newest signed relay release with a guest artifact: after the merge that moves the hub's image,
@@ -124,7 +125,7 @@ Between the two merges nothing that runs changes, and with one merge for both it
 | `scripts/owner-ops/relay-agent-host-tag-protection.json` | the tag pattern |
 | `kubernetes/infra/relay-agent-identity/relay-site-input.json`: this estate's half of relay's site input ([below](#the-site-input-of-relays-vm-agent)) | `identity.yaml`, `site.yaml`, `vnets.yaml`, the inventory, the edge's pin table, and the hub's origin in `ansible/roles/relay_agent_skill/defaults/main.yml` |
 | `kubernetes/components/relay-vm-sites/site.json` (the hub's site file) and `kubernetes/apps/relay-agent-runtime/generated.yaml` (the installer's input, image and run), by `scripts/relay_agent_runtime.py` | that half, the endpoints, the Router and the model policy of the hub's cluster release `kubernetes/components/relay-cluster-release/release.json`, `vm-agent-release.yaml`, `vm-agent-release-part.json`, `host-facts.yaml` ([its page](relay-agent-runtime.md)) |
-| `kubernetes/infra/relay-agent-identity/vm-guest-release.json`: of the pinned release, the digests of the turn driver in the guest, the VM agent's image and its installer's, and what that installer says of a VM site | the registry, by `.gitea/workflows/relay-agent-relay-release.yaml` or `.gitea/workflows/relay-agent-guest-units.yaml` |
+| `kubernetes/infra/relay-agent-identity/vm-guest-release.json`: of the pinned release, the digests of the turn driver in the guest, the VM agent's image and its installer's, and what that installer says of a VM site | the registry, by `.gitea/workflows/relay-agent-relay-release.yaml` or `.gitea/workflows/relay-agent-site-render.yaml` |
 | `kubernetes/infra/relay-agent-identity/vm-agent-release.yaml` and `kubernetes/infra/relay-agent-identity/vm-agent-release-part.json`: the relay release that runs, with the VM image | that file, and the image build's ConfigMap `relay-agent-vm-image`, by `.gitea/workflows/relay-agent-plan-review.yaml` |
 | the epoch in `kubernetes/components/relay-fleet-policy/deployment.yaml` | the signed policy beside it |
 

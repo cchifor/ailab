@@ -153,7 +153,7 @@ Five, in this order. The owner merges each, and nobody types a value into one. W
 | | Merge | Made by | It waits for | The way back |
 | --- | --- | --- | --- | --- |
 | A | **The hub's release** (switch 0) | The operator, as each hub release | [That release](#which-relay-release), signed; no other hub work in that hour | None by the image: it migrates the database. A newer release repairs. So it is alone |
-| B | **What agents run from**: `relay-agent/vm-image`, with the VM image that was built from the hub's release. When the image that stands is of an older one, `relay-agent/relay-release` comes before it. With the same guest that one is enough, by [the pair](#an-agent-that-is-newer-than-its-image); otherwise it has a new image built | The automation | A, and a finished VM image | A revert, while C is off. It is alone because a machine writes its digests from what the registry and the cluster say, and nobody adds to it |
+| B | **What agents run from**: `relay-agent/vm-image`, with the VM image that was built from the hub's release. When the image that stands is of an older one, `relay-agent/relay-release` comes before it. With the same guest that one is enough, by [the pair](#an-agent-that-is-newer-than-its-image); otherwise it has a new image built | The automation. For a new pin or a pair the operator makes a branch from its proposal and adds [the installer's part](#at-each-relay-release) | A, and a finished VM image | A revert, while C is off. It is alone because a machine writes its digests from what the registry and the cluster say |
 | C | **R2 on** (switches 1, 2 and 3), with the policy key and [the statement](#no-token-limit) | The operator, with [two commands](#merge-c-r2-on) | A and B; the R1 gate passed; the line `auth/kubernetes/role/af-app-relay-vm-agent written` in the log of the provision Job ([switch 2](#switch-2-the-agents-side)), which nothing here can see | One revert, until D is merged. Afterwards [switch by switch](#going-back) |
 | D | **The site**, as `relay-agent/site-approval` has it, **and the policy for it**, not signed yet | The automation proposes the site, from what it asks for. The operator makes a branch from that and adds the policy ([why](#pairing-anew)); the automation closes its own | C has run, and the site's key is there | A revert, before E. The site then has no policy, and no agent |
 | E | **The signed policy** (switch 4), and [run 2](#run-2) on | See [switch 4](#switch-4-the-policy) | D, the signature, and that nobody works with the hub | [Going back](#going-back), row 4 |
@@ -412,8 +412,10 @@ while a site is approved. The record of the approval holds the container, the ar
 that the rule in `kubernetes/apps/relay-agent-guards/vm-agent.yaml` says of that pod needs the same way while a site is approved, and `check`
 does not see it. The order is then:
 
-1. [Going back](#going-back), rows 4 and 3: the old VM is gone, and the approval is taken out.
-2. The pull requests of the release: the hub's, and then what agents run from. The site's key is another one by that, because its runtime is.
+1. [Going back](#going-back), rows 4 and 3: the old VM is gone, and the approval is taken out. This is done before the pin moves, and so before
+   the new image is built: the new form, in `AGENT` and in `agent_objects` of `scripts/relay_agent_guards_measure.py`, belongs to the pull
+   request that moves the pin or names the pair, because `check` compares it with the installer of that release.
+2. The pull requests of the release: the hub's, the pin's, and then what agents run from. The site's key is another one by that, because its runtime is.
 3. The pairing unit on again. The site asks for its approval, and steps 3 and 4 above follow.
 
 Rows 4 and 3 need the hub. If it is down and such a release is what repairs it, see [The hub is down](#the-hub-is-down).
@@ -523,6 +525,11 @@ measurement says whether the rules admit it. Both compare the result with the ma
 input (`plan`, which calls nothing).
 Repair each difference that it prints, or add it to `DELIBERATE` in the script with its reason. With the checkout it says what
 Relay has; without it, `check` only names the part that differs.
+
+When the hub moves first to a release that changes the agent's pod or the installer's Job, what runs here is still of the older one. So neither
+`AGENT` in `scripts/relay_agent_guards.py` nor `kubernetes/apps/relay-agent-runtime/installer.yaml` changes with the hub: what `check` names
+below `guard.agent`, `job` and `rights` gets a row in `DELIBERATE`. `AGENT` follows with the pin or the pair, where the installer's part asks
+for it, and `installer.yaml` with what agents run from. The row goes in the same pull request: `check` refuses one that no difference needs.
 
 CI has no access to Relay, so it compares the manifests with the file (`check`). It refuses the chart's part of another release once the hub
 has VM sites. It refuses the installer's once that is so, or once one of the rules over the VM agent refuses. Before that it prints which
