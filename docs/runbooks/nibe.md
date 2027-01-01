@@ -134,13 +134,15 @@ ended() {
     sleep 10
   done
 }
-# quiet: every restore named nibe-restore-* has ended. Fails (a WAIT) otherwise, or if the restores cannot be listed.
+# quiet: every restore named nibe-restore-* has ended. Fails (a WAIT) otherwise, or if the restores cannot be listed
+# or filtered.
 quiet() {
   got=$($K -n velero get restores.velero.io \
     -o jsonpath='{range .items[*]}{.metadata.name} {.status.phase}{"\n"}{end}') \
     || { echo "WAIT: the restores could not be listed"; return 1; }
   got=$(printf '%s\n' "$got" \
-    | awk '$1 ~ /^nibe-restore-/ && $2 !~ /^(Completed|PartiallyFailed|Failed|FailedValidation)$/')
+    | awk '$1 ~ /^nibe-restore-/ && $2 !~ /^(Completed|PartiallyFailed|Failed|FailedValidation)$/') \
+    || { echo "WAIT: the restores could not be filtered"; return 1; }
   [ -z "$got" ] || { echo "WAIT: a restore has not ended: $got"; return 1; }
 }
 # resumed: the HelmRelease nibe reads spec.suspend empty or false. Fails otherwise, with a CHECK.
@@ -155,15 +157,15 @@ release_restore() {
   LEFT=
   if [ -n "$R" ] && ! ended "$R" 0 || ! quiet; then
     echo "WAIT: nothing released; run release_restore again once the restore has ended. In a new shell: paste the"
-    echo "  helpers, then R=$R; HR=$HR; release_restore"
+    echo "  helpers, then R=$R; HR=$HR; UNSURE=$UNSURE; release_restore"
     return 0
   fi
   flux --context admin@ai resume kustomization nibe-operator || LEFT=1
   $K -n flux-system annotate kustomization nibe-operator kustomize.toolkit.fluxcd.io/reconcile- || LEFT=1
-  if got=$($K get validatingadmissionpolicybinding -l app.kubernetes.io/part-of=nibe -o name); then
-    n=$(printf '%s\n' "$got" | awk 'NF { n++ } END { print n + 0 }')
+  if got=$($K get validatingadmissionpolicybinding -l app.kubernetes.io/part-of=nibe -o name) \
+    && n=$(printf '%s\n' "$got" | awk 'NF { n++ } END { print n + 0 }'); then
     [ "$n" -eq 10 ] || { echo "CHECK: $n bindings of nibe, not 10"; LEFT=1; }
-  else echo "CHECK: the bindings of nibe could not be listed"; LEFT=1; fi
+  else echo "CHECK: the bindings of nibe could not be listed or counted"; LEFT=1; fi
   $K -n flux-system annotate kustomization nibe kustomize.toolkit.fluxcd.io/reconcile- || LEFT=1
   flux --context admin@ai reconcile kustomization flux-system -n flux-system || LEFT=1
   $K -n flux-system get kustomization nibe -o jsonpath='{.spec.suspend}{"\n"}' || LEFT=1   # as nibe.yaml declares it
@@ -217,8 +219,8 @@ is a STOP for any other. Then:
 STOP=; R=; HR=; UNSURE=
 # 0. Before any hold: the helpers and the tools; BACKUP, Completed, of a schedule that takes nibe; every restore
 #    named nibe-restore-* ended; the HelmRelease's lookup; the restore's name (a read of the time).
-[ -n "$K" ] && type secs held idle ended quiet resumed release_restore flux velero timeout >/dev/null 2>&1 \
-  || { echo "STOP: the helpers above (K among them), flux, velero or timeout are missing"; STOP=1; }
+[ -n "$K" ] && type secs held idle ended quiet resumed release_restore flux velero timeout awk >/dev/null 2>&1 \
+  || { echo "STOP: the helpers above (K among them), flux, velero, timeout or awk are missing"; STOP=1; }
 got=$($K -n velero get backups.velero.io "$BACKUP" \
   -o jsonpath='{.status.phase} {.metadata.labels.velero\.io/schedule-name}') || got="(no read)"
 case "$got" in
@@ -269,6 +271,7 @@ else
     $K delete validatingadmissionpolicybinding nibe-helmrelease-scope nibe-fence-workloads nibe-fence-objects || STOP=1
   fi
   if [ -z "$STOP" ]; then
+    echo "RESTORE: R=$R; HR=$HR (for a release from a new shell)"
     timeout 60 velero --kubecontext admin@ai restore create "$R" --from-backup "$BACKUP" --include-namespaces nibe \
       --exclude-resources helmreleases.helm.toolkit.fluxcd.io || UNSURE=1
     ended "$R" 9000 || STOP=1
@@ -284,12 +287,14 @@ while there is no restore `$R`, `ended` is a WAIT: nothing is released. List the
 restore has ended. If `$R` is still not listed five minutes after the create, it was not made: run
 `UNSURE=; release_restore`.
 
-In a new shell (the one that ran the block is gone), paste the helpers and set `R` and `HR` as the WAIT line printed
-them. Without that line: `R` is the restore's name as `velero --kubecontext admin@ai restore get` lists it, and `HR` is
-`helmrelease.helm.toolkit.fluxcd.io/nibe` if step 1 held the HelmRelease (its annotation
-`kustomize.toolkit.fluxcd.io/reconcile` reads `disabled`), empty otherwise. Then run only `release_restore`. While any
-restore named `nibe-restore-*` has not ended, it releases nothing (a WAIT), and step 0 of a second paste of the block
-above is a STOP: that paste holds nothing and releases nothing.
+In a new shell (the one that ran the block is gone), paste the helpers and set `R`, `HR` and `UNSURE` as the WAIT line
+printed them. Without that line: `R` is the name the block printed before the create (`RESTORE: ...`), or the one
+`velero --kubecontext admin@ai restore get` lists; `HR` is `helmrelease.helm.toolkit.fluxcd.io/nibe` if step 1 held
+the HelmRelease (its annotation `kustomize.toolkit.fluxcd.io/reconcile` reads `disabled`), empty otherwise; and
+`UNSURE=1` unless the create is known to have returned, so that a restore not listed yet is a WAIT (the five-minute
+rule above ends it). Then run only `release_restore`. While any restore named `nibe-restore-*` has not ended, it
+releases nothing (a WAIT), and step 0 of a second paste of the block above is a STOP: that paste holds nothing and
+releases nothing.
 
 If `nibe` reads `true` there after activation (`nibe.yaml` without `suspend`), the release's run of `nibe` fails
 (`LEFT`). Resume `nibe`, then run the HelmRelease's part of the release again:

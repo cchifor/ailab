@@ -2526,7 +2526,8 @@ def helpers(bindings):
         "-o jsonpath='{range .items[*]}{.metadata.name} {.status.phase}{\"\\n\"}{end}') "
         '|| { echo "WAIT: the restores could not be listed"; return 1; }',
         "got=$(printf '%s\\n' \"$got\" "
-        "| awk '$1 ~ /^nibe-restore-/ && $2 !~ /^(Completed|PartiallyFailed|Failed|FailedValidation)$/')",
+        "| awk '$1 ~ /^nibe-restore-/ && $2 !~ /^(Completed|PartiallyFailed|Failed|FailedValidation)$/') "
+        '|| { echo "WAIT: the restores could not be filtered"; return 1; }',
         '[ -z "$got" ] || { echo "WAIT: a restore has not ended: $got"; return 1; }',
         "}",
         "resumed() {",
@@ -2539,15 +2540,15 @@ def helpers(bindings):
         'if [ -n "$R" ] && ! ended "$R" 0 || ! quiet; then',
         'echo "WAIT: nothing released; run release_restore again once the restore has ended. In a new shell: '
         'paste the"',
-        'echo " helpers, then R=$R; HR=$HR; release_restore"',
+        'echo " helpers, then R=$R; HR=$HR; UNSURE=$UNSURE; release_restore"',
         "return 0",
         "fi",
         f"{FLUX_CLI} resume kustomization nibe-operator || LEFT=1",
         f"$K -n flux-system annotate kustomization nibe-operator {DISABLED}- || LEFT=1",
-        'if got=$($K get validatingadmissionpolicybinding -l app.kubernetes.io/part-of=nibe -o name); then',
-        "n=$(printf '%s\\n' \"$got\" | awk 'NF { n++ } END { print n + 0 }')",
+        'if got=$($K get validatingadmissionpolicybinding -l app.kubernetes.io/part-of=nibe -o name) '
+        "&& n=$(printf '%s\\n' \"$got\" | awk 'NF { n++ } END { print n + 0 }'); then",
         f'[ "$n" -eq {bindings} ] || {{ echo "CHECK: $n bindings of nibe, not {bindings}"; LEFT=1; }}',
-        'else echo "CHECK: the bindings of nibe could not be listed"; LEFT=1; fi',
+        'else echo "CHECK: the bindings of nibe could not be listed or counted"; LEFT=1; fi',
         f"$K -n flux-system annotate kustomization nibe {DISABLED}- || LEFT=1",
         f"{FLUX_CLI} reconcile kustomization flux-system -n flux-system || LEFT=1",
         "$K -n flux-system get kustomization nibe -o jsonpath='{.spec.suspend}{\"\\n\"}' || LEFT=1",
@@ -2599,9 +2600,9 @@ def sequences():
         "helpers": helpers(nibe_bindings()),
         "restore": [
             "STOP=; R=; HR=; UNSURE=",
-            '[ -n "$K" ] && type secs held idle ended quiet resumed release_restore flux velero timeout '
+            '[ -n "$K" ] && type secs held idle ended quiet resumed release_restore flux velero timeout awk '
             '>/dev/null 2>&1 '
-            '|| { echo "STOP: the helpers above (K among them), flux, velero or timeout are missing"; STOP=1; }',
+            '|| { echo "STOP: the helpers above (K among them), flux, velero, timeout or awk are missing"; STOP=1; }',
             "got=$($K -n velero get backups.velero.io \"$BACKUP\" "
             "-o jsonpath='{.status.phase} {.metadata.labels.velero\\.io/schedule-name}') || got=\"(no read)\"",
             'case "$got" in',
@@ -2629,6 +2630,7 @@ def sequences():
             " || STOP=1",
             "fi",
             'if [ -z "$STOP" ]; then',
+            'echo "RESTORE: R=$R; HR=$HR (for a release from a new shell)"',
             "timeout 60 velero --kubecontext admin@ai restore create \"$R\" --from-backup \"$BACKUP\""
             " --include-namespaces nibe --exclude-resources helmreleases.helm.toolkit.fluxcd.io || UNSURE=1",
             f'ended "$R" {restore_seconds()} || STOP=1',
