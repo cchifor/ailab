@@ -24,6 +24,7 @@ NO_READERS = {
     "apps/infrastructure/monitoring/openbao-backup-exclusion-rules.yaml": "an alert on the Secret's label",
     "apps/infrastructure/monitoring/openbao-backup-exclusion-rules.test.yaml": "that alert's test",
     "apps/infrastructure/monitoring/openbao-retired-credentials-rules.test.yaml": "a series in an alert's test",
+    "apps/relay-agent-guards/estate.yaml": "an admission rule that looks for the name in what others write",
 }
 
 

@@ -1,0 +1,89 @@
+# DRAFT (relay VM-per-agent provider, relay issue 1051). This workflow has never run.
+#
+# EVERY PLAN THAT WAITS FOR APPROVAL BECOMES A PULL REQUEST that shows the plan's id and its whole text, and
+# whose changed lines are the approval. Merging it is the approval; nobody looks a plan id up in the cluster
+# and nobody types one. What is proposed, when, and when it is closed again: scripts/relay_agent_plan_review.py.
+#
+# WHERE THE PLAN COMES FROM: the cluster's read-only report (kubernetes/apps/relay-agent-release), over TLS that is
+# verified against the CA committed in this repository. This job sends no credential to it and reads NO SECRET;
+# its forge access is the job's own token, which opens a pull request.
+# WHO CAN MERGE IT is not settled here: the merge whitelist of main, and the bots' hold on their owner-only list once it has
+# the paths (scripts/relay_agent_merge_rule.py reads both before the first token exists).
+#
+# EVERY FIFTEEN MINUTES, and at once after a push to main that can change what an approval means: an open approval
+# pull request of a plan that no longer waits is closed. The report itself is at most five minutes behind.
+#
+# A RUN THAT CANNOT READ THE APPROVAL REPORT FAILS and closes the open approval pull requests: nobody is asked to approve
+# what is not known to wait. While one of the units that make that report is suspended (`REPORTERS` of the script) there can be none:
+# the run says so and ends well, unless an approval on main may be a finished one. Neither holds back anything of the next paragraph.
+#
+# THE SAME RUN PROPOSES TWO PUBLIC RECORDS the signer reports: the public key of the host releases, and the hosts' facts
+# (the CA certificate of their API, the link networks, the release the image is built from). Nobody copies one. It
+# does so without an approval report too: the hosts' bootstrap needs the key, and no plan exists before the bootstrap.
+# AND THE PUBLIC KEY OF THE FORGE'S OWN MERGES, which the forge serves to this job's token (relay_agent_source.py): the units
+# of the cluster read main only with that signature. It is needed first of all, before the cluster can report anything.
+#
+# AN APPROVAL PULL REQUEST CARRIES THE LABEL `no-automerge`, which the review bots never pass: a person merges it.
+#
+# THE CHECKS main REQUIRES do not start by this job's token, and this job posts none of their names. The merge tool starts
+# them (scripts/gitea-owner-merge.sh closes and reopens the pull request); they stay valid while the proposal does.
+#
+# ONE job, no `needs:`, no matrix, no `continue-on-error`, no `|| true`, and a timeout.
+#
+# UNPROVED until the first run: that the runners reach a cluster node on the report's NodePort, and that the job
+# token may push a branch and open a pull request on this forge.
+name: relay-agent-plan-review
+
+on:
+  # Without waiting for the next quarter of an hour: the Actions page, "Run workflow", branch main. It takes no input, and
+  # does what every other run does.
+  workflow_dispatch:
+  # ONLY WHILE kubernetes/apps/clusters/ai/relay-agent-release.yaml IS NOT SUSPENDED. Before that the cluster reports nothing, and
+  # no job starts to ask it. The pull request that switches that unit on takes the two marks away in the same commit, and one
+  # that suspends it puts them back: scripts/tests/test_relay_agent_ci_workflows.py refuses the one without the other.
+  schedule:
+    - cron: "*/15 * * * *"
+  push:
+    branches: [main]
+    paths:
+      - "kubernetes/infra/relay-agent-*/**"
+      - "kubernetes/apps/relay-agent-iac/**"
+      - "kubernetes/apps/clusters/ai/relay-agent-iac*.yaml"
+      - "docs/keys/relay-agent-host-release.pub"
+      - "kubernetes/apps/relay-agent-source/forge.asc"
+      - "scripts/relay_agent_plan_review.py"
+      - ".gitea/workflows/relay-agent-plan-review.yaml"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  # One at a time, and none cut off between a push and its pull request.
+  group: relay-agent-plan-review
+  cancel-in-progress: false
+
+jobs:
+  relay-agent-plan-review:
+    name: relay-agent-plan-review
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 10
+    env:
+      REPOSITORY: ${{ github.repository }}
+      API_URL: ${{ github.api_url }}
+    steps:
+      # main as it is now, not as it was when a queued run was created. The whole history and the tags: the host facts
+      # name a release tag, whose commit is Git's to say.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Show every waiting plan to its approver
+        shell: bash
+        env:
+          FORGE_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml'
+          printf '%s\n' "$FORGE_TOKEN" | python3 scripts/relay_agent_plan_review.py --api "${API_URL}" --repo "${REPOSITORY}"

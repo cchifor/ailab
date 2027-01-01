@@ -1,0 +1,190 @@
+---
+# DRAFT (relay VM-per-agent provider, relay issue 1051, host tier). The pull wrapper of a Proxmox host
+# (defaults/main.yml has the why; docs/runbooks/relay-agent-host-pull.md has the rest).
+#
+# This role runs INSIDE relay-agent-host-pull.service (or once from the owner bootstrap). It therefore never
+# starts, stops or restarts that service: it replaces the files, and the next timer run uses them.
+- name: Check the pull wrapper settings
+  ansible.builtin.assert:
+    that:
+      - relay_agent_host_pull_tool_path is match('^/[A-Za-z0-9/._-]+$')
+      - relay_agent_host_pull_library_dir == '/usr/local/lib/relay-agent-host'
+      - relay_agent_host_pull_interval_s | int >= 60
+      - relay_agent_host_pull_interval_s | int <= 480
+      - relay_agent_host_pull_random_delay_s | int >= 0
+      - relay_agent_host_pull_random_delay_s | int <= 120
+      - relay_agent_host_pull_health_settle_s | int >= 0
+      - relay_agent_host_pull_health_settle_s | int <= 120
+      - relay_agent_host_pull_health_interval_s | int >= 1
+      - relay_agent_host_pull_health_interval_s | int <= 60
+      - relay_agent_host_pull_health_green_rounds | int >= 1
+      - relay_agent_host_pull_health_max_rounds | int >= relay_agent_host_pull_health_green_rounds | int
+      - relay_agent_host_pull_health_max_rounds | int <= 30
+      # Half of the ten minutes of the dead-man timer, which also run during the converge and the readings themselves.
+      - >-
+        relay_agent_host_pull_health_settle_s | int
+        + (relay_agent_host_pull_health_max_rounds | int) * (relay_agent_host_pull_health_interval_s | int) <= 300
+    fail_msg: >-
+      relay_agent_host_pull: need an absolute tool path, the fixed library directory, an interval of 60 to 480
+      seconds (shorter than the ten-minute notice), a spread of at most 120 seconds, and health rounds that fit
+      inside the dead-man timer: the settle time and all rounds together at most 300 seconds
+    quiet: true
+  tags: [relay_agent_host_pull]
+
+- name: Check the health inputs, when they are set
+  ansible.builtin.assert:
+    that:
+      - >-
+        relay_agent_host_pull_health_control_plane_vmid is none
+        or (relay_agent_host_pull_health_control_plane_vmid is integer
+            and relay_agent_host_pull_health_control_plane_vmid >= 100)
+      - >-
+        relay_agent_host_pull_health_storage_paths is none
+        or (relay_agent_host_pull_health_storage_paths is iterable
+            and relay_agent_host_pull_health_storage_paths is not string
+            and relay_agent_host_pull_health_storage_paths | length >= 1
+            and relay_agent_host_pull_health_storage_paths
+                | reject('match', '^/[A-Za-z0-9/._-]+$') | list | length == 0)
+    fail_msg: >-
+      relay_agent_host_pull_health_control_plane_vmid must be null or a VMID, and
+      relay_agent_host_pull_health_storage_paths null or a list of absolute mount points
+    quiet: true
+  tags: [relay_agent_host_pull]
+
+# Read, never written: the owner bootstrap owns both files.
+- name: Read the bootstrap-owned files
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /etc/relay-agent-host/release.pub
+    - /etc/relay-agent-host/source.json
+  register: relay_agent_host_pull_bootstrap_files
+  tags: [relay_agent_host_pull]
+
+- name: Require the pinned key and the release source
+  ansible.builtin.assert:
+    that:
+      - relay_agent_host_pull_bootstrap_files.results | selectattr('stat.exists') | list | length == 2
+      - relay_agent_host_pull_bootstrap_files.results | selectattr('stat.exists') | map(attribute='stat.pw_name') | unique | list == ['root']
+      - relay_agent_host_pull_bootstrap_files.results | selectattr('stat.exists') | selectattr('stat.wgrp') | list | length == 0
+      - relay_agent_host_pull_bootstrap_files.results | selectattr('stat.exists') | selectattr('stat.woth') | list | length == 0
+    fail_msg: >-
+      /etc/relay-agent-host/release.pub or /etc/relay-agent-host/source.json is missing, is not root's or is
+      writable by others on {{ inventory_hostname }}. The one-time owner bootstrap writes both
+      (scripts/relay-agent-owner-bootstrap.sh host); no role does.
+    quiet: true
+  when: not ansible_check_mode
+  tags: [relay_agent_host_pull]
+
+- name: Require the tools the wrapper calls by absolute path
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /usr/bin/git
+    - /usr/bin/openssl
+    - /usr/bin/ansible-playbook
+  register: relay_agent_host_pull_tools
+  failed_when: not relay_agent_host_pull_tools.stat.exists
+  tags: [relay_agent_host_pull]
+
+- name: Ensure the wrapper's directories exist
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ relay_agent_host_pull_library_dir }}", mode: "0755"}
+    - {path: /var/lib/relay-agent-host, mode: "0700"}
+  tags: [relay_agent_host_pull]
+
+- name: Install the manifest library
+  ansible.builtin.copy:
+    src: "{{ relay_agent_host_pull_library_source }}"
+    dest: "{{ relay_agent_host_pull_library_dir }}/relay_agent_host_release.py"
+    owner: root
+    group: root
+    mode: "0644"
+  tags: [relay_agent_host_pull]
+
+- name: Install the pull wrapper
+  ansible.builtin.copy:
+    src: relay-agent-host-pull.py
+    dest: "{{ relay_agent_host_pull_tool_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+  tags: [relay_agent_host_pull]
+
+# Written only when both inputs are set. Without the file the health check is red and the wrapper refuses
+# every network change, which is the wanted answer on a host nobody has described yet.
+- name: Install the health inputs
+  ansible.builtin.copy:
+    content: |
+      {{ {'control_plane_vmid': relay_agent_host_pull_health_control_plane_vmid,
+          'storage_paths': relay_agent_host_pull_health_storage_paths,
+          'settle_s': relay_agent_host_pull_health_settle_s | int,
+          'interval_s': relay_agent_host_pull_health_interval_s | int,
+          'green_rounds': relay_agent_host_pull_health_green_rounds | int,
+          'max_rounds': relay_agent_host_pull_health_max_rounds | int} | to_nice_json }}
+    dest: /etc/relay-agent-host/health.json
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - relay_agent_host_pull_health_control_plane_vmid is not none
+    - relay_agent_host_pull_health_storage_paths is not none
+  tags: [relay_agent_host_pull]
+
+- name: Remove the health inputs while they are not set
+  ansible.builtin.file:
+    path: /etc/relay-agent-host/health.json
+    state: absent
+  when: relay_agent_host_pull_health_control_plane_vmid is none or relay_agent_host_pull_health_storage_paths is none
+  tags: [relay_agent_host_pull]
+
+- name: Install what the look for disks without a guest needs
+  ansible.builtin.copy:
+    content: "{{ relay_agent_host_pull_store | to_nice_json }}\n"
+    dest: /etc/relay-agent-host/store.json
+    owner: root
+    group: root
+    mode: "0644"
+  when: relay_agent_host_pull_store | length > 0
+  tags: [relay_agent_host_pull]
+
+- name: Remove it on a host without the store
+  ansible.builtin.file:
+    path: /etc/relay-agent-host/store.json
+    state: absent
+  when: relay_agent_host_pull_store | length == 0
+  tags: [relay_agent_host_pull]
+
+- name: Install the service and the timer
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - relay-agent-host-pull.service
+    - relay-agent-host-pull.timer
+  register: relay_agent_host_pull_units
+  tags: [relay_agent_host_pull]
+
+- name: Reload systemd so the units are known  # noqa: no-handler
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: relay_agent_host_pull_units is changed
+  tags: [relay_agent_host_pull]
+
+# The timer only. The service is this very run, or starts with the timer's next tick.
+- name: Enable and start the timer
+  ansible.builtin.systemd:
+    name: relay-agent-host-pull.timer
+    enabled: true
+    state: started
+  when: not ansible_check_mode
+  tags: [relay_agent_host_pull]

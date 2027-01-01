@@ -4,6 +4,9 @@ machine:
   # pods (which carry the matching toleration) own these nodes.
   nodeLabels:
     ailab.io/agent-pool: "true"
+    # C2 (docs/runbooks/infra-zone-move.md): the subnet this node is on, "home" or "infra" (as the CPs';
+    # controlplane.yaml.tftpl). Live, no reboot.
+    ailab.io/net-zone: ${net_zone}
   nodeTaints:
     dedicated: agent:NoSchedule
   install:

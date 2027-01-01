@@ -1,0 +1,61 @@
+# What the Jobs of the move may reach, on top of the namespace's default deny (specpulse-hosted/identity).
+#
+# The Jobs that talk to the database: DNS and the data server's pods. No ingress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: specpulse-hosted-move
+  namespace: specpulse-hosted
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: specpulse-hosted-move
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: sp-data-pg
+      ports:
+        - { protocol: TCP, port: 5432 }
+---
+# The server's side of it, on top of its own policy (specpulse-hosted/data), so that it goes with the Jobs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sp-data-pg-from-move
+  namespace: specpulse-hosted
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: sp-data-pg
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: specpulse-hosted-move
+      ports:
+        - { protocol: TCP, port: 5432 }
+---
+# The Job that only reads the volume (the tidying): nothing at all.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: specpulse-hosted-move-files
+  namespace: specpulse-hosted
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: specpulse-hosted-move-files
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: []

@@ -148,9 +148,8 @@ class LabellerScript(unittest.TestCase):
 
     def test_an_unreachable_api_fails(self):
         with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        r = self.run_script(api=f"http://127.0.0.1:{port}")
+            s.bind(("127.0.0.1", 0))  # and does not listen; held until the end, so that no other test gets the port
+            r = self.run_script(api=f"http://127.0.0.1:{s.getsockname()[1]}")
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stdout.count("the kube-apiserver is unreachable"), 5)
 

@@ -78,7 +78,7 @@ data:
     # inventory_hostname, so an audit entry names the machine. Adding a worker is one word here plus
     # the mint ceremony in docs/runbooks/openbao-dev-workers.md; retiring one is the reverse: out of
     # this list, into RETIRED_SLOTS, and the same change drops it from the k8stoken-sync policy.
-    for host in dev-worker-1 dev-worker-2 dev-worker-3 dev-worker-4; do
+    for host in dev-worker-1 dev-worker-2 dev-worker-3 dev-worker-4 dev-worker-5 dev-worker-6; do
       # Read-only, scoped to this worker's own subtree plus the shared one. The metadata `list`
       # grants are what make `cred list` work; nothing here can create, update or delete, so a
       # compromised worker cannot rewrite another worker's credentials.
@@ -135,6 +135,33 @@ data:
         secret_id_num_uses=0
     done
 
+    # The operator VM (inventory/hosts.yml, group operators; ansible/dev-operator.yml; owner decision
+    # 2026-12-28: workstation-bot's Gitea login and the full admin set, through OpenBao). NOT a dev-worker
+    # slot: it is outside the `for host in dev-worker-...` list above, so the slot checks
+    # (scripts/check-slot-enumerations.py), the k8stoken-sync policy, RETIRED_SLOTS and the seed loop never
+    # name it, and its policy has nothing under af/dev-workers/ (no codex projection either: the VM keeps
+    # its own codex login). ONE read grant, on a data path, no list or metadata:
+    #   af/operator-hosts/dev-operator, exactly the seven fields the VM renders: gitea_pat (workstation-bot),
+    #     kubeconfig (admin@ai), talosconfig, sops_age_key, pve_ssh_private_key, pve_api_token and
+    #     cloudflare_api_token. Written by hand, NEVER seeded by this Job (docs/runbooks/openbao-dev-workers.md,
+    #     "The operator VM (dev-operator)").
+    # Nothing under af/estate/*: a grant is per path, and af/estate/proxmox also holds root_password, so the
+    # two tokens are COPIES in the operator's document (a rotation updates that copy too; the estate
+    # runbook's table lists it as a home). Same AppRole shape as the reviewers: periodic token, explicit
+    # 720h cap, durable secret-id, and, like every AppRole here, no CIDR binding (OpenBao sees the node's
+    # SNAT address, not the VM's: docs/runbooks/openbao-dev-workers.md, "The IP column is documentation"). The mint is the
+    # ceremony in docs/runbooks/openbao-dev-workers.md (e).
+    host=dev-operator
+    bao policy write "$host" - <<EOF
+    path "af/data/operator-hosts/${host}" { capabilities = ["read"] }
+    EOF
+    bao write "auth/approle/role/${host}" \
+      token_policies="${host}" \
+      token_period=72h \
+      token_explicit_max_ttl=720h \
+      secret_id_ttl=0 \
+      secret_id_num_uses=0
+
     # codex-hosts-publisher — the WRITE side of af/dev-workers/codex-auth (the host projection above).
     # Bound to the af-codex-refresh CronJob's own ServiceAccount (ns agentforge-broker): that CronJob
     # is the one process that ever holds a freshly rotated auth.json, so it publishes the projection
@@ -167,6 +194,8 @@ data:
     path "af/data/dev-workers/dev-worker-2" { capabilities = ["read", "create", "update", "patch"] }
     path "af/data/dev-workers/dev-worker-3" { capabilities = ["read", "create", "update", "patch"] }
     path "af/data/dev-workers/dev-worker-4" { capabilities = ["read", "create", "update", "patch"] }
+    path "af/data/dev-workers/dev-worker-5" { capabilities = ["read", "create", "update", "patch"] }
+    path "af/data/dev-workers/dev-worker-6" { capabilities = ["read", "create", "update", "patch"] }
     EOF
     # The kubernetes auth mount itself is created by provision-job.yaml (AF_OB_K8S_HOST, with
     # token_reviewer_jwt deliberately unset so the OpenBao SERVER pod's own SA does the TokenReview).
@@ -218,7 +247,13 @@ data:
     # dev-worker-6 (vmid 4206, .13) retired 2026-09-21 (PR-C1); slot 5 retired 2026-09-23 (PR-C2):
     # its VM 4205 lives on as dev-worker-4, so the slot-5 identity is revoked here while the
     # machine re-logs in as dev-worker-4 with a freshly minted SecretID (the gate rotates slots 3/4).
-    RETIRED_SLOTS="dev-worker-5 dev-worker-6"
+    # 2026-12-28 (owner decision): the names dev-worker-5/6 are reused by vmids 4207/4208, created on
+    # 2026-12-27 as dev-worker-7/8. Slots 5/6 are live again (their old identities were purged here every
+    # day since 2026-09-23), and 7/8 retire: no SecretID was ever minted for them, so the purge removes the
+    # role, the policy and the KV documents the syncs wrote (helmtest/platform kubeconfigs, e2e tokens).
+    # The seed Secret (devworker-seeds.sops.yaml) held only common.json and dev-worker-1..4.json on that day:
+    # no seed of the first slots 5/6 is put into the new documents, and none was ever made for 7/8.
+    RETIRED_SLOTS="dev-worker-7 dev-worker-8"
 
     # A listing answers "No value found" for an empty or absent path; anything else on stderr is an
     # operational failure (sealed, auth, network) and must fail the run rather than read as "nothing
@@ -426,6 +461,12 @@ spec:
   ttlSecondsAfterFinished: 86400
   template:
     metadata:
+      annotations:
+        # Bumped when the script's host or policy lists change. The template change makes Flux recreate
+        # this Job (the force annotation above), so the new policies are live minutes after the merge
+        # instead of at the next daily reap. The three syncs that share the k8stoken-sync policy
+        # (k8stoken-sync, platform pg-sync, trueswarm e2e token sync) fail on a new slot until then.
+        ailab.io/provision-script-rev: "2026-12-30-dev-worker-6-github-token"
       labels:
         app.kubernetes.io/name: openbao-devworker-provision
         app.kubernetes.io/component: bootstrap

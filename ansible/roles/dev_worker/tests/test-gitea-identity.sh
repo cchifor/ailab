@@ -245,8 +245,9 @@ check(pre_rescue[:1] == ["Look for an unfinished switch"]
 switch = task(SW, "Switch the agent onto")
 inside = [str(t.get("name", "")) for t in switch["block"]]
 order = ["Keep the current version of each managed file", "On a fresh host, keep the shared login",
-         "Lay down the kubeconfig and platform render templates",
-         "Lay down the bao agent config", "Lay down the git-credentials render template",
+         "Lay down the kubeconfig and platform render templates", "Lay down the GitHub login render template",
+         "Record that the agent renders the GitHub login here", "Lay down the bao agent config",
+         "Lay down the git-credentials render template",
          "Find credential files that are missing", "Remove the ones that name another login", "Enable + start openbao-agent",
          "Restart openbao-agent onto", "Verify the agent restarted", "Pre-flight this slot's Gitea tokens now that the agent runs",
          "Pin the git.chifor.me credential username", "Record every managed file as the last verified version"]
@@ -266,6 +267,7 @@ check(fallback["ansible.builtin.template"].get("force") is False
       "E6c: a fresh host gets the shared login as its rollback target, never overwriting a verified one")
 restart_when = str(task(SW, "Restart openbao-agent onto").get("when"))
 for needle in ("dev_worker_render_ctmpls is changed", "dev_worker_agent_hcl is changed", "dev_worker_git_ctmpl is changed",
+               "dev_worker_github_ctmpl is changed and dev_worker_github_token_present",
                "dev_worker_git_login_drift.stdout_lines | length > 0", "dev_worker_agent_inputs_changed"):
     check(needle in restart_when, "E7: the restart task covers %s" % needle, restart_when)
 # No handler restarts the agent: no task notifies one, no handler restarts it, nothing is flushed in
@@ -287,10 +289,12 @@ rescue = task(RB, "Roll back to the last verified config")["ansible.builtin.shel
 # Every file the switch lays down is a managed file, so every one has a last verified version the
 # rollback restores (restoring agent.hcl alone would keep pointing at a broken replacement).
 managed = yaml.safe_load(read("vars/main.yml"))["dev_worker_openbao_switch_files"]
-laid = [os.path.basename(str(t.get("ansible.builtin.template", {}).get("dest", ""))) for t in switch["block"]
-        if "ansible.builtin.template" in t and not str(t["ansible.builtin.template"].get("dest", "")).endswith(".last-good")]
-laid = [d.replace("{{ item }}", i) for d in laid for i in (["helmtest-kubeconfig", "platform-kubeconfig", "platform-pgpass"]
-                                                       if "{{ item }}" in d else [""])]
+# A looped template task lays down one file per loop item: its own loop, so a new item is checked too.
+laid = [d.replace("{{ item }}", i)
+        for t in switch["block"]
+        if "ansible.builtin.template" in t and not str(t["ansible.builtin.template"].get("dest", "")).endswith(".last-good")
+        for d in [os.path.basename(str(t["ansible.builtin.template"].get("dest", "")))]
+        for i in (t.get("loop") if "{{ item }}" in d else [""])]
 check(laid and all(d in managed for d in laid), "E13: every file the switch lays down is a managed file", (laid, managed))
 check("dev_worker_openbao_switch_files" in rescue and '"$f.last-good" "$f"' in rescue,
       "E14: the rollback restores every managed file's last verified version")

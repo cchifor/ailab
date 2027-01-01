@@ -1,0 +1,55 @@
+# PUBLIC FACTS OF THE HOSTS, AS THE AUTOMATION REPORTED THEM. Written by scripts/relay_agent_plan_review.py in a pull
+# request it opens (.gitea/workflows/relay-agent-plan-review.yaml); a person reviews it and types nothing here.
+# docs/runbooks/relay-agent-automation.md, "Host facts". Nothing here is a secret.
+#
+#   captured_at               when the owner bootstrap read the hosts (UTC)
+#   proxmox_ca_certificate    /etc/pve/pve-root-ca.pem: the CA of the hosts' API certificates. The bootstrap read it on
+#                             the host and checked that the node's API answers with a certificate it signed
+#   corosync_link_networks    the networks of the corosync rings: an agent /24 may not overlap one
+#   migration_networks        the network live migration uses
+#   image_release_tag         the signed host release the VM image is built from. The automation proposes it once the host
+#                             with the build seed has applied it, and proposes a later one only when the image has to be
+#                             built again: a build that failed, or another relay release pinned on main
+#
+# An empty value is "not reported yet". While the certificate is empty no runner and no Job can reach the Proxmox API,
+# and while the tag is empty the template module refuses its plan.
+version: 1
+captured_at: "2026-12-28T12:47:11Z"
+proxmox_ca_certificate: |
+  -----BEGIN CERTIFICATE-----
+  MIIF3TCCA8WgAwIBAgIUXq27Dzak+2oIibjeULr7kGOF+9IwDQYJKoZIhvcNAQEL
+  BQAwdjEkMCIGA1UEAwwbUHJveG1veCBWaXJ0dWFsIEVudmlyb25tZW50MS0wKwYD
+  VQQLDCQ4MzllZGJhZC03MDA0LTRkNmItYjFjNS01YzczZTFjMDFjMDMxHzAdBgNV
+  BAoMFlBWRSBDbHVzdGVyIE1hbmFnZXIgQ0EwHhcNMjYwNjEyMTExMjQ1WhcNMzYw
+  NjA5MTExMjQ1WjB2MSQwIgYDVQQDDBtQcm94bW94IFZpcnR1YWwgRW52aXJvbm1l
+  bnQxLTArBgNVBAsMJDgzOWVkYmFkLTcwMDQtNGQ2Yi1iMWM1LTVjNzNlMWMwMWMw
+  MzEfMB0GA1UECgwWUFZFIENsdXN0ZXIgTWFuYWdlciBDQTCCAiIwDQYJKoZIhvcN
+  AQEBBQADggIPADCCAgoCggIBANRjHuUMlBedrv+iDHUhAtZG00IokBbj2M/Ec3EE
+  ttOw/jeSTc6nNFOVEXrWdZzGZVZADKIJsMk8aUp711AtrfnWp/DO9J4SYqMVgq5O
+  4OyLQrVVcNMGNuL1mED2MJFNT3GcfhUx2C/R5yFZTtr1X5tJAJS3E8ZXT5NyBt/6
+  IYJTy2d8ju+/lle5lTq4Vtnlj4tf5/2Y12a8OY+jxfpLV6yR/mJQG066pZ8TvY1e
+  XM5TvWYY0Y+MzxCWU9l8yIXNEhbdqm8lUZbFqi9Kw4DRQOh6L+w0XrZ/u2NsboTY
+  Nq0bPORI9AZuh8YLF9hEz9KswND0g2vFM69Xqpc+PrRDHbPw9KnhYew0psgT3ktn
+  Bgx3t/SLQlglxr7uhIwYFRsOz8VkCZDEwBvG4z9m+bP4Jsl8NgJY3JmLZbzVdIay
+  FW9kBY3haTg08Xslmv5IcR+WJLR3igGP0r/9hGwzkbdtrRkrR3zFETnE8+txApae
+  YuO+1m9FtRYMT5aEYU5j1bS1FbVHI/V9KS+7muJDIs+/DjOJAwA7tjGsYDx0nXb2
+  rGZOWvIeaHAHn/zYrarmRASClw9DyqYsJ8e5Q3j6iRH2nDkt0aB9pzdgWJBYE+kP
+  Sww+accrHMC/xU2H7ykB0vnKVbbofnodS/Fq90WfiwmJpyxpaISmGHoX9Z0R25AC
+  eZKtAgMBAAGjYzBhMB0GA1UdDgQWBBSVTDYeyQAp86HEFiFez6zimzD7FDAfBgNV
+  HSMEGDAWgBSVTDYeyQAp86HEFiFez6zimzD7FDAPBgNVHRMBAf8EBTADAQH/MA4G
+  A1UdDwEB/wQEAwIBBjANBgkqhkiG9w0BAQsFAAOCAgEArCgr+itnOI7Yq94k+dWp
+  XB6LEnFLkqZh2L6kshAfCG949SxW7PwUDQEn2nlY/CYbjKmp8/bUFMElwexUxl/+
+  E//jH1YG5TO/tbdBJYP1bFZ0xDfj6MFVhBInlBLtWAxTDor1ZJY0+mRPXudYLXBt
+  L9xkiEPyBOWdbgfJbPoTZGPlCTeqdLx1k/7C2gukF05y2NHTGP61FF90j101Vtcm
+  XnEfzHNX2reBQnQso641bi0ljCrnXMK4ii9RKBJvAkFCPNo9upEW9NItCazGogDZ
+  eFxoIA99shP1P1ytQ4Lnu5e9ufT+VHEDSjWAJJJSWZqFQZC54yVJKzirp8wjNB9K
+  s1bSlAD7ZtrMhz4IsigU9jZvgwJ5/Pi+2xjtG2r/MukVOBuJY/l56JnbtW87g2D1
+  p5OsqrUnqAGSya7rvu3n8ydO5KtmOe9AHPedQZbJhJUdKttrqANP5SLitt9Xb/DT
+  sgnb1p4IG9A+nsqpH1TL/8wPbMnu6VMFRJLrtcLC4jG2gkPAoJJgNQbriGf10fPd
+  teBF00XAc56Rzw/FA7PTA5sde4VnqECLEQLcGzmCRsAscgaKmNWEzGbkPmUYDeAU
+  lKMnZNiS9zAM12VUsBLuQy3L3e9wp3tH1C2ET1AjZAfOlFYULSgv6Uf+fQl1xuwV
+  XmyS2K0Gej54vxhNUqHYRcM=
+  -----END CERTIFICATE-----
+corosync_link_networks: ["192.168.0.0/24"]
+migration_networks: ["192.168.0.0/24"]
+image_release_tag: "relay-agent-host-4"

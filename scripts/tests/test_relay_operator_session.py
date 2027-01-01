@@ -3,7 +3,9 @@
 Every collaborator is a fake: an in-memory Lease store with resourceVersion conflicts, recording docker/kubectl, and
 scripted proxy/Runner processes on a controllable clock. Linux (symlinks); run in docker python:3.13.
 """
+import contextlib
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -505,6 +507,25 @@ class CallLifecycle(unittest.TestCase):
         self.assertEqual(self.events[-2:], ["revoke", "sso"])
         self.assertEqual(self.w.lease["spec"]["holderIdentity"], "")
 
+    def test_approve_host_is_handed_on_and_its_6_comes_back(self):
+        """`call` has no list of operations of its own and maps no code: the runbook's "6: do not send it again" hangs on that."""
+        op = ["approve-host", "5b5b5b5b-0000-4000-8000-000000000007", "--expect-name", "dev-worker-5", "--expect-revision", "1",
+              "--expect-account", "c4", "--expect-sockets", "default", "--owner-decision", "a-decision-of-this-test"]
+        ran, sink = [], io.BytesIO()
+
+        def not_confirmed(args, **kw):
+            ran.append(args)
+            return mock.Mock(returncode=6, stdout=b'{"sent": true}\n', stderr=b"relay-admin-call: approve-host: not confirmed\n")
+        self.fake_docker(not_confirmed)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.m.call(op, sink=sink), 6)
+        (args,) = ran
+        self.assertEqual((args[-len(op):], args[-len(op) - 3:-len(op) - 1]), (op, ["/tool/relay-admin-call.py", "--username"]))
+        self.assertEqual(sink.getvalue(), b'{"sent": true}\n')
+        self.assertEqual(self.events, ["revoke", "grant", "docker-run", "docker rm -f", "revoke", "sso"])
+        for line in ("relay-admin-call: approve-host: not confirmed", "relay-operator: revoked (0 memberships, 0 sessions)"):
+            self.assertIn(line, err.getvalue().splitlines())
+
     def test_successor_during_the_call_is_never_revoked(self):
         def steal(args, **kw):
             self.w.lease = {"metadata": {"name": ros.LEASE, "resourceVersion": "99",
@@ -514,6 +535,71 @@ class CallLifecycle(unittest.TestCase):
         self.assertEqual(self.m.call(["me"]), 7)
         self.assertEqual(self.events.count("revoke"), 1)  # only the orphan clear
         self.assertNotIn("sso", self.events)
+
+    def test_the_trial_check_reads_from_a_7_whether_the_admin_is_left(self):
+        """relay_agent_trial_check.py goes on after some of them and ends after the others. It knows them by the words of this call."""
+        import relay_agent_trial_check as trial  # it needs PyYAML, and the rest of this file does not
+
+        def held(holder, seconds):
+            return {"metadata": {"name": ros.LEASE, "resourceVersion": "99",
+                                 "annotations": {"chifor.me/expires-at": str(int(self.w.clock.now() + seconds))}},
+                    "spec": {"holderIdentity": holder}}
+
+        def steal(args, **kw):
+            self.w.lease = held("session-successor", 9999)
+
+        def lose_the_api(args, **kw):
+            self.w.lease_get_error_after = self.w.lease_gets
+        orig_release = ros.lease_release
+
+        def not_ours(o, holder):
+            return False
+
+        def fails(o, holder):
+            raise RuntimeError("apiserver unreachable")
+        nothing = lambda args, **kw: None  # noqa: E731
+        for what, lease, during, release, left, revokes in (
+                ("another holds the Lease from the start: nothing granted", held("session-other", 3600), nothing, orig_release, False, 0),
+                ("a successor holds it at the cleanup", None, steal, orig_release, True, 1),
+                ("nobody can say who holds it at the cleanup", None, lose_the_api, orig_release, True, 1),
+                ("taken back, and the Lease was not ours to release", None, nothing, not_ours, False, 2),
+                ("taken back, and the release failed", None, nothing, fails, False, 2)):
+            with self.subTest(what):
+                self.setUp()
+                self.w.lease = lease
+                with mock.patch.object(self.m.subprocess, "run", lambda args, **kw: during(args, **kw) or mock.Mock(
+                        returncode=0, stdout=b"ok", stderr=b"")), mock.patch.object(ros, "lease_release", release), \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    code = self.m.call(["list-fleets"])
+                said = err.getvalue()
+                self.assertEqual((code, self.events.count("revoke")), (7, revokes), said)
+                self.assertEqual(trial.authority_left(code, said), left, said)
+                if revokes:  # killed after the grant, the same call ends with another code and with no more than its first line
+                    self.assertTrue(trial.authority_left(-9, said.splitlines()[0]), said)
+
+    def test_the_trial_check_reads_from_a_4_whether_anything_is_left(self):
+        """A 4 is the admin tool's: the hub did not confirm its logout. The revoke of this call ends that session as well. The 4 stays
+        when the end of the SSO sessions fails too, and only the words say it."""
+        import relay_agent_trial_check as trial
+
+        def ends(uid):
+            return None
+
+        def fails(uid):
+            raise SystemExit("kcadm: no answer")
+        for what, revoked, sso, code, left in (
+                ("everything was taken back", ros.REVOKED, ends, 4, False),
+                ("the end of the SSO sessions failed", ros.REVOKED, fails, 4, True),
+                ("the revoke was not confirmed", "1 memberships, 0 sessions", ends, 3, True)):
+            with self.subTest(what):
+                self.setUp()
+                answers = iter([ros.REVOKED, revoked])  # the clearing before the grant, and the revoke
+                self.m.revoke, self.m.end_sso = lambda subject: next(answers), sso
+                with mock.patch.object(self.m.subprocess, "run", return_value=mock.Mock(
+                        returncode=4, stdout=b"ok", stderr=b"relay-admin-call: logout failed: TimeoutError\n")), \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    got = self.m.call(["list-fleets"])
+                self.assertEqual((got, trial.authority_left(got, err.getvalue())), (code, left), err.getvalue())
 
     def test_timed_out_container_is_removed_before_the_revoke(self):
         import subprocess as sp

@@ -136,9 +136,23 @@ it. Security matters here: the factory `/etc/config/snmpd.conf` ships **`rwcommu
 writable agent — so it was rewritten before the service was started:
 
 - `rwcommunity` removed entirely; a single random read-only community
-- source-restricted to `192.168.0.0/23` + `10.55.0.0/24` + `10.55.1.0/24`
+- source-restricted to `192.168.0.0/23` + `10.55.0.0/24` + `10.55.1.0/24`, plus `192.168.2.41/32`,
+  `192.168.2.42/32` and `192.168.2.43/32` (added 2026-12-30): the Talos control planes on Infra. The exporter runs
+  on a control plane, and Cilium masquerades its SNMP requests to that node's address. It is not pinned: it lands
+  only on a control plane because the agent nodes carry the `dedicated=agent:NoSchedule` taint and it has no
+  toleration. If that changes, the new node's address needs a line too.
 - community lives in the SOPS secret `qnap-snmp-auth` (monitoring ns); original config saved as
-  `/etc/config/snmpd.conf.bak.audit`
+  `/etc/config/snmpd.conf.bak.audit`, the config before the 2026-12-30 change as
+  `/etc/config/snmpd.conf.bak-c2-20261230`
+- the file also carries a bare `rocommunity6` line (no community, no source), left as found; its effect is not
+  verified yet
+
+To add a source, back the file up beside it first (`snmpd.conf.bak-<tag>-<date>`), then copy an existing
+`rocommunity` line in the file and change only its source, so the community never leaves the NAS. Then restart
+only the agent: `/etc/init.d/snmp restart` (it starts `snmpd -c /etc/config/snmpd.conf` and does not regenerate
+that file), and check it listens: `netstat -anu | grep ':161 '`. That shows the agent is up, not that the new
+source is accepted: confirm that in Prometheus, where `up{job="qnap-snmp-exporter"}` is 1 and
+`qnap_disk_smart_status` has fresh samples.
 
 **If you ever re-enable SNMP from the QNAP UI, re-check that `rwcommunity` did not come back.**
 
@@ -823,11 +837,150 @@ bash scripts/qnap-archive-share.sh   # idempotent; SHARE (ailab-* only), SIZE, S
 - **Layout.** `/share/ailab-archive/evidence/<name>-<yyyymmdd>/`, one directory per evidence set, each with its own
   `SHA256SUMS`.
 
+## 15. Alarm buzzer and the infra-pg-6 LUN threshold warning (2026-12-28)
+
+The owner asked for silent warnings and audible errors after several beeps a night. On those nights the NAS event log
+holds one warning, repeated: infra-pg-6's LUN has reached its 90% allocation threshold. That warning's handler sounds
+the buzzer (below). No beep has been matched to a timestamp, and a UPS and the workstation were not checked: see
+"Evidence" below.
+
+**What drives the buzzer.** `hal_daemon` handles the kernel event `HIT_iSCSI_LUN_THRESHOLD`. It writes the warning
+`[LUN <name>] LUN has reached the threshold (90%)`, calls `SE_Set_Sound_Alert(0, 0x14)` and sets the status LED. This
+is from the disassembly of `/sbin/hal_daemon` (QuTS hero 5.2.9, build 20260514). `SE_Set_Sound_Alert` ends in
+`SE_Set_Buzzer` in `/lib/libuLinux_hal.so`, which gets no severity. It reads `/etc/config/uLinux.conf` `[Misc]`:
+
+| Buzzer mode | Gated by | UI checkbox (Control Panel, Hardware, General, Alarm buzzer) |
+|---|---|---|
+| 100, 101 (startup, shutdown, firmware) | `Buzzer Quiet Enable` (`TRUE` = silent) | System operations |
+| every other mode: warnings and errors alike | `Buzzer Warning Enable` (`FALSE` = silent) | System events (errors and warnings) |
+
+So there is no errors-only setting. Unticking "System events" would also silence a failed disk, a fan, an overheat
+or a degraded pool. Both keys are left as they are. Read them back with:
+
+```bash
+python scripts/qnap-ssh.py --sudo 'for k in "Buzzer Warning Enable" "Buzzer Quiet Enable"; do echo "$k=$(getcfg Misc "$k" -f /etc/config/uLinux.conf -d UNSET)"; done'
+# 2026-12-28: Buzzer Warning Enable=TRUE, Buzzer Quiet Enable=FALSE (no voice-alert setting on this model)
+```
+
+`-d UNSET` tells an absent key from an empty one. The firmware's value for an absent key was not checked;
+`scripts/qnap-lun-thresholds.sh` reports an absent key as drift.
+
+**Which LUN.** `trident-pvc-ac7d1aba-2345-44e4-83a2-cf9646bf5b7b` is `databases/infra-pg-6`, zvol `zpool1/zfs293`,
+with `threshold = 90` in its `/etc/config/qzfs.conf` section. 54.0 G of its 60 G are allocated, while its ext4 holds
+10.9 GiB. Those are the stale blocks of §6: the LUN is not filling up. Every write burst past the threshold raises the
+event again; the shortest gap between two events in the log is 4 s.
+
+**Evidence, and what it covers.**
+
+- **NAS event log** (UTC; the NAS keeps EET, UTC+2). From 2026-12-26 20:00Z to 2026-12-28 07:00Z there were 33
+  warnings, all for this LUN, and no error. 10 came on the night of 12-26 (21:14Z to 02:43Z), 5 in the day of 12-27,
+  and 18 on the night of 12-27 (20:56Z to 01:31Z). Since the night of 12-23 it has fired 10 to 18 times a night
+  (18:00Z to 07:00Z), and 1 to 6 times in the day. On 12-28 it fired 10 times between 00:00:27Z and 00:01:44Z
+  (02:00 EET).
+- **`nc.log`.** It shows every message of the window, these included, as `not match any policy`: Notification Center
+  sent nothing on.
+- **What that shows.** On those nights the NAS logged this warning and no other, and the code path below sounds the
+  buzzer for it. Nobody has yet matched a beep heard at night to a timestamp.
+- **Phone.** ntfy received `NtfyUpstreamBudgetHigh` (firing and flapping 12-26 21:23Z to 05:29Z, and again on 12-27
+  and 12-28) and `GatusEndpointDown` (12-28 05:25Z). The phone had no working push until 2026-12-28 15:32Z, when the
+  ntfy app's registration was fixed. So those messages made no phone sound on those nights; from now on they can (open
+  items).
+- **Hosts.** On 12-28, ai-node1/2/3 and cloud1/2/3 had no beep tool, BMC or UPS daemon.
+- **Not checked.** A UPS's own beeper (open items), and the workstation.
+
+**The fix: the LUN's threshold goes to 0 (owner, 2026-12-28).** The buzzer switch stays on, so errors keep sounding.
+The other options were an `fstrim` of the filesystem (§6), which frees about 43 GB only until the allocation climbs
+back, and unticking "System events", which silences errors too. A thin zvol that nothing trims ratchets towards 100%,
+so any threshold under 100 fires again. 0 means no threshold.
+
+QNAP accepts 0 per LUN, but the evidence for 0 on an iSCSI LUN is one zvol. Of the 63 zvols, only the Trident zvol
+`zpool1/zfs289` is at 0; the other 62 are at 90. Of the 68 filesystems, 63 are at 0: the pool root, shared folders and
+their `RecentlySnapshot` children. 4 are at 80 and 1 at 50. These counts are from `zfs list -t volume|filesystem -o
+qthresh`, 2026-12-28.
+
+Fullness stays covered by `CNPGVolumeNearlyFull` (over 85% used, critical, `cnpg-replication-rules.yaml`), by the
+chart's `KubePersistentVolumeFillingUp`, and by the pool's own threshold (`[POOL_1] threshold = 80` in
+`qzpool.conf`), which nothing here changes.
+
+**`scripts/qnap-lun-thresholds.sh`** holds the list. It is keyed to claims, not to LUN names: the committed entry is
+the selector `cnpg.io/cluster=infra-pg` in namespace `databases`.
+
+- **Resolution.** At run time, read-only, the script follows each claim to its current PV (`kubectl --context
+  admin@ai`), and from the PV's Trident `internalName` to the zvol.
+- **What it covers.** The selector covers both instances: infra-pg-5's LUN (63.7% allocated) goes to 0 too, being the
+  same kind of LUN. It also covers the PVC that CNPG creates when it re-clones an instance under a new serial, and a
+  claim that is bound to a new PV.
+- **Failures.** An entry that resolves to no LUN is named, the others are still handled, and the run exits 4. A
+  `kubectl` failure exits 7 before the NAS is contacted.
+- **Dry run (no flag).** It checks the two buzzer keys (report only) and lists every zvol at or within 10 points of
+  its threshold. For each resolved LUN, it prints the current `qthresh` and `qzfs.conf` threshold against the desired
+  value.
+- **`--apply`.** It writes only the LUNs that differ. It runs in two SSH sessions; the first only reads.
+
+Run it with the control plane watched: the CP disks are on this NAS.
+
+**How `--apply` writes, and how to recover.**
+
+1. Before any write, it writes each LUN's old `qthresh` and old `qzfs.conf` threshold to a record file on the machine
+   it runs on, and prints the path. That file is `RECORD_FILE`, by default `qnap-lun-thresholds-<UTC>.record` in the
+   directory you run it from. It is never written on the NAS and never overwritten.
+2. Right before the writes, it resolves the claims again and reads every zvol, its section and both values again. If
+   anything changed since the read, it writes nothing and exits 8.
+3. For each LUN it decides by reading both stores back, never by a command's exit code. Unless both hold the desired
+   value, it restores both to the old values and reads them back again. Then it stops with `rolled back` or
+   `INCONSISTENT` (exit 9).
+4. A LUN that already reads back as desired is left as it is, so a failure on the second LUN leaves the first one
+   applied. Both are consistent.
+5. If the run is killed between two writes, nothing restores. To go forward, rerun the dry run and then `--apply`,
+   which writes only the store that differs. To go back, the record file holds each LUN's old values and the two
+   commands that put them back.
+
+```bash
+bash scripts/qnap-lun-thresholds.sh            # dry run
+bash scripts/qnap-lun-thresholds.sh --apply    # operator, with etcd watched
+```
+
+**Why the write is safe for iSCSI (read from the NAS's own binaries, 2026-12-28).**
+
+- The live threshold is the zvol's ZFS property `qthresh`. QNAP's kernel module checks it (`qnap/zfs_qthresh.c` in
+  `zfs.ko`). On a crossing it sends `hal_daemon` the netlink event `HIT_iSCSI_LUN_THRESHOLD`; that handler logs the
+  warning and calls `SE_Set_Buzzer`. It also informs the target through the in-kernel call
+  `zvol_scst_set_qthreshold_or_not`.
+- QNAP's own setter, `Zfs_Set_Threshold` in `libuLinux_Storage.so`, makes two writes: `/sbin/zfs set 'qthresh=N'`,
+  and the `threshold` field of `[ZFS_<id>]` in `qzfs.conf`, under the ini write lock. It calls nothing in the iSCSI
+  stack.
+- The script makes the same two writes: `zfs set` (a property sync task) and `setcfg`, which takes the same lock. It
+  never calls `scst_util`, `iscsitrgt.sh` or `qcli`. As evidence after the fact, it records the PIDs of
+  `iscsi-scstd` and of the `[scst*]`/`[iscsi*]` kernel threads. It exits 3 if they change.
+
+**Caveat.** QNAP's setter, like the script, leaves two older copies at 90: the creation-time user property
+`qnap:zfs_threshold`, and `threshold` in `/etc/config/hero_zfs_lun.json` (the iSCSI service's config). Whether a NAS
+boot re-applies `qthresh` from them is unknown. A LUN that Trident creates for a new claim starts at 90 whatever the
+list says, because nothing runs the script on its own. Run the dry run after every NAS boot and after every CNPG
+re-clone. It shows `DIFFERS` when a LUN needs `--apply`.
+
+**Other LUNs near their threshold (dry run, 2026-12-28).** `monitoring/prometheus-…-prometheus-0` is at 99.0% and
+`databases/postgres-dumps` at 94.8%. Both sit over 90 (`overqthresh=yes`), and only a crossing raises the event, so
+neither beeped in the window. A dip and a re-cross would sound once each. `llm-router/llm-router-data` is at 87.9%
+(near). Adding a claim to the list is the owner's call.
+
+**The phone paths, for the record.** Notification Center holds nine default email rules (every level, for firmware,
+App Center, QuLog and the like) and `NTFY SMS Rule`. That rule sends Warning and Error from Storage & Snapshots and
+Hardware to the `ntfy-qnap-alerts` SMSC of §7a, whose URL fixes `priority=high`. A storage or hardware warning would
+therefore sound on the phone like an error. Yet the rule matched none of the 64 messages of the window, the LUN
+warnings included (`nc.log`: `not match any policy`). Whether its category covers this event was not checked (open
+items). To keep only errors audible, untick Warning in that rule, or add a second SMSC whose URL says `priority=low`
+(silent in ntfy) and send warnings there. Both are UI steps (§7). The iPhone paired under Push Service on 2026-10-30
+is in no rule.
+
 ## Open items this audit did NOT close
 
 | Gap | Why it is still open |
 |---|---|
-| **UPS (owner-reported 2026-11-20)** | The owner reports the NAS is on a UPS with a clean-shutdown path. Its configuration is not recorded here yet. All 5 SSDs reported `unsafe_shutdowns: 2` on 2026-08-16 and **11 of 15 power cycles** on 2026-11-24, after a site power cut that rebooted the NAS together with the hosts (§12). The pool's KC3000 drives have volatile write caches and no power-loss protection: the owner accepted that residual risk (#1753 comment 133410; ADR 0043). |
-| **QNAP-native notification** | Cluster side is built and verified (§7); the last mile is two UI steps in Notification Center, because QuTS hero exposes no CLI and no usable API for it. |
+| **UPS (owner-reported 2026-11-20)** | The owner reports the NAS is on a UPS with a clean-shutdown path. **As of 2026-12-28 no clean-shutdown path is configured.** The NAS's UPS support is off (`[UPS] Enable = FALSE`, `UPS IP = 0.0.0.0`; QNAP's `upsutil` idles and no `upsd` or `upsmon` runs). No UPS is on its USB, and no ai or cloud host runs NUT. So a power cut that outlasts the battery is a hard power loss for the NAS, and therefore for the control-plane disks on it (ADR 0043: QNAP maintenance is control-plane maintenance). That fits all 5 SSDs reporting `unsafe_shutdowns: 2` on 2026-08-16 and **11 of 15 power cycles** on 2026-11-24, after a site power cut that rebooted the NAS together with the hosts (§12). Not checked: whether a UPS is physically there, how it is cabled, and whether it beeps. Until the owner confirms on site, it stays a candidate source of night sounds. The owner decides what to do. The pool's KC3000 drives have volatile write caches and no power-loss protection: the owner accepted that residual risk (#1753 comment 133410; ADR 0043). |
+| **QNAP-native notification** | Cluster side is built and verified (§7). In Notification Center, `NTFY SMS Rule` exists (§15) but matched none of the 64 messages of 2026-12-26 to 12-28 (`nc.log`: `not match any policy`), the Storage LUN warnings included. Why is not known. Checking the rule is a UI step, because QuTS hero exposes no CLI and no usable API for it. |
 | **`/mnt/ext` at 93%** | 29 MB free on the 417 MB QTS app partition (`/dev/md13`). All QNAP system files — nothing safe to prune by hand. Firmware updates and app installs write here, so it is a known wedge point. Not exposed over SNMP; check by hand. |
 | **Thin-LUN reclaim** | See §6. Needs a privileged `fstrim` DaemonSet; deliberately not built without an operator decision on the PSA/hostPath trade-off. |
+| **`scripts/qnap-ssh.py` trusts any host key** | It uses paramiko's `AutoAddPolicy`, so it does not pin the NAS's SSH host key. The admin password it sends for `--sudo` would go to whatever answers at the NAS's address. This is older than §15's script, which uses it. Not changed here. |
+| **Night beeps (§15)** | The infra-pg-6 LUN's threshold warning is logged most nights, and its handler sounds the buzzer. The only buzzer switch covers errors and warnings together, so it stays on. The owner chose threshold 0 for that LUN (2026-12-28). The script holds it for the infra-pg cluster's claims, so infra-pg-5's LUN goes to 0 too. `bash scripts/qnap-lun-thresholds.sh --apply` makes the change; the operator runs it with the control plane watched. Until then, the dry run shows both LUNs as `DIFFERS`. Rerun the dry run after a NAS boot or a CNPG re-clone. |
+| **Night phone alerts (from 2026-12-28 15:32Z)** | The phone's push works again since 15:32Z. The named warning `NtfyUpstreamBudgetHigh`, which fired and flapped on the nights of 12-26 and 12-27, can now sound at night. The options are `active_time_intervals: [daytime]` for it, or a templated `priority` for warnings. Monitoring is frozen until the owner's phone test. |

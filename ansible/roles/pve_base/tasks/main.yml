@@ -156,6 +156,27 @@
   when: (pve_thin_pool_zero_state.stdout | trim == '1') != (pve_thin_pool_zero | bool)
   tags: [thinpool]
 
+# ---- LVM thin-pool discards mode (pve_thin_pool_discards; see defaults/main.yml for why and the price) ----
+# Same tag and the same rule: one host at a time. `ignore` is refused here: changing to or from it needs
+# the pool inactive, which means every guest on the host stopped.
+- name: Check the thin pool's discards mode setting
+  ansible.builtin.assert:
+    that: pve_thin_pool_discards in ['passdown', 'nopassdown']
+    fail_msg: "pve_thin_pool_discards must be passdown or nopassdown, not {{ pve_thin_pool_discards }}"
+  tags: [thinpool]
+
+- name: Read the thin pool's discards mode
+  ansible.builtin.command: "lvs --noheadings -o discards {{ pve_thin_pool }}"
+  register: pve_thin_pool_discards_state
+  changed_when: false
+  check_mode: false
+  tags: [thinpool]
+
+- name: Set the thin pool's discards mode (online; persists in the VG metadata)
+  ansible.builtin.command: "lvchange --discards {{ pve_thin_pool_discards }} {{ pve_thin_pool }}"
+  when: pve_thin_pool_discards_state.stdout | trim != pve_thin_pool_discards
+  tags: [thinpool]
+
 # ---- Nightly trim of the running containers' local-lvm volumes (pve_lxc_fstrim_*) ----
 # `just lxc-fstrim --limit <host>` (tags: lxc_fstrim) converges only this. Its tasks carry the tag.
 - name: Nightly LXC volume trim
@@ -173,6 +194,17 @@
   loop_control:
     label: "{{ item.key }}={{ item.value }}"
   tags: [writeback]
+
+# ---- Reboot after a kernel panic (pve_base_kernel_panic_timeout; see defaults/main.yml) ----
+# `ansible-playbook site.yml --limit <host> --tags kernel_panic` converges only this. Live; no reboot.
+- name: Reboot after a kernel panic
+  ansible.posix.sysctl:
+    name: kernel.panic
+    value: "{{ pve_base_kernel_panic_timeout | string }}"
+    sysctl_file: /etc/sysctl.d/90-ailab-kernel-panic.conf
+    state: present
+    reload: true
+  tags: [kernel_panic]
 
 # ---- Boot-order guard: onboot VMs with a disk on NFS (pve_nfs_disk_gate_*; see defaults/main.yml) ----
 # `just nfs-disk-gate --limit <host>` (tags: nfs_disk_gate) converges only this, one host at a time. It installs a

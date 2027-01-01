@@ -1,0 +1,19 @@
+---
+# The user and group the relay repository's units name. Fixed numbers (defaults/main.yml says why). No password,
+# no key, no sudo rule: the role gives this account nothing to log in with.
+- name: The relay group
+  ansible.builtin.group:
+    name: "{{ relay_agent_vm_group }}"
+    gid: "{{ relay_agent_vm_gid }}"
+    state: present
+
+- name: The relay user
+  ansible.builtin.user:
+    name: "{{ relay_agent_vm_user }}"
+    uid: "{{ relay_agent_vm_uid }}"
+    group: "{{ relay_agent_vm_group }}"
+    home: "{{ relay_agent_vm_home }}"
+    create_home: true
+    shell: /bin/bash
+    password: "!"
+    state: present

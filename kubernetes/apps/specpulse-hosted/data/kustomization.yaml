@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The PostgreSQL server for the workspace's data, and its nightly dump (application issue #168). NOTHING USES IT YET.
+# Reconciled by `specpulse-hosted-data` (clusters/ai/specpulse-hosted.yaml), which nothing depends on: a server that
+# cannot start holds nothing back. docs/runbooks/specpulse-hosted.md, "PostgreSQL server for the workspace data".
+resources:
+  - pg-role-app.yaml # external-secrets makes the password of the managed role specpulse_app; no SOPS file
+  - pg-cluster.yaml
+  - pg-networkpolicies.yaml
+  - pg-dump-cronjob.yaml
+  # NOT listed, on purpose: pg-restore-job.yaml. A restore's pull request lists it (the runbook).

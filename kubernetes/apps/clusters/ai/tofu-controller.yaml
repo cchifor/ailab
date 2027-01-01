@@ -20,8 +20,7 @@ spec:
   path: ./kubernetes/apps/tofu-controller
   prune: true
   wait: true
-  # SHIPPED SUSPENDED, the ADR 0050 pattern: merging this creates nothing in the cluster. The chart and both
-  # images are pinned to registry.chifor.me only, and the zot sync entry that carries them applies only on a
-  # registry restart. Unsuspend by a reviewed change, after the operator restarted zot and checked that all three
-  # digests answer 200 through the mirror (runbook, steps 1 and 2).
-  suspend: true
+  # SWITCHED ON by step 3 of the runbook. It was shipped suspended, the ADR 0050 pattern: the chart and both images are
+  # pinned to registry.chifor.me only, and the zot sync entry that carries them applies only on a registry restart. So the
+  # mirror came first (runbook, steps 1 and 2). `true` here is not a stop: the controller runs on (runbook, "Stop it").
+  suspend: false

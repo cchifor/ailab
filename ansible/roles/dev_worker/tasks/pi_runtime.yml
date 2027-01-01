@@ -1,0 +1,187 @@
+---
+# The Pi runtime: a private Node + @earendil-works/pi-coding-agent under {{ dev_worker_qwen_pi_root }}/releases/<pi>-node<node>/,
+# switched by the `current` symlink; the system Node and PATH are untouched. Pins: files/tool-manifest.json (pi and qwen-node,
+# whose task_file is qwen_agent.yml: it imports this file, and test_dev_worker_tool_manifest.py counts an imported file's
+# install sites as its importer's).
+# Two users, one copy:
+#   - qwen_agent.yml imports it first: the qwen agent recipe's harness (local-agent), while the local models are on;
+#   - dev_operator imports it directly, beside tasks/pi.yml: the operator VM gets the runtime and the `pi` command, never
+#     the recipe or the local-agent shim (group_vars/operators.yml: no local-model agents there).
+# Installed while the router provider is on and either the local models or the `pi` command (tasks/pi.yml) are. Nothing
+# here removes it: rolling back never deletes the runtime. No tags of its own: the importer's apply (dev_worker:
+# codex, qwen-agent and pi; dev_operator: pi).
+- name: Whether the Pi runtime is wanted (router on, and the local models or the pi command on)
+  ansible.builtin.set_fact:
+    dev_worker_pi_runtime_on: >-
+      {{ (dev_worker_codex_router_enabled | bool)
+         and ((dev_worker_codex_local_models_enabled | bool) or (dev_worker_pi_enabled | bool)) }}
+
+- name: Pi release names
+  ansible.builtin.set_fact:
+    dev_worker_qwen_release: "{{ dev_worker_qwen_pi_root }}/releases/{{ dev_worker_qwen_pi_version }}-node{{ dev_worker_qwen_node_version }}"
+    dev_worker_qwen_stamp: "pi={{ dev_worker_qwen_pi_version }} node={{ dev_worker_qwen_node_version }} sha256={{ dev_worker_qwen_node_sha256 }}"
+
+- name: Pi runtime directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ dev_worker_qwen_pi_root }}"
+    - "{{ dev_worker_qwen_pi_root }}/releases"
+  when: dev_worker_pi_runtime_on | bool
+
+- name: Is this Pi release already installed (stamp)
+  ansible.builtin.slurp:
+    src: "{{ dev_worker_qwen_release }}/.stamp"
+  register: dev_worker_qwen_stamp_file
+  failed_when: false
+  when: dev_worker_pi_runtime_on | bool
+
+- name: Build the Pi release in a staging directory (network only when the release is missing)
+  when:
+    - dev_worker_pi_runtime_on | bool
+    - not ansible_check_mode
+    - (dev_worker_qwen_stamp_file.content | default('') | b64decode | trim) != dev_worker_qwen_stamp
+  vars:
+    stage: "{{ dev_worker_qwen_release }}.staging"
+  block:
+    - name: Clear an old staging directory
+      ansible.builtin.file:
+        path: "{{ stage }}"
+        state: absent
+
+    - name: Staging directory
+      ansible.builtin.file:
+        path: "{{ stage }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Node tarball, sha256 checked
+      ansible.builtin.get_url:
+        url: "{{ dev_worker_qwen_node_url }}"
+        dest: "{{ stage }}/node.tar.gz"
+        checksum: "sha256:{{ dev_worker_qwen_node_sha256 }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Directories node/ and bin/ in the release
+      ansible.builtin.file:
+        path: "{{ stage }}/{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop: [node, bin]
+
+    - name: Unpack Node into the release
+      ansible.builtin.unarchive:
+        src: "{{ stage }}/node.tar.gz"
+        dest: "{{ stage }}/node"
+        remote_src: true
+        extra_opts: ["--strip-components=1"]
+        owner: root
+        group: root
+
+    - name: Drop the tarball
+      ansible.builtin.file:
+        path: "{{ stage }}/node.tar.gz"
+        state: absent
+
+    - name: Install Pi with the release's own npm, no install scripts
+      ansible.builtin.command:
+        argv:
+          - "{{ stage }}/node/bin/node"
+          - "{{ stage }}/node/lib/node_modules/npm/bin/npm-cli.js"
+          - --prefix
+          - "{{ stage }}"
+          - install
+          - --ignore-scripts
+          - --no-audit
+          - --no-fund
+          - "@earendil-works/pi-coding-agent@{{ dev_worker_qwen_pi_version }}"
+      environment:
+        PATH: "{{ stage }}/node/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        npm_config_cache: "{{ stage }}/.npm-cache"
+        npm_config_userconfig: /dev/null
+      changed_when: true
+
+    - name: The bin/pi wrapper
+      ansible.builtin.copy:
+        src: qwen-pi-bin
+        dest: "{{ stage }}/bin/pi"
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Drop npm's cache
+      ansible.builtin.file:
+        path: "{{ stage }}/.npm-cache"
+        state: absent
+
+    - name: Root-owned, world-readable
+      ansible.builtin.file:
+        path: "{{ stage }}"
+        state: directory
+        recurse: true
+        owner: root
+        group: root
+        mode: "u=rwX,go=rX"
+
+    - name: The staged Pi runs (--version)
+      ansible.builtin.command:
+        argv: ["{{ stage }}/bin/pi", "--version"]
+      register: dev_worker_qwen_pi_version_out
+      changed_when: false
+
+    - name: The version stamp
+      ansible.builtin.copy:
+        content: "{{ dev_worker_qwen_stamp }}\n"
+        dest: "{{ stage }}/.stamp"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Move the staged release into place
+      ansible.builtin.shell: |
+        set -e
+        # A release of the same name without a matching stamp may be `current` and in use by a running agent:
+        # move it aside (pruned later like any other old release), never delete it under a run.
+        if [ -e "{{ dev_worker_qwen_release }}" ]; then
+          mv "{{ dev_worker_qwen_release }}" "{{ dev_worker_qwen_release }}.replaced-$(date +%s)"
+        fi
+        mv "{{ stage }}" "{{ dev_worker_qwen_release }}"
+      changed_when: true
+
+
+- name: Switch current to the release
+  ansible.builtin.file:
+    src: "{{ dev_worker_qwen_release }}"
+    dest: "{{ dev_worker_qwen_pi_root }}/current"
+    state: link
+    force: true
+  when: dev_worker_pi_runtime_on | bool
+
+- name: Find the other Pi releases
+  ansible.builtin.find:
+    paths: "{{ dev_worker_qwen_pi_root }}/releases"
+    file_type: directory
+    excludes: ["{{ dev_worker_qwen_release | basename }}"]
+  register: dev_worker_qwen_old_releases
+  when: dev_worker_pi_runtime_on | bool
+
+# Keep the newest previous release: an agent started before this converge runs on it for up to the total deadline
+# (its bin/pi and lazily loaded node_modules). Older ones go.
+- name: Remove the older Pi releases (after the switch; the newest previous one stays)
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ (dev_worker_qwen_old_releases.files | default([]) | sort(attribute='mtime', reverse=true))[1:] }}"
+  loop_control:
+    label: "{{ item.path }}"
+  when: dev_worker_pi_runtime_on | bool

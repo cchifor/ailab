@@ -48,12 +48,16 @@ spec:
         - ipBlock: { cidr: 10.96.0.1/32 }
       ports:
         - { protocol: TCP, port: 443 }
-    # Kubernetes API for the dsh-k8s-admin identity, which is cluster-admin (k8s-admin.yaml,
-    # ADR 0025). These rules only make the API REACHABLE; what the identity may do there is RBAC.
+    # Kubernetes API for the dsh-k8s-admin identity. These rules only make the API REACHABLE; what the
+    # identity may do there is RBAC, and its cluster-admin binding is gone (k8s-admin.yaml, ADR 0025).
     - to:
         - ipBlock: { cidr: 192.168.0.41/32 }
         - ipBlock: { cidr: 192.168.0.42/32 }
         - ipBlock: { cidr: 192.168.0.43/32 }
+        # C2 (docs/runbooks/infra-zone-move.md): the CPs' Infra addresses, beside the Home ones while they move.
+        - ipBlock: { cidr: 192.168.2.41/32 }
+        - ipBlock: { cidr: 192.168.2.42/32 }
+        - ipBlock: { cidr: 192.168.2.43/32 }
       ports:
         - { protocol: TCP, port: 443 }
         - { protocol: TCP, port: 6443 }
@@ -83,19 +87,17 @@ spec:
     # code. It is the wrong one here, and the inconsistency was ours: the dev-worker VMs beside this
     # cluster run Claude Code and Codex with passwordless sudo and unrestricted internet. (When this
     # was written the pod held strictly less than a VM -- a LiteLLM key and its own cookie secret.
-    # Since 2026-09-18 it holds strictly MORE: its ServiceAccount is cluster-admin, k8s-admin.yaml /
-    # ADR 0025. The egress argument stands on its own; the comparison no longer does.) Current
+    # From 2026-09-18 until ailab#2761 it held strictly MORE: its ServiceAccount was cluster-admin,
+    # ADR 0025. The egress argument stands on its own, without the comparison.) Current
     # guidance splits the two cases explicitly — allow-first/default-deny for regulated and
     # multi-tenant, deny-first for INTERACTIVE DEVELOPER USE, which is what this is.
     #
     # What this does NOT give up: the private-range exclusions below. The agent still cannot open a
     # DIRECT connection to the home LAN on 192.168.0.0/16, the Proxmox hosts, the cluster pod/service
     # network, or link-local (169.254.0.0/16 covers cloud-metadata). Those catch a mistake or a
-    # prompt injection pointing INWARD over a raw socket, and they cost nothing. They are NOT a
-    # security boundary any more: with cluster-admin the Kubernetes API is the wider inward door
-    # (`kubectl exec`, `port-forward`, a hostNetwork pod), and the identity can rewrite this very
-    # policy. The boundary is the operator's decision to grant cluster-admin -- see
-    # docs/runbooks/dsh-k8s-admin.md.
+    # prompt injection pointing INWARD over a raw socket, and they cost nothing. They are the
+    # boundary of the pod's direct connections: do not loosen them. The cluster-admin binding that
+    # stood beside them ended with ailab#2761 (ADR 0025, docs/runbooks/dsh-k8s-admin.md).
     #
     # What it honestly does give up: outbound HTTP(S) is now a channel the agent controls. No
     # network rule can distinguish "fetch a docs page" from "POST the workspace somewhere", and the
@@ -116,13 +118,12 @@ spec:
               - 192.168.0.0/16      # the home LAN: Proxmox hosts, k8s nodes, cloudlab, everything
               - 169.254.0.0/16      # link-local, which is also cloud-metadata
               - 127.0.0.0/8
-              # CGNAT — and on this estate that means TAILSCALE. The tailnet addresses every device
-              # on the mesh out of 100.64.0.0/10, and ts-ailab-subnet is a SUBNET ROUTER, so this
-              # range is a second path to the same private networks excluded above. Without this
-              # line the agent reached it: 100.64.0.1:443 answered from the dsh pod. Found by
-              # review after the egress change had already merged, which is the argument for
-              # listing special-purpose ranges explicitly rather than assuming RFC1918 covers
-              # "private".
+              # CGNAT: shared address space (RFC 6598), never a public address. It stays refused although the
+              # estate has no mesh in it any more. While it had one (Tailscale, removed: ADR 0007), a subnet
+              # router made this range a second path to the private networks excluded above, and without this
+              # line 100.64.0.1:443 answered from the dsh pod. Found by review after the egress change had
+              # already merged, which is the argument for listing special-purpose ranges explicitly rather
+              # than assuming RFC1918 covers "private".
               - 100.64.0.0/10
               # Not routable, but excluded so a resolver returning one cannot become a probe.
               - 0.0.0.0/8

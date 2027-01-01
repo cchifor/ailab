@@ -1,0 +1,69 @@
+---
+# The guest side of the parity probe (plan S52, S53; release gates R0 and R1). The probe Job of the cluster
+# (kubernetes/apps/relay-agent-jobs, kubernetes/apps/relay-agent-jobs/relay_agent_vm_job.py `run_probe`) writes a
+# configuration and a request into /run/relay-agent-vm-probe/request through the guest agent, and reads
+# /run/relay-agent-vm-probe/result/<run id>.json back. This is what reacts in between: a path unit on
+# request.json, and a service that checks the request, runs the release's probe as the relay user and writes the verdict
+# (files/relay-agent-vm-probe-run.py has the contract; scripts/tests/test_relay_agent_vm_image.py runs the
+# Job's own code against it in a tree that has the Job).
+#
+# No listener and no credential. The request directory and the result directory are root's alone: the guest
+# agent acts as root, and nothing else in the guest reads a verdict or forges a request. Nothing is started
+# here; the path unit is enabled for the guest's boot. The units are the role's own, so they are in
+# /etc/systemd/system like its mount unit and drop-ins.
+- name: Check the parity probe's settings
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_probe_timeout_s | int >= 60
+      - relay_agent_vm_probe_timeout_s | int <= 86400
+    fail_msg: "relay_agent_vm_probe_timeout_s is the probe's time limit in seconds, from 60 to 86400."
+    quiet: true
+
+- name: The parity probe's runner
+  ansible.builtin.copy:
+    src: relay-agent-vm-probe-run.py
+    dest: /usr/local/sbin/relay-agent-vm-probe-run
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: The parity probe's directories on /run (a tmpfiles rule)
+  ansible.builtin.template:
+    src: relay-agent-vm-probe.tmpfiles.conf.j2
+    dest: /etc/tmpfiles.d/relay-agent-vm-probe.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: The parity probe's path unit and service
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ relay_agent_vm_probe_units }}"
+
+# The probe is measured with the tool PATH the harness has: the same drop-in, from the same template.
+- name: Drop-in directory of the parity probe's service
+  ansible.builtin.file:
+    path: /etc/systemd/system/relay-agent-vm-probe.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Tool PATH for the parity probe (the harness units' own)
+  ansible.builtin.template:
+    src: relay-toolchain-env.conf.j2
+    dest: /etc/systemd/system/relay-agent-vm-probe.service.d/10-relay-agent-vm-toolchain.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+# `systemctl enable` only writes the .wants/ link (see tasks/docker.yml). The service has no install section:
+# only the path unit starts it.
+- name: Enable the parity probe's path unit for the guest's boot (not started on the build machine)
+  ansible.builtin.command: # noqa: command-instead-of-module
+    argv: [systemctl, enable, relay-agent-vm-probe.path]
+    creates: /etc/systemd/system/multi-user.target.wants/relay-agent-vm-probe.path

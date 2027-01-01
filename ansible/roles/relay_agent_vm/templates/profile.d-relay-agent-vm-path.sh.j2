@@ -1,0 +1,5 @@
+# Managed by ansible (role: relay_agent_vm). The tool PATH of a login shell on an agent VM: the relay user's
+# npm prefix, the shared Rust toolchain and Pi. The harness units get the same from a systemd drop-in.
+export RUSTUP_HOME=/opt/rust/rustup
+export CARGO_HOME=/opt/rust/cargo
+export PATH="{{ relay_agent_vm_home }}/{{ relay_agent_vm_npm_dir }}/bin:/opt/rust/cargo/bin:{{ relay_agent_vm_pi_root }}/current/bin:$PATH"

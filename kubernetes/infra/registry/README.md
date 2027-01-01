@@ -12,7 +12,7 @@ change** and **no K8s imagePullSecrets**.
 ## Deployment: Proxmox LXC via IaC (the live path)
 
 The registry runs on a dedicated **unprivileged Proxmox LXC** (`registry.chifor.me` →
-`192.168.0.36`, vmid 5005 on ai-node3 since the 2026-11-21 zot move; the old CT 5004 on ai-node1 was archived and
+`192.168.2.36` (Infra, VLAN 2, since the C2 move on 2026-12-30; `192.168.0.36` on Home before), vmid 5005 on ai-node3 since the 2026-11-21 zot move; the old CT 5004 on ai-node1 was archived and
 destroyed on 2026-11-22), provisioned + configured entirely from this repo:
 
 - **tofu** `kubernetes/infra/registry-lxc/` — creates the LXC (2 vCPU / 2 GiB, 16 GiB root + a
@@ -22,7 +22,7 @@ destroyed on 2026-11-22), provisioned + configured entirely from this repo:
   **certbot DNS-01** (Cloudflare token, auto-renewing + deploy-hook), and renders `config.json` + the
   bcrypt `htpasswd`. Secrets: `ansible/secrets/registry.sops.yaml` (`registry_ci_password`,
   `cloudflare_dns_api_token`).
-- **DNS** `kubernetes/infra/cloudflare/registry-dns.tf` — `registry.chifor.me` A → `192.168.0.36`,
+- **DNS** `kubernetes/infra/cloudflare/registry-dns.tf` — `registry.chifor.me` A → `192.168.2.36`,
   **DNS-only** (grey-cloud) so the Talos nodes + CI resolve it on the LAN.
 
 Grow the image store later: `pct resize 5005 mp0 +NG` on ai-node3 (online) or bump `data_gb` + `tofu apply`.

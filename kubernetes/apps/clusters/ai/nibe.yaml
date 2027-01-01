@@ -1,0 +1,88 @@
+# The NIBE S1155 heat-pump web app (cchifor/nibe, private), served at nibe.chifor.me (kubernetes/edge/hostnames.yaml:
+# public through the tunnel, Cloudflare Access in front, then the app's own Keycloak login, realm nibe on id.chifor.me).
+# The qnap-csi pattern (infrastructure/storage/qnap-csi.yaml): THIS repo holds the HelmRelease (kubernetes/apps/nibe),
+# and the app's repository supplies only the chart and its values files, through the GitRepository below. So every Flux
+# object of the app comes from main, as Flux's own controllers apply it: no identity of the app's writes one, and no
+# unit applies a tree of another repository (ADR 0051 R4; scripts/relay_agent_final_cut.py).
+#
+# BOTH OBJECTS ARE SUSPENDED until (1) nibe-git-auth has applied the deploy key and the app's auth Secret, and realm
+# nibe is imported (apps/keycloak/kustomization.yaml), and (2) the app's blocking changes from its review are merged in
+# cchifor/nibe. ref.commit already names a commit of the app's main, the merge of #3 (after #2). Activation = one
+# reviewed PR that drops `suspend: true` from the GitRepository AND the Kustomization, and sets host nibe's smoke
+# entries in kubernetes/edge/hostnames.yaml to the app's answers (200, 303), in place of the edge's 502.
+#
+# EVERY APP VERSION COMES THROUGH A PR HERE: the GitRepository follows a pinned commit, not the app's branch. This app is
+# the one workload allowed to reach the heat pump (infrastructure/nibe-operator/heat-pump-egress.yaml), so a new commit
+# on cchifor/nibe changes nothing in the cluster until a PR here moves ref.commit to it. That PR renders the chart at
+# the new commit with both values files and this repo's inline values (apps/nibe/helmrelease.yaml), checks that the
+# Deployment still carries the agent-node pin, and brings the render's copies in scripts/tests/test_nibe_manifests.py
+# (CHART_POD, CHART_NETPOL, CHART_RENDERED_AT) up to date: the namespace's admission fence holds the chart to them.
+# The same PR restates the DNS-names check: at the new commit the app's server looks up only the issuer's host
+# (NIBE_OIDC_ISSUER, no NIBE_OIDC_INTERNAL_URL) and reaches the heat pump by IP address, so the four names of
+# infrastructure/nibe-operator/oidc-egress.yaml are still all it resolves (OidcEgress in the tests derives them from
+# the render; a new outbound name is a change to that policy, in the same PR).
+#
+# THE BOUNDARY: helm-controller renders the app's chart as nibe/nibe-helm (infrastructure/nibe-operator/
+# helm-applier-rbac.yaml), a Role in `nibe` alone, never as itself (cluster-admin). Admission (admission-guards.yaml)
+# holds every HelmRelease in nibe to Flux's unit nibe, that account, this GitRepository's chart, its two values files and
+# the inline values, and fences what anybody may write in the namespace (ADR 0052).
+# Everything cluster-scoped or security-relevant (the Namespace with Pod Security `restricted`, quotas, the applier's
+# Role, the ingress limit to the edge proxy, the egress to id.chifor.me, the heat-pump egress deny for every other
+# namespace) is in THIS repo. The app's auth Secret comes from nibe-git-auth (SOPS), and the owner enters the heat
+# pump's credential in the app's own settings, which it keeps encrypted on its volume.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: nibe
+  namespace: flux-system
+spec:
+  suspend: true # until activation: the deploy key does not exist yet, and every fetch would fail (see the header)
+  interval: 5m
+  url: ssh://git@gitea-ssh.gitea.svc.cluster.local:2222/cchifor/nibe.git
+  ref:
+    # With both fields set, a commit that is not on `main` cannot be fetched: merged main only. The commit is the merge of
+    # cchifor/nibe #3 (after #2, the reviewed chart): values/ailab.yaml pins the image by digest,
+    # registry.chifor.me/nibe/nibe@sha256:b0139e6e... (v0.1.0). It stays suspended until activation. Every later app
+    # version bumps it, with the render step: scripts/tests/test_nibe_manifests.py CHART_RENDERED_AT must name it.
+    branch: main
+    commit: 5558f3a5767b2e82a9b5940ca08e2572fb4e63e4
+  secretRef:
+    name: nibe-deploy-key
+  # Ship only what the cluster consumes: the chart and its values files, under deploy/helm/. spec.ignore REPLACES
+  # source-controller's default exclusions, so the non-VCS defaults are restated last.
+  ignore: |
+    /*
+    !/deploy/
+    /deploy/*
+    !/deploy/helm/
+    *.jpg
+    *.jpeg
+    *.gif
+    *.png
+    *.wmv
+    *.flv
+    *.tar.gz
+    *.zip
+    **/.goreleaser.yml
+    **/.sops.yaml
+    **/.flux.yaml
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: nibe
+  namespace: flux-system
+spec:
+  suspend: true # resume when the two conditions in the header hold
+  interval: 10m
+  retryInterval: 1m
+  timeout: 10m
+  dependsOn:
+    - name: nibe-operator # the namespace, the applier's RBAC, the admission guards, the ingress limit before any pod exists
+    - name: nibe-git-auth # the deploy key the GitRepository clones with, and the app's auth Secret (nibe/nibe-auth)
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/nibe
+  prune: true
+  wait: true

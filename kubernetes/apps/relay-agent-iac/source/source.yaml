@@ -1,0 +1,66 @@
+# THE SOURCE OF THE THREE WORKSPACES: the same public mirror Flux reads (clusters/ai/flux-system/gotk-sync.yaml,
+# no credential), branch main, PINNED TO ONE COMMIT by a reviewed value (`plan_commit` of ../site/site-values.yaml).
+#
+# WHY NOT GitRepository flux-system/flux-system, which follows the head of main. An approval is a commit on
+# main. tofu-controller v0.17.0 names a plan after the source revision (`plan-main-<10 hex of the commit>`)
+# and drops a pending plan when the revision moves while the plan is not yet approved
+# (controllers/prerequisites.go, invalidateStalePlan, case 3). With a source that follows main, the approval
+# commit ITSELF moves the revision: the controller sees the new revision before kustomize-controller has
+# applied the new `approvePlan`, drops the plan it was asked to apply, and plans again under an id the
+# merged approval does not name. Every corrected id is again a commit. Nothing could ever be approved.
+#
+# WITH THE PIN the revision moves only when a reviewed commit moves `plan_commit`:
+#   * a PLAN is a commit that moves the pin (new module code, a new vnets.yaml or identity.yaml), or one that
+#     changes a workspace's own spec (a site value, `apply_nodes`, a teardown overlay);
+#   * an APPROVAL is a commit that changes `approvePlan`, its annotation and its serial and NOTHING ELSE, so the planned
+#     revision does not move under it. scripts/relay_agent_approval.py writes them and checks them.
+# What is planned is still only merged main: source-controller checks the commit out FROM the branch, and a
+# commit that is not reachable from main fails the fetch.
+#
+# THE MODULES COME FROM THE PIN; THE Terraform OBJECTS (their inline `vars`, `approvePlan`) COME FROM THE HEAD
+# OF MAIN through kustomize-controller. A change that needs both (vnets.yaml and `apply_nodes`, a new module
+# variable and its site value) lands in one commit, and a second one moves the pin to it: nobody types that
+# commit id, .gitea/workflows/relay-agent-site-render.yaml opens the pull request. Between the two
+# the module of the old pin refuses the plan (its preconditions compare the two), which is the closed side.
+#
+# `ignore`: the artifact holds the four relay-agent module directories of kubernetes/infra, the one file of ansible/ that
+# pins the relay release (the template module reads it), and nothing else.
+# The Talos root module, its SOPS files and the rest of the repository never reach a runner pod.
+#
+# UNSET below is what an apply without kustomize would carry: no commit has that name and the fetch fails.
+# AN EMPTY `plan_commit` would make source-controller follow the head of the public mirror, which nothing here verifies:
+# the pin is what binds this content to the verified tree (docs/runbooks/relay-agent-applier.md, "Condition 8"). So the API
+# server refuses this object without a pin of 40 digits (relay-agent-guards), and scripts/relay_agent_approval.py `check`
+# refuses any `approvePlan` while it is empty.
+#
+# ONE OBJECT PER WORKSPACE NAMESPACE (ADR 0052: a controller instance reads its own namespace only), from this one
+# file: no namespace is written here, each unit's kustomization.yaml sets its own. The artifact is fetched from the
+# source-controller in flux-system, which each instance's NetworkPolicy opens (../controller-*.yaml).
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: relay-agent-iac
+  labels:
+    app.kubernetes.io/part-of: relay-agent-iac
+spec:
+  # A pinned commit does not move; the interval only repairs a lost artifact.
+  interval: 1h
+  timeout: 2m
+  url: https://github.com/cchifor/ailab.git
+  ref:
+    branch: main
+    # Replaced from ../site/site-values.yaml (`plan_commit`) by kustomization.yaml.
+    commit: "UNSET"
+  ignore: |
+    /*
+    !/ansible/
+    /ansible/*
+    !/ansible/relay-agent-vm-image-inputs.yml
+    !/kubernetes/
+    /kubernetes/*
+    !/kubernetes/infra/
+    /kubernetes/infra/*
+    !/kubernetes/infra/relay-agent-sdn/
+    !/kubernetes/infra/relay-agent-template/
+    !/kubernetes/infra/relay-agent-pool/
+    !/kubernetes/infra/relay-agent-identity/

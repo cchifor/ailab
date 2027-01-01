@@ -21,7 +21,8 @@ only that object's `spec.url` says which repo the path lives in. Discovery
 therefore first collects every `GitRepository` this tree declares (the
 `clusters/ai/*.yaml` files plus `clusters/ai/flux-system/gotk-sync.yaml`,
 where Flux's bootstrap `flux-system` GitRepository — url `.../cchifor/
-ailab.git`, i.e. this repo — lives) into a `(namespace, name) -> url` table,
+ailab.git`, i.e. this repo — lives, and `kubernetes/apps/relay-agent-source/source.yaml`, the same
+repo read through a verified signature) into a `(namespace, name) -> url` table,
 then classifies each Kustomization by looking its reference UP in that table:
 
   * LOCAL    — the resolved object's url identifies THIS repo: path
@@ -35,7 +36,7 @@ then classifies each Kustomization by looking its reference UP in that table:
                is a reviewed entry in `EXPECTED_EXTERNAL_SOURCES`, the closed
                allowlist of externally-sourced objects this step is ALLOWED
                to skip (currently exactly `platform`,
-               `muse-stream`, `trueswarm`, `trueswarm-admin`, `cloudlab`, `envoy-gateway` and
+               `muse-stream`, `trueswarm-admin`, `cloudlab`, `envoy-gateway` and
                `workbricks-c1`). The path is excluded and the exclusion is printed
                to stderr so a CI log makes the gate's real coverage visible.
   * ANYTHING ELSE is a `DiscoveryError` — fail closed. That covers: no
@@ -127,7 +128,7 @@ EXPECTED_EXTERNAL_SOURCES = frozenset(
     {
         ("flux-system", "platform"),
         ("flux-system", "muse-stream"),
-        ("flux-system", "trueswarm"),
+        # (cchifor/trueswarm, GitRepository `trueswarm`, was here until 2026-12-26: no Kustomization read it.)
         ("flux-system", "trueswarm-admin"),
         # cchifor/cloudlab: the `pve` GPU cluster's scrape configs, rules and dashboard, reconciled
         # into THIS cluster's monitoring namespace (clusters/ai/cloudlab.yaml). Its path,
@@ -148,6 +149,9 @@ EXPECTED_EXTERNAL_SOURCES = frozenset(
 #: GitRepository declaration. Its Kustomization (path ./kubernetes/apps/clusters/ai) is Flux's
 #: entry point into this tree, not a manifest under test.
 _BOOTSTRAP_SYNC = Path("flux-system/gotk-sync.yaml")
+#: The one source of this repo that a Flux unit brings, from kubernetes/apps: the units of the Relay agent VM applier read it
+#: (docs/runbooks/relay-agent-applier.md, "Condition 8").
+_VERIFIED_SOURCE = Path("relay-agent-source/source.yaml")
 
 
 class DiscoveryError(RuntimeError):
@@ -429,15 +433,13 @@ def is_this_repo(url: str | None) -> bool:
 
 def _source_manifests(cluster_ai: Path) -> list[Path]:
     manifests = sorted(cluster_ai.glob("*.yaml"))
-    bootstrap = cluster_ai / _BOOTSTRAP_SYNC
-    if bootstrap.exists():
-        manifests.append(bootstrap)
-    return manifests
+    return manifests + [path for path in (cluster_ai / _BOOTSTRAP_SYNC, cluster_ai.parents[1] / _VERIFIED_SOURCE)
+                        if path.exists()]
 
 
 def declared_git_repositories(cluster_ai: Path | None = None) -> dict[tuple[str, str], str]:
-    """(namespace, name) -> spec.url for every GitRepository declared in `cluster_ai/*.yaml` and
-    `cluster_ai/flux-system/gotk-sync.yaml` — the table a Kustomization's sourceRef is resolved
+    """(namespace, name) -> spec.url for every GitRepository declared in `cluster_ai/*.yaml`,
+    `cluster_ai/flux-system/gotk-sync.yaml` and `relay-agent-source/source.yaml` — the table a Kustomization's sourceRef is resolved
     against. A GitRepository without name/namespace/url, or declared twice, is a DiscoveryError."""
     if cluster_ai is None:
         cluster_ai = CLUSTER_AI

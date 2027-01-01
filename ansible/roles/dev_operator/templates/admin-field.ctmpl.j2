@@ -1,0 +1,8 @@
+{#- Managed by ansible (role: dev_operator). consul-template markup consumed by the bao agent, NOT by
+    ansible: ONE field of ONE KV-v2 document, emitted verbatim (a kubeconfig, a talosconfig, the age key, an
+    SSH key or a token), so a rotation in OpenBao reaches the file with no playbook run. KV-v2 read paths
+    carry the `data/` segment and the value sits under .Data.data. The path and the field are substituted
+    unescaped; tasks/openbao.yml asserts them against ^af/data/[a-z0-9][a-z0-9/-]*$ and ^[a-z][a-z0-9_]*$
+    before anything renders this file. Nothing outside the {{ }} actions may appear here: every stray byte
+    lands in the file. -#}
+{% raw %}{{ with secret "{% endraw %}{{ item.path }}{% raw %}" }}{{ .Data.data.{% endraw %}{{ item.field }}{% raw %} }}{{ end }}{% endraw %}

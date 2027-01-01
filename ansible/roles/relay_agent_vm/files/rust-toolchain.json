@@ -1,0 +1,15 @@
+{
+  "source": "https://static.rust-lang.org/",
+  "rustup": "1.29.4",
+  "toolchain": "1.101.0",
+  "files": {
+    "rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init": "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13",
+    "dist/channel-rust-1.101.0.toml": "b750ac42a1da37e4f7cb272b27926dccfd7832a5c502ec5706a4bb9c6e1f441f",
+    "dist/2026-12-24/rustc-1.101.0-x86_64-unknown-linux-gnu.tar.xz": "e4b015cbd2cc8abd44ab79e97f813e9f6053069ef1cb3093829d2f25e1a6baed",
+    "dist/2026-12-24/cargo-1.101.0-x86_64-unknown-linux-gnu.tar.xz": "3e345d27736d3fd84da125f6d9023c493bceaa3a8a6d5007cb3988a28fbca20e",
+    "dist/2026-12-24/rust-std-1.101.0-x86_64-unknown-linux-gnu.tar.xz": "6114df92459b012144a6cdefd7779549344a115cb145d55541a51cba7719b3b4",
+    "dist/2026-12-24/rust-docs-1.101.0-x86_64-unknown-linux-gnu.tar.xz": "55e7ec0ccd9b87d898077717ed8486b3641bdc87249170727905b13d29a4f10c",
+    "dist/2026-12-24/rustfmt-1.101.0-x86_64-unknown-linux-gnu.tar.xz": "e7e9e6336f64abfb6931ebf86fe53f0f5a335d9f839b7e0f8e0a50ad2ea98e05",
+    "dist/2026-12-24/clippy-1.101.0-x86_64-unknown-linux-gnu.tar.xz": "f5c4516c2e69d95a10ee2103d723470654b9b8ab17c499827736df52299ea40f"
+  }
+}

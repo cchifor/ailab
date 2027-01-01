@@ -1,0 +1,20 @@
+# The nibe app's namespace. Namespaces are cluster-scoped, so the operator creates it; the app's own Flux unit
+# (clusters/ai/nibe.yaml) deploys INTO it and may not create, label or delete it.
+#
+# prune: disabled on purpose. Removing this file (or this directory) from git must not cascade-delete the app's
+# history volume with its namespace. Retiring the app is an explicit `kubectl delete ns nibe`, after its data is
+# exported.
+#
+# Pod Security `restricted` on all three modes, unpinned (follows the cluster's version). The chart's root
+# init-chown-data container does not pass it and is not needed: the pod's fsGroup sets the volume's group.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nibe
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+  labels:
+    app.kubernetes.io/part-of: nibe
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

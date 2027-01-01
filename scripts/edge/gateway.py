@@ -6,8 +6,9 @@
     python3 scripts/edge/gateway.py apply --plan-hash HASH [same options as the plan]
     python3 scripts/edge/gateway.py fingerprint      # the controller certificate's SHA-256
 
-Desired state: kubernetes/edge/gateway.yaml (the gateway contract) and kubernetes/edge/hostnames.yaml
-(the hosts with lan_dns: true, the VIP). Owned objects: kubernetes/edge/gateway-state.yaml.
+Desired state: kubernetes/edge/gateway.yaml (the gateway contract, and its guest records: plain A records at
+a guest's own address, local_dns.guest_records) and kubernetes/edge/hostnames.yaml (the hosts with lan_dns: true,
+the VIP). Owned objects: kubernetes/edge/gateway-state.yaml.
 
 Guarantees (docs/standards/edge-ingress.md section 6, plans/2026-10-27-edge-ingress-plan.md section 3):
   - Ownership: only objects whose IDs are in the state file are changed, and only while they still carry
@@ -37,7 +38,6 @@ Guarantees (docs/standards/edge-ingress.md section 6, plans/2026-10-27-edge-ingr
 from __future__ import annotations
 
 import argparse
-import base64
 import copy
 import hashlib
 import http.client
@@ -55,6 +55,7 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import render  # noqa: E402
+import unifi_key  # noqa: E402
 import yaml  # noqa: E402  (render.py already requires PyYAML)
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -246,25 +247,18 @@ def fingerprint(url: str) -> str:
 
 
 def api_key() -> str:
-    """UNIFI_API_KEY, else the OpenBao operator ceremony (af/estate/unifi, field api_token), else the
-    SOPS estate seeds (offline: works with OpenBao or the cluster down). Never printed."""
+    """UNIFI_API_KEY, else the scoped OpenBao login (unifi_key.py: role home-net-unifi, which reads
+    af/estate/unifi field api_token; its one other grant is the guest Wi-Fi passphrase's copy), else the SOPS
+    estate seeds (offline: works with OpenBao or the cluster down). Never printed. The breakglass token is not
+    used (owner decision 2026-12-26)."""
     key = os.environ.get("UNIFI_API_KEY", "").strip()
     if key:
         return key
     try:
-        enc = subprocess.run(["kubectl", "--context", "admin@ai", "-n", "openbao", "get", "secret",
-                              "openbao-breakglass-token", "-o", "jsonpath={.data.root_token}"],
-                             capture_output=True, check=True, timeout=30).stdout
-        token = base64.b64decode(enc)
-        out = subprocess.run(
-            ["kubectl", "--context", "admin@ai", "-n", "openbao", "exec", "-i", "openbao-0", "-c", "openbao", "--",
-             "sh", "-c", 'read -r T; BAO_TOKEN="$T" BAO_TLS_SERVER_NAME=openbao.openbao.svc '
-                         'bao kv get -mount=af -field=api_token estate/unifi'],
-            input=token + b"\n", capture_output=True, check=True, timeout=60).stdout.decode().strip()
-        if out:
-            return out
-    except (subprocess.SubprocessError, OSError, ValueError):
-        pass
+        return unifi_key.fetch()
+    except unifi_key.UnifiKeyError as e:
+        print(f"note: the scoped OpenBao login gave no UniFi key ({e}); trying the SOPS estate seeds",
+              file=sys.stderr)
     seeds = ROOT / "kubernetes/apps/infrastructure/security/openbao/estate-seeds.sops.yaml"
     try:
         doc = yaml.safe_load(subprocess.run(["sops", "-d", str(seeds)], capture_output=True, check=True,
@@ -274,24 +268,158 @@ def api_key() -> str:
             return val.strip()
     except (subprocess.SubprocessError, OSError, KeyError, ValueError, TypeError):
         pass
-    raise GatewayError("no UniFi API key: set UNIFI_API_KEY, or reach OpenBao (kubectl admin@ai), "
-                       "or decrypt the estate seeds with sops")
+    raise GatewayError("no UniFi API key: set UNIFI_API_KEY, or log in as home-net-unifi (kubectl admin@ai and "
+                       "the OpenBao LAN NodePort; `python scripts/edge/unifi_key.py check`), or decrypt the "
+                       "estate seeds with sops")
 
 
 # --------------------------------------------------------------------------------------------
 # desired state, the state file, the plan
 
 
+LABEL = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"  # one DNS label: 1 to 63 characters
+NAME_MAX = 253  # a whole DNS name
+# A guest record's name: one label under .lan (dw1.lan), the resolver's local domain. Never a bare label: a DHCP
+# client's name answers as one, and the collision check cannot see those. Never a public name either, so a guest
+# record cannot shadow a registry name such as dw1.chifor.me.
+GUEST_NAME = re.compile(LABEL + r"\.lan")
+
+
+def gateway_networks(entries) -> list:
+    """[(network, the gateway's own address)] of entries in UniFi's form, the gateway's address/prefix (192.168.0.1/23)."""
+    out = []
+    for entry in entries:
+        try:
+            iface = ipaddress.IPv4Interface(entry) if isinstance(entry, str) else None
+        except ValueError:
+            iface = None
+        if iface is None or iface.ip in (iface.network.network_address, iface.network.broadcast_address):
+            raise GatewayError(f"network {entry!r} is not an IPv4 gateway address/prefix such as 192.168.3.1/24")
+        out.append((iface.network, iface.ip))
+    return out
+
+
+def guest_networks(g) -> list:
+    """Where a guest record may point: Home from lan.subnet, then each of local_dns.guest_networks."""
+    return gateway_networks([g["lan"]["subnet"], *g["local_dns"]["guest_networks"]])
+
+
+def vip_networks(g) -> list:
+    """Where the VIP may live: Home from lan.subnet, then vip_network when gateway.yaml names it. A guest network is none
+    of them, and vip_network is none for a guest record: one that shares an address with Home or a guest network is
+    refused, so no address is in two of them."""
+    others = guest_networks(g)
+    if "vip_network" not in g:
+        return others[:1]
+    [(net, own)] = gateway_networks([g["vip_network"]])
+    for i, (other, _) in enumerate(others):
+        if net.overlaps(other):
+            raise GatewayError(f"vip_network {net} overlaps {'local_dns.guest_networks' if i else 'lan.subnet'} {other}")
+    return [others[0], (net, own)]
+
+
+def vip_errors(vip, networks) -> list:
+    """What is wrong with the VIP's place; [] when nothing is. It is a host in one of `networks` (vip_networks()), and not
+    the gateway."""
+    for net, own in networks:
+        if vip in net:
+            taken = vip in (own, net.network_address, net.broadcast_address)
+            return [f"vip {vip} is the gateway's, the network or the broadcast address of {net}"] if taken else []
+    return [f"vip {vip} is not on {' or '.join(str(net) for net, _ in networks)}"]
+
+
+def vip_dhcp(g, vip, rows) -> tuple:
+    """([errors], [warnings]) on the DHCP range that the controller (`rows`, its networks) serves where the VIP lives, when
+    that is vip_network; Home's range is gateway.yaml's own (`lan`). A range that covers the VIP is an error, as in Home:
+    a client may be given it. The reconciler does not own this network, so the range is changed on the network's side. A
+    range that was not checked is a warning. No word means: clear of the VIP, or DHCP is off there."""
+    net, own = vip_networks(g)[-1]
+    if "vip_network" not in g or vip not in net:
+        return [], []
+    errors, unchecked, known = [], [], False
+    for n in rows:
+        try:
+            iface = ipaddress.IPv4Interface(str(n.get("ip_subnet")))
+        except ValueError:
+            continue
+        if vip not in iface.network:
+            continue
+        known = True
+        if (iface.network, iface.ip) != (net, own):
+            unchecked.append(f"the controller has {iface} there ({n.get('name')}), not {g['vip_network']}")
+        if n.get("dhcpd_enabled") is False:
+            continue
+        try:
+            start, stop = (ipaddress.IPv4Address(str(n.get(k))) for k in ("dhcpd_start", "dhcpd_stop"))
+        except ValueError:
+            start = stop = None
+        if n.get("dhcpd_enabled") is not True or start is None or start > stop or start not in iface.network \
+                or stop not in iface.network:
+            unchecked.append(f"the DHCP settings of {n.get('name')} cannot be read")
+        elif start <= vip <= stop:
+            errors.append(f"vip {vip} lies inside the DHCP range {start}-{stop} that the controller serves on {n.get('name')}: "
+                          "change it there first")
+    if not known:
+        unchecked.append("the controller has no such network")
+    return errors, [f"the DHCP range of {net} was NOT checked for vip {vip}: {why}" for why in unchecked]
+
+
+def guest_record_errors(records, vip_name, networks) -> list:
+    """What is wrong with local_dns.guest_records ({name: IPv4 address}); [] when nothing is. An address must be a
+    host in one of `networks` (guest_networks()), and not the gateway's own."""
+    if not isinstance(records, dict):
+        return ["must be a mapping of name: IPv4 address"]
+    allowed = ", ".join(str(net) for net, _ in networks)
+    errors = []
+    for name, addr in records.items():
+        if not isinstance(name, str) or len(name) > NAME_MAX or not GUEST_NAME.fullmatch(name):
+            errors.append(f"{name!r} is not one lowercase label of at most 63 characters under .lan")
+        elif name == vip_name:
+            errors.append(f"{name} is vip_name, the edge VIP's own record")
+        try:
+            ip = ipaddress.IPv4Address(addr) if isinstance(addr, str) else None
+        except ValueError:
+            ip = None
+        net = next((n for n, _ in networks if ip is not None and ip in n), None)
+        if net is None:
+            errors.append(f"{name}: {addr!r} is not an IPv4 address in {allowed}")
+        elif any(ip == gw for _, gw in networks):
+            errors.append(f"{name}: {addr} is the gateway's own address")
+        elif ip in (net.network_address, net.broadcast_address):
+            errors.append(f"{name}: {addr} is {net}'s network or broadcast address")
+    return errors
+
+
 def load_gateway(path=GATEWAY) -> dict:
-    with open(path, encoding="utf-8") as f:
-        g = yaml.safe_load(f)
+    # Each error names the path once: neither message below carries it (the YAML mark says "<unicode string>").
+    try:
+        g = render.load_yaml(path)
+    except render.RegistryError as e:  # a repeated key (two `dw1.lan:` entries): an error, never last-one-wins
+        raise GatewayError(f"{path}: {e}") from None
+    except yaml.YAMLError as e:
+        raise GatewayError(f"{path}: not valid YAML: {e}") from None
+    except OSError as e:
+        raise GatewayError(f"{path}: cannot be read ({e.strerror or type(e).__name__})") from None
     need = {"version", "vendor", "controller", "lan", "port_forward", "local_dns", "ddns"}
-    if not isinstance(g, dict) or set(g) != need or g["version"] != 1 or g["vendor"] != "unifi":
-        raise GatewayError(f"{path}: expected exactly {sorted(need)} with version 1, vendor unifi")
+    if not isinstance(g, dict) or set(g) - {"vip_network"} != need or g["version"] != 1 or g["vendor"] != "unifi":
+        raise GatewayError(f"{path}: expected exactly {sorted(need)} (and may have vip_network) with version 1, vendor unifi")
     ld = g["local_dns"]
-    if not isinstance(ld, dict) or set(ld) != {"ttl", "vip_name"} \
-            or not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?\.lan", str(ld["vip_name"])):
-        raise GatewayError(f"{path}: local_dns needs exactly ttl and vip_name, a single label under .lan")
+    if not isinstance(ld, dict) or set(ld) - {"guest_records", "guest_networks"} != {"ttl", "vip_name"} \
+            or not re.fullmatch(LABEL + r"\.lan", str(ld["vip_name"])):
+        raise GatewayError(f"{path}: local_dns needs exactly ttl and vip_name, a single label under .lan "
+                           "(and may have guest_records and guest_networks)")
+    ld.setdefault("guest_records", {})
+    ld.setdefault("guest_networks", [])
+    if not isinstance(ld["guest_networks"], list):
+        raise GatewayError(f"{path}: local_dns.guest_networks must be a list such as [192.168.3.1/24]")
+    try:
+        networks = guest_networks(g)
+        vip_networks(g)
+    except GatewayError as e:
+        raise GatewayError(f"{path}: {e}") from None
+    errors = guest_record_errors(ld["guest_records"], ld["vip_name"], networks)
+    if errors:
+        raise GatewayError(f"{path}: local_dns.guest_records: {'; '.join(errors)}")
     return g
 
 
@@ -333,11 +461,27 @@ def desired_dns(reg, g) -> dict:
     one A record. A name served locally as an A record only still has its AAAA forwarded upstream, so a
     dual-stack client got Cloudflare's IPv6 (seen 2026-10-27); a CNAME to an A-only name under the
     resolver's own .lan domain answers AAAA with no data. Keys lowercase, as every comparison is. A wildcard host's
-    key is its wildcard name (*.c1.sandbox.chifor.me): one CNAME for every label in that place."""
+    key is its wildcard name (*.c1.sandbox.chifor.me): one CNAME for every label in that place.
+
+    Then the guest records (gateway.yaml local_dns.guest_records): per name one A record at the guest's own address,
+    not the VIP. A name that vip_name or a lan_dns host also has is refused (one name, one record), and so is an
+    address at the VIP (a name the proxy serves is a lan_dns host)."""
     vip_name = g["local_dns"]["vip_name"]
     hosts = {render.fqdn(reg, n).lower(): ("CNAME", vip_name)
              for n, h in sorted(reg["hosts"].items()) if h["lan_dns"]}
-    return {vip_name: ("A", reg["vip"]), **hosts} if hosts else {}
+    edge = {vip_name: ("A", reg["vip"]), **hosts} if hosts else {}
+    guests = {name: ("A", str(ipaddress.IPv4Address(addr)))
+              for name, addr in sorted(g["local_dns"]["guest_records"].items())}
+    taken = sorted(n for n in guests if n in edge or n == vip_name)
+    if taken:
+        raise GatewayError(f"local_dns.guest_records: {taken} also named by vip_name or a lan_dns host; a name has "
+                           "one record")
+    vip = ipaddress.ip_address(str(reg["vip"]))
+    at_vip = sorted(n for n, (_, addr) in guests.items() if ipaddress.IPv4Address(addr) == vip)
+    if at_vip:
+        raise GatewayError(f"local_dns.guest_records: {at_vip} point at the edge VIP {reg['vip']}: a name the proxy "
+                           "serves is a lan_dns host")
+    return {**edge, **guests}
 
 
 def _dns_change(ops, key, r, fields):
@@ -459,12 +603,12 @@ def make_plan(g, reg, state, inv, only=None, adopt=(), forget=(), skip_vip_check
     intents = {(i["kind"], i["key"]): i for i in state["intents"]}
     vip = ipaddress.ip_address(reg["vip"])
     lan = g["lan"]
-    net = ipaddress.ip_interface(lan["subnet"]).network
     start, stop = ipaddress.ip_address(lan["dhcp_start"]), ipaddress.ip_address(lan["dhcp_stop"])
-    if vip not in net:
-        errors.append(f"vip {vip} is not on {net}")
+    errors.extend(vip_errors(vip, vip_networks(g)))
     if start <= vip <= stop:
         errors.append(f"vip {vip} lies inside the desired DHCP range {start}-{stop}")
+    for said, found in zip((errors, warnings), vip_dhcp(g, vip, inv["networkconf"])):
+        said.extend(found)
 
     # ---- dhcp: the network named in gateway.yaml, owned through the state file like everything else
     if "dhcp" in only:

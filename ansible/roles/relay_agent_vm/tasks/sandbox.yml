@@ -1,0 +1,182 @@
+---
+# Codex's managed sandbox runs every command under bubblewrap, and Ubuntu 24.04's AppArmor restriction on
+# unprivileged user namespaces stops bubblewrap before the command starts. The fix is the dev_worker role's
+# (its tasks/codex_sandbox.yml and the profile's own header explain it): the distro bubblewrap, and a profile
+# on the root-owned /usr/bin/bwrap that lets it create the namespace while everything it runs gets no
+# capability. The profile is the dev_worker role's file, read from there, so there is one copy.
+- name: Install bubblewrap (the manifest's)
+  ansible.builtin.apt:
+    name: "{{ relay_agent_vm_tools.bubblewrap.packages }}"
+    state: present
+
+# Two profiles attaching to /usr/bin/bwrap make the winner depend on load order. Reads the kernel's list, so it
+# needs the machine's own kernel.
+- name: Read the loaded AppArmor profiles
+  ansible.builtin.command: cat /sys/kernel/security/apparmor/profiles
+  register: relay_agent_vm_apparmor_loaded
+  changed_when: false
+  check_mode: false
+  when: relay_agent_vm_kernel_checks | bool
+
+- name: Refuse to run next to the stock bwrap-userns-restrict profile
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_apparmor_loaded.stdout_lines | select('match', '^bwrap [(]') | list | length == 0
+    fail_msg: >-
+      Ubuntu's stock `bwrap` profile (bwrap-userns-restrict) is loaded and would compete with
+      /etc/apparmor.d/bwrap-userns for /usr/bin/bwrap.
+  when: relay_agent_vm_kernel_checks | bool
+
+# validate parses the profile without touching the kernel, so it also runs in the containerised check.
+- name: AppArmor profile letting /usr/bin/bwrap create user namespaces
+  ansible.builtin.copy:
+    src: "{{ relay_agent_vm_bwrap_profile_source }}"
+    dest: /etc/apparmor.d/bwrap-userns
+    owner: root
+    group: root
+    mode: "0644"
+    validate: apparmor_parser --skip-kernel-load -Q %s
+  register: relay_agent_vm_bwrap_apparmor
+
+# Every time, not only when the file changed: a run that was stopped between the two leaves the file and no profile.
+- name: Load the bwrap AppArmor profile on the build machine
+  ansible.builtin.command: apparmor_parser -r /etc/apparmor.d/bwrap-userns
+  changed_when: relay_agent_vm_bwrap_apparmor is changed
+  when: relay_agent_vm_kernel_checks | bool
+
+# The two checks of the dev_worker role, as the relay user: bubblewrap builds its sandbox, and what it runs
+# cannot use the capabilities it is handed. runuser, not become: it needs neither sudo nor a temporary file
+# another user must read. Skipped under --check (bubblewrap is not installed yet on a fresh machine).
+- name: Verify bubblewrap can build its sandbox as the relay user
+  ansible.builtin.command:
+    argv: [runuser, -u, "{{ relay_agent_vm_user }}", --, bwrap, --unshare-user, --unshare-net, --ro-bind, /, /, /bin/true]
+  changed_when: false
+  when:
+    - relay_agent_vm_kernel_checks | bool
+    - not ansible_check_mode
+
+- name: Verify bubblewrap's children get no usable capabilities
+  ansible.builtin.command:
+    argv:
+      - runuser
+      - -u
+      - "{{ relay_agent_vm_user }}"
+      - --
+      - bwrap
+      - --unshare-user
+      - --uid
+      - "0"
+      - --cap-add
+      - ALL
+      - --ro-bind
+      - /
+      - /
+      - unshare
+      - -m
+      - /bin/true
+  register: relay_agent_vm_bwrap_child_caps
+  changed_when: false
+  # Pass only on the expected denial; any other failure says nothing about the restriction.
+  failed_when: >-
+    relay_agent_vm_bwrap_child_caps.rc == 0 or
+    'unshare failed: Operation not permitted' not in relay_agent_vm_bwrap_child_caps.stderr
+  when:
+    - relay_agent_vm_kernel_checks | bool
+    - not ansible_check_mode
+
+# Without a `when`, so that the containerised check asks it too: the profile below stands on this setting.
+- name: Refuse the browser profile when the relay user cannot use Docker
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_user_in_docker_group | bool
+    fail_msg: >-
+      The browser profile gives the relay user nothing new only while that user can use Docker
+      (relay_agent_vm_user_in_docker_group): without Docker it would be a real grant and has to be decided again.
+
+# The same restriction ends Playwright's Chromium when a program starts it with its sandbox on, as the parity probe does.
+# The profile's own header explains its form. No browser is in the image: it attaches to the ones an agent downloads.
+- name: AppArmor profile letting Playwright's Chromium create its user namespace
+  ansible.builtin.template:
+    src: apparmor-relay-agent-chromium.j2
+    dest: /etc/apparmor.d/relay-agent-chromium
+    owner: root
+    group: root
+    mode: "0644"
+    validate: apparmor_parser --skip-kernel-load -Q %s
+  register: relay_agent_vm_chromium_apparmor
+
+- name: Load the Chromium AppArmor profile on the build machine
+  ansible.builtin.command: apparmor_parser -r /etc/apparmor.d/relay-agent-chromium
+  changed_when: relay_agent_vm_chromium_apparmor is changed
+  when: relay_agent_vm_kernel_checks | bool
+
+# Without a browser: unshare does the part of it that the restriction stops, a user namespace with capabilities in it.
+# A copy of it at the place of a browser may, and the same program at its own place may not. As the relay user and without
+# new privileges, as the units of the guest run.
+- name: Verify the Chromium profile
+  when:
+    - relay_agent_vm_kernel_checks | bool
+    - not ansible_check_mode
+  vars:
+    relay_agent_vm_browser_check: "{{ relay_agent_vm_browser_dirs | first }}/chromium-0"
+  block:
+    - name: The directory of a browser that is none
+      ansible.builtin.file:
+        path: "{{ relay_agent_vm_browser_check }}/chrome-linux64"
+        state: directory
+        owner: "{{ relay_agent_vm_user }}"
+        group: "{{ relay_agent_vm_group }}"
+        mode: "0755"
+      changed_when: false
+
+    - name: A copy of unshare where the browser would be
+      ansible.builtin.copy:
+        src: /usr/bin/unshare
+        dest: "{{ relay_agent_vm_browser_check }}/chrome-linux64/chrome"
+        remote_src: true
+        owner: "{{ relay_agent_vm_user }}"
+        group: "{{ relay_agent_vm_group }}"
+        mode: "0755"
+      changed_when: false
+
+    - name: Verify a program there can create a user namespace
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - "{{ relay_agent_vm_user }}"
+          - --
+          - setpriv
+          - --no-new-privs
+          - "{{ relay_agent_vm_browser_check }}/chrome-linux64/chrome"
+          - --user
+          - --map-root-user
+          - /bin/true
+      changed_when: false
+
+    - name: Verify the same program at its own place still cannot
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - "{{ relay_agent_vm_user }}"
+          - --
+          - setpriv
+          - --no-new-privs
+          - /usr/bin/unshare
+          - --user
+          - --map-root-user
+          - /bin/true
+      register: relay_agent_vm_userns_elsewhere
+      changed_when: false
+      # Pass only on the expected denial, as above. Without it this machine has no such restriction, and the profile has no use.
+      failed_when: >-
+        relay_agent_vm_userns_elsewhere.rc == 0 or
+        'Operation not permitted' not in relay_agent_vm_userns_elsewhere.stderr
+
+    # A build that stopped above is thrown away, and the copy with it.
+    - name: Remove the copy
+      ansible.builtin.file:
+        path: "{{ relay_agent_vm_browser_check }}"
+        state: absent
+      changed_when: false

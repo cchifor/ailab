@@ -1,0 +1,14 @@
+{
+  "enable_merge_whitelist": false,
+  "merge_whitelist_usernames": [],
+  "enable_status_check": false,
+  "status_check_contexts": [],
+  "enable_push": true,
+  "enable_push_whitelist": true,
+  "push_whitelist_usernames": [
+    "chifor",
+    "gitea_admin"
+  ],
+  "enable_approvals_whitelist": false,
+  "approvals_whitelist_username": []
+}

@@ -1,0 +1,668 @@
+# ADMISSION GUARDS of the namespaces that hold a credential of the Relay agent VM applier (relay#1051), after the pattern
+# of ADR 0051 (kubernetes/apps/infrastructure/workbricks-release/admission-guards.yaml). Runbook:
+# docs/runbooks/relay-agent-applier.md, "The guards".
+#
+#   relay-agent-sdn, relay-agent-vm     the two Proxmox tokens and the passphrases of the state
+#   relay-agent-*-controller            the two controllers, which read those Secrets and approve plans
+#   relay-agent-release                 the account that signs the host release in OpenBao
+#   relay-agent-gate                    the provider's test token
+#   relay-agent-bootstrap               the two accounts of the one-time bootstrap, and no pod
+#
+# WHAT THEY HOLD. Only the Flux units of this work bring a workload, its scripts and its rights into these namespaces, whichever
+# repository a manifest comes from.
+#
+#   never      no exec, attach, port-forward or proxy, no ephemeral container, no kind of workload that is not used here.
+#   workloads  a CronJob, a Job or a Deployment only from the Flux units of this work, and only a known one: by name, by
+#              service account, and by the digest of every image. Pods only from the controllers of those, and the
+#              runners only from the tofu-controller of their own pair.
+#   objects    ConfigMaps (they hold the scripts), Roles and RoleBindings, network policies, credential stores,
+#              ExternalSecrets, Flux objects and Terraform objects only from those units. No Secret from Flux at all.
+#   tokens     a token of a service account only for a kubelet's pod, or for External Secrets and its three accounts. One of
+#              the bootstrap's two for ten minutes at most, and good for its login in OpenBao only.
+#   stores     no ClusterSecretStore names one of these namespaces, reads OpenBao, or logs in as Flux or External Secrets.
+#   units      no Flux unit forges the label below, and nobody else defines a unit with one of our names. Ours read the
+#              verified source, and nothing in a unit's own file rewrites what that source says. No mark on one of ours tells
+#              Flux to leave it as it is.
+#   source     the verified source has the one address, branch and check that are reviewed here, and the one key. No such
+#              mark is on either of the two objects.
+#
+# HOW A UNIT IS KNOWN. kustomize-controller writes the labels kustomize.toolkit.fluxcd.io/name and /namespace on every
+# object just before it applies it, whatever the manifest says (kustomization_controller.go, v1.8.5, SetOwnerLabels). Only
+# spec.commonMetadata of the Flux Kustomization itself can overwrite them, and the rule `units` refuses that. helm-controller
+# writes its two labels last of all, over commonMetadata too (postrender/build.go, v1.5.5).
+#
+# The limits of these rules are recorded with the owner and the operator.
+#
+# UPDATEs that change nothing but metadata (finalizers, owner references) are admitted from everybody but Flux, or the
+# controllers of Kubernetes could not finish their work. So is the scale-down of an old ReplicaSet. Deletes are not matched: a deleted object lends nobody a token.
+#
+# A REMOVED LINE REMOVES NO GUARD. Every object here says `prune: disabled`, so Flux leaves it in the cluster when a commit
+# takes it, this file or the unit out of Git. Only stage 4 of the teardown changes the word (runbook, "Teardown"). A policy
+# that gets another name therefore stays under its old one until a cluster admin deletes it.
+#
+# THE BLOCKS between BEGIN and END are generated from the manifests (scripts/relay_agent_site.py render): a new digest is
+# not typed twice, and neither is the key. Measured against a real API server: scripts/relay_agent_guards_measure.py.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-agent-guard-never
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            - relay-agent-sdn
+            - relay-agent-vm
+            - relay-agent-sdn-controller
+            - relay-agent-vm-controller
+            - relay-agent-release
+            - relay-agent-gate
+            - relay-agent-bootstrap
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CONNECT]
+        resources: [pods/exec, pods/attach, pods/portforward, pods/proxy, services/proxy]
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [pods/ephemeralcontainers, replicationcontrollers]
+      - apiGroups: [apps]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [statefulsets, daemonsets]
+  validations:
+    - expression: "false"
+      message: >-
+        No exec, attach, port-forward, proxy or ephemeral container here, and no StatefulSet, DaemonSet or
+        ReplicationController: the pods of this namespace hold a credential.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-agent-guard-never
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  policyName: relay-agent-guard-never
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-agent-guard-workloads
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            - relay-agent-sdn
+            - relay-agent-vm
+            - relay-agent-sdn-controller
+            - relay-agent-vm-controller
+            - relay-agent-release
+            - relay-agent-gate
+            - relay-agent-bootstrap
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+      - apiGroups: [batch]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [jobs, cronjobs]
+      - apiGroups: [apps]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [deployments, replicasets]
+  variables:
+    # BEGIN GENERATED (scripts/relay_agent_site.py render)
+    # The known workloads of each namespace.
+    - name: names
+      expression: >-
+        {
+          'relay-agent-sdn': [],
+          'relay-agent-vm': ['relay-agent-change-notice', 'relay-agent-vm-image-build', 'relay-agent-vm-parity-probe'],
+          'relay-agent-sdn-controller': ['tofu-controller'],
+          'relay-agent-vm-controller': ['tofu-controller'],
+          'relay-agent-release': ['relay-agent-host-signer', 'relay-agent-pairing-collector', 'relay-agent-report'],
+          'relay-agent-gate': ['relay-agent-vm-gate-r1-r1-3'],
+          'relay-agent-bootstrap': []
+        }
+    # The images of each service account, by digest.
+    - name: known
+      expression: >-
+        {
+          'relay-agent-sdn': {
+            'tf-runner': [
+              'registry.chifor.me/flux-iac/tf-runner:v0.17.0@sha256:f355a568c4f803ee4276122f8b661382d058d7dc5cded285fd4616f824295516'
+            ]
+          },
+          'relay-agent-vm': {
+            'relay-agent-change-notice': [
+              'docker.io/alpine/k8s:1.34.13@sha256:4011c68d73de6803987509ad1ab9520124a27e31484e3f0e45f95a74ecac7a45',
+              'mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170'
+            ],
+            'relay-agent-image-build': [
+              'docker.io/alpine/k8s:1.34.13@sha256:4011c68d73de6803987509ad1ab9520124a27e31484e3f0e45f95a74ecac7a45',
+              'mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170'
+            ],
+            'relay-agent-parity-probe': [
+              'docker.io/alpine/k8s:1.34.13@sha256:4011c68d73de6803987509ad1ab9520124a27e31484e3f0e45f95a74ecac7a45',
+              'mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170'
+            ],
+            'tf-runner': [
+              'registry.chifor.me/flux-iac/tf-runner:v0.17.0@sha256:f355a568c4f803ee4276122f8b661382d058d7dc5cded285fd4616f824295516'
+            ]
+          },
+          'relay-agent-sdn-controller': {
+            'tofu-controller': [
+              'registry.chifor.me/flux-iac/tofu-controller:v0.17.0@sha256:0bda307fe93e9707d66224be44fbcc0e050c6c4533f449390b9ad81ed2201331'
+            ]
+          },
+          'relay-agent-vm-controller': {
+            'tofu-controller': [
+              'registry.chifor.me/flux-iac/tofu-controller:v0.17.0@sha256:0bda307fe93e9707d66224be44fbcc0e050c6c4533f449390b9ad81ed2201331'
+            ]
+          },
+          'relay-agent-release': {
+            'relay-agent-host-signer': [
+              'docker.io/alpine/k8s:1.34.13@sha256:4011c68d73de6803987509ad1ab9520124a27e31484e3f0e45f95a74ecac7a45'
+            ],
+            'relay-agent-pairing-collector': [
+              'mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170'
+            ],
+            'relay-agent-report': [
+              'mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170'
+            ]
+          },
+          'relay-agent-gate': {
+            'relay-agent-gate-r1': [
+              'docker.io/alpine/k8s:1.34.13@sha256:4011c68d73de6803987509ad1ab9520124a27e31484e3f0e45f95a74ecac7a45',
+              'mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170',
+              'registry.chifor.me/relay/vm-provider-cli@sha256:966717b550d9067dca427196d3281444cf9ab1cbdf98e2466cb3e990383af6f3'
+            ]
+          },
+          'relay-agent-bootstrap': {
+          }
+        }
+    # END GENERATED
+    - name: user
+      expression: "request.userInfo.username"
+    - name: labels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: flux
+      expression: "variables.user == 'system:serviceaccount:flux-system:kustomize-controller'"
+    - name: ours
+      expression: >-
+        'kustomize.toolkit.fluxcd.io/name' in variables.labels && 'kustomize.toolkit.fluxcd.io/namespace' in variables.labels &&
+        variables.labels['kustomize.toolkit.fluxcd.io/namespace'] == 'flux-system' &&
+        variables.labels['kustomize.toolkit.fluxcd.io/name'] in ['relay-agent-iac', 'relay-agent-iac-sdn',
+          'relay-agent-iac-vm', 'relay-agent-jobs', 'relay-agent-pairing', 'relay-agent-release']
+    - name: helm
+      expression: >-
+        variables.user == 'system:serviceaccount:flux-system:helm-controller' &&
+        'helm.toolkit.fluxcd.io/name' in variables.labels && 'helm.toolkit.fluxcd.io/namespace' in variables.labels &&
+        variables.labels['helm.toolkit.fluxcd.io/name'] == 'tofu-controller' &&
+        variables.labels['helm.toolkit.fluxcd.io/namespace'] == request.namespace
+    # The controller of the pair, in its own namespace: the only one that starts a runner.
+    - name: starter
+      expression: "variables.user == 'system:serviceaccount:' + request.namespace + '-controller:tofu-controller'"
+    # Nothing but metadata changes. An older object, whose digest is no longer in the table, can still be finished. For the
+    # ReplicaSet of an older digest that means: the Deployment controller scales it, and changes nothing else in it.
+    - name: same
+      expression: >-
+        request.operation == 'UPDATE' && !variables.flux && (object.spec == oldObject.spec ||
+        (request.kind.kind == 'ReplicaSet' && variables.user == 'system:serviceaccount:kube-system:deployment-controller' &&
+         object.spec.all(k, k == 'replicas' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&
+         oldObject.spec.all(k, k == 'replicas' || k in object.spec)))
+    - name: pod
+      expression: >-
+        request.kind.kind == 'Pod' ? object.spec :
+        request.kind.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec : object.spec.template.spec
+    - name: account
+      expression: "has(variables.pod.serviceAccountName) ? variables.pod.serviceAccountName : 'default'"
+    - name: images
+      expression: >-
+        variables.pod.containers.map(c, c.image) +
+        (has(variables.pod.initContainers) ? variables.pod.initContainers.map(c, c.image) : [])
+  validations:
+    - expression: "!variables.flux || variables.ours"
+      message: "Flux writes workloads here only from the units of the Relay agent applier."
+    - expression: >-
+        variables.same ||
+        (request.kind.kind == 'Pod' && (variables.starter || variables.user in [
+          'system:serviceaccount:kube-system:job-controller', 'system:serviceaccount:kube-system:replicaset-controller'])) ||
+        (request.kind.kind == 'ReplicaSet' && variables.user == 'system:serviceaccount:kube-system:deployment-controller') ||
+        (request.kind.kind == 'Job' && variables.user == 'system:serviceaccount:kube-system:cronjob-controller') ||
+        (request.kind.kind in ['Job', 'CronJob', 'Deployment'] && variables.flux) ||
+        (request.kind.kind == 'Deployment' && variables.helm)
+      message: >-
+        Workloads here come only from Flux, and their pods only from the controllers of Kubernetes and, for a runner, from
+        the tofu-controller of the pair.
+    - expression: >-
+        variables.same || !(variables.flux || variables.helm) || object.metadata.name in variables.names[request.namespace]
+      message: "Not one of the known workloads of this namespace."
+    - expression: >-
+        variables.same || (variables.account in variables.known[request.namespace] &&
+        variables.images.all(i, i in variables.known[request.namespace][variables.account]))
+      message: "Not a known service account of this namespace, or an image that it does not run: by digest, from Git."
+    - expression: >-
+        variables.same || request.kind.kind != 'Pod' || (variables.account == 'tf-runner') == variables.starter
+      message: "A runner is started only by the tofu-controller of its pair, and that starts nothing else."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-agent-guard-workloads
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  policyName: relay-agent-guard-workloads
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-agent-guard-objects
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            - relay-agent-sdn
+            - relay-agent-vm
+            - relay-agent-sdn-controller
+            - relay-agent-vm-controller
+            - relay-agent-release
+            - relay-agent-gate
+            - relay-agent-bootstrap
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [configmaps, secrets, serviceaccounts, services]
+      - apiGroups: [rbac.authorization.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [roles, rolebindings]
+      - apiGroups: [networking.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [networkpolicies]
+      - apiGroups: [cilium.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [ciliumnetworkpolicies]
+      - apiGroups: [external-secrets.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [secretstores, externalsecrets, pushsecrets]
+      # "*" is every resource of the group and none of its subresources: `status` stays with the controllers.
+      - apiGroups:
+          - generators.external-secrets.io
+          - source.toolkit.fluxcd.io
+          - helm.toolkit.fluxcd.io
+          - kustomize.toolkit.fluxcd.io
+          - infra.contrib.fluxcd.io
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: ["*"]
+  variables:
+    - name: user
+      expression: "request.userInfo.username"
+    - name: labels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: flux
+      expression: "variables.user == 'system:serviceaccount:flux-system:kustomize-controller'"
+    - name: ours
+      expression: >-
+        'kustomize.toolkit.fluxcd.io/name' in variables.labels && 'kustomize.toolkit.fluxcd.io/namespace' in variables.labels &&
+        variables.labels['kustomize.toolkit.fluxcd.io/namespace'] == 'flux-system' &&
+        variables.labels['kustomize.toolkit.fluxcd.io/name'] in ['relay-agent-iac', 'relay-agent-iac-sdn',
+          'relay-agent-iac-vm', 'relay-agent-jobs', 'relay-agent-pairing', 'relay-agent-release']
+    - name: helm
+      expression: >-
+        variables.user == 'system:serviceaccount:flux-system:helm-controller' &&
+        'helm.toolkit.fluxcd.io/name' in variables.labels && 'helm.toolkit.fluxcd.io/namespace' in variables.labels &&
+        variables.labels['helm.toolkit.fluxcd.io/name'] == 'tofu-controller' &&
+        variables.labels['helm.toolkit.fluxcd.io/namespace'] == request.namespace
+    # An account of these namespaces, as far as its Role here goes: the runners, the controllers, the Jobs.
+    - name: inside
+      expression: >-
+        variables.user.startsWith('system:serviceaccount:') && variables.user.split(':')[2] in ['relay-agent-sdn',
+          'relay-agent-vm', 'relay-agent-sdn-controller', 'relay-agent-vm-controller', 'relay-agent-release',
+          'relay-agent-gate', 'relay-agent-bootstrap']
+    - name: same
+      expression: >-
+        request.operation == 'UPDATE' && !variables.flux &&
+        object.all(k, k in ['metadata', 'status'] || (k in oldObject && object[k] == oldObject[k])) &&
+        oldObject.all(k, k in ['metadata', 'status'] || k in object)
+    - name: what
+      expression: "request.resource.resource"
+  validations:
+    - expression: "!variables.flux || variables.ours"
+      message: "Flux writes here only from the units of the Relay agent applier."
+    - expression: >-
+        variables.what == 'secrets' || variables.same || variables.flux || variables.helm ||
+        (variables.what == 'configmaps' && (variables.inside ||
+          (variables.user == 'system:serviceaccount:kube-system:root-ca-cert-publisher' &&
+           object.metadata.name == 'kube-root-ca.crt'))) ||
+        (variables.what == 'serviceaccounts' && object.metadata.name == 'default' &&
+         variables.user == 'system:serviceaccount:kube-system:service-account-controller')
+      message: "Only the units of the Relay agent applier write this kind of object here."
+    # The modules run beside a token, and this source has no signature of its own: the commit's name is what binds it to
+    # the verified tree that names it. Without one, source-controller would follow the head of the mirror.
+    - expression: >-
+        variables.what != 'gitrepositories' || variables.same || (has(object.spec.ref) &&
+        object.spec.ref.all(k, k in ['branch', 'commit']) && has(object.spec.ref.commit) &&
+        object.spec.ref.commit.matches('^[0-9a-f]{40}$') && !has(object.spec.include))
+      message: "The modules come from one named commit (plan_commit): a branch or a tag could bring others."
+    # Who makes the Secrets: External Secrets (the tokens, the passphrases), the runners and the controllers (state, plan,
+    # the certificate between the two), Helm (its release record), cert-manager (the report's certificate), and Velero, that
+    # gives back the state. A manifest never does.
+    - expression: >-
+        variables.what != 'secrets' || variables.same ||
+        ((!has(object.type) || object.type != 'kubernetes.io/service-account-token') && (variables.inside ||
+          variables.user == 'system:serviceaccount:external-secrets:external-secrets' ||
+          (variables.user == 'system:serviceaccount:flux-system:helm-controller' && has(object.type) &&
+           object.type == 'helm.sh/release.v1' && request.namespace.endsWith('-controller')) ||
+          (variables.user == 'system:serviceaccount:cert-manager:cert-manager' &&
+           request.namespace == 'relay-agent-release') ||
+          (variables.user == 'system:serviceaccount:velero:velero-server' &&
+           object.metadata.name.startsWith('tfstate-default-'))))
+      message: "No Secret comes from a manifest or a person here, and no Secret holds a service account's token."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-agent-guard-objects
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  policyName: relay-agent-guard-objects
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-agent-guard-tokens
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            - relay-agent-sdn
+            - relay-agent-vm
+            - relay-agent-sdn-controller
+            - relay-agent-vm-controller
+            - relay-agent-release
+            - relay-agent-gate
+            - relay-agent-bootstrap
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE]
+        resources: [serviceaccounts/token]
+  validations:
+    # The two accounts of the one-time bootstrap are alone in their namespace, and no pod runs there. A token of them is
+    # typed into a script, for its login in OpenBao: it has that login's own audience, which the API server does not take,
+    # and lives for ten minutes, the shortest the API server gives. A request that names no pod arrives here with
+    # `boundObjectRef: null` (measured on 1.35.9). Every other account keeps the older rule.
+    - expression: >-
+        request.namespace == 'relay-agent-bootstrap' ?
+        (request.name in ['relay-agent-iac-bootstrap', 'relay-agent-release-key-read'] &&
+         request.userInfo.username == 'admin' && 'system:masters' in request.userInfo.groups &&
+         (!has(object.spec.boundObjectRef) || object.spec.boundObjectRef == null) &&
+         has(object.spec.audiences) && object.spec.audiences == ['relay-agent-bootstrap'] &&
+         has(object.spec.expirationSeconds) && object.spec.expirationSeconds <= 600) :
+        ((request.userInfo.username.startsWith('system:node:') && 'system:nodes' in request.userInfo.groups &&
+          has(object.spec.boundObjectRef) && object.spec.boundObjectRef.kind == 'Pod') ||
+         (request.userInfo.username == 'system:serviceaccount:external-secrets:external-secrets' &&
+          request.namespace + '/' + request.name in ['relay-agent-sdn/relay-agent-iac-sdn-eso',
+            'relay-agent-vm/relay-agent-iac-vm-eso', 'relay-agent-gate/relay-agent-gate-eso']))
+      message: "Tokens of these service accounts go only to a kubelet for a pod, and to External Secrets for its own accounts. One of the bootstrap's two is for the audience relay-agent-bootstrap and for ten minutes at most."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-agent-guard-tokens
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  policyName: relay-agent-guard-tokens
+  validationActions: [Deny]
+---
+# A ClusterSecretStore can name every Secret and every service account of the cluster, on more providers and in more fields than
+# a rule can list. So this one reads the whole spec as one text. It refuses a store that names a namespace of ours, and any
+# store that reads OpenBao, whatever its login: with a token or a password out of a Secret it would read our paths past every
+# account that OpenBao knows. No store of the cluster exists here. Who reads OpenBao has a SecretStore in its own namespace.
+# A store that was there before, and stays as it is, is left alone. Who may write one at all: ADR 0051's guard.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-agent-guard-stores
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [external-secrets.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [clustersecretstores]
+  variables:
+    - name: text
+      expression: "has(object.spec) ? '%s'.format([object.spec]).lowerAscii() : ''"
+    - name: same
+      expression: >-
+        request.operation == 'UPDATE' && has(object.spec) && has(oldObject.spec) && object.spec == oldObject.spec
+  validations:
+    - expression: >-
+        variables.same || !['relay-agent-sdn', 'relay-agent-vm', 'relay-agent-sdn-controller', 'relay-agent-vm-controller',
+          'relay-agent-release', 'relay-agent-gate', 'relay-agent-bootstrap'].exists(n, variables.text.contains(n))
+      message: "No ClusterSecretStore names a namespace of the Relay agent applier, its Secrets or its service accounts."
+    - expression: >-
+        variables.same || !(variables.text.contains('openbao') ||
+        (has(object.spec) && has(object.spec.provider) && 'vault' in object.spec.provider))
+      message: "No ClusterSecretStore reads OpenBao, with any login: use a SecretStore in the namespace that needs the secret."
+    # External Secrets would send that account's token to whatever server the store names (estate.yaml, `readers`).
+    - expression: >-
+        variables.same || !(variables.text.contains('serviceaccount') &&
+        ['external-secrets', 'flux-system'].exists(n, variables.text.contains(n)))
+      message: "No ClusterSecretStore logs in with a service account of Flux or of External Secrets."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-agent-guard-stores
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  policyName: relay-agent-guard-stores
+  validationActions: [Deny]
+---
+# The rules above trust two labels. This one keeps them true. It sees every Flux Kustomization of the cluster and refuses
+# a unit that sets the owner labels by hand, and a unit with one of our names that is not one of the files of clusters/ai
+# (which the unit flux-system applies). Everybody may still suspend one of ours; only a commit resumes it.
+# The first applier and its proof are among them: both ship suspended, and only a reviewed change resumes them (ADR 0052,
+# condition 6).
+#
+# THOSE FILES COME THROUGH `flux-system`, WHICH VERIFIES NOTHING. So a unit of ours has to read the verified source, and may
+# have no field with which its own file could rewrite an object of that source: `patches` alone could approve a plan. What is
+# left to such a file is to start or stop its unit and to choose between our own trees. The unit that brings the verified
+# source, the first applier and its proof still read `flux-system`, each its own tree and no other.
+#
+# A COMMIT REACHES EVERY UNIT OF OURS. Flux leaves an object as it is while it has `kustomize.toolkit.fluxcd.io/reconcile: disabled`
+# or `kustomize.toolkit.fluxcd.io/ssa: Ignore`, as a label or as an annotation. So neither key is admitted on one of ours, whatever
+# its value and whoever brings it. Who takes one away is admitted. The same rule is on the verified source below, and on the
+# three workspaces (../relay-agent-iac/approval-admission.yaml).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-agent-guard-units
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [kustomize.toolkit.fluxcd.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [kustomizations]
+  variables:
+    - name: labels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: forged
+      expression: >-
+        has(object.spec.commonMetadata) && has(object.spec.commonMetadata.labels) &&
+        ('kustomize.toolkit.fluxcd.io/name' in object.spec.commonMetadata.labels ||
+         'kustomize.toolkit.fluxcd.io/namespace' in object.spec.commonMetadata.labels)
+    - name: ours
+      expression: >-
+        request.namespace == 'flux-system' && object.metadata.name in ['relay-agent-guards', 'relay-agent-iac',
+          'relay-agent-iac-sdn', 'relay-agent-iac-vm', 'relay-agent-jobs', 'relay-agent-pairing', 'relay-agent-release',
+          'relay-agent-source', 'tofu-controller', 'tofu-controller-proof']
+    - name: flux
+      expression: "request.userInfo.username == 'system:serviceaccount:flux-system:kustomize-controller'"
+    - name: committed
+      expression: >-
+        variables.flux &&
+        'kustomize.toolkit.fluxcd.io/name' in variables.labels && 'kustomize.toolkit.fluxcd.io/namespace' in variables.labels &&
+        variables.labels['kustomize.toolkit.fluxcd.io/name'] == 'flux-system' &&
+        variables.labels['kustomize.toolkit.fluxcd.io/namespace'] == 'flux-system'
+    # The same unit as before, or the same but suspended.
+    - name: same
+      expression: >-
+        request.operation == 'UPDATE' &&
+        object.spec.all(k, (k in oldObject.spec && object.spec[k] == oldObject.spec[k]) ||
+          (k == 'suspend' && object.spec[k] == true)) &&
+        oldObject.spec.all(k, k in object.spec || (k == 'suspend' && oldObject.spec[k] == false))
+    # The unit that brings the verified source cannot read it, and the applier's own units come before it.
+    - name: verified
+      expression: >-
+        object.spec.sourceRef.kind == 'GitRepository' && !has(object.spec.sourceRef.namespace) &&
+        (object.metadata.name in ['relay-agent-source', 'tofu-controller', 'tofu-controller-proof'] ?
+          object.spec.sourceRef.name == 'flux-system' && object.spec.path == './kubernetes/apps/' + object.metadata.name :
+          object.spec.sourceRef.name == 'relay-agent-verified' && object.spec.path.startsWith('./kubernetes/apps/relay-agent-') &&
+          !object.spec.path.contains('..'))
+    # Flux's definition adds `force: false` to every unit. With `true`, Flux would replace an object that it cannot apply.
+    - name: plain
+      expression: >-
+        object.spec.all(k, k in ['interval', 'retryInterval', 'timeout', 'dependsOn', 'sourceRef', 'path', 'prune', 'wait',
+          'suspend', 'healthChecks'] || (k == 'force' && object.spec[k] == false))
+    - name: marked
+      expression: >-
+        ['kustomize.toolkit.fluxcd.io/reconcile', 'kustomize.toolkit.fluxcd.io/ssa'].exists(k, k in variables.labels ||
+          (has(object.metadata.annotations) && k in object.metadata.annotations))
+  validations:
+    - expression: "!variables.forged"
+      message: "The labels kustomize.toolkit.fluxcd.io/name and /namespace are written by kustomize-controller alone."
+    - expression: "!variables.ours || variables.committed || (variables.same && !variables.flux)"
+      message: "This unit is defined by its file in kubernetes/apps/clusters/ai alone. Suspending it is allowed."
+    - expression: "!variables.ours || variables.same || variables.verified"
+      message: "The units of the Relay agent applier read GitRepository relay-agent-verified, and only their own trees in it."
+    - expression: "!variables.ours || variables.same || variables.plain"
+      message: "No field here that rewrites what the verified source says: no patch, no substitution, no other identity, no force."
+    - expression: "!variables.ours || !variables.marked"
+      message: "A commit has to reach this unit: neither kustomize.toolkit.fluxcd.io/reconcile nor /ssa on it, as a label or as an annotation."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-agent-guard-units
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  policyName: relay-agent-guard-units
+  validationActions: [Deny]
+---
+# The verified source itself. Its two objects come through `flux-system` too, so they are held to what is reviewed here, and
+# this file comes through the source. Whoever writes them, and however: another key would make every signature worth nothing.
+# A new key of the forge is therefore refused at first, on purpose: docs/runbooks/relay-agent-applier.md, "Another key of the
+# forge". Deleting either object is not matched: without them nothing is verified, and nothing new is applied.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-agent-guard-source
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels: { kubernetes.io/metadata.name: flux-system }
+    resourceRules:
+      - apiGroups: [source.toolkit.fluxcd.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [gitrepositories]
+        resourceNames: [relay-agent-verified]
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [secrets]
+        resourceNames: [relay-agent-forge-key]
+  variables:
+    # BEGIN GENERATED KEY (scripts/relay_agent_site.py render)
+    - name: key
+      expression: >-
+        'LS0tLS1CRUdJTiBQR1AgUFVCTElDIEtFWSBCTE9DSy0tLS0tCgptRE1FYXpEY3FCWUpLd1lCQkFIYVJ3OEJBUWRBK2VnQlRY' +
+        'cFMyeWl4QlVQdWR4V3prTGs4YzloNlVTNFl0eERaCkxSa0lHYnUwTkdkcGRDNWphR2xtYjNJdWJXVWdiV1Z5WjJWekxDQnJa' +
+        'WGtnTVNBOGJXVnlaMlZ6TFRGQVoybDAKTG1Ob2FXWnZjaTV0WlQ2SWt3UVRGZ29BT3hZaEJPb1F6NExGT2hJbU80SHVPdWV4' +
+        'TFUvdkZieEhCUUpyTU55bwpBaHNEQlFzSkNBY0NBaUlDQmhVS0NRZ0xBZ1FXQWdNQkFoNEhBaGVBQUFvSkVPZXhMVS92RmJ4' +
+        'SHorQUEvaWlhCk1TejBIUTU0YzRhM3Rqc09pRHlwOFc4RnJicUtUYzlsdjViVmZIbG1BUDQzcmdmUldmNXpXT3UyR0NFQWti' +
+        'cXUKaXl3WjY0UjlKVUlURmlPQ01MeTFCQT09Cj1POUhnCi0tLS0tRU5EIFBHUCBQVUJMSUMgS0VZIEJMT0NLLS0tLS0K'
+    # END GENERATED KEY
+  validations:
+    - expression: >-
+        request.kind.kind != 'GitRepository' || (
+        object.spec.all(k, k in ['interval', 'timeout', 'url', 'ref', 'verify', 'suspend']) &&
+        object.spec.url == 'https://github.com/cchifor/ailab.git' &&
+        has(object.spec.ref) && object.spec.ref.all(k, k == 'branch') && object.spec.ref.branch == 'main' &&
+        has(object.spec.verify) && object.spec.verify.all(k, k in ['mode', 'secretRef']) &&
+        object.spec.verify.mode == 'HEAD' && object.spec.verify.secretRef.name == 'relay-agent-forge-key')
+      message: "The source of the Relay agent applier is main of this repository, and the signature of its newest commit is checked."
+    - expression: >-
+        request.kind.kind != 'Secret' || (has(object.data) && object.data.size() == 1 && 'forge.asc' in object.data &&
+        object.data['forge.asc'] == variables.key)
+      message: "Not the key of the forge that kubernetes/apps/relay-agent-source/forge.asc had when the guards were applied."
+    # Neither object may tell Flux to leave it as it is: the rule `units`, above.
+    - expression: >-
+        !['kustomize.toolkit.fluxcd.io/reconcile', 'kustomize.toolkit.fluxcd.io/ssa'].exists(k,
+        (has(object.metadata.labels) && k in object.metadata.labels) ||
+        (has(object.metadata.annotations) && k in object.metadata.annotations))
+      message: "A commit has to reach this object: neither kustomize.toolkit.fluxcd.io/reconcile nor /ssa on it, as a label or as an annotation."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-agent-guard-source
+  labels: { app.kubernetes.io/part-of: relay-agent-guards }
+  annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
+spec:
+  policyName: relay-agent-guard-source
+  validationActions: [Deny]

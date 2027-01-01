@@ -5,7 +5,7 @@
 #
 # HISTORY NOTE (2026-09-18): the "no internet" premise below dates from the original deployment.
 # Since 2026-09-09 the dsh pod HAS public IPv4 HTTP(S) egress (networkpolicy.yaml, private ranges
-# excluded), and since 2026-09-18 its ServiceAccount is cluster-admin (k8s-admin.yaml, ADR 0025).
+# excluded). From 2026-09-18 until ailab#2761 its ServiceAccount was cluster-admin (ADR 0025).
 # SearXNG remains the web SEARCH provider; it is no longer dsh's only route to the web.
 #
 # THE PROBLEM. dsh's web_search/web_fetch need outbound HTTP. The dsh pod executes code the model
@@ -190,8 +190,7 @@ spec:
         # day still rolls the pod.
         ailab.io/searxng-settings-revision: "2026-12-13.1"
     spec:
-      # Talks to search engines and answers dsh; needs no API access (unlike dsh, whose identity
-      # is cluster-admin since 2026-09-18 -- k8s-admin.yaml).
+      # Talks to search engines and answers dsh; needs no API access.
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -206,7 +205,7 @@ spec:
         # else. Generating it here rather than storing a Secret keeps key material out of git and
         # out of the API server for a value nothing else needs to know.
         - name: seed-settings
-          image: docker.io/searxng/searxng@sha256:a49d5072fcdf5a5b3e907815e65103e44a155be986a8d92d617a5f6f38b39cf2
+          image: docker.io/searxng/searxng@sha256:58f124c10dedf5c383b7a01f222139626fbe36644d887e428d34dbae2a6fe7fd
           command: ["/bin/sh", "-c"]
           args:
             - |
@@ -231,7 +230,7 @@ spec:
             limits:   { cpu: 200m, memory: 128Mi }
       containers:
         - name: searxng
-          image: docker.io/searxng/searxng@sha256:a49d5072fcdf5a5b3e907815e65103e44a155be986a8d92d617a5f6f38b39cf2
+          image: docker.io/searxng/searxng@sha256:58f124c10dedf5c383b7a01f222139626fbe36644d887e428d34dbae2a6fe7fd
           env:
             # The PUBLIC origin. MEASURED against the running instance rather than assumed, because
             # the list of what this value actually reaches is shorter than it looks. SearXNG stamps

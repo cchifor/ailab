@@ -1,0 +1,19 @@
+# Who answers an agent VM that asks for its gateway, how long its first connection takes, and which of the frames that a root
+# user in the VM can make get to the host itself: the committed tables on a kernel of their own. The container starts one
+# virtual machine; the machine plays ai-node3 as far as packets go. Nothing of the estate is read.
+#
+#   docker compose -f ansible/roles/relay_agent_outer_filter/tests/lab/compose.yaml run --rm --build lab
+#
+# It needs /dev/kvm, and the network once, for the packages of the image. It ends 0 when every first connection was answered by
+# the VNet's bridge and none of the frames got to the host, and when the same run without the rules loses some and lets some
+# through: that is what the rules are for.
+name: relay-agent-outer-lab
+services:
+  lab:
+    build: .
+    cpus: 1
+    mem_limit: 5g
+    network_mode: none
+    devices: [/dev/kvm]
+    volumes:
+      - ../../files/generated/relay-agent-outer.nft:/lab/relay-agent-outer.nft:ro

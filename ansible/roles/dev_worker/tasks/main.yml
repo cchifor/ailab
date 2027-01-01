@@ -30,6 +30,22 @@
     quiet: true
   tags: [always]
 
+# The GitHub login is substituted unescaped into gh's hosts.yml (templates/github-hosts.ctmpl.j2) and into
+# agent.hcl, so it is held to GitHub's own login syntax: 1-39 letters, digits or single inner hyphens. The
+# trim check refuses the trailing newline that `match`'s `$` would let through.
+- name: Assert the GitHub login name rendered into gh's hosts.yml
+  ansible.builtin.assert:
+    that:
+      - dev_worker_github_user is string
+      - dev_worker_github_user is match('^[A-Za-z0-9](-?[A-Za-z0-9])*$')
+      - dev_worker_github_user | length <= 39
+      - dev_worker_github_user == (dev_worker_github_user | trim)
+    fail_msg: >-
+      dev_worker_github_user is not a GitHub login name (letters, digits and single inner hyphens, at most
+      39 characters); nothing that substitutes it has run.
+    quiet: true
+  tags: [always]
+
 # BEFORE the first `update_cache: true` (packages.yml), unconditionally and on every tag: Caddy's
 # Cloudsmith apt repo answers 402 Payment Required since 2026-10-09 (caddyserver/caddy#8184), and one
 # dead source in sources.list.d fails every apt cache update in this role. Caddy now comes from its
@@ -137,11 +153,18 @@
   ansible.builtin.import_tasks: codex.yml
   tags: [codex]
 
-# The qwen agent recipe: Pi runtime, recipe files, local-agent shim. `-t qwen-agent` deploys only this (plus the
-# local-model tasks in codex.yml that carry the same tag); `-t codex` includes it too.
+# The qwen agent recipe: Pi runtime (pi_runtime.yml, imported by qwen_agent.yml), recipe files, local-agent shim.
+# `-t qwen-agent` deploys only this (plus the local-model tasks in codex.yml that carry the same tag); `-t codex`
+# includes it too.
 - name: Qwen agent recipe (Pi runtime, recipe, local-agent shim)
   ansible.builtin.import_tasks: qwen_agent.yml
   tags: [codex, qwen-agent]
+
+# `pi` on PATH and each user's Pi on the router (owner, 2026-12-31). After the runtime above and codex.yml's router-key
+# helper. Own tag: `-t pi` deploys this, the runtime and that helper, nothing else.
+- name: The pi command and its router provider
+  ansible.builtin.import_tasks: pi.yml
+  tags: [pi]
 
 # Codex's managed sandbox needs bubblewrap to create a user namespace, which Ubuntu 24.04's AppArmor
 # userns restriction blocks by default. Own tag so it can be rolled out alone: --tags codex-sandbox.
@@ -231,6 +254,7 @@
 
 - name: Firewall (ufw)
   ansible.builtin.import_tasks: firewall.yml
+  tags: [firewall]
 
 - name: Agent job framework (claude-job@ + claude-run)
   ansible.builtin.import_tasks: jobs.yml
@@ -254,3 +278,13 @@
   ansible.builtin.import_tasks: herdr.yml
   when: dev_worker_enable_herdr | bool
   tags: [herdr]
+
+# Last: a user's Pi file that tasks/pi.yml left as it was (not a JSON object, unreadable, unwritable) fails the run
+# here, after everything else converged, not in the middle of it. dev_operator/tasks/main.yml ends the same way.
+- name: Every user's Pi files converged (tasks/pi.yml)
+  ansible.builtin.fail:
+    msg: >-
+      Pi files left as they were: {{ dev_worker_pi_bad_files | join('; ') }}. Fix or remove each (as its user), then
+      converge again with -t pi.
+  when: dev_worker_pi_bad_files | default([]) | length > 0
+  tags: [pi]
