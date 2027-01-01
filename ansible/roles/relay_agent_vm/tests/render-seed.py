@@ -22,7 +22,8 @@ LAST = "      RELAY_AGENT_BUILD_INPUTS="  # the last line of build.env in the te
 
 def render(url, commit, env=()):
     defaults = yaml.safe_load((SEED / "defaults/main.yml").read_text(encoding="utf-8"))
-    values = {name: defaults[name] for name in ("relay_agent_vm_build_seed_packages", "relay_agent_vm_build_seed_inputs_path")}
+    values = {f"relay_agent_vm_build_seed_{name}": defaults[f"relay_agent_vm_build_seed_{name}"]
+              for name in ("packages", "inputs_path", "apt_setting")}
     values.update(relay_agent_vm_build_seed_repo_url_effective=url, relay_agent_vm_build_seed_commit=commit,
                   relay_agent_vm_build_seed_wrapper_b64=base64.b64encode(WRAPPER.read_bytes()).decode())
     # As Ansible's template module reads it.

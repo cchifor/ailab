@@ -75,6 +75,13 @@ image:
   sha256: ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2
   # Name of the imported file on the image storage; the format is qcow2 and Proxmox wants the name to say so.
   file_name: ubuntu-24.04-server-cloudimg-amd64-20261213.qcow2
+  # WHICH STATE OF UBUNTU'S ARCHIVES THE BUILD BRINGS THE PACKAGES OF THAT IMAGE TO: a UTC time of snapshot.ubuntu.com in the
+  # form 20261224T000000Z, or `none`. With a time the build upgrades every package but the kernel to what the archives held
+  # then and takes what it installs from the same state, so a security update comes by moving this line and two builds of one
+  # commit get the same packages from Ubuntu. With `none` they stay those of the Ubuntu image, and what it installs is of its day.
+  # A FIRST TIME AND EVERY OTHER ONE REPLACE THE TEMPLATE. It is later than the day of the Ubuntu image above and never in the
+  # future. How to move it: docs/runbooks/relay-agent-vm-image.md, "A new image of the same relay release".
+  apt_snapshot: none
   # WHICH HOST RELEASE THE IMAGE IS BUILT FROM is `image_release_tag` of host-facts.yaml, recorded by the automation's
   # pull request.
 

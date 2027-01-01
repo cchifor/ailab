@@ -245,9 +245,13 @@ class Estate:
                          "text": f"the plan of {name}", "network_change": name == review.NETWORK_WORKSPACE,
                          "earliest_apply": "2026-01-02T11:00:00Z", "guard_ready_hosts": len(HOSTS), "refusal": None})
         release = host_facts.committed(self.root)["image_release_tag"] or None
+        asked, days = yaml.safe_load(self.read(site.INPUTS))["image"], {}
+        if self.image == "template":  # built from this main, and a run has said its days
+            days = site.job.image_days({"image_url": asked["url"], "apt_snapshot": asked["apt_snapshot"]})
         return {"version": 1, "updated_at": "2026-01-02T12:00:00Z", "plans": rows, "guard_refusal": None,
                 "approvals_to_clear": [f"{review.IAC}/{name}" for name in clear],
                 "image": {"state": self.image, "release": None if self.image == "none" else release,
+                          "ubuntu": days.get(site.job.IMAGE_UBUNTU), "packages": days.get(site.job.IMAGE_PACKAGES),
                           "applied_sequence": len(self.tags) or None}}
 
     def approve(self, name):

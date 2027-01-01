@@ -71,6 +71,7 @@ ntfy-low       alertname=RelayAgentSourceNotReady severity=warning customresourc
 ntfy-low       alertname=RelayAgentHostPullNotCurrent severity=warning job=proxmox-node instance=192.168.0.4:9100
 # The image of the agent VMs is old, or nobody knows how old: the same stream. It has waited for weeks and is no reason to ring.
 ntfy-low       alertname=RelayAgentVmImageOld severity=warning namespace=relay-agent-vm configmap=relay-agent-vm-image
+ntfy-low       alertname=RelayAgentVmImagePackagesOld severity=warning namespace=relay-agent-vm configmap=relay-agent-vm-image
 ntfy-low       alertname=RelayAgentVmImageAgeUnknown severity=warning namespace=relay-agent-vm cronjob=relay-agent-vm-image-build
 
 # A paging name is not enough: the named routes also require severity=warning.
