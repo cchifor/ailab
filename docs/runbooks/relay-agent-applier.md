@@ -178,7 +178,9 @@ The limits of these rules are recorded with the owner and the operator.
 
 **Measured** on 2027-01-01 against the API server of the cluster's version (v1.35.9), started alone on a workstation with
 `scripts/relay_agent_guards_measure.py`: every object of the five trees and every known writer was admitted, and every
-case above was refused by the guard that is meant for it (1179 answers, none of them not as expected).
+case above was refused by a guard that is meant for it. The line `RESULT` at the end of its log has the number of answers, and
+how many were not as expected, which has to be 0. The number of answers is not written here: each ExternalSecret that another
+application brings changes it.
 `.gitea/workflows/relay-agent-guards.yaml` repeats it on a change. The rules on live parts were also run once, on 2026-12-26,
 with the real controller manager of that version, kustomize-controller v1.8.5, helm-controller v1.5.5, Flux's committed
 manifest and the chart 2.7.0 of External Secrets. The controllers applied the guards and all seven Deployments, upgraded them,

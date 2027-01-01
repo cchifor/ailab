@@ -624,6 +624,40 @@ class Measured(unittest.TestCase):
                 probe.expect("a write", (refuses, warns), answer)
             self.assertEqual(probe.wrong, wrong, said.getvalue())
 
+    def test_the_image_of_the_agents_jobs_is_held_by_either_rule_and_no_case_passes_without_one(self):
+        """Two rules refuse another image in these Jobs, and the API server names either. And from a server that refuses nothing, every case
+        that names a rule is wrong, these two with the others."""
+        import relay_agent_guards_measure as measure
+        others, every, expect = measure.of_others(), functools.cache(measure.every), measure.Measure.expect
+        jobs = {"the installer's Job with another image", "the Job of run 2 with another image"}
+
+        def measured(rule):
+            """(title, does it name a rule, is it as expected) of each case, when this RULE refuses each write with another image, or None."""
+            said = f"ValidatingAdmissionPolicy '{rule}' with binding '{rule}' denied request: no"
+
+            class Server(self.Server):
+                def call(self, method, path, body=None, *_, **__):
+                    return (422, {"message": said}) if rule and "'docker.io/library/alpine:3'" in str(body) else super().call(method)
+
+            def noted(probe, title, guard, *answers):
+                before = probe.wrong
+                expect(probe, title, guard, *answers)
+                cases.append((title, guard is not None, probe.wrong == before))
+
+            cases = []
+            with mock.patch.object(measure, "of_others", lambda: others), mock.patch.object(measure, "Server", Server), \
+                    mock.patch.object(measure, "every", every), mock.patch.object(measure.time, "sleep"), \
+                    mock.patch.object(measure.Measure, "expect", noted), mock.patch.object(sys, "argv", ["measure", "--bin", "."]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                measure.main()
+            return cases
+
+        for rule in (measure.WORKLOADS, measure.AGENTS):
+            self.assertEqual({title for title, _, right in measured(rule) if title in jobs and right}, jobs, rule)
+        nobody = measured(None)
+        self.assertLessEqual(jobs, {title for title, named, _ in nobody if named})
+        self.assertEqual([title for title, named, right in nobody if named and right], [])
+
     def test_a_name_that_is_taken_is_admitted_and_a_conflict_is_not(self):
         import relay_agent_guards_measure as measure
         rule = "relay-agent-guard-agent"
