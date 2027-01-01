@@ -148,9 +148,10 @@ spec:
       #   Connectors of v0.31.4 work with a hub of v0.31.3, but for one "0" and one invisible character too many in the
       #   text of a screen that the Assistant reads. Without these: the connectors go back first. After a revert that
       #   hub gives out the connector of v0.31.3 again.
-      #   Every hub restart, a revert's too, ends the tmux clients of watched panes and of Full tmux views. A Full view
-      #   that a connector before v0.31.4 opened can end a machine's tmux server then, and so can a watched pane with a
-      #   connector before v0.31.3. So on such a machine these are closed or left before the restart.
+      #   Every hub restart, a revert's too, ends the tmux clients of watched panes and of Full tmux views, and that can
+      #   end a machine's tmux server with every session on it. The newer connectors wait for tmux's answer first, but
+      #   for at most two seconds. So before EVERY restart, with any connector, and on every older way back below too, all
+      #   Full tmux views are closed in the browser and all watched panes are left.
       # Pre-roll backup SET for v0.31.4: REQUIRED, as for v0.31.3. A coordinated set with its Velero copy, VERIFIED,
       #   taken before this pin merges; its ID, completedAt and Velero backup name are recorded on this pin's request
       #   (its merge commit has the number). Every hub Pod start also runs the backup-database init (backup.yaml),
@@ -168,8 +169,7 @@ spec:
       #   that v0.31.2 does not store itself: of the hub's code only server/assistant-tools.ts and the version in
       #   server/config.ts differ, and the key by which Auto knows a change is computed, never stored. Connectors of
       #   v0.31.3 work with a hub of v0.31.2. After a revert that hub gives out the connector of v0.31.2 again.
-      #   Every hub restart, a revert's too, ends the tmux clients of watched panes. With a connector before v0.31.3
-      #   that can end a machine's tmux server, so on such a machine nobody watches a pane at that moment.
+      #   Full tmux views and watched panes: before every restart as in the block for v0.31.4 above.
       # Pre-roll backup SET for v0.31.3: REQUIRED, as for v0.31.2. A coordinated set with its Velero copy, VERIFIED,
       #   taken before its pin merged; its ID, completedAt and Velero backup name are recorded on ailab #3031. Every
       #   hub Pod start also runs the backup-database init (backup.yaml), and migrate runs only on its marker.
