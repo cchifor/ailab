@@ -82,6 +82,80 @@ Keep backup retention and any separately saved copies intact.
    migration is merged only after a dump that ended with `DUMP_OK` after the last work that matters, and that was
    checked: "Run a dump by hand, before a release that carries a migration", below.
 
+### Deploy `history clear` and the validation list's window on PostgreSQL (application #294 and #295, with #293)
+
+The image (specpulse main `bb7d0e9c`, digest prefix `81900531`, publish run 222605) is the release of the section
+below (main `7982e610`, digest prefix `679ecf76`) plus three changes, and the pin replaces that digest.
+
+- **`specpulse history clear` runs on PostgreSQL** (#294). It ended with an error there. It detaches and deletes
+  the rows of the cleared runs inside the write gate, as on SQLite; `--vacuum` does nothing on PostgreSQL and says
+  so. Nobody runs it as part of this roll: it is a command of the owner's, and it deletes history.
+- **The list of the validation page answers for a window with a negative size** (#295). SQLite reads a negative
+  `LIMIT` as "no limit" and PostgreSQL refuses one, so the list failed there for such a window. It now sends the
+  same ordered statement without a limit and takes the window from its rows; a size of 0 or more sends what it
+  sent before.
+- **#293 changes records and comments alone**: the decision record says that PostgreSQL is the supported backend
+  and that SQLite is being retired in stages. PostgreSQL still opens with the preview flag, which the site sets.
+
+No migration and no change of the schema. No new dependency, setting, environment variable or Secret key. The
+chart's manifests are the same file, so `manifests.yaml` is unchanged: only the digest and its provenance change.
+
+**No Job and no copy before the start.** `kubernetes/apps/specpulse-move` lists no Job, so the pin runs none. A
+release without a migration does not wait for a dump.
+
+The merge restarts the site (Recreate): it answers 503 until the new pod is Ready. It is not merged while an analysis
+is running.
+
+**After the merge**, every command reads only:
+
+```sh
+kubectl --context admin@ai -n specpulse get deploy specpulse -o jsonpath='{range .spec.template.spec.containers[*]}{.name} {.image}{"\n"}{end}'
+kubectl --context admin@ai -n specpulse rollout status deploy/specpulse --timeout=600s
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}'
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].status.initContainerStatuses[*]}{.name} {.restartCount}{"\n"}{end}{range .items[*].status.containerStatuses[*]}{.name} {.restartCount}{"\n"}{end}'
+logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /NotAvailable/ {n++} /" 500 / {f++} END {print "UnsupportedSQL", u+0, "NotAvailable", n+0, "status 500", f+0}'
+```
+
+1. The first says whether Flux has applied the merge: it prints `specpulse` with the digest `81900531...`. While it
+   still prints `679ecf76...`, the merge is not applied yet: that is no failed roll and no reason to go back. Wait,
+   and begin again with this command; until it prints the new digest, `rollout status` would answer for the old
+   pod, at once.
+2. `rollout status` follows the new ReplicaSet and waits through the gap in which a Recreate has no pod. It ends
+   with `deployment "specpulse" successfully rolled out`. When it ends with a timeout instead,
+   `kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse`
+   says which case it is. A pod in `Init:0/3`, `Init:1/3`, `Init:2/3`, `PodInitializing` or `ContainerCreating`
+   with 0 restarts is still starting: the same `rollout status` is run once more. A pod in `Init:Error`,
+   `Init:CrashLoopBackOff`, `Error`, `CrashLoopBackOff` or `ImagePullBackOff`, or one that is still starting after
+   the second wait, did not come up, and nothing below is a result. Read why, each as a command of its own, then go
+   back (below):
+
+   ```sh
+   kubectl --context admin@ai -n specpulse describe pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse
+   kubectl --context admin@ai -n specpulse logs deploy/specpulse -c migrate
+   kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse
+   kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse --previous
+   ```
+
+3. The third prints four lines, `prepare`, `migrate`, `github-token` and `specpulse` (the three init containers,
+   then the site's own), each with
+   `registry.chifor.me/specpulse/specpulse@sha256:81900531e1cd7015aa6fad87e55895d69e262be72ab26ad166e6e0567686b78b`.
+   The fourth prints the same four names, each with `0`: nothing has restarted, so the log is whole since the start.
+   Above `0` for `specpulse`, the start that failed is read first, as it is, with
+   `kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse --previous`.
+4. Signed in, a person opens the dashboard, **Iterations**, one feature set with its **History** and **Code** tabs,
+   **Runs**, **Settings**, and the list of validations of one feature set, so that the log holds requests of this
+   start.
+5. Only then the fifth command: it prints `UnsupportedSQL 0 NotAvailable 0 status 500 0`. When the log cannot be
+   read it prints kubectl's error and no counts: that is no result. Asked once more, an error that stays means the
+   pod is read as in step 2, not asked again.
+
+**Going back is a re-pin**: put
+`sha256:679ecf765c9cbd48750177225745f4009a23ea8ceda19a432e102c5a904530c7` back in
+`kubernetes/components/specpulse-image/kustomization.yaml`. With no Job listed it runs nothing but the site's own
+Recreate. Both builds have the same schema and store the same rows, so the previous build reads everything this one
+wrote. Under the previous build `history clear` ends with its error again, and so does the list of the validation
+page for a window with a negative size. Rows that a `history clear` under this build deleted stay deleted.
+
 ### Deploy the data layer on SQLAlchemy constructs (application #265, #274 to #279)
 
 The image (specpulse main `7982e610`, digest prefix `679ecf76`, publish run 219477) is the release of the section
