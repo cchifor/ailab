@@ -511,32 +511,35 @@ class ReadReport(ThroughCall):
 
     def test_nothing_is_kept_when_the_file_or_its_receipt_cannot_be_finished(self):
         good = self.json.dumps(self.doc).encode()
-        full = OSError(28, "No space left on device")
+        no_close, no_flush = OSError(28, "the file's close"), OSError(28, "the receipt's flush")
         opened = os.fdopen
 
         class Unclosed:
-            """A file whose close fails, when everything was written."""
+            """A file whose close fails, when everything was written. An earlier failure goes through."""
             def __init__(self, *a):
                 self.file = opened(*a)
 
             def __enter__(self):
                 return self.file
 
-            def __exit__(self, *_):
+            def __exit__(self, kind, *_):
                 self.file.close()
-                raise full
+                if kind is None:
+                    raise no_close
         self.answers(0, good)
-        with mock.patch.object(ro.os, "fdopen", Unclosed), self.assertRaises(OSError):
+        with mock.patch.object(ro.os, "fdopen", Unclosed), self.assertRaises(OSError) as cm:
             self.read()
+        self.assertIs(cm.exception, no_close)
         self.assertFalse(self.path.exists())
         self.assertNotIn("reportSha256", self.printed())  # no receipt for a file that is not there
 
         class Unflushed(io.StringIO):
             def flush(self):
-                raise full
+                raise no_flush
         self.answers(0, good)
-        with mock.patch.object(sys, "stdout", Unflushed()), self.assertRaises(OSError):
+        with mock.patch.object(sys, "stdout", Unflushed()), self.assertRaises(OSError) as cm:
             self.read()
+        self.assertIs(cm.exception, no_flush)
         self.assertFalse(self.path.exists())
 
     def test_a_file_that_is_there_stays_and_nothing_starts(self):
