@@ -658,6 +658,9 @@ class OfflineCheck(unittest.TestCase):
     def test_beside_script_tests_it_leaves_out_the_modules_that_it_names_and_says_so(self):
         for name in ("relay_agent_site", "relay_agent_site_b", "script_tests_workflow"):
             self.put(f"scripts/tests/test_{name}.py", "")
+        # It starts the shell test, as real ones do. That test runs here all the same.
+        self.put("scripts/tests/test_relay_agent_site.py", 'subprocess.run(["bash", "scripts/tests/test-relay-agent-x.sh"])\n')
+        self.assert_fails("shell test scripts/tests/test-relay-agent-x.sh", "--beside-script-tests", X_TEST_EXIT="1")
         run, calls = self.run_check("--beside-script-tests")
         self.assertEqual(0, run.returncode, run.stdout + run.stderr)
         here = [call.rpartition(".")[2] for call in calls if "-m unittest" in call]

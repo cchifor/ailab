@@ -111,9 +111,9 @@ class Workflows(unittest.TestCase):
             self.assertIn(needed, paths)
 
     def test_script_tests_runs_on_every_commit_on_which_the_offline_check_leaves_its_tests_out(self):
-        """Every event of the offline check starts script-tests too, with no filter and under no condition. That script-tests then runs
-        every module, and is red with one that fails, is in test_script_tests_workflow.py. The offline check runs both, also when
-        nothing but script-tests.yaml changes: there a condition could keep this test itself from running."""
+        """Every event of the offline check starts script-tests too, with no filter, under no condition, and on the commit of the event.
+        That script-tests then runs every module, and is red with one that fails, is in test_script_tests_workflow.py. The offline check
+        runs both, also when nothing but script-tests.yaml changes: there a condition could keep this test itself from running."""
         doc = yaml.safe_load((WORKFLOWS / "script-tests.yaml").read_text(encoding="utf-8"))
         events = doc.get("on", doc.get(True))
         for event, filters in self.triggers("relay-agent-offline-check").items():
@@ -122,6 +122,8 @@ class Workflows(unittest.TestCase):
         for job in doc["jobs"].values():
             for part in (job, *job["steps"]):
                 self.assertFalse({"if", "needs", "continue-on-error"} & set(part), part.get("name"))
+            checkouts = [step.get("with") for step in job["steps"] if "checkout" in step.get("uses", "")]
+            self.assertEqual(checkouts, [{"fetch-depth": 0}], "one checkout, and no `ref` or `repository` that makes it another commit")
 
     def test_the_path_of_merges_is_tested_whole_when_a_file_of_it_changes(self):
         jobs = self.doc[PATH_OF_MERGES]["jobs"].values()

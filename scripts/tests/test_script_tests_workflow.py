@@ -25,6 +25,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".gitea/workflows/script-tests.yaml"
 DOCUMENT = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
 STEP = next(step["run"] for step in DOCUMENT["jobs"]["tests"]["steps"] if step.get("name") == "Script unit tests")
+# The modules that the offline check of the Relay agent leaves to this step.
+LEFT_TO_IT = re.search(r"(?m)^there=\(\n([^)]*)\n\)$", (ROOT / "scripts/relay-agent-offline-check.sh").read_text(encoding="utf-8"))[1].split()
 CASE = "import os, pathlib, signal, time, unittest\n\n\nclass Case(unittest.TestCase):\n"
 GOOD = CASE + "    def test_one(self):\n        pass\n\n    def test_two(self):\n        pass\n"
 SKIPPED = CASE + "    @classmethod\n    def setUpClass(cls):\n        raise unittest.SkipTest('not here')\n\n    def test_one(self):\n        pass\n"
@@ -195,8 +197,9 @@ class Step(unittest.TestCase):
         return done.returncode, out
 
     def test_every_module_runs_once_and_is_counted(self):
-        for number in range(8):
-            self.module(f"test_good_{number}", GOOD)
+        good = [*(f"test_good_{number}" for number in range(8)), *LEFT_TO_IT]
+        for module in good:
+            self.module(module, GOOD)
         self.module("test_skipped", SKIPPED)
         self.module("test_inner", INNER.replace("os.write(2, b", "print("))  # in the log it comes after the module's own end
         self.module("test_leaves", LEAVES)
@@ -205,7 +208,7 @@ class Step(unittest.TestCase):
         self.assert_ended()
         modules = sorted(path.stem for path in (self.checkout / "scripts/tests").glob("test_*.py"))
         self.assertEqual(sorted(re.findall(r"(?m)^ok (\S+) \d+s$", out)), modules, "one line for each, with its time")
-        tests = len(named("alone")) + 2 * len(named("slow")) + 2 * 8 + 2  # and not the nine that `test_inner` prints
+        tests = len(named("alone")) + 2 * len(named("slow")) + 2 * len(good) + 2  # and not the nine that `test_inner` prints
         self.assertEqual(out.splitlines()[-1], f"{tests} tests in {len(modules)} modules")
 
     def test_a_module_without_a_good_end_makes_the_step_red(self):

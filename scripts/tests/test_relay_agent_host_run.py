@@ -175,9 +175,9 @@ def token_service(where, *words, token=None, cluster=CLUSTER, user=USER, kubectl
     code = ("import pathlib, sys; sys.path.insert(0, sys.argv[1]); import cluster_token as t; t.KUBECTL = sys.argv[2] + '/kubectl'; "
             "t.ASK, t.ANSWER = (pathlib.Path(sys.argv[2], name) for name in ('ask', 'login/' + sys.argv[3])); "
             "t.WAIT_S, t.TAKE_S = 20, 20; sys.exit(t.main(sys.argv[4:]))")
+    proxies = {spelled: "http://192.0.2.66:1" for name in ("https_proxy", "http_proxy", "all_proxy", "no_proxy") for spelled in (name, name.upper())}
     return subprocess.Popen([sys.executable, "-I", "-B", "-c", code, str(DIR), str(where), ACCOUNT, *words], text=True, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, env={**os.environ, "HTTPS_PROXY": "http://192.0.2.66:1", "http_proxy": "http://192.0.2.66:1",
-                                                           "KUBECONFIG": "/nowhere", "KUBECTL_EXTERNAL_DIFF": "false"})
+                            stderr=subprocess.STDOUT, env={**os.environ, **proxies, "KUBECONFIG": "/nowhere", "KUBECTL_EXTERNAL_DIFF": "false"})
 
 
 def asked_of(where):
