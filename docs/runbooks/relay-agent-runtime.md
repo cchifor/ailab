@@ -1,0 +1,597 @@
+# The VM agent and the live Relay hub
+
+The VM-per-agent provider (relay issue 1051), gate R2. **Everything here ships off** and is switched on step by step
+([The switches](#the-switches)); `python3 scripts/relay_agent_runtime.py check` says what is on. It needs a hub release that knows
+VM sites: see [Which Relay release](#which-relay-release).
+
+**The programs and the checks that this page names come with the next requests**, `scripts/relay_agent_runtime.py` and
+`scripts/relay_agent_chart_contract.py` among them. Until then, and while no VM site is on, a release of the hub goes as
+[relay.md](relay.md) says.
+
+One fleet agent runs in one Proxmox VM. For that, two programs run in the cluster:
+
+- **the hub**, which is there already. It runs from plain manifests (`kubernetes/apps/apps/relay/relay.yaml`), not from
+  Relay's Helm chart, so what the chart does for VM sites is written here a second time and held against the chart by a test;
+- **the VM agent**, in namespace `relay-vm-agent`. It alone holds the Proxmox token and makes the VMs.
+
+```
+site.yaml, identity.yaml, vnets.yaml, inventory
+   -> scripts/relay_agent_site.py -> relay-site-input.json (what a VM is and where it runs)
+        + the hub's cluster release, the Relay release that runs, the host facts
+   -> scripts/relay_agent_runtime.py
+        -> kubernetes/components/relay-vm-sites/site.json            the hub's site file
+        -> kubernetes/apps/relay-agent-runtime/generated.yaml        the installer's input
+```
+
+| Files | What they do |
+| --- | --- |
+| `kubernetes/components/relay-vm-sites/` | The hub's side: the site file, the setting that lets the agent vouch for its own VM, the container that links the site's files, the hub's certificate as a client of the agent, the installer's right in the hub's namespace, the hub's way out to the agent |
+| `kubernetes/components/relay-vm-site-approvals/` | The reviewed approvals ([Pairing a site by a commit](relay-agent-automation.md#pairing-a-site-by-a-commit)) |
+| `kubernetes/components/relay-fleet-policy/` | The owner's signed fleet policy and the key that checks it |
+| `kubernetes/apps/relay-agent-runtime/` | The agent's side: the namespace, the installer's Job and rights, the Proxmox token out of OpenBao, the network policies. In `recovery/`, the Job of [run 2](#run-2) |
+| `kubernetes/apps/relay-agent-guards/vm-agent.yaml` | What may be created in that namespace, and by whom. Active before the token is there |
+| `kubernetes/apps/clusters/ai/relay-agent-runtime.yaml` | The Flux unit of the agent's side, suspended |
+
+## Which Relay release
+
+Every switch needs the same one: **Relay v0.31.0 or a later release**. v0.30.0 has the guest artifact, and no VM agent. From v0.31.0
+on there is an installer that knows the command `release`, the hub's image holds the program of the container `vm-binding-link`, and
+the hub takes another key for a site that is paired already. What is written here was compared with Relay's chart before that
+release; the comparison is made [again with the release itself](#at-each-relay-release).
+
+Nobody has to remember that. `check` opens switch 1 only with a release part, only an installer of such a release prints one,
+and the hub must not be older than the release of the part.
+
+## Inputs
+
+| File | The one place for |
+| --- | --- |
+| `kubernetes/infra/relay-agent-identity/site.yaml`, section `agent_site` | The site's name, its one slot, the number of the pairing (`attempt`), the number of the installer's run, and the owner's statement about [the token limit](#no-token-limit) |
+| `kubernetes/infra/relay-agent-identity/vm-agent-release.yaml` | The Relay release that runs, as one piece: the VM image an agent is cloned from, the agent's and the installer's image, the turn driver. Generated: [the pull request `relay-agent/vm-image`](relay-agent-automation.md#the-relay-release-and-the-image-built-from-it) changes it |
+| `kubernetes/infra/relay-agent-identity/vm-agent-pair.yaml` | [An agent that is newer than its image](#an-agent-that-is-newer-than-its-image): the one pair of releases that the owner said yes to, or none |
+| `kubernetes/infra/relay-agent-identity/vm-agent-release-part.json` | What that release says of any VM site: the runtime manifest, the digests of the harness, the smallest version of the agent. Printed by the release's own installer, and moved by the same pull request |
+| `kubernetes/components/relay-fleet-policy/policy-public-key.pub` | The public half of the owner's policy key |
+| `kubernetes/components/relay-fleet-policy/policy-request.json` | The policy as the owner merges it, before it is signed. Nothing in the cluster reads it |
+| `kubernetes/components/relay-fleet-policy/policy.json` | The same policy with its signature |
+
+Everything else has its place already, and `show` names it. **Nothing is typed twice**: a test looks for each value of the
+site in every file that a person wrote, this page included.
+
+```bash
+python3 scripts/relay_agent_site.py render       # first: the half the R1 gate is told too
+python3 scripts/relay_agent_runtime.py render    # the rest. CI runs both, and prints what is stale as one patch
+python3 scripts/relay_agent_runtime.py check     # is every file current, and is no switch on too early?
+python3 scripts/relay_agent_runtime.py show      # each value, its place, and what is still unset
+```
+
+While a value is unset, the site file and the input are `{"unset": [...]}`. The hub and the installer both refuse that.
+
+`vm-guest-release.json` beside it says the same of the release that `ansible/relay-agent-vm-image-inputs.yml` pins, from which
+the *next* VM image is built. **All images come from one Relay release**, but for [one named pair](#an-agent-that-is-newer-than-its-image),
+and a new pin changes nothing that runs until its VM image is built and accepted.
+
+**The release part is not the cluster site's.** `kubernetes/components/relay-cluster-release/release.json` has a runtime
+manifest too, and Relay refuses that one for a VM: it would show only at the owner's policy, after the approval. So `check`
+refuses switch 1 with a part that states no managed Pi, or that is of another release than the images beside it.
+
+### An agent that is newer than its image
+
+A VM image is built, tested by the gates and accepted for one Relay release. A later release often changes nothing of what is in it. Then
+its VM agent may run from the image that stands, and no template is built and tested again. Four things have to hold, and `check` or
+the tool that writes the pull request refuses each that does not:
+
+1. **The same guest for an agent.** The turn driver and the versions of the harness are equal in both releases. The code compares the two
+   signed guest artifacts when it proposes the pair, and CI does it again for every commit while the older release is the pinned one. Once
+   the pin has moved, `check` compares what runs with the values of the pair, and no artifact is read again. The artifacts themselves are
+   never equal: the connector in them carries its release's version, which the hub stores and compares with nothing. The pair names it, and
+   every other file that differs, in `differs`.
+2. **The image that stands, and no other**: the one that was built from the guest artifact of the older release, as the cluster reports it.
+3. **The pair is named**, in `kubernetes/infra/relay-agent-identity/vm-agent-pair.yaml`: both releases, each with the digest of its guest
+   artifact, the newer one's commit, and the files that differ. The merge of that file is the owner's yes to this pair and to no other. A
+   second artifact of the older release is another pin, and none of the pair.
+4. **Everything else is one release**: the agent, its installer, the release part, and a hub that is not older.
+
+The image is never the newer one. Nobody writes the file by hand: `scripts/relay_agent_relay_release.py` proposes the pair in the pull
+request `relay-agent/relay-release` whenever the four hold, together with what then runs. When the guest differs, the same pull request moves
+the pin instead and says why, and a new image is built. The pair ends by itself when agents run from the image of a newer release.
+
+### Who makes each value
+
+| Value | Made by | Reaches Git by |
+| --- | --- | --- |
+| Digests of the guest artifact, of the agent and of the installer, and the release part | Relay's release; the operator's signature | Pull request `relay-agent/relay-release`. The merge that moves the hub's image starts the search, and from switch 1 on it is repeated every hour |
+| Name and digest of the VM image | The build in the cluster | Pull request `relay-agent/vm-image` |
+| Name of the key's Secret, the policy's epoch, the Job's name | `render` | The patch that CI prints on the pull request ([how](relay-agent-automation.md#what-is-generated-and-is-never-typed)); a pull request of the automation has it already |
+| `attempt`, for a new image or release | `relay-agent/vm-image` raises it itself | The same pull request |
+| `attempt`, after a restore, a denial or a lost key; `run`, when a Job gave up | **A person decides it** | One number in a pull request |
+| The site's public key | The installer | Pull request `relay-agent/site-approval` |
+| The approver's subject | The hub has it. The operator, once, with `approver` | An encrypted Secret |
+| The comparison with Relay's chart | [`generate`](#at-each-relay-release), from a private checkout | **By hand, once for each hub release.** Open: see below |
+| The policy to sign | Its pins by Relay's program `vm seed`, in the hub's image; its limits, its dates and the owner's id at the hub **by a decision of the owner** | `policy-request.json`, in the pull request with the approval. **By hand, once for each pairing.** Open: see below |
+| The policy's signature | The policy key | `policy.json`, in merge E |
+| `no_token_limit` | **The owner decides it** | One word in a pull request, before the pairing |
+
+**Two open points, each with the smallest proposal. Neither is built, and only the first is needed before switch 4.**
+
+1. *The comparison.* CI may not read Relay's repository, and the result holds digests only. Relay's release could print the
+   hub's part of the chart for a given input, as it prints the release part; the pull request `relay-agent/relay-release` would
+   then carry the comparison. It needs a command in Relay's installer, and no credential.
+2. *The policy to sign.* `vm seed` prints the pins alone: the tenant, the installation, the template, the runtime and the token limit.
+   The pairing workflow can run it from the hub image that main pins, without a network: it knows the tenant from the hub's manifests
+   and the installation from the site's key. A small program puts the limits, the dates and the owner's id around the pins, and refuses
+   while one of them is not decided. The result goes into the pull request with the approval. It needs no credential.
+
+## What the installer does
+
+The Job `relay-vm-agent-install` runs Relay's own installer image. In this order, and with nobody typing a step, it
+
+1. gets the hub's recovery generation from its init container ([below](#the-recovery-generation));
+2. waits until what others make is there (`prerequisites_pending` names what is missing): the namespace with its level
+   `restricted`, the Proxmox token, and the hub's certificate as a client of the agent;
+3. makes the site's keys, as Secrets of its namespace that exist nowhere else;
+4. publishes what the approval needs in ConfigMap `relay-vm-site-approval-request`, asks the hub to pair the site, and waits;
+5. after the approval: waits for the signed policy (`fleet_policy_pending`);
+6. with the policy: applies the agent's certificate and the hub's ConfigMap of the site (`relay-vm-site-binding`, in the hub's
+   namespace), and then the agent.
+
+Waiting is exit 3, and exit 4 says that another run stored the site's state in between. Neither is a failure: the next pod goes on. It
+gives up after seven days, or after six failures; `docs/runbooks/vm-agent.md` of the relay repository explains each code. A new
+image, input or policy makes another Job by itself, with an input ConfigMap of its own. To run the same one again, raise `agent_site.run`.
+
+**Three certificates**, all from ClusterIssuer `ailab-ca`: the agent's two listeners share one, the hub has one as the
+client of both, which comes with the hub's side and not from the installer, and OpenBao's is there already. One CA signs both sides, so
+its public half, which is in this repository, is the only anchor. The agent admits the hub's certificate by its name, not every certificate of that CA. cert-manager renews
+them and both programs read the files again.
+
+### The recovery generation
+
+The site's pin holds the generation of the hub's database, and the hub refuses another one. That value is never in Git
+(`docs/runbooks/relay-researcher-hub-upgrade.md`). So the reviewed input says `null`, and `relay_agent_runtime_input.py`
+reads the value from the hub's own ConfigMap `relay-recovery-generation` when the installer starts. After a restore of the hub
+the site is [paired anew](#pairing-anew).
+
+## The merges of R2
+
+Five, in this order. The owner merges each, and nobody types a value into one. What can go back together is one merge.
+
+| | Merge | Made by | It waits for | The way back |
+| --- | --- | --- | --- | --- |
+| A | **The hub's release** (switch 0) | The operator, as each hub release | [That release](#which-relay-release), signed; no other hub work in that hour | None by the image: it migrates the database. A newer release repairs. So it is alone |
+| B | **What agents run from**: `relay-agent/vm-image`, with the VM image that was built from the hub's release. When the image that stands is of an older one, `relay-agent/relay-release` comes before it. With the same guest that one is enough, by [the pair](#an-agent-that-is-newer-than-its-image); otherwise it has a new image built | The automation | A, and a finished VM image | A revert, while C is off. It is alone because a machine writes its digests from what the registry and the cluster say, and nobody adds to it |
+| C | **R2 on** (switches 1, 2 and 3), with the policy key and [the statement](#no-token-limit) | The operator, with [two commands](#merge-c-r2-on) | A and B; the R1 gate passed; the line `auth/kubernetes/role/af-app-relay-vm-agent written` in the log of the provision Job ([switch 2](#switch-2-the-agents-side)), which nothing here can see | One revert, until D is merged. Afterwards [switch by switch](#going-back) |
+| D | **`relay-agent/site-approval`**: the site, and the policy for it, not signed yet | The automation, from what the site asks for | C has run, and the site's key is there | A revert, before E. The site then has no policy, and no agent |
+| E | **The signed policy** (switch 4), and [run 2](#run-2) on | See [switch 4](#switch-4-the-policy) | D, the signature, and that nobody works with the hub | [Going back](#going-back), row 4 |
+
+**Why D cannot be part of C:** the approval names a key that the site makes after C. **Why E cannot be part of D:** the signature is over
+what the owner has merged, and its merge is a rollout of the hub, whose moment is chosen. `check` compares the two, so E adds nothing to
+what D said.
+
+The merge of D is the owner's yes to the site **and** to the policy. The policy names an installation, and that is worked out from the
+site's key: `check` refuses a policy for another key than the one in the approval, so a wrong pair cannot merge.
+
+### Merge C: R2 on
+
+```bash
+python3 scripts/relay_agent_pairing.py approver                      # once: whose name an approval carries. It asks, and encrypts
+python3 scripts/relay_agent_runtime.py on --policy-key <file>        # everything else, or a refusal that says what is missing
+```
+
+The second one writes nothing as long as `check` would refuse the result. The pull request says how to go back, in this order:
+
+1. **Before D is merged**: one revert of this merge. Nothing runs yet that needs an order. The unit is suspended by it, so the
+   installer's Job stays where it is. It finds no VM sites at the hub, can do nothing, and ends after seven days at the latest.
+   The Secret with the Proxmox token and what delivers it stay too, until the removal at the end of [Going back](#going-back).
+2. **After D**: first the merges after this one, as in [Going back](#going-back), rows 4 and 3. Then the agent's unit, and only then the
+   hub's side: an agent whose hub forgot it cannot clean up.
+
+`scripts/tests/relay_agent_path_of_merges.py` makes this merge, its revert, and the merge again, and runs every test after each.
+
+## The switches
+
+What the merges turn on, one by one, with how to see that it is right. `python3 scripts/relay_agent_runtime.py check` runs in
+CI and refuses a switch that is on without what is in its row.
+
+| # | Switch | Where | It needs |
+| --- | --- | --- | --- |
+| 0 | The hub release, with everything below still off | the image in `kubernetes/apps/apps/relay/relay.yaml` | [that release](#which-relay-release), published. The hub's image has no signature: its digest comes from the release's receipt and is reviewed (`docs/runbooks/relay.md`). Signed are the images that the automation takes by themselves: the guest artifact, the VM agent, its installer and the worker image |
+| 1 | The hub's side | `relay-vm-sites` **and** `relay-vm-site-approvals` in the components of `kubernetes/apps/apps/relay/kustomization.yaml`, together, with the schedule of `.gitea/workflows/relay-agent-relay-release.yaml` | switch 0 with that release or a newer one; every input set; the agent's release not newer than the hub's; `scripts/relay-agent-chart-contract.json` from the hub's release |
+| 2 | The agent's side | `suspend: false` in `kubernetes/apps/clusters/ai/relay-agent-runtime.yaml` | 1. The same release in the installer. The guards (`kubernetes/apps/clusters/ai/relay-agent-guards.yaml`) and the unit `relay-agent-iac` on: its Job makes the login that reads the Proxmox token, within a day after its script reached main, and [its log says so](#switch-2-the-agents-side). The node's VNet applied (`vnets.yaml`). And the R1 gate passed, which no script here can see |
+| 3 | Pairing | `suspend: false` in `kubernetes/apps/clusters/ai/relay-agent-pairing.yaml`, with [the approver](relay-agent-automation.md#the-approver) and the schedule of `.gitea/workflows/relay-agent-pairing-review.yaml`; then the approval that the automation proposes | 2. The hub of that release: an older one reads no approvals file. [The statement](#no-token-limit) about the token limit |
+| 4 | The policy | `policy.json`, and `relay-fleet-policy` in the hub's components | the site approved, and `policy-request.json` merged, of which `policy.json` is the signed form. The same release: its `vm seed` makes the policy that this hub accepts |
+
+**Switches 0, 1 and 4 are rollouts of the hub, and a rollout is not short.** The old hub stops first. Then the new pod dumps the
+database, publishes the artifacts and migrates, and only then the hub starts. The dump and the publishing may each take up to
+30 minutes, and a scheduled backup that runs at that time can hold the volumes for up to an hour. Do them when nobody works with the hub.
+
+**A hub that is away for more than 15 minutes ends every agent in a VM.** Nobody could renew its lease, so the hub ends it
+when it is back, and has the VM stopped. The VM is not destroyed: what the agent did not push is on its disk and nowhere else. It keeps
+the site's one slot until somebody removes the agent. So once an agent runs in a VM, let it finish and save its work before each
+rollout of the hub, also before one that has nothing to do with this page.
+
+### Switch 0: the hub release
+
+1. In a Relay checkout at the release tag: [At each Relay release](#at-each-relay-release).
+2. Move the hub's image as always (`docs/runbooks/relay.md`, "Backup-gated GitOps rollouts"): the
+   rollout makes a backup, then migrates, then starts the hub. **There is no way back by the image alone from here on**
+   ([Going back](#going-back)).
+
+**It is right when** the hub is ready, and the workers it has go on.
+
+### Switch 1: the hub's side
+
+The inputs come first. The automation has proposed the Relay release, the VM image with the images that belong to it, and the host
+facts, each in a pull request of its own. The **public** half of the policy key comes with this switch. `check` prints what is still
+unset.
+
+**The exception.** This switch sets `RELAY_VM_AGENT_ASSERTED_BINDING`: nothing independent of the VM agent checks which VM
+gets an agent's identity. The owner accepted that for exactly one VM agent at a time. The generator refuses a second slot,
+`check` refuses a second approved site and that setting in any other file, and the hub itself counts: it admits no second
+agent. The setting goes on together with VM sites, so there is no agent from before it that would have to be counted. This
+says who counts, and changes nothing:
+
+```bash
+kubectl -n relay exec deploy/relay -c relay -- node dist/scripts/self-asserted-agents.js
+```
+
+**It is right when** the hub is ready, Certificate `relay-vm-site-binding-client` of namespace `relay` is Ready, and the container
+`vm-binding-link` says `vm_binding_absent`. It goes on saying so until switch 4. Such a hub runs everything else as
+before and lists no VM site. The hub reads the site file only when a site asks to be paired, so a file that it refuses does not show
+here but in switch 3.
+
+### Switch 2: the agent's side
+
+**Before it**, the log of Job `openbao-relay-agent-iac-provision` in namespace `openbao` has the line
+`auth/kubernetes/role/af-app-relay-vm-agent written`. That Job runs again about once a day, and a change of its script does not start it. Without
+the login the ExternalSecret below is not Ready and tries again; nothing else breaks.
+
+**It is right when** ExternalSecret `relay-vm-agent-proxmox-token` is Ready, the Job's pod has ended with exit 3 after the
+line `pairing_pending`, and ConfigMap `relay-vm-site-approval-request` is there. If the init container says `refused`, it says why: a missing Role means
+that switch 1 has not reached the cluster. When both switches come with one merge, that can be so for some minutes, and the Job tries
+again for about ten. **A Job that has failed does not start again by itself**: raise `agent_site.run` by a pull request. If the API server
+refused an object, the message names the guard ([What it cannot do](#what-may-run-in-the-namespace)).
+
+### Switch 3: pairing
+
+The approver first, with one command of the operator ([The approver](relay-agent-automation.md#the-approver)); its two files belong
+to this pull request. Then as in [Pairing a site by a commit](relay-agent-automation.md#pairing-a-site-by-a-commit): the
+automation opens the pull request `relay-agent/site-approval`. The tool has compared the name, the cluster, the slots and the size with
+the site input before, and proposes nothing that differs. The merge is the approval. What was approved stands in
+`approved-input.json` beside it. **A change of a row there without a new key in `approvals.json` is never merged.**
+
+If it is merged and nothing happens, **the hub's log** says why, and the installer's does not: it goes on with
+`pairing_pending`. The line is `VM site not approved from the approvals file`, with a reason that Relay's runbook `vm-agent.md`
+explains. `vm_site_release_unavailable` means that the hub refuses the site file of switch 1.
+
+**It is right when** the installer's log says `fleet_policy_pending`, with the tenant and the installation. The container
+`vm-binding-link` still says `vm_binding_absent`: what it links comes with the policy.
+
+### Switch 4: the policy
+
+`policy-request.json` is the policy as the owner merged it, in merge D. Relay's runbook `vm-fleet-budget.md` says what is in it (a budget
+is not part of it here), and a signature over it makes `policy.json`. That comes in a pull request, together with the component. `check`
+verifies the signature with `policy-public-key.pub`, and refuses a policy that says anything else than the merged request of its epoch.
+CI writes the epoch, the copy for the agent and a new run of the installer.
+
+**It is right when** the container `vm-binding-link` says `vm_binding_linked` with the installation of switch 3, Deployment
+`relay-vm-agent` is ready, the Job is complete, and the hub shows the site as connected.
+
+### Run 2
+
+Run 2 is the gate of R2: one agent in one VM, 15 minutes, a hard end at minute 25. What is asked and when it has passed is in Relay's
+release plan (`docs/plans/2026-12-25-vm-provider/releases.md` there). It begins after switch 4, once the owner has accepted the
+record of run 1. One of its rows is that a new VM agent finishes a delete that the one before it has sent, and sends no second one. For that
+the agent's pod has to go within the seconds between the two. **A Job does it, and nobody deletes a pod by hand.**
+
+**On**: the line `components: [recovery]` in `kubernetes/apps/relay-agent-runtime/kustomization.yaml` is no comment any more (act 58). **It
+comes on in the last merge before the run, and never earlier**: that is merge E when the run follows it. The Job deletes the agent's pod at the
+first `destroy_sent` after its start, whichever VM that is, also when the agent clears up a start that failed. So while the line is on, no
+VM but that of the run is removed. The Job's six hours begin with that merge. When they pass before the run, a pull request of its own takes
+the line away and another one brings it back. `check` refuses the line before switches 2 and 4.
+
+**While the line is on, nothing changes the Job**: no merge touches `kubernetes/apps/relay-agent-runtime/recovery/` or the digest of its
+image. Any change there starts the Job again, and it would delete the agent's pod a second time.
+
+Kubernetes can start the pod of a Job a second time, here only when the first one has ended completely (`podReplacementPolicy: Failed`).
+A second one reads the log from its own start on and waits for another `destroy_sent`. Run 2 removes one VM, the deletion names one pod
+by its uid, and Relay accepts a replacement at any moment. So no record is kept of what the first one did.
+
+The Job `relay-vm-agent-recovery` then follows the log of the agent's pod. Its line `following` names the pod: **click "Stop" in the
+product only when it is there.** When the agent logs `destroy_sent`, the Job writes the line `deleting` with the pod and the `operation`,
+and deletes exactly that pod, by its uid, once, with a grace of one second. The agent's Deployment starts the replacement. The Job ends
+with one line:
+
+| `result` | What happened |
+| --- | --- |
+| `hit` | The pod went before it had reported its evidence |
+| `missed` | The evidence came first, the pod had gone without the Job, or the six hours were over before the deletion. `deleted` says whether the Job's deletion was taken all the same. The run is not wrong: Relay accepts a replacement at any moment, and its own tests hold the exact ones |
+| `no line` | `destroy_sent` did not come within six hours. The Job deleted no pod |
+
+**The record's `operation` has to be the remove of the run's own VM**, as the hub's record of the run names it. With any other one the
+Job's one deletion went to another remove, and run 2 is not proved: both pull requests come again, and the run too.
+
+**`no line` does not say that no delete was sent.** When an agent ends between its declaration of a delete and the delete, the next one
+sends it and writes no line, and everything went right. The hub's record says what became of the VM, and the VM stays the agent's:
+nobody ends it by hand because of this word.
+
+`whole_log: false` says that the pod's log broke off, so the hub's own record decides which came first. Exit 2 with `refused` is a
+fault, with its reason; it deletes nothing after that. A log of the agent that could not be read after `destroy_sent`, asked for three
+times, is such a fault and no `missed`. A Job whose last line is `deleting` was stopped itself: the deletion may have been sent, the line
+says for which `operation`, and the hub's record says the rest.
+
+**Off**: the line is a comment again, with the next pull request after the run. Flux then removes the Job, its account and its
+rights. The Job has ended by itself before, so this can ride on another change. A second run needs both pull requests again.
+
+**What it may do**: list and delete the pods of `relay-vm-agent` and read their logs. No Secret, no other namespace, and of the
+network only the Kubernetes API. The guards know its one container, and nothing else can run with its account.
+
+### No token limit
+
+The site has one model: the route that `show` prints as `model_policy`, on a server of the estate. So its agents get no token
+limit and need no budget (the owner's choice of 2026-12-26, instead of a prepaid one). **The statement is the owner's**, and it is
+one word: `no_token_limit: true` in `agent_site` of `kubernetes/infra/relay-agent-identity/site.yaml`. The generator then writes it
+into the site file in Relay's own words (`relay:docs/runbooks/vm-local-model.md`), with the model and with `starts_per_day`.
+
+**When.** After switch 0 and before switch 3, best together with the inputs of switch 1:
+
+- A hub or an installer that is older than the statement refuses the whole site file. `check` knows since which release they
+  know it, from [`generate`](#at-each-relay-release), and refuses switch 1 before that.
+- A site that is paired keeps what it was paired with. `check` refuses switch 3 without the statement, and asks for a
+  [new pairing](#pairing-anew) when it changes later.
+
+**What still ends an agent**: its lease and its longest life, the one slot, and 20 starts in 24 hours (`starts_per_day`), which
+end a loop of failed starts. Nothing counts tokens. The policy of switch 4 has to hold a number all the same: Relay's `vm seed` writes
+the largest one, 1000000000, which stands for "none", and the hub refuses a smaller one for such a site.
+
+**What the hub cannot see.** It reads the class `local`, a word that somebody gave the Router's account behind the route. It
+does not see the address. **Whoever puts `local` on a paid account, or that account behind this route, removes the limit from that
+money.** The Router's accounts and routes are its own state, changed through its admin API, and in no repository. So no check here can
+look before a merge. What there is instead:
+
+1. **Before the statement is merged, the operator reads the route back** (`GET /admin/v1/config` of the Router, as in
+   `docs/runbooks/relay-router-connection.md`, "Readback before the trust restart"): one target, enabled, whose account is
+   `lan-<address>-<port>` with an address of [the network plan](../network-plan.md); no fallback; `access` exactly `["local"]` on
+   the route and on the account. The answer belongs into the pull request.
+2. **The alert `RelayVmModelNotLocal`** comes with switch 1. It fires at the first request on this route that another account
+   than a LAN server answered. That is after the money was spent, though minutes and not days. It knows an account by its id, so it does
+   not see a LAN account whose address was changed to a paid one.
+3. **What would close it**: the Router itself refuses a change that gives this route a target outside the LAN, as it does
+   already for the routes under `messages-native-routes`. That is a change of the Router and not made.
+
+## Pausing the site
+
+A paused site starts nothing, and it stays paused when it is paired anew under its name. The console has no page for it, so it
+is a call of the operator's program (`docs/runbooks/relay.md`, "Operator automation identity"). The id is the site's
+installation, from `list-installations`:
+
+```bash
+act=$(python3 -c 'import uuid; print(uuid.uuid4())')   # one for each act; keep it for a repetition of the same act
+python scripts/relay-operator.py call pause-vm-site <installation id> --expect-name <name of the site> --operation-id "$act"
+```
+
+`resume-vm-site` takes the same arguments and an id of its own. It brings no agent back.
+
+**A pause removes the agent that runs.** What was only in its VM is lost, so let it save its work first. The VM is gone when the
+site's slot is free, and the VM agent has to run for that.
+
+**It is right when** the command ends with 0. With another end it says what to do. Repeat an act only with the id that it had: the
+hub knows a resume that it carried out by its id, so a late repetition ends no pause that somebody set in between.
+
+## Pairing anew
+
+The hub approves a key once, and it keeps what the site was then: the runtime, the VM image, the egress policy, the size, the workspace,
+the slot, the cluster and its own recovery generation. So these need a new key:
+
+- **every new Relay release and every new VM image**;
+- **a restore of the hub.** The restored hub has revoked every installation;
+- a request that was denied at the hub, a key that is lost, and a return to an earlier release.
+
+The name of the key's Secret is a digest of those values and of `agent_site.attempt`. So another number, or another value, is another
+key, and no Secret is deleted by hand. `check` refuses a changed value while the site is approved with the old one, unless
+the same pull request raises the number. The pull request `relay-agent/vm-image` does that itself, and says so.
+
+1. **Before the merge, remove the agent that runs in the VM, with its workspace, at the hub.** No other
+   process than the old VM agent destroys the old VM, and step 4 ends that one. As long as something is left there, the approval
+   has no effect: the hub logs `replaced_site_in_use`, and the old site goes on. After a restore the hub waits for nothing here: the old installation
+   is revoked already, so go to step 2.
+2. Merge the pull request with the higher number. The installer makes the new key and publishes it.
+3. The automation proposes the approval. It takes the place of the old entry. With the merge the new site is
+   approved, and at the same moment the old one is revoked.
+   The same pull request holds the policy for the new key, not signed yet, because the site has another installation now.
+4. The signed form of it comes in the next pull request. With it the installer replaces the agent.
+
+**After a restore, look at the node for a VM that is left.** An agent that ran meanwhile is unknown to the new site, which
+will not destroy its VM. It ends with its lease, and its disk stays until a person removes it.
+
+**What is left behind**, and is no danger because the hub has revoked it: the old key's Secret, and the old control namespace
+(named after the old installation). The installer has no right to delete, so nothing removes them.
+
+### A release that changes the agent's pod
+
+The guards admit the agent's pod in one form: its container, its arguments and where it mounts what, as the Relay release of this commit has
+them (`AGENT` in `scripts/relay_agent_guards.py`). A new form arrives with its merge, and the agent that runs keeps the old one until the site is
+paired anew. If its pod had to be replaced in between, the guards would refuse it, and its VM would stay. So `check` refuses another form
+while a site is approved. The record of the approval holds the container, the arguments and the mounts. A change of anything else that the rule
+in `kubernetes/apps/relay-agent-guards/vm-agent.yaml` says of that pod, such as the name of a Secret, needs the same way while a site is approved,
+and `check` does not see it. The order is then:
+
+1. [Going back](#going-back), rows 4 and 3: the old VM is gone, and the approval is taken out.
+2. The pull requests of the release: the hub's, and then what agents run from. The site's key is another one by that, because its runtime is.
+3. The pairing unit on again. The site asks for its approval, and steps 3 and 4 above follow.
+
+Rows 4 and 3 need the hub. If it is down and such a release is what repairs it, see [The hub is down](#the-hub-is-down).
+
+## Going back
+
+**An older hub does not start on a newer database.** So there is no way back by the image alone, and `check` refuses a hub
+image below the VM agent's release while VM sites are on. What there is:
+
+- **Something is wrong with VM sites, and the hub is fine**: go back switch by switch, below. The hub stays on its release.
+- **The hub does not start, and the switches may be the reason**: [The hub is down](#the-hub-is-down).
+- **The hub release itself is wrong**: a newer release that repairs it. Or the backup that the rollout made before the
+  migration, with a new recovery generation (`docs/runbooks/relay.md`). What happened since is lost then,
+  and the site has to be [paired anew](#pairing-anew): raising `run` is not enough.
+
+**Switch by switch, from the end.** Never take the hub's side away first: the agent would lose the routes it needs to clean
+up, and a VM would be left that nobody ends.
+
+| From | Do | It is done when |
+| --- | --- | --- |
+| 4 | Stop and remove the agent at the hub, and **wait until the hub shows no agent of the site and the VM is gone from the pool**. The pull request takes the policy from the agent's pod, which cannot start again without it, and nothing else ends the VM. Only then, in one pull request, take `relay-fleet-policy` out and put the placeholder back into `policy.json`, as it was before switch 4: `check` refuses the one without the other, because the installer would go on with that policy. `policy-request.json` stays, in row 3 too: the next policy counts on from its epoch | the hub is ready without the policy |
+| 3 | Revoke the installation at the hub; take its entry out of `approvals.json`; suspend the pairing unit | the hub refuses the agent |
+| 2 | Suspend the unit. **That stops nothing that runs**: the agent's Deployment stays | see below |
+| 1 | Take both components out, together. `check` refuses it while a site is approved | the hub is ready without `vm-binding-link` |
+
+`RELAY_VM_AGENT_ASSERTED_BINDING` stays on while a site is paired, because it goes only with switch 1. A VM that lost its proof
+would end after its lease.
+
+**The agent's namespace is not pruned** (`prune: disabled`), because the site's keys are in it and nowhere else. To remove
+the agent for good, do rows 4 and 3, and then, **with the unit still on** (Flux carries no change of a suspended unit into the cluster, and
+prunes nothing when a suspended one is deleted; so switch it on again if it is off):
+
+1. A pull request that takes that annotation out of `kubernetes/apps/relay-agent-runtime/namespace.yaml`. Go on when it is gone in the
+   cluster: `kubectl get namespace relay-vm-agent -o jsonpath='{.metadata.annotations}'` does not name it any more.
+2. A pull request that removes the unit's file, the hub's components, and the scripts and tests of this page, which read both. Flux
+   then deletes the namespace with everything in it. The hub needs its side no longer: row 3 revoked the installation.
+
+The namespace that the agent uses for its lease (named after the installation) is made by the installer and not by Flux, and
+Relay's installer has no removal yet.
+
+### The hub is down
+
+Then nobody can stop an agent or revoke an installation at the hub, and the way above is closed. One command
+makes the whole change, and one pull request carries it:
+
+```bash
+python3 scripts/relay_agent_runtime.py off
+```
+
+It takes every component of this page out of the hub's overlay, empties `approvals.json` and its record, suspends the
+units of the agent and of the pairing, and takes the schedules of the two workflows and the line of run 2 away. The hub's manifests are then byte for byte those of before switch 1, but for the image. A test
+proves that with the real kustomize. **The image stays**: the database is migrated, and an older hub does not start on it.
+
+What it does not do, and what ends by itself:
+
+- **The VM ends with its lease**, within 15 minutes, because nobody renews it. Its disk stays, and so does the VM's
+  definition on the node.
+- The agent's Deployment runs on and finds no hub. It makes no VM without the hub's order. Its Proxmox token is still valid:
+  taking it away is an act of the operator at the node, and no pull request does it.
+- The hub's ConfigMap of the site, the Secret of its certificate and the control namespace stay. Without the component nothing reads
+  them.
+
+**When the hub is back**, with its own database and with the [form of the agent's pod](#a-release-that-changes-the-agents-pod) that it had:
+revert that pull request. The site, its approval and its key are the same as
+before. If the site is not wanted any more, revoke its installation at the hub, and remove the VM and its disk at the node.
+When the hub came back from a backup: revert it, raise `attempt` in the same pull request, and go on with [Pairing anew](#pairing-anew).
+
+**When the release that repaired it has another form of the agent's pod, do not revert it.** `check` would refuse that, because the
+revert brings the approval with the old form back. Instead:
+
+1. One pull request puts the placeholder back into `policy.json`. `policy-request.json` stays: the next policy counts on from its epoch.
+2. What agents run from moves to that release. The site's key is another one by that, because its runtime is.
+3. `python3 scripts/relay_agent_runtime.py on` writes the pull request that switches on again.
+4. [Pairing anew](#pairing-anew), without its step 2. If the pod of the old agent is gone by then, the guards keep it away: revoke its
+   installation at the hub, and remove the VM and its disk at the node.
+
+If the hub still does not start after this change, the reason is not on this page: it is the release
+([Going back](#going-back)).
+
+## At each Relay release
+
+**Not yet:** the programs and the checks of this section come with the next requests. Until then, and while no VM site is on, a
+release of the hub goes as [relay.md](relay.md) says, without this step.
+
+The live hub is not the chart, so the two could drift. `scripts/relay-agent-chart-contract.json` holds a digest for each part of what the
+chart renders for this estate's values: names, variables, paths, ports, rights, limits. No line, name or value of Relay's
+repository is in it, because this repository is mirrored in public.
+
+**Whoever proposes the pull request that moves the hub's image runs this before**, in the same pull request:
+
+```bash
+git -C <relay checkout> checkout v<release> && npm --prefix <relay checkout> ci
+python3 scripts/relay_agent_chart_contract.py generate --relay <relay checkout>
+```
+
+It renders the chart with VM sites off and on, refuses a chart that changes anything else of the hub, writes the file,
+compares it with the manifests here, and lets Relay's installer read this estate's input (`plan`, which calls nothing). It also
+writes down the first release that knows [the statement](#no-token-limit) about the token limit.
+Repair each difference that it prints, or add it to `DELIBERATE` in the script with its reason. With the checkout it says what
+the chart has; without it, `check` only names the part that differs.
+
+CI has no access to Relay, so it compares the manifests with the file (`check`), and refuses a hub with VM sites on whose
+release is not the file's. That is what makes the step impossible to forget.
+
+`scripts/tests/test-relay-vm-sites-render.sh` renders both sides with the real kustomize, on every pull request.
+
+**A new release does not reach the agent with the hub.** It comes with the VM image of that release, and that is a
+[new pairing](#pairing-anew).
+
+## Who talks to whom
+
+| From | To | Where it is written |
+| --- | --- | --- |
+| the hub | the agent, TCP 8443 (binding, readiness) and 8444 (liveness) | `kubernetes/components/relay-vm-sites/network-policy.yaml`, and the agent's ingress in Relay's bundle |
+| the agent and the installer | the hub, by its public name at the edge | `kubernetes/apps/relay-agent-runtime/networkpolicy.yaml` |
+| the agent and the installer | the Kubernetes API | the same file |
+| the agent and the installer | DNS of the cluster | the same file; the agent's in Relay's bundle |
+| **the agent only** | the Proxmox API of the one node | Relay's bundle, from the site input |
+
+Everything else is denied in the agent's namespace. The agent's own policies are applied by the installer; the two that
+name the API server and the edge are here, because under Cilium an address rule matches neither.
+
+**The Proxmox hosts' own firewall says nothing about the agent yet.** `vm_agent_node_addresses` in
+`kubernetes/infra/relay-agent-firewall/inputs.yaml` is `null`, and that stage is off. Relay's Deployment names no node, so the
+agent can run on every node without a taint. Before that stage goes on, somebody has to name the nodes there and pin the agent
+to them, or it loses the Proxmox API.
+
+## What may run in the namespace
+
+Admission guards of the cluster (`kubernetes/apps/relay-agent-guards/vm-agent.yaml`, built like those of
+[the applier](relay-agent-applier.md)) admit what this page describes and nothing else: three known service accounts, each
+with its images by digest; the two Jobs and the Deployment by name; the installer's token for the installer's container and the
+init container alone, each mounted by name; no `exec`, no foreign RoleBinding, ExternalSecret, Secret or NetworkPolicy. In the hub's
+namespace the installer writes the ConfigMap of the site, and it changes no namespace and no certificate of the hub. The guards
+fail closed, and their unit comes before this one. A new image reaches them with the pull request that brings it.
+
+The installer's image is signed and pinned by digest, of the same release as the agent. The namespace is in neither Velero schedule, so
+no Velero backup holds a key of the site. The etcd snapshots hold every Secret of the cluster, these too, encrypted
+([ADR 0010](../decisions/0010-backup-and-dr.md)).
+
+## Decisions
+
+Made here without asking, each the smallest that is safe:
+
+1. **The issuer key, and the site and binding digests, are derived** from the site's name, cluster, node and pool. Nobody
+   holds a private half of that key: the agent signs with its installation key.
+2. **One merge for what goes back together**, and one for each thing that does not: [the merges of R2](#the-merges-of-r2). The switches are
+   still single, and `check` holds the order of each.
+3. **A changed value does not pair a site anew by itself.** The new name of the key would do it. But the owner has to approve
+   again after it, the site and its policy, so `check` asks for the higher number as well. It is also what gives a return to an earlier release a new name.
+4. **The components, the inputs, the unit and the hub's overlay are on the owner-only list**
+   ([Who may approve](relay-agent-automation.md#who-may-approve)): each switch is the owner's word.
+5. **The hub's certificate comes with the hub's side, and the installer may only wait for it**, as in Relay's chart: a Certificate
+   writes the Secret of whatever name it states.
+
+## What Relay does not say yet
+
+Needed there, and not worked around in silence:
+
+- a program that prints the hub's part of the chart ([Who makes each value](#who-makes-each-value));
+- a new release without a new key: today each one costs the owner an approval and a signature;
+- the recovery generation from the hub, and not from the reviewed input;
+- an input without `issuerPublicKey`, `bindingDigest`, `siteDigest` and `stopEpoch`, which only repeat what the operator said;
+- network policies that also work under Cilium (the API server and a load balancer of the cluster are no address there);
+- a removal by the installer: the agent, its control namespace, the hub's ConfigMap of the site, and what an earlier pairing left.
+
+## Not proved
+
+- That the live hub starts with these components. It is of a release that knows them.
+- That the installer image runs with the filled input. Relay's `release`, `plan`, `vm seed` and `vm core`, run from its source,
+  take what is generated here.
+- That its init container `recovery-generation` reads the hub's ConfigMap in this cluster. Relay's Dockerfile puts `kubectl` v1.35.0
+  into that image, whose base has `sh`, and the installer calls the same `kubectl`.
+- That a runner can pull and run the two signed images that make the release part.
+- That Cilium lets the four paths through and nothing else. The rules have the form of those that work today.
+- That the ESO login reads the token, with its own audience: the provision Job has not run with the role of the VM agent.
+- That External Secrets puts the approver's subject into the approvals file. No other object here uses its `kubernetes` provider.
+- Going back, in every step but the render of `off`.
+- That the Job of run 2 is fast enough to hit its moment: the time that Proxmox takes for the delete was never measured.

@@ -22,7 +22,8 @@
 #                                                         configuration of relay's operator CLI
 #   kubernetes/apps/relay-agent-iac/{sdn,vm}/terraform-*.yaml   `apply_nodes`, and the hash of each committed spec
 # Nobody edits those by hand: `.gitea/workflows/relay-agent-site-render.yaml` renders them, fails on a pull request and on
-# main when one is stale, and prints the patch for the pull request's branch.
+# main when one is stale, and prints the patch for the pull request's branch. `agent_site` below has a generator of its own,
+# scripts/relay_agent_runtime.py, which the same workflow runs.
 #
 # NO VALUE MAY BE NULL: the generator refuses one (scripts/relay_agent_site.py). Which relay release the agent VMs are
 # built from is not in this file: that is `relay_artifact` of ansible/relay-agent-vm-image-inputs.yml, the digest of the
@@ -133,6 +134,29 @@ relay:
   workspace_disk_gb: 40
   # The site id that is written into every VM of the gate. No real site has it, and the gate deletes what bears it.
   gate_site_id: 330f5bde-125b-45f4-a28d-9b47b8e9d254
+agent_site:
+  # THE ONE VM SITE of the Relay hub (docs/runbooks/relay-agent-runtime.md): what no other file says of it.
+  # scripts/relay_agent_runtime.py adds the rest and writes the input. Its release is in vm-agent-release.yaml.
+  # The name the hub, its console and the approval show.
+  name: ailab-vm-1
+  # Agent VMs at the same time. ONE is what the owner approved for an agent that vouches for its own VMs
+  # (RELAY_VM_AGENT_ASSERTED_BINDING), so another number is refused.
+  slots: 1
+  # The number of the pairing. A higher one is the decision to pair the site anew, with another key:
+  # when the hub denied the request, after a restore of the hub, and with a change of what an approval holds (the VM image, the
+  # Relay release, the size). The pull request that brings a new image raises it by itself.
+  # docs/runbooks/relay-agent-runtime.md, "Pairing anew".
+  attempt: 1
+  # A higher number runs the installer once more on the same input, when its Job gave up.
+  run: 1
+  # THE OWNER'S STATEMENT THAT THE AGENTS OF THIS SITE HAVE NO TOKEN LIMIT, because their one model is the estate's own.
+  # false: not stated, and no agent may be paired. The hub sees only the word `local` that somebody gave the Router's account
+  # behind the model: WHOEVER PUTS `local` ON A PAID ACCOUNT REMOVES THE LIMIT FROM THAT MONEY. So read the account back before
+  # merging `true`: docs/runbooks/relay-agent-runtime.md, "No token limit".
+  no_token_limit: false
+  # Agents that the site may start in 24 hours, since no fund counts them. It ends a loop of failed starts.
+  starts_per_day: 20
+
 runs:
   # The R0 run. A new value runs the probe again. The host that is drilled knows the name only from a host release, so the
   # same pull request sets `probe.host_release` of kubernetes/apps/relay-agent-jobs/probe-config.yaml to the number of the

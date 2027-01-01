@@ -7,6 +7,7 @@
 #   relay-agent-release                 the account that signs the host release in OpenBao
 #   relay-agent-gate                    the provider's test token
 #   relay-agent-bootstrap               the two accounts of the one-time bootstrap, and no pod
+#   relay-vm-agent                      the VM agent's own Proxmox token and the site's keys. vm-agent.yaml says more of it
 #
 # WHAT THEY HOLD. Only the Flux units of this work bring a workload, its scripts and its rights into these namespaces, whichever
 # repository a manifest comes from.
@@ -63,6 +64,7 @@ spec:
             - relay-agent-release
             - relay-agent-gate
             - relay-agent-bootstrap
+            - relay-vm-agent
     resourceRules:
       - apiGroups: [""]
         apiVersions: ["*"]
@@ -113,6 +115,7 @@ spec:
             - relay-agent-release
             - relay-agent-gate
             - relay-agent-bootstrap
+            - relay-vm-agent
     resourceRules:
       - apiGroups: [""]
         apiVersions: ["*"]
@@ -138,7 +141,8 @@ spec:
           'relay-agent-vm-controller': ['tofu-controller'],
           'relay-agent-release': ['relay-agent-host-signer', 'relay-agent-pairing-collector', 'relay-agent-report'],
           'relay-agent-gate': ['relay-agent-vm-gate-r1-r1-3'],
-          'relay-agent-bootstrap': []
+          'relay-agent-bootstrap': [],
+          'relay-vm-agent': ['relay-vm-agent', 'relay-vm-agent-install', 'relay-vm-agent-recovery']
         }
     # The images of each service account, by digest.
     - name: known
@@ -195,6 +199,18 @@ spec:
             ]
           },
           'relay-agent-bootstrap': {
+          },
+          'relay-vm-agent': {
+            'relay-vm-agent': [
+              'registry.invalid/relay-vm-agent:unset'
+            ],
+            'relay-vm-agent-install': [
+              'mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170',
+              'registry.invalid/relay-vm-agent-install:unset'
+            ],
+            'relay-vm-agent-recovery': [
+              'mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170'
+            ]
           }
         }
     # END GENERATED
@@ -209,7 +225,7 @@ spec:
         'kustomize.toolkit.fluxcd.io/name' in variables.labels && 'kustomize.toolkit.fluxcd.io/namespace' in variables.labels &&
         variables.labels['kustomize.toolkit.fluxcd.io/namespace'] == 'flux-system' &&
         variables.labels['kustomize.toolkit.fluxcd.io/name'] in ['relay-agent-iac', 'relay-agent-iac-sdn',
-          'relay-agent-iac-vm', 'relay-agent-jobs', 'relay-agent-pairing', 'relay-agent-release']
+          'relay-agent-iac-vm', 'relay-agent-jobs', 'relay-agent-pairing', 'relay-agent-release', 'relay-agent-runtime']
     - name: helm
       expression: >-
         variables.user == 'system:serviceaccount:flux-system:helm-controller' &&
@@ -219,6 +235,9 @@ spec:
     # The controller of the pair, in its own namespace: the only one that starts a runner.
     - name: starter
       expression: "variables.user == 'system:serviceaccount:' + request.namespace + '-controller:tofu-controller'"
+    # Relay's installer, in its own namespace: it makes one Deployment, the VM agent's (vm-agent.yaml).
+    - name: installer
+      expression: "variables.user == 'system:serviceaccount:relay-vm-agent:relay-vm-agent-install'"
     # Nothing but metadata changes. An older object, whose digest is no longer in the table, can still be finished. For the
     # ReplicaSet of an older digest that means: the Deployment controller scales it, and changes nothing else in it.
     - name: same
@@ -237,6 +256,16 @@ spec:
       expression: >-
         variables.pod.containers.map(c, c.image) +
         (has(variables.pod.initContainers) ? variables.pod.initContainers.map(c, c.image) : [])
+    # A pod of the VM agent. The digest was checked when the installer wrote the Deployment, and only the two controllers
+    # above make a pod of it. A newer digest in the table comes minutes, or a stuck run of the installer, before the
+    # Deployment has it, and meanwhile the running agent must be able to come back: without it, its VMs end.
+    # This is about the digest alone. vm-agent.yaml holds each pod to the one form of this commit, so an agent of another form does not come
+    # back. That is why scripts/relay_agent_runtime.py `check` refuses another form while a site is approved.
+    - name: kept
+      expression: >-
+        request.kind.kind in ['Pod', 'ReplicaSet'] && request.namespace == 'relay-vm-agent' &&
+        variables.account == 'relay-vm-agent' &&
+        variables.images.all(i, i.matches('^registry[.]chifor[.]me/relay/vm-agent@sha256:[0-9a-f]{64}$'))
   validations:
     - expression: "!variables.flux || variables.ours"
       message: "Flux writes workloads here only from the units of the Relay agent applier."
@@ -247,15 +276,16 @@ spec:
         (request.kind.kind == 'ReplicaSet' && variables.user == 'system:serviceaccount:kube-system:deployment-controller') ||
         (request.kind.kind == 'Job' && variables.user == 'system:serviceaccount:kube-system:cronjob-controller') ||
         (request.kind.kind in ['Job', 'CronJob', 'Deployment'] && variables.flux) ||
-        (request.kind.kind == 'Deployment' && variables.helm)
+        (request.kind.kind == 'Deployment' && (variables.helm || variables.installer))
       message: >-
-        Workloads here come only from Flux, and their pods only from the controllers of Kubernetes and, for a runner, from
-        the tofu-controller of the pair.
+        Workloads here come only from Flux, and the VM agent from its installer. Their pods come only from the controllers of
+        Kubernetes and, for a runner, from the tofu-controller of the pair.
     - expression: >-
-        variables.same || !(variables.flux || variables.helm) || object.metadata.name in variables.names[request.namespace]
+        variables.same || !(variables.flux || variables.helm || variables.installer) ||
+        object.metadata.name in variables.names[request.namespace]
       message: "Not one of the known workloads of this namespace."
     - expression: >-
-        variables.same || (variables.account in variables.known[request.namespace] &&
+        variables.same || variables.kept || (variables.account in variables.known[request.namespace] &&
         variables.images.all(i, i in variables.known[request.namespace][variables.account]))
       message: "Not a known service account of this namespace, or an image that it does not run: by digest, from Git."
     - expression: >-
@@ -293,6 +323,7 @@ spec:
             - relay-agent-release
             - relay-agent-gate
             - relay-agent-bootstrap
+            - relay-vm-agent
     resourceRules:
       - apiGroups: [""]
         apiVersions: ["*"]
@@ -336,7 +367,7 @@ spec:
         'kustomize.toolkit.fluxcd.io/name' in variables.labels && 'kustomize.toolkit.fluxcd.io/namespace' in variables.labels &&
         variables.labels['kustomize.toolkit.fluxcd.io/namespace'] == 'flux-system' &&
         variables.labels['kustomize.toolkit.fluxcd.io/name'] in ['relay-agent-iac', 'relay-agent-iac-sdn',
-          'relay-agent-iac-vm', 'relay-agent-jobs', 'relay-agent-pairing', 'relay-agent-release']
+          'relay-agent-iac-vm', 'relay-agent-jobs', 'relay-agent-pairing', 'relay-agent-release', 'relay-agent-runtime']
     - name: helm
       expression: >-
         variables.user == 'system:serviceaccount:flux-system:helm-controller' &&
@@ -348,7 +379,10 @@ spec:
       expression: >-
         variables.user.startsWith('system:serviceaccount:') && variables.user.split(':')[2] in ['relay-agent-sdn',
           'relay-agent-vm', 'relay-agent-sdn-controller', 'relay-agent-vm-controller', 'relay-agent-release',
-          'relay-agent-gate', 'relay-agent-bootstrap']
+          'relay-agent-gate', 'relay-agent-bootstrap', 'relay-vm-agent']
+    # Relay's installer brings the VM agent. vm-agent.yaml names each object that it may write.
+    - name: installer
+      expression: "variables.user == 'system:serviceaccount:relay-vm-agent:relay-vm-agent-install'"
     - name: same
       expression: >-
         request.operation == 'UPDATE' && !variables.flux &&
@@ -361,6 +395,7 @@ spec:
       message: "Flux writes here only from the units of the Relay agent applier."
     - expression: >-
         variables.what == 'secrets' || variables.same || variables.flux || variables.helm ||
+        (variables.installer && variables.what in ['serviceaccounts', 'services', 'networkpolicies']) ||
         (variables.what == 'configmaps' && (variables.inside ||
           (variables.user == 'system:serviceaccount:kube-system:root-ca-cert-publisher' &&
            object.metadata.name == 'kube-root-ca.crt'))) ||
@@ -375,8 +410,8 @@ spec:
         object.spec.ref.commit.matches('^[0-9a-f]{40}$') && !has(object.spec.include))
       message: "The modules come from one named commit (plan_commit): a branch or a tag could bring others."
     # Who makes the Secrets: External Secrets (the tokens, the passphrases), the runners and the controllers (state, plan,
-    # the certificate between the two), Helm (its release record), cert-manager (the report's certificate), and Velero, that
-    # gives back the state. A manifest never does.
+    # the certificate between the two), Helm (its release record), cert-manager (the report's certificate and the VM agent's),
+    # Relay's installer (the keys of the site), and Velero, that gives back the state. A manifest never does.
     - expression: >-
         variables.what != 'secrets' || variables.same ||
         ((!has(object.type) || object.type != 'kubernetes.io/service-account-token') && (variables.inside ||
@@ -384,7 +419,7 @@ spec:
           (variables.user == 'system:serviceaccount:flux-system:helm-controller' && has(object.type) &&
            object.type == 'helm.sh/release.v1' && request.namespace.endsWith('-controller')) ||
           (variables.user == 'system:serviceaccount:cert-manager:cert-manager' &&
-           request.namespace == 'relay-agent-release') ||
+           request.namespace in ['relay-agent-release', 'relay-vm-agent']) ||
           (variables.user == 'system:serviceaccount:velero:velero-server' &&
            object.metadata.name.startsWith('tfstate-default-'))))
       message: "No Secret comes from a manifest or a person here, and no Secret holds a service account's token."
@@ -420,6 +455,7 @@ spec:
             - relay-agent-release
             - relay-agent-gate
             - relay-agent-bootstrap
+            - relay-vm-agent
     resourceRules:
       - apiGroups: [""]
         apiVersions: ["*"]
@@ -441,8 +477,15 @@ spec:
           has(object.spec.boundObjectRef) && object.spec.boundObjectRef.kind == 'Pod') ||
          (request.userInfo.username == 'system:serviceaccount:external-secrets:external-secrets' &&
           request.namespace + '/' + request.name in ['relay-agent-sdn/relay-agent-iac-sdn-eso',
-            'relay-agent-vm/relay-agent-iac-vm-eso', 'relay-agent-gate/relay-agent-gate-eso']))
+            'relay-agent-vm/relay-agent-iac-vm-eso', 'relay-agent-gate/relay-agent-gate-eso',
+            'relay-vm-agent/relay-vm-agent-eso']))
       message: "Tokens of these service accounts go only to a kubelet for a pod, and to External Secrets for its own accounts. One of the bootstrap's two is for the audience relay-agent-bootstrap and for ten minutes at most."
+    # External Secrets adds `vault` to the audience of its store. OpenBao's role asks for the first one.
+    - expression: >-
+        request.namespace + '/' + request.name != 'relay-vm-agent/relay-vm-agent-eso' || (has(object.spec.audiences) &&
+        'openbao-relay-vm-agent' in object.spec.audiences &&
+        object.spec.audiences.all(a, a in ['openbao-relay-vm-agent', 'vault']))
+      message: "The token of the VM agent's credential store is for OpenBao, by the audience of its login."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -482,8 +525,8 @@ spec:
   validations:
     - expression: >-
         variables.same || !['relay-agent-sdn', 'relay-agent-vm', 'relay-agent-sdn-controller', 'relay-agent-vm-controller',
-          'relay-agent-release', 'relay-agent-gate', 'relay-agent-bootstrap'].exists(n, variables.text.contains(n))
-      message: "No ClusterSecretStore names a namespace of the Relay agent applier, its Secrets or its service accounts."
+          'relay-agent-release', 'relay-agent-gate', 'relay-agent-bootstrap', 'relay-vm-agent'].exists(n, variables.text.contains(n))
+      message: "No ClusterSecretStore names a namespace of the Relay agent applier or of the VM agent, its Secrets or its service accounts."
     - expression: >-
         variables.same || !(variables.text.contains('openbao') ||
         (has(object.spec) && has(object.spec.provider) && 'vault' in object.spec.provider))
@@ -545,7 +588,7 @@ spec:
       expression: >-
         request.namespace == 'flux-system' && object.metadata.name in ['relay-agent-guards', 'relay-agent-iac',
           'relay-agent-iac-sdn', 'relay-agent-iac-vm', 'relay-agent-jobs', 'relay-agent-pairing', 'relay-agent-release',
-          'relay-agent-source', 'tofu-controller', 'tofu-controller-proof']
+          'relay-agent-runtime', 'relay-agent-source', 'tofu-controller', 'tofu-controller-proof']
     - name: flux
       expression: "request.userInfo.username == 'system:serviceaccount:flux-system:kustomize-controller'"
     - name: committed
