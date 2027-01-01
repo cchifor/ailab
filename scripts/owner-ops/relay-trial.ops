@@ -1,15 +1,15 @@
 # relay-trial: cchifor/relay-trial, the one repository of the trial of Relay's agents (docs/runbooks/relay-trial.md).
-# Private and empty but for a README, Actions off, `main` closed to everybody but the owner's merge, and write for
-# `relay-trial-bot`. RUN IT THROUGH scripts/relay_trial_bot.sh, between the bot's creation and its token. That script asks
-# first whether a repository of this name is there and who made it. This file alone asks nobody: it goes on with one that
-# exists (409) and CHANGES IT, whoever made it. So alone only on the repository of a run of that script:
+# Private, Actions off, `main` closed to everybody but the owner's merge, and write for `relay-trial-bot`. It makes no
+# repository (relay-trial-create.ops does): without one the first call ends it with 404. RUN IT THROUGH
+# scripts/relay_trial_bot.sh, between the bot's creation and its token. That script asks first whether a repository of this
+# name is there and who made it. This file alone asks nobody: it CHANGES the one that is there, whoever made it. So alone
+# only on the repository of a run of that script:
 #   scripts/gitea-owner-op.sh scripts/owner-ops/relay-trial.ops             # dry run
 #   scripts/gitea-owner-op.sh scripts/owner-ops/relay-trial.ops --execute
-# On that one it may run again: the repository or a `main` rule that exists (409, 403) is brought to the recorded state by
-# the PATCH after it. The bot gets its write access LAST, so it never holds it over an open `main` or with Actions on.
+# On that one it may run again: a `main` rule that exists (403) is brought to the recorded state by the PATCH after it.
+# The bot gets its write access LAST, so it never holds it over an open `main` or with Actions on.
 # ACTIONS STAY OFF: a workflow file in an agent's branch would run on the estate's own runners, outside the agent's walls.
-# scopes: write:organization,write:repository
-POST /orgs/cchifor/repos relay-trial-create.json 201,409
+# scopes: write:repository
 PATCH /repos/cchifor/relay-trial relay-trial-settings.json 200
 POST /repos/cchifor/relay-trial/branch_protections relay-trial-protection.json 201,403
 PATCH /repos/cchifor/relay-trial/branch_protections/main relay-trial-protection.json 200

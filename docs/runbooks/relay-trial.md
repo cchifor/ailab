@@ -29,12 +29,16 @@ It is done when the last line says that the bot `has this one token`. Before it 
 came of the settings: the bot can write, is no administrator, and gets 404 for `cchifor/ailab`; the repository is private with
 Actions off and merges only by squash; `main` takes no push and no merge from the bot. Then it reads the token back from OpenBao.
 
+It makes the repository with one owner operation and brings it to its state with a second one, so the forge makes two owner tokens, one
+after the other. Each is deleted at the end of its operation.
+
 **When it stops.** It always says why. What is left, and what to do:
 
 | It stopped | What is left | Do |
 | --- | --- | --- |
 | with `DELETE THE TOKEN ... by hand` | A token that it could not delete, and perhaps more | `--revoke --execute`, before anything else. Then the line below that fits |
 | because `cchifor/relay-trial is there already` | Nothing was changed | Look at the check below. An earlier run made it: `--bot-exists --execute`. Else it is somebody else's: change nothing, tell the owner |
+| because `the step that makes cchifor/relay-trial ended` | The account. With `HTTP 409`: also a repository that somebody else made in this minute, as they made it | With 409: change nothing, tell the owner. Else the check below, then `--bot-exists --execute` |
 | before `created relay-trial-bot` | Nothing, or the account alone, when the forge was slow to answer | The check below. No account: run it again. An account of this run: as in the next line |
 | after that, and before `stored in OpenBao`, and no line below fits | The account, perhaps the repository. The bot gets its access last, and a token that is not stored is deleted again | The check below, then `--revoke --execute`, then `--bot-exists --execute` |
 | because `OpenBao does not give back the new token`, or with `OpenBao ... can hold it` | The same, and perhaps the document, with a token that is deleted | `--rotate --execute`. It says so when there is no document: then as in the line above |
@@ -45,13 +49,13 @@ Actions off and merges only by squash; `main` takes no push and no merge from th
 When it names **exit 5 of the owner operation**, a token of `chifor` may still exist. Delete that first, by the name in the output:
 [owner-credentials.md](owner-credentials.md), the alert `GiteaOwnerTokenStanding`.
 
-The repository's five calls may run again at any time; they bring it back to the recorded state.
+The four calls of `relay-trial.ops` may run again at any time; they bring the repository back to the recorded state.
 
 ### The check before `--bot-exists`
 
 `--bot-exists` says: this account, and the repository if there is one, are of an earlier run of this script. That is for a person to
 know. The run printed `created relay-trial-bot at ...`, or it stopped in that step, and then the times of this read-out are those of the
-run. It changes nothing:
+run. After an answer `HTTP 409` the repository is not of that run. The read-out changes nothing:
 
 ```bash
 db=$(kubectl --context admin@ai -n databases get pod -l cnpg.io/cluster=infra-pg,cnpg.io/instanceRole=primary -o name)
@@ -78,8 +82,8 @@ First without a login; it reads the patch and stops before the forge:
 
 ```bash
 REPORT=$HOME/relay-trial/report.json
-env -u BAO_TOKEN node scripts/report-to-pr.mjs --input "$REPORT" --directory restore-check \
-  --title "restore-check, as the agent sent it" --check
+(unset BAO_TOKEN VAULT_TOKEN; node scripts/report-to-pr.mjs --input "$REPORT" --directory restore-check \
+  --title "restore-check, as the agent sent it" --check)
 ```
 
 Then with it. The program wants the login in a file. This one is in memory (`/dev/shm`), only this user can read it, and it is gone
@@ -88,10 +92,10 @@ when the brackets end, also after an error or Ctrl+C. The admin login of `bao` s
 
 ```bash
 (
-  set -eu; umask 077; login=""; export -n BAO_TOKEN   # only `bao` gets it
+  set -eu; umask 077; login=""; export -n BAO_TOKEN VAULT_TOKEN   # only `bao` gets it
   trap 'rm -f "$login"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
   login=$(mktemp -p /dev/shm relay-trial.XXXXXX)
-  BAO_TOKEN=${BAO_TOKEN-} bao kv get -mount=af -field=token relay-agents/forge-relay-trial >"$login"
+  BAO_TOKEN=${BAO_TOKEN:-${VAULT_TOKEN-}} bao kv get -mount=af -field=token relay-agents/forge-relay-trial >"$login"
   node scripts/report-to-pr.mjs --input "$REPORT" --directory restore-check \
     --title "restore-check, as the agent sent it" --repository cchifor/relay-trial \
     --api https://git.chifor.me/api/v1 --login-file "$login" --relay https://relay.chifor.me
@@ -122,8 +126,9 @@ scripts/relay_trial_bot.sh --rotate --execute   # with the login in front of it,
 The new one is checked, stored and read back first. Then the ones that were there before it are deleted. Stopped before `stored in
 OpenBao`: the old one is still good, and the new one is deleted again, unless OpenBao said that it took it. When the script says so,
 OpenBao can hold the new one. Stopped after it: the new one is good, and perhaps the old one too. In each of these cases run the same
-command again, but after `DELETE THE TOKEN ... by hand` run `--revoke --execute` first. When two run at the same time, the one that
-stores later stops and takes its own token back.
+command again, but after `DELETE THE TOKEN ... by hand` run `--revoke --execute` first. While OpenBao stores the token and gives it
+back, Ctrl+C does nothing, for 130 seconds at most. When two run at the same time, the one that stores later stops and takes its own
+token back.
 
 After OpenBao was lost and came back empty, there is nothing to rotate: `--revoke --execute`, then `--bot-exists --execute`.
 
@@ -133,9 +138,17 @@ After OpenBao was lost and came back empty, there is nothing to rotate: `--revok
 scripts/relay_trial_bot.sh --revoke --execute
 ```
 
-It deletes every token of the bot, and its next use of the forge is refused. It needs the cluster and not OpenBao. Another run of this
-script that has not ended can still make a token after it: then run it once more when that one has ended. Branches and pull requests
-stay. `--rotate --execute` gives the bot a new token.
+It deletes every token of the bot, also one of another name, and its next use of the forge is refused. It needs the cluster and not
+OpenBao. Another run of this script that has not ended can still make a token after it: then run it once more when that one has ended.
+Branches and pull requests stay. `--rotate --execute` gives the bot a new token.
+
+It asks for one thing: that the account has the address `relay-trial-bot@noreply.git.chifor.me`. With another address it can be
+somebody else's. Then it stops with 2, deletes nothing, and prints the one command that deletes the tokens of that account all the
+same. That is for a person who has looked whose account it is. Nothing else about the account is asked: blocked, with more rights or
+in a team, its tokens go.
+
+`there is no account relay-trial-bot` is exit 2 too. Look for that address in the forge's list of accounts: an account that was only
+renamed keeps its tokens. If it is there, give it its name back and run the command again.
 
 ## 5. The way back
 
