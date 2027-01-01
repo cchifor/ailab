@@ -227,7 +227,7 @@ class NoLiteralAddressOrVmid(unittest.TestCase):
 
     def test_the_site_values_the_applier_owns_are_not_copied(self):
         for key in ("origin", "pve_endpoint", "node", "node_name", "pool", "build_pool_id", "template_vmid",
-                    "test_vm_id", "image_sha256", "source_commit", "seed_version", "vmids"):
+                    "test_vm_id", "image_sha256", "source_commit", "seed_version", "apt_snapshot", "vmids"):
             self.assertNotIn(key, JOBS.get("proxmox", {}))
             self.assertNotIn(key, JOBS["build"])
             self.assertNotIn(key, JOBS["probe"])
@@ -976,12 +976,15 @@ class Unset(unittest.TestCase):
 
 
 class ImageAge(unittest.TestCase):
-    """How old the image is: one number, the words that the driver writes on the ConfigMap, and the two alerts that read them. The
-    expressions themselves run in promtool (scripts/rules-lint.sh, relay-agent-image-rules.test.yaml); that kube-state-metrics
-    exports the labels is in test_relay_agent_network_change_alert.py."""
+    """How old the image is: a number for its Ubuntu image and one for its packages, the words that the driver writes on the ConfigMap,
+    and the three alerts that read them. The expressions themselves run in promtool (scripts/rules-lint.sh,
+    relay-agent-image-rules.test.yaml); that kube-state-metrics exports the labels is in test_relay_agent_network_change_alert.py."""
 
     MONITORING = ROOT / "kubernetes/apps/infrastructure/monitoring"
-    OLD, UNKNOWN = "RelayAgentVmImageOld", "RelayAgentVmImageAgeUnknown"
+    OLD, PACKAGES, UNKNOWN = "RelayAgentVmImageOld", "RelayAgentVmImagePackagesOld", "RelayAgentVmImageAgeUnknown"
+    # alert -> the day it speaks of, and that day's row of "How old each may get"
+    AGES = {OLD: (job.IMAGE_UBUNTU, "How old an image may get", "days from the day of the Ubuntu image in it"),
+            PACKAGES: (job.IMAGE_PACKAGES, "How old its packages may get", "days from the day of the state that `apt_snapshot` names")}
 
     @classmethod
     def setUpClass(cls):
@@ -989,38 +992,46 @@ class ImageAge(unittest.TestCase):
         cls.rules = {rule["alert"]: rule for group in yaml.safe_load(cls.text)["spec"]["groups"] for rule in group["rules"]}
         cls.runbook = (ROOT / "docs/runbooks/relay-agent-vm-image.md").read_text(encoding="utf-8")
 
-    def test_the_limit_is_typed_once_and_the_runbook_proposes_the_same(self):
-        limit = JOBS["build"]["max_age_days"]
-        rows = re.findall(r"(?m)^\| How old an image may get \| ([0-9]+) days from the day of the Ubuntu image in it \| (.*) \|$",
-                          self.runbook)
-        self.assertEqual([number for number, _ in rows], [str(limit)],
-                         "docs/runbooks/relay-agent-vm-image.md, \"Proposed values, not decisions\"")
-        # Its reason: an alert that comes sooner than Ubuntu's next image names an act that nobody can do.
-        self.assertGreater(limit, int(re.search(r"the longest gap was ([0-9]+) days", rows[0][1])[1]))
-        # And nobody types it a second time where the first one would not be seen.
+    def test_each_limit_is_typed_once_and_the_runbook_has_the_same_decision(self):
         section = self.runbook.partition("\n## How old an image gets\n")[2].partition("\n### What else a clone does by itself\n")[0]
-        self.assertIn("`build.max_age_days`", section)
+        decided = section.partition("\n### How old each may get\n")[2].partition("\n### ")[0]
+        self.assertRegex(decided.strip(), r"\ADecided by the owner on 20[0-9]{2}-[0-9]{2}-[0-9]{2}\.")
+        section = section.replace(decided, "")
+        for name, (day, title, of) in self.AGES.items():
+            with self.subTest(name):
+                key = job.IMAGE_AGES[day][1]
+                rows = re.findall(rf"(?m)^\| {title} \| ([0-9]+) {re.escape(of)} \| (.*) \|$", decided)
+                self.assertEqual([number for number, _ in rows], [str(JOBS["build"][key])],
+                                 "docs/runbooks/relay-agent-vm-image.md, \"How old each may get\"")
+                self.assertEqual(self.runbook.count(f"| {title} |"), 1, "one row, and no second one among the values that are only proposed")
+                self.assertIn(f"`build.{key}`", section)
+                if name == self.OLD:  # its reason: an alert that comes sooner than Ubuntu's next image names an act that nobody can do
+                    self.assertGreater(JOBS["build"][key], int(re.search(r"the longest gap was ([0-9]+) days", rows[0][1])[1]))
+        # And nobody types one a second time where the first one would not be seen.
         for text in (section, self.text):
             self.assertEqual(re.findall(r"(?i)\b[0-9]+[ -]days?\b", text), [])
 
     def test_the_alerts_read_what_the_driver_writes(self):
         words = [job.image_age(day, JOBS["build"]["max_age_days"])
-                 for day in (time.strftime("%Y-%m-%d", time.gmtime()), "2000-01-01", "unknown")]
-        self.assertEqual(words, ["fresh", "old", "unknown"])
+                 for day in (time.strftime("%Y-%m-%d", time.gmtime()), "2000-01-01", "unknown", "none")]
+        self.assertEqual(words, ["fresh", "old", "unknown", "none"])
         image = f'kube_configmap_labels{{namespace="{NAMESPACE}", configmap="{JOBS["build"]["configmap"]}", '
-        age, ubuntu, state = (job.exported(label) for label in (job.IMAGE_AGE, job.IMAGE_UBUNTU, job.IMAGE_STATE))
-        old, unknown = self.rules[self.OLD], self.rules[self.UNKNOWN]
-        self.assertEqual(old["expr"].split(), f'max by (namespace, configmap, {ubuntu}) ( {image}{age}="old"}} )'.split())
-        for part in (f'{image}{age}=~"fresh|old"}}', f'{image}{state}!="template"}}',
+        for name, (day, _, _) in self.AGES.items():
+            since, word = job.exported(day), job.exported(job.IMAGE_AGES[day][0])
+            self.assertEqual(self.rules[name]["expr"].split(), f'max by (namespace, configmap, {since}) ( {image}{word}="old"}} )'.split())
+            for text in self.rules[name]["annotations"].values():
+                self.assertIn(f"{{{{ $labels.{since} }}}}", text, "since when")
+        # `none` is a word on the packages and no word on the Ubuntu image: every image has one of those.
+        age, packages, state = (job.exported(label) for label in (job.IMAGE_AGE, job.IMAGE_PACKAGES_AGE, job.IMAGE_STATE))
+        unknown = self.rules[self.UNKNOWN]
+        for part in (f'{image}{age}=~"fresh|old", {packages}=~"fresh|old|none"}}', f'{image}{state}!="template"}}',
                      *(f'{metric}{{namespace="{NAMESPACE}", cronjob="{BUILD}"}}'
                        for metric in ("kube_cronjob_created", "kube_cronjob_status_last_successful_time"))):
             self.assertEqual(unknown["expr"].count(part), 1, part)
-        for text in old["annotations"].values():
-            self.assertIn(f"{{{{ $labels.{ubuntu} }}}}", text, "since when")
 
-    def test_both_are_warnings_that_flux_applies_and_the_fixtures_fire(self):
+    def test_all_are_warnings_that_flux_applies_and_the_fixtures_fire(self):
         self.assertEqual({name: rule["labels"] for name, rule in self.rules.items()},
-                         dict.fromkeys((self.OLD, self.UNKNOWN), {"severity": "warning"}))
+                         dict.fromkeys((self.OLD, self.PACKAGES, self.UNKNOWN), {"severity": "warning"}))
         resources = yaml.safe_load((self.MONITORING / "kustomization.yaml").read_text(encoding="utf-8"))["resources"]
         self.assertEqual([name for name in resources if name.startswith("relay-agent-image-rules")], ["relay-agent-image-rules.yaml"])
         fixtures = yaml.safe_load((self.MONITORING / "relay-agent-image-rules.test.yaml").read_text(encoding="utf-8"))
@@ -1029,16 +1040,21 @@ class ImageAge(unittest.TestCase):
                          set(self.rules))
 
     def test_each_alert_names_one_thing_to_do_and_it_is_there(self):
-        for name, title in ((self.OLD, "A new image of the same relay release"), (self.UNKNOWN, "Nothing says how old the image is")):
+        same_release = "A new image of the same relay release"
+        for name, title in ((self.OLD, same_release), (self.PACKAGES, same_release), (self.UNKNOWN, "Nothing says how old the image is")):
             description = self.rules[name]["annotations"]["description"]
             self.assertEqual(re.findall(r'docs/runbooks/relay-agent-vm-image\.md "([^"]+)"', description), [title])
             self.assertEqual(len(re.findall(rf"(?m)^### {title}$", self.runbook)), 1)
             self.assertEqual(description.count("To do: "), 1)
         # What a person changes for a new image is what the file has.
         site = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-identity/site.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(list(site["image"]), ["url", "sha256", "file_name"])
-        self.assertRegex(job.image_day({"image_url": site["image"]["url"]}), r"^20[0-9-]{8}$",
+        self.assertEqual(list(site["image"]), ["url", "sha256", "file_name", "apt_snapshot"])
+        days = job.image_days({"image_url": site["image"]["url"], "apt_snapshot": site["image"]["apt_snapshot"]})
+        self.assertRegex(days[job.IMAGE_UBUNTU], r"^20[0-9-]{8}$",
                          "an address without a dated directory (.../release-<day>/...): nobody would know how old the image is")
+        self.assertRegex(days[job.IMAGE_PACKAGES], r"^(20[0-9-]{8}|none)$")
+        self.assertIn("moves `apt_snapshot` of `image` in kubernetes/infra/relay-agent-identity/site.yaml to a newer time",
+                      self.rules[self.PACKAGES]["annotations"]["description"])
         description = self.rules[self.OLD]["annotations"]["description"]
         self.assertIn("the three lines url, sha256 and file_name of `image` in kubernetes/infra/relay-agent-identity/site.yaml",
                       description)
@@ -1048,6 +1064,7 @@ class ImageAge(unittest.TestCase):
         self.assertIn(f"Look first at {listed} : ", description)
         self.assertIn(f"<{listed}>", steps)
         self.assertIn("under `image`, the three lines `url`, `sha256` and `file_name`", steps)
+        self.assertRegex(steps, r"the one line\s+`apt_snapshot`")
         for section, key in (("template", "protection"), ("test_vm", "enabled")):
             self.assertIsInstance(site[section][key], bool)
             self.assertRegex(steps, rf"`{key}: false`\s+under\s+`{section}`")

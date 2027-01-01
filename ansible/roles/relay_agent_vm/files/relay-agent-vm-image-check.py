@@ -18,7 +18,8 @@ deploy/vm-guest/README.md):
              /root or in a home directory, nor an SSH host key in /etc/ssh. A found path is named; its content
              is never read, except an .npmrc, which is searched for an auth setting and never printed. The
              lists hold the SSH server, ttyd, Caddy, cloudflared, cloud-init and its default user, and every
-             OpenBao client and the `cred` helper (plan A4, D13).
+             OpenBao client and the `cred` helper (plan A4, D13). And no package at all is on hold, one of the base
+             image included: every upgrade in an agent VM would pass over it.
   absent     each path that must not exist: what cloud-init generated, its default user's home, a swap file,
              an OpenBao client's configuration directory.
   contract   the relay user and group with their fixed numbers; Docker's data-root below the cache path, its
@@ -195,6 +196,17 @@ def dpkg_packages(root):
     return packages
 
 
+def held_packages(root):
+    """The packages on hold (`apt-mark hold`, dpkg's selections), whatever else dpkg says of them. The first word of `Status` is what was
+    asked for, and the last one, which dpkg_packages takes, is what is there: a held package is `hold ok installed`."""
+    held = set()
+    for stanza in (read_text(under(root, "/var/lib/dpkg/status")) or "").split("\n\n"):
+        fields = dict(line.split(":", 1) for line in stanza.splitlines() if line.startswith(("Package:", "Status:")))
+        if fields.get("Status", "").split()[:1] == ["hold"]:
+            held.add(fields.get("Package", "?").strip())
+    return sorted(held)
+
+
 def numbers(version):
     """The leading dotted number of a package version: `1:3.2a-4` is (3, 2), without the epoch and the revision."""
     found = []
@@ -285,6 +297,9 @@ def check_excluded(root, c):
         for p in c["required_packages"]:
             state = packages.get(p, ("not-installed", ""))[0]
             out.append((state == "installed", "package %s" % p, "dpkg state %s" % state))
+        # Each with its name in the check's own, because the name is all that a failed build reports.
+        out += [(False, "package %s not on hold" % p, "every upgrade passes over it") for p in held_packages(root)] \
+            or [(True, "no package on hold", "")]
     for u in c["excluded_units"]:
         hits = [d for d in UNIT_DIRS if os.path.lexists(under(root, d + "/" + u)) and not masked(under(root, d + "/" + u))]
         out.append((not hits, "no unit %s" % u, "in /" + ", /".join(hits)))

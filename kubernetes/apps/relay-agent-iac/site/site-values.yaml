@@ -80,6 +80,9 @@ data:
   image_sha256: "ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2"
   # site.yaml image.file_name
   image_file_name: "ubuntu-24.04-server-cloudimg-amd64-20261213.qcow2"
+  # site.yaml image.apt_snapshot: the state of Ubuntu's archives that the build brings the packages to, or
+  # `none`. A change replaces the build VM.
+  apt_snapshot: "none"
   # git: the commit of the release tag host-facts.yaml names (image_release_tag): the ailab commit
   # the build VM builds from, which the host tier verified when it wrote the seed.
   source_commit: "78ff099c7d9f7a706896629fd2133a5449510e8f"

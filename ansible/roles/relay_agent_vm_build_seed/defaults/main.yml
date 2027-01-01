@@ -50,6 +50,10 @@ relay_agent_vm_build_seed_inputs_file: "{{ playbook_dir }}/relay-agent-vm-image-
 # The same file as the build VM's checkout has it, relative to the repository root.
 relay_agent_vm_build_seed_inputs_path: ansible/relay-agent-vm-image-inputs.yml
 
+# Where the build VM keeps the state of Ubuntu's archives as a setting of apt. The image role has the same path
+# (relay_agent_vm_apt_setting) and takes the file away: no VM made from the image is held to an old state.
+relay_agent_vm_build_seed_apt_setting: /etc/apt/apt.conf.d/50relay-agent-vm-build
+
 # What cloud-init installs before the wrapper starts. qemu-guest-agent is here, and not only in the image
 # role, so that the in-cluster build Job can read the result file even when the role fails early.
 relay_agent_vm_build_seed_packages:

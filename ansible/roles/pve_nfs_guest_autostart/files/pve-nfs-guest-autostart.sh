@@ -33,6 +33,7 @@ CONF_DIR="${CONF_DIR:-/etc/pve/nodes/$NODE/lxc}"
 VM_CONF_DIR="${VM_CONF_DIR:-/etc/pve/nodes/$NODE/qemu-server}"
 STORAGE_CFG="${STORAGE_CFG:-/etc/pve/storage.cfg}"
 HA_RESOURCES="${HA_RESOURCES:-/etc/pve/ha/resources.cfg}"
+UPTIME="${UPTIME:-/proc/uptime}"
 PCT="${PCT:-pct}"
 QM="${QM:-qm}"
 PROBE_CMD="${PROBE_CMD:-test -d}"   # test seam; word-split on purpose
@@ -47,6 +48,11 @@ PROBE_S="${PROBE_S:-5}"
 START_ATTEMPTS="${START_ATTEMPTS:-3}"
 
 log() { echo "pve-nfs-guest-autostart: $*"; }
+
+# Whole seconds since this host booted: the budget's clock, which only goes forward. bash's SECONDS follows the
+# wall clock, which may be corrected right after a boot, and the wait would become longer or shorter by that much.
+up_s() { local s=""; read -r s _ < "$UPTIME"; echo "${s%%.*}"; }
+[[ "$(up_s)" =~ ^[0-9]+$ ]] || { log "$UPTIME does not say how long this host is up; NOT starting anything"; exit 1; }
 
 # The live section only: snapshot sections ([name]) repeat mount points that are not in effect.
 live_config() { awk '/^\[/{exit} {print}' "$1"; }
@@ -161,7 +167,7 @@ source_ready() {  # $1 = source, $2 = seconds this probe may take
   return 1   # abandoned: never `wait` on a child that may be unkillable
 }
 
-start=$SECONDS
+start=$(up_s)
 deadline=$((start + WAIT_S))
 rc=0
 candidates=()
@@ -201,7 +207,7 @@ start_now() {  # $1 = ct|vm, $2 = id
     return 0
   fi
   if guest_start "$1" "$2"; then
-    log "$what: started (its NFS storage was ready after $((SECONDS - start))s)"
+    log "$what: started (its NFS storage was ready after $(($(up_s) - start))s)"
   else
     log "$what: start failed"
     return 1
@@ -223,7 +229,7 @@ while [ "${#pending[@]}" -gt 0 ]; do
     mapfile -t srcs < <(sources_of "$kind" "$id")
     ready=1
     for src in "${srcs[@]}"; do
-      left=$((deadline - SECONDS))
+      left=$((deadline - $(up_s)))
       if [ "$left" -le 0 ] || ! source_ready "$src" "$((left < PROBE_S ? left : PROBE_S))"; then
         missing[$cand]=$src
         ready=""
@@ -237,7 +243,7 @@ while [ "${#pending[@]}" -gt 0 ]; do
     unset "missing[$cand]"
     start_now "$kind" "$id" && continue
     tries[$cand]=$(( ${tries[$cand]:-0} + 1 ))
-    if [ "${tries[$cand]}" -lt "$START_ATTEMPTS" ] && [ "$((deadline - SECONDS))" -gt 0 ]; then
+    if [ "${tries[$cand]}" -lt "$START_ATTEMPTS" ] && [ "$((deadline - $(up_s)))" -gt 0 ]; then
       log "$(label "$kind" "$id"): start attempt ${tries[$cand]}/$START_ATTEMPTS failed; retrying on the next pass"
       next+=("$cand")
     else
@@ -247,7 +253,7 @@ while [ "${#pending[@]}" -gt 0 ]; do
   done
   pending=("${next[@]}")
   [ "${#pending[@]}" -gt 0 ] || break
-  left=$((deadline - SECONDS))
+  left=$((deadline - $(up_s)))
   [ "$left" -gt 0 ] || break
   sleep "$((left < STEP_S ? left : STEP_S))"
 done

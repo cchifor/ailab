@@ -7,14 +7,20 @@
 # relay_agent_vm_image of its own inventory. That group is not in inventory/hosts.yml and must never be:
 # the role purges the SSH server, and it refuses a host that is in any other group.
 #
-# The build (scripts/relay-agent-vm-build-guest.sh) hands over ONE value with -e:
+# The build (scripts/relay-agent-vm-build-guest.sh) hands over TWO values with -e:
 #   relay_agent_vm_release_dir   what `scripts/relay_agent_guest_units.py unpack` made of the relay release that
 #                                ansible/relay-agent-vm-image-inputs.yml pins by its digest
+#   relay_agent_vm_apt_snapshot  the state of Ubuntu's archives that the build VM was given, or `none`. Not read from the site's
+#                                file in this checkout: that is the one of the host release, and the time moves without a release
 # The hub's CA is read here from the place where the site records it, in the same checkout.
 - name: Build the Relay agent VM image
   hosts: relay_agent_vm_image
   become: true
   gather_facts: true
+  # needrestart is in Ubuntu's image, and apt starts it after every install. When a library was upgraded it restarts what uses it, and
+  # that is also the unit in which this build runs. Nothing has to be restarted here: the machine is switched off at the end.
+  environment:
+    NEEDRESTART_SUSPEND: "1"
   vars:
     relay_agent_vm_site: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../kubernetes/infra/relay-agent-identity/site.yaml') | from_yaml }}"
     relay_agent_vm_hub_ca_source: "{{ playbook_dir }}/../{{ relay_agent_vm_site.hub.ca_file }}"

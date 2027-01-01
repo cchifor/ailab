@@ -13,9 +13,10 @@
 #
 # THE JOB NAME MATTERS: `cloud-vllm-lxc` matches `cloud-.+`, the pattern target-down-rules.yaml mutes
 # while CloudlabAsleep fires (the cloud hosts power off nightly, ~20:00-06:00Z), so these two targets
-# do not report TargetDown all night. Rules: cloud-vllm-lxc-rules.yaml. IPAM: .26/.27 belong to
-# cloudlab (docs/network-plan.md), nothing is allocated here. No NetworkPolicy is involved: the
-# monitoring namespace has none, and cloud-node (:9100 on .20-.22) is scraped the same way.
+# do not report TargetDown all night. Rules: cloud-vllm-lxc-rules.yaml. IPAM: 192.168.2.26/.27 belong to
+# cloudlab (Infra since C2; their former Home rows are in docs/network-plan.md), nothing is allocated
+# here. No NetworkPolicy is involved: the
+# monitoring namespace has none, and cloud-node (:9100 on 192.168.2.20-.22) is scraped the same way.
 #
 # relabel forces job="cloud-vllm-lxc" (as cloud-vllm.yaml forces job="cloud-vllm") and puts the HOST
 # name on `nodename` from the Endpoints hostname field: every operator action (pct exec, nvidia-smi,

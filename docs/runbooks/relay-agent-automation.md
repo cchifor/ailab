@@ -90,7 +90,7 @@ pinned on `main`. `scripts/relay_agent_host_facts.py` checks the form.
 
 | Generated | From |
 | --- | --- |
-| `kubernetes/apps/relay-agent-iac/site/site-values.yaml`: every variable of the three modules (`pve_endpoint`, `source_commit`, `seed_version` and the rest), `pve_api_cidr`, the signing key's name | `identity.yaml`, `site.yaml`, `host-facts.yaml`, the inventory, and the commit of the release tag that `host-facts.yaml` names |
+| `kubernetes/apps/relay-agent-iac/site/site-values.yaml`: every variable of the three modules (`pve_endpoint`, `source_commit`, `seed_version`, `apt_snapshot` and the rest), `pve_api_cidr`, the signing key's name | `identity.yaml`, `site.yaml`, `host-facts.yaml`, the inventory, and the commit of the release tag that `host-facts.yaml` names |
 | the same file, `plan_commit` | Git: the last commit of `main` that changed what the workspaces plan from |
 | `apply_nodes` in `kubernetes/apps/relay-agent-iac/sdn/terraform-sdn.yaml` | the rows with `apply: true` in `vnets.yaml` |
 | the annotation `relay-agent-iac/spec-sha256` of each Terraform object, and of each live stage of the overlays `kubernetes/apps/relay-agent-iac/teardown/vm/kustomization.yaml` and `kubernetes/apps/relay-agent-iac/teardown/sdn/kustomization.yaml` | the rendered spec: what tells two plans of one commit apart |

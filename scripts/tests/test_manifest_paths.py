@@ -180,6 +180,13 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # Added deliberately.
         "./kubernetes/apps/specpulse-move",
         "./kubernetes/apps/specpulse-move/recovery",
+        # 2026-12-31 - the NIBE heat-pump app (clusters/ai/nibe*.yaml): its operator-owned prerequisites (namespace,
+        # quota, the applier's RBAC, admission guards, the pods' ingress and egress limits, the cluster-wide heat-pump
+        # egress deny), its SOPS Secrets (deploy key, auth), and its HelmRelease, whose chart and values files come
+        # from GitRepository flux-system/nibe (the qnap-csi pattern). Added deliberately.
+        "./kubernetes/apps/infrastructure/nibe-operator",
+        "./kubernetes/apps/nibe-bootstrap",
+        "./kubernetes/apps/nibe",
     }
 )
 
@@ -420,7 +427,7 @@ class DiscoverPathsAgainstRealRepo(unittest.TestCase):
         sources = mp.declared_git_repositories()
         self.assertEqual(
             set(sources),
-            {("flux-system", "flux-system"), ("flux-system", "relay-agent-verified"), ("flux-system", "platform"), ("flux-system", "muse-stream"), ("flux-system", "trueswarm-admin"), ("flux-system", "cloudlab"), ("flux-system", "envoy-gateway"), ("flux-system", "workbricks-c1")},
+            {("flux-system", "flux-system"), ("flux-system", "relay-agent-verified"), ("flux-system", "platform"), ("flux-system", "muse-stream"), ("flux-system", "trueswarm-admin"), ("flux-system", "cloudlab"), ("flux-system", "envoy-gateway"), ("flux-system", "workbricks-c1"), ("flux-system", "nibe")},
         )
         self.assertTrue(mp.is_this_repo(sources[("flux-system", "flux-system")]))
         self.assertEqual(sources[("flux-system", "relay-agent-verified")], sources[("flux-system", "flux-system")])

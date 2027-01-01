@@ -6,8 +6,9 @@
 #
 # It tests the commit that is checked out, not what is changed beside it. QEMU runs in a container that gets /dev/kvm and
 # nothing else of the machine: no directory, no socket, no network of the host, no capability. The commit and the release
-# are copied into it. It needs the network (cloud-images.ubuntu.com, and what converge/converge.sh lists) and no
-# credential, and it publishes nothing. About ten minutes, 7 GiB of memory, and up to 20 GB of disk while it runs.
+# are copied into it. It needs the network (cloud-images.ubuntu.com, what converge/converge.sh lists, and snapshot.ubuntu.com
+# when `apt_snapshot` of the commit's site.yaml names a time) and no credential, and it publishes nothing. About ten minutes,
+# 7 GiB of memory, and up to 20 GB of disk while it runs.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

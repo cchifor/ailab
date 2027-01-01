@@ -1,0 +1,29 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# nibe's SOPS Secrets, applied by the decrypting nibe-git-auth Kustomization (clusters/ai/nibe-git-auth.yaml). The
+# deploy key has the shape of muse-stream-bootstrap and cloudlab-bootstrap; the auth Secret, that of
+# apps/llm-router/llm-router-oidc.sops.yaml.
+#
+# PLACEHOLDER: neither exists yet, so nothing is listed. The operator generates them OFF the workstation and adds, in
+# one change, each encrypted with this repo's .sops.yaml (the generic *.sops.yaml rule: data|stringData, recipient
+# age1g0exjq..., the key Flux's sops-age Secret holds; `git diff` must show only ENC[...] leaves):
+#   nibe-deploy-key.sops.yaml   Secret flux-system/nibe-deploy-key, stringData identity / identity.pub / known_hosts.
+#                               The public half is registered on cchifor/nibe as a READ-ONLY deploy key.
+#   nibe-auth.sops.yaml         Secret nibe/nibe-auth (the chart's auth.existingSecret, read with envFrom), stringData
+#                               NIBE_OIDC_CLIENT_SECRET (byte-identical to the same key in
+#                               apps/keycloak/keycloak-secrets.sops.yaml, which the same change adds, together with
+#                               realm-nibe.json in that kustomization's realm generator), NIBE_SESSION_SECRET and
+#                               NIBE_SETTINGS_ENCRYPTION_KEY (its own value: without it the app keeps the key that
+#                               encrypts the heat-pump credential in a file on its own volume, /data/.settings.key;
+#                               backend/app/config.py at the pinned commit). All three keys are required. Its metadata
+#                               carries the label velero.io/exclude-from-backup: "true", so Velero leaves it out of every
+#                               backup.
+# and lists both under `resources`.
+#
+# THE LABEL GOES INTO nibe-auth.sops.yaml ITSELF, in the Secret's own metadata, not into a kustomize patch or `labels`
+# here: the label belongs with the Secret's own definition, so no patch can drop it.
+# Admission keeps it there: nibe-fence-objects (infrastructure/nibe-operator/admission-guards.yaml) refuses any create
+# or update of nibe-auth, from any writer, that leaves the label out or changes it.
+# scripts/tests/test_nibe_manifests.py (Backups) refuses a nibe-auth without the label or without any of the three keys,
+# and a running nibe-git-auth without a nibe-auth.
+resources: []
