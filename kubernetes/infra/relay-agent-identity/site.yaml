@@ -93,7 +93,7 @@ template:
   root_disk_gb: 40
   # Proxmox `protection` on the build VM and the template. For a rebuild the automation proposes `false` and, once the
   # new template exists, `true` (pull request relay-agent/template-protection). A teardown sets it to false for good.
-  protection: true
+  protection: false
 
 test_vm:
   # VMID of the one test VM (R0, R1). Inside vmid.build_band of identity.yaml.
@@ -102,7 +102,7 @@ test_vm:
   # are elsewhere, on the root disk. An agent's workspace is relay.workspace_disk_gb below.
   workspace_disk_gb: 20
   # true: the test VM exists. false: the next approved plan destroys it.
-  enabled: true
+  enabled: false
 
 hub:
   # The public CA certificates an agent VM trusts for the hub and the Router, a file of this repository. The image role
