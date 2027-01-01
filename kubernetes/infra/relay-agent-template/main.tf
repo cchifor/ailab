@@ -87,6 +87,10 @@ locals {
   # stay in the state: a digest that is not named any more would be planned for deletion, and that apply fails each time. WHOEVER
   # MOVES THE PIN ADDS THE DIGEST THAT IT LEAVES, in the same pull request, and nobody takes one out. A pin that goes back finds
   # its file in the state. scripts/tests/test_relay_agent_tofu_modules.py is red while one that main has pinned is missing.
+  # Each of them is a download like the pinned one. A digest that main pinned and nobody applied is loaded once: one file more in
+  # that plan, and nothing else. An estate built from scratch loads them all, so THE REGISTRY HAS TO KEEP THESE BLOBS; it deletes
+  # nothing below relay/** (docs/runbooks/registry-cache.md). Another storage or node would replace them, and that plan deletes. How
+  # one of them is given up without a delete: docs/runbooks/relay-agent-vm-image.md, "How the release reaches the build VM".
   former_rootfs = [
     "ccd658f8af4e6d5285cee3aef3fbfba9bdf54f5566504cec12148583dc0021bc", # v0.30.0
   ]

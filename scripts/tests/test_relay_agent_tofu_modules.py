@@ -534,28 +534,57 @@ class TemplateModule(unittest.TestCase):
         # The pin tool's own words for the registry and the repository.
         import relay_agent_guest_units as guest
         self.assertIn(f"{guest.REGISTRY}/v2/{guest.REPOSITORY}/blobs/", release)
+        # It is one file for each digest: an instance has no value but its key, and nothing else of the module reads one of them.
+        self.assertNotIn("each.value", release)
+        every = "\n".join(uncommented(read(path)) for path in tf_files(TEMPLATE))
+        self.assertEqual(re.findall(r"proxmox_download_file\.relay_release\b([^\n]*)", every), ["[disk.key].id"])
 
-    def former(self):
-        """The digests of the former releases whose files the module keeps."""
-        kept = re.findall(r'"([^"]*)"', re.search(r"(?m)^  former_rootfs = \[\n(.*?)^  \]$", self.main, re.S | re.M)[1])
-        for digest in kept:
-            self.assertRegex(digest, r"\A[0-9a-f]{64}\Z")
-        self.assertEqual(len(kept), len(set(kept)))
-        return kept
+    def former_block(self, text):
+        found = re.search(r"^  former_rootfs = \[\n(.*?)^  \]$", text, re.S | re.M)
+        self.assertIsNotNone(found, "kubernetes/infra/relay-agent-template/main.tf has to have the list as `  former_rootfs = [`, one digest "
+                                    "on each line, and `  ]`: this test reads it")
+        return found
 
-    def test_the_file_of_every_release_that_main_has_pinned_stays(self):
-        """The applier may not delete a file of the image storage. A digest that the module does not name any more is planned for
-        deletion, and then every apply of the workspace fails. So whoever moves the pin adds the digest that it leaves. What main has
-        pinned says its history: each job that runs this has all of it, and without it nobody knows, so this is red and not skipped."""
+    def former(self, text=None):
+        """The digests of the former releases whose files the module keeps: the entries of the list, and none that only a comment names."""
+        entries = [line.strip() for line in self.former_block(uncommented(text or read(TEMPLATE / "main.tf")))[1].splitlines() if line.strip()]
+        for entry in entries:
+            self.assertRegex(entry, r'\A"[0-9a-f]{64}",\Z')
+        self.assertEqual(len(entries), len(set(entries)))
+        return [entry[1:-2] for entry in entries]
+
+    def pinned_now(self):
+        import relay_agent_guest_units as guest
+        return yaml.safe_load(read(ROOT / guest.INPUTS))[guest.RELEASE_KEY]["rootfs"]
+
+    def not_named(self, text=None):
+        """The digests that the history of main has pinned and the module names no more."""
         import relay_agent_guest_units as guest
         import relay_agent_site as site
         git = site.Git(ROOT)
         git.require_history()
         pinned = [(commit, yaml.safe_load(git.text(commit, guest.INPUTS))[guest.RELEASE_KEY]["rootfs"]) for commit in git.pins((guest.INPUTS,))]
-        now = yaml.safe_load(read(ROOT / guest.INPUTS))[guest.RELEASE_KEY]["rootfs"]
-        named = {f"sha256:{digest}" for digest in self.former()} | {now}
-        self.assertEqual([f"{rootfs} (pinned by {commit[:10]})" for commit, rootfs in pinned if rootfs and rootfs not in named], [],
-                         "add it to `former_rootfs` of kubernetes/infra/relay-agent-template/main.tf, without `sha256:`")
+        named = {f"sha256:{digest}" for digest in self.former(text)} | {self.pinned_now()}
+        return [f"{rootfs} (pinned by {commit[:10]})" for commit, rootfs in pinned if rootfs and rootfs not in named]
+
+    def test_the_file_of_every_release_that_main_has_pinned_stays(self):
+        """The applier may not delete a file of the image storage. A digest that the module does not name any more is planned for
+        deletion, and then every apply of the workspace fails. So whoever moves the pin adds the digest that it leaves. What main has
+        pinned says its history: each job that runs this has all of it, and without it nobody knows, so this is red and not skipped."""
+        self.assertIn("  relay_files = distinct(concat(keys(local.relay_rootfs), local.former_rootfs))\n", self.main)
+        self.assertEqual(self.not_named(), [], "add it to `former_rootfs` of kubernetes/infra/relay-agent-template/main.tf, without `sha256:`")
+
+    def test_a_former_release_that_is_commented_out_is_not_named(self):
+        text = read(TEMPLATE / "main.tf")
+        # One that is not pinned now: after a pin that went back the list names that one too, and the module needs no list for it.
+        digest = next(digest for digest in self.former() if f"sha256:{digest}" != self.pinned_now())
+        entry = next(line for line in self.former_block(text)[1].splitlines() if line.startswith(f'    "{digest}",'))
+        for comment in ("    # {}", "    // {}", "    /* {} */", "    /*\n{}\n    */"):
+            with self.subTest(comment):
+                broken = text.replace(entry, comment.format(entry))
+                self.assertNotEqual(broken, text)
+                self.assertNotIn(digest, self.former(broken))
+                self.assertEqual({row.split(" ")[0] for row in self.not_named(broken)}, {f"sha256:{digest}"})  # the test above is red for it
 
     def relay_rootfs(self, inputs, what="relay_rootfs"):
         """What OpenTofu makes of the inputs file: the module's own expressions, with no provider and no state."""
@@ -564,7 +593,7 @@ class TemplateModule(unittest.TestCase):
             self.skipTest("tofu is not installed")
         lines = [line for line in self.main.splitlines() if re.match(r"  relay_(release|rootfs|files) +=", line)]
         self.assertEqual(len(lines), 3)
-        lines.append("  former_rootfs = " + json.dumps(self.former()))
+        lines.append(self.former_block(read(TEMPLATE / "main.tf"))[0])  # as it stands there, with its comments: OpenTofu reads it here
         with tempfile.TemporaryDirectory() as tmp:
             module = pathlib.Path(tmp) / "kubernetes/infra/relay-agent-template"
             module.mkdir(parents=True)
@@ -574,6 +603,10 @@ class TemplateModule(unittest.TestCase):
             return subprocess.run([tofu, f"-chdir={module}", "console"], input=f"jsonencode(local.{what})\n", capture_output=True,
                                   text=True, timeout=120)
 
+    def decoded(self, said):
+        self.assertEqual(said.returncode, 0, said.stdout + said.stderr)
+        return json.loads(json.loads(said.stdout))
+
     def test_a_pin_that_moves_or_goes_back_leaves_no_file_out(self):
         import relay_agent_guest_units as guest
         former = self.former()
@@ -582,18 +615,15 @@ class TemplateModule(unittest.TestCase):
         for what, pinned, files in (("none", None, former), ("a new one", "d" * 64, ["d" * 64, *former]), ("a former one", former[0], former)):
             with self.subTest(what):
                 block_ = guest.block({**release, "rootfs": f"sha256:{pinned}"} if pinned else guest.NO_RELEASE)
-                said = self.relay_rootfs(block_, "relay_files")
-                self.assertEqual((said.returncode, sorted(json.loads(json.loads(said.stdout or "null") or "null"))), (0, sorted(files)), said.stderr)
+                self.assertEqual(sorted(self.decoded(self.relay_rootfs(block_, "relay_files"))), sorted(files))
 
     def test_no_release_is_no_download_and_no_disk(self):
         import relay_agent_guest_units as guest
-        none = self.relay_rootfs(guest.block(guest.NO_RELEASE))
-        self.assertEqual((none.returncode, json.loads(json.loads(none.stdout or "null") or "null")), (0, {}), none.stderr)
+        self.assertEqual(self.decoded(self.relay_rootfs(guest.block(guest.NO_RELEASE))), {})
         release = {"version": "v1.2.3", "commit": "a1" * 20, "artifact": "sha256:" + "c" * 64, "rootfs": "sha256:" + "d" * 64,
                    "rootfs_bytes": 10240, "harness": {"codex": "0.159.1", "pi": "1.1.0"},
                    "probe": {"path": guest.PROBE, "sha256": "sha256:" + "b" * 64}}
-        one = self.relay_rootfs(guest.block(release))
-        self.assertEqual((one.returncode, json.loads(json.loads(one.stdout or "null") or "null")), (0, {"d" * 64: release}), one.stderr)
+        self.assertEqual(self.decoded(self.relay_rootfs(guest.block(release))), {"d" * 64: release})
         # A file without the block is no release that is not decided yet: it stops the plan.
         missing = self.relay_rootfs("relay_agent_vm_build: {}\n")
         self.assertIn("Unsupported attribute", missing.stdout + missing.stderr)
