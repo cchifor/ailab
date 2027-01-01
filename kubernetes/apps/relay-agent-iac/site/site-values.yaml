@@ -102,4 +102,4 @@ data:
   # site.yaml template.protection
   protection: "true"
   # site.yaml test_vm.enabled
-  test_vm_enabled: "false"
+  test_vm_enabled: "true"

@@ -102,7 +102,7 @@ test_vm:
   # are elsewhere, on the root disk. An agent's workspace is relay.workspace_disk_gb below.
   workspace_disk_gb: 20
   # true: the test VM exists. false: the next approved plan destroys it.
-  enabled: false
+  enabled: true
 
 hub:
   # The public CA certificates an agent VM trusts for the hub and the Router, a file of this repository. The image role
