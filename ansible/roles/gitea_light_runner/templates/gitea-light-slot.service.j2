@@ -1,0 +1,32 @@
+# {{ ansible_managed }}
+# Light runner slot {{ n }}: register anew (ephemeral), take ONE job, exit, start again. Role gitea_light_runner;
+# docs/runbooks/ci-runners.md, "Light pool".
+[Unit]
+Description=Gitea light runner slot {{ n }} (one job per start)
+After=network-online.target gitea-light-nft.service
+Wants=network-online.target
+# No egress table, no slot: stopping or failing the table stops every slot.
+BindsTo=gitea-light-nft.service
+# A slot restarts after every job, so the default start limit (5 in 10 s) would park it in `failed`.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# Root, outside the sandbox ("+"). It checks the egress table (this slot's uid in it), ptrace_scope and the
+# host's listeners, registers this slot anew as an ephemeral runner, and gives the slot user its .runner,
+# read-only.
+ExecStartPre=+/usr/local/sbin/gitea-light-prepare {{ n }}
+ExecStart=/usr/local/libexec/gitea-light-run {{ n }}
+# Root: the registration is dead on the server once its job is done; the file goes too. After a failure it
+# waits {{ gitea_light_failure_backoff }} s, so the one-second restart below is for the clean end of a job only.
+ExecStopPost=+/usr/local/sbin/gitea-light-release {{ n }}
+Restart=always
+RestartSec=1
+# The job boundary: after its one job act_runner exits, and systemd kills EVERY process left in the slot's
+# cgroup (double-forked ones too) before the next start. A stop is SIGTERM, then SIGKILL after 30 s.
+KillMode=control-group
+TimeoutStopSec=30
+{% include 'sandbox.conf.j2' %}
+
+[Install]
+WantedBy=multi-user.target

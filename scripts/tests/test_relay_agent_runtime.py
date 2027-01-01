@@ -1743,7 +1743,7 @@ class CompletingTheInput(unittest.TestCase):
 class RunTwo(unittest.TestCase):
     """recovery/relay_agent_recovery.py: the one deletion of the agent's pod, against an API that is made up here."""
 
-    SENT, DONE = "destroy_sent", "operation_result"
+    SENT = "destroy_sent"
     NO_LINE = {"event": "recovery", "result": "no line", "deleted": False, "reason": "the line destroy_sent did not come in time"}
 
     class Log:
@@ -1764,6 +1764,10 @@ class RunTwo(unittest.TestCase):
     @staticmethod
     def line(event, operation="op-1", **more):
         return json.dumps({"ts": "2026-12-29T01:00:00.000Z", "event": event, "operationId": operation, **more}).encode() + b"\n"
+
+    def evidence(self, operation="op-1"):
+        """The agent's line that the VM is gone, as Relay writes it."""
+        return self.line("operation_result", operation, outcome="succeeded")
 
     @staticmethod
     def pod(name="relay-vm-agent-aaaaa", uid="u-1", phase="Running", labels=None, **more):
@@ -1820,10 +1824,10 @@ class RunTwo(unittest.TestCase):
             "apiVersion": "v1", "kind": "DeleteOptions", "gracePeriodSeconds": 1, "preconditions": {"uid": "u-1"}})])
 
     def test_an_evidence_that_was_there_first_keeps_the_pod(self):
-        code, said, asked = self.run_it([[self.line(self.SENT)]], now=[self.line(self.SENT), self.line(self.DONE, outcome="done")])
+        code, said, asked = self.run_it([[self.line(self.SENT)]], now=[self.line(self.SENT), self.evidence()])
         self.assertEqual((code, said[-1]["result"], said[-1]["deleted"], self.deletions(asked)), (0, "missed", False, []))
         # One of another operation is none of this one.
-        code, said, asked = self.run_it([[self.line(self.SENT)]], now=[self.line(self.DONE, "op-0"), self.line(self.SENT)])
+        code, said, asked = self.run_it([[self.line(self.SENT)]], now=[self.evidence("op-0"), self.line(self.SENT)])
         self.assertEqual((said[-1]["result"], len(self.deletions(asked))), ("hit", 1))
         # A log that is not there any more: the pod has gone by itself.
         code, said, asked = self.run_it([[self.line(self.SENT)]], now=None)
@@ -1832,7 +1836,7 @@ class RunTwo(unittest.TestCase):
 
     def test_a_log_that_cannot_be_read_is_no_evidence(self):
         """It is asked for again. When it stays like that the Job ends with the fault, and deletes nothing."""
-        sent, done = self.line(self.SENT), self.line(self.DONE)
+        sent, done = self.line(self.SENT), self.evidence()
         for answer in (429, 500, 400, TimeoutError(), ConnectionResetError(), recovery.http.client.BadStatusLine("")):
             with self.subTest(answer=repr(answer)):
                 code, said, asked = self.run_it([[sent]], now=[sent], first=[answer] * recovery.TRIES)
@@ -1848,7 +1852,7 @@ class RunTwo(unittest.TestCase):
         self.assertEqual((code, said[-1]["event"], self.deletions(asked)), (2, "refused", []))
 
     def test_an_evidence_that_still_came_is_said(self):
-        _, said, asked = self.run_it([[self.line(self.SENT), self.line(self.DONE)]], now=[self.line(self.SENT)])
+        _, said, asked = self.run_it([[self.line(self.SENT), self.evidence()]], now=[self.line(self.SENT)])
         self.assertEqual((said[-1]["result"], said[-1]["deleted"], len(self.deletions(asked))), ("missed", True, 1))
 
     def test_a_log_that_breaks_off_after_the_deletion_is_said(self):
@@ -1886,7 +1890,7 @@ class RunTwo(unittest.TestCase):
         self.assertEqual((said[-1]["pod"], said[-1]["uid"]), ("b", "u-2"))
 
     def test_without_the_line_it_ends_by_itself(self):
-        code, said, asked = self.run_it([[self.line(self.DONE), self.line("destroy_refused")] for _ in range(99)])
+        code, said, asked = self.run_it([[self.evidence(), self.line("destroy_refused")] for _ in range(99)])
         self.assertEqual((code, said[-1], self.deletions(asked)), (0, self.NO_LINE, []))
         # One log with no end, and no line of an operation in it.
         code, said, _ = self.run_it([[b"x\n"] * 1000])
@@ -1895,7 +1899,7 @@ class RunTwo(unittest.TestCase):
     def test_a_delete_that_is_sent_without_the_line_keeps_the_pod_and_is_not_denied(self):
         """An agent that ended between its declaration and the delete: the next one sends the delete, writes no `destroy_sent`, and logs its
         evidence. The Job deletes neither pod, and its record does not say that no delete was sent."""
-        code, said, asked = self.run_it([[self.line("destroy_declared"), ConnectionResetError()], [self.line(self.DONE, outcome="destroyed")]])
+        code, said, asked = self.run_it([[self.line("destroy_declared"), ConnectionResetError()], [self.evidence()]])
         self.assertEqual((code, said[-1], self.deletions(asked)), (0, self.NO_LINE, []))
 
     def test_nothing_of_the_log_and_of_an_answer_is_repeated(self):

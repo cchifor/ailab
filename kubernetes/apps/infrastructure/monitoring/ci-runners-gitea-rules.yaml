@@ -73,10 +73,13 @@ spec:
         # ---- recording rules: Gitea's view keyed by the runner name as `nodename` ----
         # 1 when some registration with this name is online. max: a re-registered runner can leave an
         # offline row under the same name (CIRunnerDuplicateRegistration), and the live row decides.
+        # The light pool's registrations (<vm>-light-<slot>-<utc stamp>, a fresh one at every slot start, see
+        # docs/runbooks/ci-runners.md "Light pool") count as their VM: online while any slot is, and an idle
+        # slot's leftover offline row is neither an orphan nor unmonitored.
         - record: ci_runner:gitea_online:max
           expr: >-
             max by (nodename) (
-              label_replace(last_over_time(ci_rerun_watchdog_runner_online[5m]), "nodename", "$1", "runner", "(.+)")
+              label_replace(last_over_time(ci_rerun_watchdog_runner_online[5m]), "nodename", "$1", "runner", "(.+?)(?:-light-[0-9]+-[0-9]+)?")
             )
         # 1 when some registration with this name is online and not paused, i.e. Gitea may hand it a job.
         - record: ci_runner:gitea_schedulable:max
@@ -86,7 +89,7 @@ spec:
                 max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_online[5m]))
                   * on (runner, runner_id)
                 (1 - max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_disabled[5m]))),
-                "nodename", "$1", "runner", "(.+)"
+                "nodename", "$1", "runner", "(.+?)(?:-light-[0-9]+-[0-9]+)?"
               )
             )
         # The quarantine list (see the header). One label_replace pair per runner, joined with `or`. With

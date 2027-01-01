@@ -710,8 +710,12 @@ form_refused "is not 32 bytes in base64: 26 characters" "-----BEGIN-PUBLIC-KEY--
 expect "'-----BEGIN', none bytes"
 form_refused "a signature of relay-fleet-policy is not vault:v<version>: and 64 bytes" "vault:v1:$(b64 63)" STUB_BAO_SIGNATURE="vault:v1:$(b64 63)"
 expect "begin with 'vault:v1:A', 63 bytes"
-for prefix in bao:v1: vault:v: vault:v1:v2: vault:1: ""; do
+for prefix in bao:v1: vault:v: vault:v1:v2: vault:1: "" vault:vnone: vault:v0: vault:v01: vault:v1234567890:; do
   form_refused "a signature of relay-fleet-policy is not vault:v<version>: and 64 bytes" "$prefix$(b64 64)" STUB_BAO_SIGNATURE="$prefix$(b64 64)"
+done
+for version in 10 123456789; do
+  fresh_vault
+  present STUB_BAO_SIGNATURE="vault:v$version:$(b64 64)" || { cat "$work/run.$N" >&2; fail "6: a signature of version $version must be taken"; }
 done
 fresh_vault
 if run RELAY_AGENT_IAC_PROVISION_MODE=present RELAY_AGENT_HOST_SIGNING_KEY=relay-fleet-policy; then fail "6: one name for both keys must be refused"; fi

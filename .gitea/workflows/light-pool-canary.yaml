@@ -1,0 +1,57 @@
+# The light runner pool's canary (docs/runbooks/ci-runners.md, "Light pool"): one job on self-hosted-light that
+# does what the jobs moving there do: a checkout, a node action, a Python that uv downloads, pytest, a test
+# server on loopback. It also shows that there is no docker. Dispatch it after the light play and before
+# any repo variable sends real jobs to the pool. A green run is the proof that a slot's sandbox (HOME, the
+# tool cache and the work tree in a tmpfs, a read-only system) leaves a normal job working.
+# Manual only: it uses no secret, and nothing requires it.
+name: light-pool-canary
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    name: a light slot runs a normal job
+    runs-on: self-hosted-light
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Where this runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "uid $(id -u), groups $(id -G), $(nproc) processors"
+          echo "HOME=$HOME RUNNER_TOOL_CACHE=${RUNNER_TOOL_CACHE:-unset} workspace=$GITHUB_WORKSPACE"
+          df -h "$HOME" "$GITHUB_WORKSPACE" /tmp /dev/shm | sed 1d
+          if test -e /var/run/docker.sock || test -e /run/docker.sock || { command -v docker >/dev/null && docker info >/dev/null 2>&1; }; then
+            echo "docker is reachable from a light slot" >&2; exit 1
+          fi
+          if touch /etc/.canary 2>/dev/null; then echo "/etc is writable" >&2; exit 1; fi
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: node runs (it reads /proc/cpuinfo)
+        shell: bash
+        run: node -e 'const os = require("os"); if (!os.cpus().length) process.exit(1); console.log(process.version, os.cpus().length)'
+      - name: uv downloads a Python, pytest runs, a test server answers on loopback
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$HOME/.local/bin" INSTALLER_NO_MODIFY_PATH=1 sh
+          export PATH="$HOME/.local/bin:$PATH"
+          uv python install 3.13
+          dir="$(mktemp -d)"
+          cat > "$dir/test_loopback.py" <<'PY'
+          import http.server, threading, urllib.request
+
+          def test_a_local_server_answers():
+              server = http.server.HTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler)
+              threading.Thread(target=server.serve_forever, daemon=True).start()
+              with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/", timeout=5) as reply:
+                  assert reply.status == 200
+              server.shutdown()
+          PY
+          uv run --no-project --python 3.13 --with pytest python -m pytest -q "$dir"

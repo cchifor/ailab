@@ -1,0 +1,12 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# gitea-light-run N: slot N's one job. Runs as gitea-light-N inside the slot's sandbox, where run/ is a tmpfs
+# that this start created empty. It makes HOME and the work tree there, then act_runner polls until Gitea
+# hands it one task, runs it and exits (`--once`; the registration is ephemeral too).
+set -euo pipefail
+n="${1:-}"
+case "$n" in '' | *[!0-9]*) echo "gitea-light-run: slot number expected, got '$n'" >&2; exit 2 ;; esac
+base="/var/lib/gitea-light/$n/run"
+mkdir -p "$base/home/.cache" "$base/work"
+cd "$base"
+exec {{ gitea_light_bin }} daemon --once -c "/etc/gitea-light/slot-$n.yaml"

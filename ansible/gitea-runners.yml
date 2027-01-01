@@ -23,3 +23,23 @@
       when: gitea_runner_enabled | default(false)
     - role: lan_direct_dns
       tags: [gitea-runners, lan-direct-dns]
+
+# The light runner pool (docs/runbooks/ci-runners.md, "Light pool"): short jobs that need no docker and no
+# secrets, on a VM given over to them. That VM stays in gitea_runners for the inventory and the trim window,
+# with gitea_runner_enabled: false in its host_vars, so the play above skips the heavy role there (it still
+# applies lan_direct_dns). The org registration token is the same SOPS file.
+- name: Configure the light runner pool (act_runner slots, ephemeral registrations)
+  hosts: gitea_light_runners
+  become: true
+  gather_facts: true
+  pre_tasks:
+    - name: Load Gitea runner registration token (SOPS)
+      community.sops.load_vars:
+        file: "{{ playbook_dir }}/secrets/gitea-runner.sops.yaml"
+      no_log: true
+      tags: [gitea-light-runners]
+      when: gitea_light_runner_enabled | default(false)
+  roles:
+    - role: gitea_light_runner
+      tags: [gitea-light-runners]
+      when: gitea_light_runner_enabled | default(false)
