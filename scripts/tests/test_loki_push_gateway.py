@@ -36,7 +36,7 @@ TREE = INFRA / "loki-push-gateway"
 JOB = INFRA / "security/openbao/loki-push-provision-job.yaml"
 ANSIBLE = ROOT / "ansible"
 HOSTS = ("reviewer-1", "reviewer-2")
-NODES = ["192.168.0.41", "192.168.0.42", "192.168.0.43"]
+NODES = ["192.168.2.41", "192.168.2.42", "192.168.2.43"]  # the control planes on Infra (kubernetes/infra/variables.tf)
 NAME = "loki.lan.chifor.me"
 PUSH = "/loki/api/v1/push"
 # What the collector adds outside alloy.yaml's own text: loki.source.file and stage.cri.

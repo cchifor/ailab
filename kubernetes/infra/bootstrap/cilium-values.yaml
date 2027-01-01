@@ -12,7 +12,7 @@
 # 2026-10-09 hops passed the previous minor (1.16 -> 1.17 -> 1.18), so for chart 1.19.8 the live
 # release has tls.secretSync on (enable-policy-secrets-sync plus an operator Role in cilium-secrets).
 # That is the only rendered difference from 1.16 here, and it is unused: there is no Cilium
-# Ingress/Gateway or TLS-interception policy (ingress classes are traefik and tailscale). The next hop
+# Ingress/Gateway or TLS-interception policy (the one ingress class is traefik). The next hop
 # with =1.16 turns it back off.
 # upgradeCompatibility is deliberately NOT in this file: it is an upgrade-time setting, and a fresh
 # install from this file must get the current defaults. Run the pre-flight check first.

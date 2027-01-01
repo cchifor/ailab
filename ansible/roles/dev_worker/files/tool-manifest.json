@@ -189,7 +189,7 @@
     },
     "codex": {
       "task_file": "codex.yml", "install": "npm", "packages": ["@openai/codex"],
-      "version": "0.177.4", "match": "floor", "required": true,
+      "version": "0.180.0", "match": "floor", "required": true,
       "purpose": "Per user in ~/.npm-global. Below the floor the role installs exactly this version; newer is left alone.",
       "probe": {"command": ["codex", "--version"], "search_paths": ["~/.npm-global/bin"], "regex": "codex-cli ([0-9]+[.][0-9]+[.][0-9]+)"}
     },

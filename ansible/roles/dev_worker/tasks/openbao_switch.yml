@@ -19,7 +19,7 @@
 #
 # Rollback state survives across runs. Every file this switch lays down and the agent loads
 # (dev_worker_openbao_switch_files, vars/main.yml: agent.hcl, the credential template and the
-# kubeconfig/platform render templates) has a <file>.last-good copy, the version that last passed
+# kubeconfig/platform/GitHub render templates) has a <file>.last-good copy, the version that last passed
 # verification (seeded once from the file in place, then rewritten only after a verified switch).
 # The rollback restores ALL of them, so a replacement of any one that cannot render does not outlive
 # it, and a run that died half-way — new files laid down, credentials removed, no restart — can still
@@ -139,6 +139,32 @@
         - platform-pgpass # ADR 0028
       register: dev_worker_render_ctmpls
 
+    # On EVERY host, so the list of managed files (and with it the rollback) is the same everywhere. The
+    # agent reads a template only when agent.hcl names it, so a change to this one restarts the agent only
+    # on a host whose agent.hcl renders the GitHub login (the restart task below), never on the rest of
+    # the fleet.
+    - name: Lay down the GitHub login render template
+      ansible.builtin.template:
+        src: github-hosts.ctmpl.j2
+        dest: /etc/openbao-agent/github-hosts.ctmpl
+        owner: root
+        group: openbao-agent
+        mode: "0640"
+      register: dev_worker_github_ctmpl
+
+    # The record that this host's agent renders the GitHub login, written before the agent.hcl that names
+    # it. Where the login is not rendered any more, github_credential.yml removes each user's hosts.yml
+    # while this record exists, whatever gh has since made of the file (its own rewrites need not keep the
+    # marker line), and then the record.
+    - name: Record that the agent renders the GitHub login here
+      ansible.builtin.copy:
+        content: "{{ dev_worker_github_hosts_marker }}\n"
+        dest: /etc/openbao-agent/github-hosts.rendered
+        owner: root
+        group: root
+        mode: "0644"
+      when: dev_worker_github_token_present | default(false) | bool
+
     - name: Lay down the bao agent config
       ansible.builtin.template:
         src: openbao-agent.hcl.j2
@@ -171,6 +197,18 @@
         if [ ! -e "$f" ]; then echo "absent $f"
         elif [ "$(sed -n 's#^https://\([^:/@]*\):.*@git\.chifor\.me$#\1#p' "$f")" != "$want" ]; then echo "other $f"; fi
         {% endfor %}
+        {% if dev_worker_github_token_present | default(false) | bool %}
+        # The GitHub login too, by the same test as the health check below: the agent writes the file when it
+        # starts and when the value changes, not when gh deletes it (`gh auth logout`) or rewrites it (another
+        # account, another mode), so a missing one needs the restart, and one that fails the check is
+        # removed first ("other"), so the restart renders it from scratch with its perms and owner.
+        {% for user in dev_worker_users %}
+        f={{ (user.home ~ '/.config/gh/hosts.yml') | quote }}
+        if [ ! -e "$f" ]; then echo "absent $f"
+        elif [ ! -s "$f" ] || [ "$(stat -c '%a %U' "$f")" != "600 {{ user.name }}" ] \
+          || ! grep -qx {{ ('[[:space:]]*user: ' ~ dev_worker_github_user) | quote }} "$f"; then echo "other $f"; fi
+        {% endfor %}
+        {% endif %}
         exit 0
       args:
         executable: /bin/bash
@@ -205,6 +243,7 @@
       when:
         - not ansible_check_mode
         - (dev_worker_render_ctmpls is changed) or (dev_worker_agent_hcl is changed) or (dev_worker_git_ctmpl is changed)
+          or (dev_worker_github_ctmpl is changed and dev_worker_github_token_present | default(false) | bool)
           or (dev_worker_git_login_drift.stdout_lines | length > 0) or (dev_worker_agent_inputs_changed | default(false) | bool)
 
     - name: Verify the agent restarted onto the new config and rendered everything
@@ -308,6 +347,17 @@
         # fail here, instead of the delete check passing vacuously below.
         ssar apps   get    deployments ""          true  "list deployments (apps group wired)"
         ssar apps   delete deployments ""          false "delete a deployment"
+        {% endfor %}
+        {% endif %}
+        {% if dev_worker_github_token_present | default(false) | bool %}
+        # 6. the GitHub login (dev_worker_github_token_from_openbao): rendered, user-owned 0600, and naming
+        #    the configured account. Only the user line is read, never the token. Any indentation: the
+        #    one-time config migration of gh (no `version` in ~/.config/gh/config.yml yet) rewrites the file.
+        {% for user in dev_worker_users %}
+        f={{ (user.home ~ '/.config/gh/hosts.yml') | quote }}
+        [ -s "$f" ] || { echo "$f not rendered" >&2; exit 1; }
+        [ "$(stat -c '%a %U' "$f")" = "600 {{ user.name }}" ] || { echo "$f wrong mode/owner" >&2; exit 1; }
+        grep -qx {{ ('[[:space:]]*user: ' ~ dev_worker_github_user) | quote }} "$f" || { echo "$f does not name {{ dev_worker_github_user }}" >&2; exit 1; }
         {% endfor %}
         {% endif %}
         echo agent-healthy

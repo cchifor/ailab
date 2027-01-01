@@ -17,6 +17,10 @@ tests:
         values: "0x60"
       - series: 'hubble_drop_total{reason="POLICY_DENIED", protocol="TCP", source="log-store-check/log-store-check-abc", destination="monitoring/loki-0"}'
         values: "0+1x60"
+      - series: 'hubble_drop_total{reason="DROP_REASON_UNKNOWN", protocol="HTTP", source="log-store-check/log-store-check-abc", destination="monitoring/loki-0"}'
+        values: "0+1x60"
+      - series: 'hubble_drop_total{reason="DROP_REASON_UNKNOWN", protocol="HTTP", source="x/y", destination="edge/edge-proxy-1"}'
+        values: "0+1x60"
       - series: 'hubble_drop_total{reason="POLICY_DENIED", protocol="TCP", source="x/y", destination="edge/edge-proxy-1"}'
         values: "0+1x60"
       - series: 'hubble_drop_total{reason="POLICY_DENIED", protocol="ICMPv4", source="", destination="monitoring/loki-0"}'
@@ -100,7 +104,26 @@ tests:
             exp_annotations:
               summary: "somewhere/reader-1: traffic to the log store is dropped by network policy"
               description: >-
-                This caller has no rule in monitoring/loki-networkpolicy.yaml, so its calls to Loki are refused. If it
-                has to read logs, add a rule for the paths it needs and update the reviewed copy
-                (docs/runbooks/log-store.md, "Add a reader").
+                This caller has no rule in monitoring/loki-networkpolicy.yaml, or none for the request it made, so its
+                calls to Loki are refused. If it has to read logs, add a rule for the paths it needs and update the
+                reviewed copy (docs/runbooks/log-store.md, "Add a reader").
+      - { eval_time: 20m, alertname: LogStoreCallerDropped, exp_alerts: [] }
+
+  - interval: 1m
+    name: a reader with a rule whose request the rule does not admit gets the proxy's 403 and is reported
+    input_series:
+      - series: 'hubble_drop_total{reason="DROP_REASON_UNKNOWN", protocol="HTTP", source="monitoring/grafana-abc", destination="monitoring/loki-0"}'
+        values: "_x5 1+1x5 6+0x20"
+    alert_rule_test:
+      - { eval_time: 4m, alertname: LogStoreCallerDropped, exp_alerts: [] }
+      - eval_time: 6m
+        alertname: LogStoreCallerDropped
+        exp_alerts:
+          - exp_labels: { severity: warning, source: monitoring/grafana-abc }
+            exp_annotations:
+              summary: "monitoring/grafana-abc: traffic to the log store is dropped by network policy"
+              description: >-
+                This caller has no rule in monitoring/loki-networkpolicy.yaml, or none for the request it made, so its
+                calls to Loki are refused. If it has to read logs, add a rule for the paths it needs and update the
+                reviewed copy (docs/runbooks/log-store.md, "Add a reader").
       - { eval_time: 20m, alertname: LogStoreCallerDropped, exp_alerts: [] }

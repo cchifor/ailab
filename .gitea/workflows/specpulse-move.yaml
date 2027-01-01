@@ -1,15 +1,19 @@
-# The move of specpulse.chifor.me from SQLite to PostgreSQL (docs/runbooks/specpulse-postgresql-cutover.md): what proves
-# its script and its rendered objects, and takes minutes.
+# The move of specpulse.chifor.me from SQLite to PostgreSQL (docs/runbooks/specpulse-postgresql-cutover.md), and the
+# move of the hosted workspace of specpulse.ai (docs/runbooks/specpulse-hosted-postgresql-cutover.md): what proves their
+# scripts and their rendered objects, and takes minutes.
 #
 # WHY A WORKFLOW OF ITS OWN: the script's test against stubs runs every step of the move with every command failing
-# once, a SIGTERM and a SIGKILL in each, and both ways on. That is several minutes for each of its two forms on an idle
+# once, a SIGTERM and a SIGKILL in each, and both ways on. That is several minutes for each of its two runs on an idle
 # runner and many more on a busy one. In manifests.yaml every pull request of this repository would wait for it. Here
 # only a pull request that touches the move does, and manifests.yaml stays as it is.
 #
-# The Jobs' contract (scripts/tests/test_specpulse_move.py) runs here as well, so that this workflow's answer on the
-# move is whole. script-tests.yaml runs every module under scripts/tests on every pull request, that one included.
+# The Jobs' contracts (scripts/tests/test_specpulse_move.py, test_specpulse_hosted_move.py) run here as well, so that
+# this workflow's answer on the two moves is whole when it runs. It does not run for every file that the contracts
+# read: the runbooks, the Flux objects, the server's files, the Secret and the backup's policy are not among the paths
+# below, so that a change of a text does not start the long tests. Such a change is judged by script-tests.yaml, which
+# runs every module under scripts/tests on every pull request and on every push to main, those two included.
 #
-# ONE STEP, FOUR COMMANDS, EACH RUN WHATEVER THE OTHERS DID: a failure of one must not hide what the others say. The
+# ONE STEP, SIX COMMANDS, EACH RUN WHATEVER THE OTHERS DID: a failure of one must not hide what the others say. The
 # step counts the failures and ends with 1 if there was any, after the last command.
 #
 # FAIL CLOSED, as manifests.yaml: ONE job, no `needs:`, no matrix, no aggregator, no `continue-on-error`, no `if:`, no
@@ -28,7 +32,12 @@ on:
       - "scripts/tests/test_specpulse_move.py"
       - "scripts/tests/test-specpulse-move.sh"
       - "scripts/tests/test-specpulse-move-render.sh"
-      # the render test takes its pinned kustomize image from there
+      # the same for the hosted workspace: its own copy of the script, its Jobs and gate, and the hosted site
+      - "kubernetes/apps/specpulse-hosted-move/**"
+      - "scripts/tests/test_specpulse_hosted_move.py"
+      - "kubernetes/apps/specpulse-hosted/app/**"
+      - "scripts/tests/test-specpulse-hosted-move-render.sh"
+      # the render tests take their pinned kustomize image from there
       - "scripts/manifest-lint.sh"
       - ".gitea/workflows/specpulse-move.yaml"
   push:
@@ -40,6 +49,10 @@ on:
       - "scripts/tests/test_specpulse_move.py"
       - "scripts/tests/test-specpulse-move.sh"
       - "scripts/tests/test-specpulse-move-render.sh"
+      - "kubernetes/apps/specpulse-hosted-move/**"
+      - "scripts/tests/test_specpulse_hosted_move.py"
+      - "kubernetes/apps/specpulse-hosted/app/**"
+      - "scripts/tests/test-specpulse-hosted-move-render.sh"
       - "scripts/manifest-lint.sh"
       - ".gitea/workflows/specpulse-move.yaml"
 
@@ -61,12 +74,18 @@ jobs:
       - uses: actions/checkout@v7
 
       # 1. The Jobs' contract, and the judgement of checks.py on facts: standard library and PyYAML, as script-tests.yaml.
-      # 2. The script against a stub of the application's commands: every step failing once, repeat, reset, refusals,
+      # 2. The same for the Jobs and the gate of the hosted workspace's move.
+      # 3. The script against a stub of the application's commands: every step failing once, repeat, reset, refusals,
       #    the signals, and no secret in an argument or a log.
-      # 3. The same with the script's optional parameters, which a hosted workspace sets.
-      # 4. What only the rendered objects show, under manifest-lint's pinned kustomize: one image for the site and the
+      # 4. The same on the hosted workspace's own copy of the script (docs/runbooks/specpulse-hosted-postgresql-cutover.md),
+      #    with the parameters of a hosted workspace and the mark that names the database's workspace. With an argument
+      #    the test asks for that mark, which the private site's script does not set: the parameters of a hosted workspace
+      #    are tested on this copy, and no longer on the other. Removed with its Jobs.
+      # 5. What only the rendered objects show, under manifest-lint's pinned kustomize: one image for the site and the
       #    Jobs, the script as the Jobs mount it, no way to the CA's private key.
-      - name: The contract, the script against stubs in both forms, the rendered site and Jobs
+      # 6. The hosted site, the Jobs of its move and the gate as kustomize builds them: one image, each Job's own script,
+      #    the two claims and which of them a backup may take.
+      - name: The contracts, the scripts against stubs, the rendered sites and Jobs
         shell: bash
         run: |
           set -uo pipefail
@@ -99,11 +118,14 @@ jobs:
             fi
           }
           one "the contract" "$PY" -m unittest -v scripts/tests/test_specpulse_move.py
+          one "the contract of the hosted workspace" "$PY" -m unittest -v scripts/tests/test_specpulse_hosted_move.py
           one "the script against stubs, the private site" bash scripts/tests/test-specpulse-move.sh
-          one "the script against stubs, a hosted workspace" bash scripts/tests/test-specpulse-move.sh app.db
+          one "the script against stubs, the hosted workspace's copy" \
+            bash scripts/tests/test-specpulse-move.sh app.db kubernetes/apps/specpulse-hosted-move
           one "the rendered site and Jobs" bash scripts/tests/test-specpulse-move-render.sh
+          one "the rendered hosted site, Jobs and gate" bash scripts/tests/test-specpulse-hosted-move-render.sh
           if [ "${#failed[@]}" -gt 0 ]; then
             printf 'failed: %s\n' "${failed[@]}"
             exit 1
           fi
-          echo "all four passed"
+          echo "all six passed"

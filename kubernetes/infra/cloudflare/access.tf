@@ -103,8 +103,8 @@ resource "cloudflare_zero_trust_access_application" "dev_worker" {
   same_site_cookie_attribute = "lax"
 }
 
-# Cloudflare Access for the in-cluster k8s tools: k8s.chifor.me = Headlamp (read-only cluster
-# explorer; the UI can read Secrets) and hubble.chifor.me = Cilium Hubble UI (network flows). Both
+# Cloudflare Access for the in-cluster k8s tools: k8s.chifor.me = Headlamp (cluster explorer; its
+# roles are in kubernetes/apps/apps/headlamp) and hubble.chifor.me = Cilium Hubble UI (network flows). Both
 # expose cluster internals, so they get the same default-deny + allow_me gate. dns.tf `depends_on`
 # these so Access enforces BEFORE the hostname resolves.
 resource "cloudflare_zero_trust_access_application" "k8s_tools" {
@@ -155,6 +155,20 @@ resource "cloudflare_zero_trust_access_application" "pi" {
   same_site_cookie_attribute = "lax"
 }
 
+# nibe -- the NIBE S1155 heat-pump app (cchifor/nibe; owner decisions 2026-12-31: public behind Cloudflare, its own
+# Keycloak login). It can write to the heat pump, so Access stays in front of the app's login (realm nibe at
+# id.chifor.me, roles admin and viewer), as it does for proxmox's. 8h and lax, as for pi: the sign-in round trip through
+# id.chifor.me is same-site. Created before its record: dns.tf depends_on.
+resource "cloudflare_zero_trust_access_application" "nibe" {
+  account_id                 = var.cloudflare_account_id
+  name                       = "nibe (NIBE heat-pump UI)"
+  type                       = "self_hosted"
+  domain                     = "nibe.chifor.me"
+  session_duration           = "8h"
+  policies                   = [{ id = cloudflare_zero_trust_access_policy.allow_me.id, precedence = 1 }]
+  same_site_cookie_attribute = "lax"
+}
+
 # Cloudflare Access for the admin UIs now published to the WAN (PR #24; ratified in ADR 0007).
 # Proxmox + QNAP have their OWN logins, so Access is defense-in-depth in front of a hypervisor / NAS.
 # Prometheus + Alertmanager have NO native auth, so Access is the ONLY thing between the internet and
@@ -166,8 +180,7 @@ resource "cloudflare_zero_trust_access_application" "pi" {
 # `cloudflare_zero_trust_access_identity_provider.authelia` above — so the login can be a passkey
 # (Windows Hello) instead of an emailed PIN. Still NOT enforced MFA: Authelia's policy for this client
 # is `one_factor`, i.e. a strong single factor, so a `require` rule still has nothing to require. Raise
-# the client to `two_factor` in authelia-config.yaml first, then add `require` here — or keep
-# Alertmanager on the Tailscale admin mesh.
+# the client to `two_factor` in authelia-config.yaml first, then add `require` here.
 resource "cloudflare_zero_trust_access_application" "admin_uis" {
   for_each = {
     proxmox      = "Proxmox VE"

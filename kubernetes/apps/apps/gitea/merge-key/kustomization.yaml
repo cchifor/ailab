@@ -1,0 +1,12 @@
+# The key that signs the forge's merges. Its own Flux unit (clusters/ai/gitea-merge-key.yaml, which says what waits for it), not
+# part of ../kustomization.yaml: the Job runs again and again, and `apps` would wait for every run.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: gitea # ../namespace.yaml, from the `apps` layer
+resources:
+  - merge-key.yaml
+configMapGenerator:
+  # The name carries a hash of the content, so an edit of the script is a new Job.
+  - name: gitea-merge-key-script
+    files:
+      - make-key.sh

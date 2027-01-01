@@ -1,0 +1,344 @@
+# Stale-runner alerts from GITEA's side: is each runner online in Gitea, taking the jobs it can take,
+# not paused, not stuck on one job, and is every registered runner monitored? (2026-12-27, the owner:
+# "if a runner is stale - offline, not picking up jobs, wedged - we get an alert".)
+#
+# The node_exporter rules (ci-runners-rules.yaml, ci-runners-cloud-rules.yaml) see the VM: down, disk,
+# memory, beacons. They cannot see the act_runner daemon from Gitea's side, and before this file nothing
+# did: a runner whose daemon died, whose registration was deleted, which Gitea had paused, or which sat
+# idle while a job waited for it, raised no alert at all while its VM looked healthy.
+#
+# INPUT: ci_rerun_watchdog_runner_* and *_queued_* (kubernetes/apps/apps/ci-rerun-watchdog/app.py,
+# observe_runner_status). The watchdog holds the estate's only token that may list org runners, reads
+# that list every 60 s scan, and publishes it with the org's queued and in-progress jobs. Per-runner
+# series carry `runner` (the Gitea name) and `runner_id`. The JOIN KEY with the node_exporter jobs is
+# the runner's name: it is `nodename` there (from the Endpoints hostname; ci-runners-node.yaml,
+# ci-runners-cloud.yaml), and the recording rules below copy `runner` into `nodename`. That only works
+# because the runner name, the VM name and the hostname are the same string (docs/runbooks/ci-runners.md,
+# "Naming"); CIRunnerTargetNameMismatch and CIRunnerTargetUnnamed guard it.
+#
+# FRESHNESS GATE: every rule that reads the watchdog's gauges is ANDed with the age of its last runner
+# observation (ci_runner:gitea_status_age_seconds). The gauges keep their last value while the pod is
+# alive but its Gitea reads fail, and a frozen value must neither raise these alerts nor clear them;
+# CIRunnerStatusStale says the data is old instead. Two bounds, because one evaluation where the gate is
+# empty restarts an alert's `for:` clock: under 5 minutes for the alerts that fire within 30 minutes, and
+# under 30 minutes for the slow ones (paused 2h, duplicate 1h, orphan 24h), so a Gitea blip of a few
+# minutes does not reset a day-long clock. A watchdog pod roll leaves no gap at all: the inputs are read
+# through last_over_time(...[5m]), and the age through last_over_time(...[30m]), which bridge the
+# minute between the old pod's staleness markers and the new pod's first observation (review of #2800).
+# The gate is the last operand, outside parentheses around the rest. `and` and `unless` share one
+# precedence level and associate left, so the parentheses change nothing; they are there for the reader.
+#
+# CLOUD RUNNERS POWERED OFF (ADR 0032): cloud-power can power the cloudlab cluster off, on its Auto OFF
+# schedule or on request, and PAUSES the cloud-ci runners (disabled) before it does. That schedule is
+# state, not a fixed clock: Auto OFF has been disabled since 2026-12-21 (ConfigMap cloud-power-state,
+# auto.off.enabled), so the cloud runners now stay up at night. No rule here reads a clock or a night
+# window; each keys on what is actually up, so none can fire on a planned OFF, whenever it happens:
+#   - offline / not registered: need the VM's node_exporter UP, which a powered-off host is not;
+#   - idle with work queued, stuck job, unmonitored: need the runner ONLINE in Gitea;
+#   - paused with work queued: needs the VM up, and gives the release after a wake 2h;
+#   - jobs nobody can take / pool down: the 24/7 ci-runner pool carries every label the cloud pool does
+#     (self-hosted-hv, workbricks-pr), so a cluster OFF leaves nothing unschedulable.
+# A real failure is still caught: a cloud runner whose VM is up but whose daemon is not polling is
+# CIRunnerOfflineInGitea, at any hour; a VM that stays down while its host is up is
+# CloudCIRunnerDownWhileHostUp (ci-runners-cloud-rules.yaml).
+#
+# QUARANTINE: runners deliberately out of the pool (VM stopped, registration kept so its history stays
+# readable) are listed in ci_runner:quarantined below, with the reason. That list is what keeps them
+# out of CIRunnerOrphanRegistration, puts them on the CI Runners dashboard as quarantined instead of
+# silently missing, and makes CIRunnerQuarantinedOnline fire if one comes back without the list
+# changing. Lifting a quarantine = delete its entry here in the same change that re-adds the address
+# to the Endpoints list.
+#
+# Fixtures: ci-runners-gitea-rules.test.yaml (promtool, run by scripts/rules-lint.sh).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: ci-runners-gitea
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack # the operator's ruleSelector - without this the file is inert
+spec:
+  groups:
+    - name: ci-runners-gitea
+      rules:
+        # ---- recording rules: Gitea's view keyed by the runner name as `nodename` ----
+        # 1 when some registration with this name is online. max: a re-registered runner can leave an
+        # offline row under the same name (CIRunnerDuplicateRegistration), and the live row decides.
+        - record: ci_runner:gitea_online:max
+          expr: >-
+            max by (nodename) (
+              label_replace(last_over_time(ci_rerun_watchdog_runner_online[5m]), "nodename", "$1", "runner", "(.+)")
+            )
+        # 1 when some registration with this name is online and not paused, i.e. Gitea may hand it a job.
+        - record: ci_runner:gitea_schedulable:max
+          expr: >-
+            max by (nodename) (
+              label_replace(
+                max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_online[5m]))
+                  * on (runner, runner_id)
+                (1 - max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_disabled[5m]))),
+                "nodename", "$1", "runner", "(.+)"
+              )
+            )
+        # The quarantine list (see the header). One label_replace pair per runner, joined with `or`. With
+        # nobody quarantined the expr is `vector(1) == 0`, an empty set, and the rules that read it still work.
+        # An entry looks like:
+        #   label_replace(label_replace(vector(1), "nodename", "<runner>", "", ""), "reason", "<why, since when>", "", "")
+        # Nobody is quarantined. The last, cloud-ci-9 (out since 2026-11-17 with bad RAM on cloud2), was
+        # retired on 2026-12-27: VM 6109 destroyed, Gitea registration id 93 deleted.
+        - record: ci_runner:quarantined
+          expr: vector(1) == 0
+        # Seconds since the watchdog last completed a runner observation: the freshness gate (see the
+        # header). Absent when it has published none for 30 minutes, which closes every gate.
+        - record: ci_runner:gitea_status_age_seconds
+          expr: time() - max(last_over_time(ci_rerun_watchdog_runners_observed_timestamp_seconds[30m]))
+
+        # ---- per runner ----
+        # The VM answers but Gitea has not heard from its act_runner for a minute or more: the daemon is
+        # dead, crash-looping, or cannot reach git.chifor.me. The runner takes no job. Two deliberate stops
+        # are excluded and have their own alerts: the cleanup's drain under disk pressure
+        # (CIRunnerDrainStuck) and the BuildKit heal (CIRunnerBuildkitHealRunnerHeld, CloudCIRunnerBuildkitHealRunnerHeld). 15m also covers a
+        # cloud VM's shutdown drain (act_runner stops first, the VM up to 11 min later).
+        - alert: CIRunnerOfflineInGitea
+          expr: >-
+            (
+              (
+                up{job=~"ci-runner-node|ci-runner-cloud", nodename!=""} == 1
+                  and on (nodename) (ci_runner:gitea_online:max == 0)
+              )
+              unless on (instance) (gitea_runner_cleanup_drain_pending == 1)
+              unless on (instance) (gitea_runner_buildkit_runner_held == 1)
+            )
+            and on () (ci_runner:gitea_status_age_seconds < 300)
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "CI runner {{ $labels.nodename }} is up but offline in Gitea"
+            description: >-
+              The VM {{ $labels.nodename }} ({{ $labels.instance }}) answers on :9100, but Gitea has not
+              heard from its act_runner for over 15 minutes, so it takes no job. Check `systemctl status
+              gitea-act-runner` and `journalctl -u gitea-act-runner -n 50` on the VM; docs/runbooks/ci-runners.md.
+
+        # The VM answers, but Gitea has no registration under its name: deleted, or registered under
+        # another name. Its act_runner can take no job.
+        - alert: CIRunnerNotRegisteredInGitea
+          expr: >-
+            (
+              up{job=~"ci-runner-node|ci-runner-cloud", nodename!=""} == 1
+                unless on (nodename) ci_runner:gitea_online:max
+            )
+            and on () (ci_runner:gitea_status_age_seconds < 300)
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "CI runner {{ $labels.nodename }} is up but has no Gitea registration"
+            description: >-
+              {{ $labels.nodename }} ({{ $labels.instance }}) answers on :9100, but no org runner named
+              {{ $labels.nodename }} exists in Gitea. Either the registration was deleted or the runner
+              registered under another name (the names must match: docs/runbooks/ci-runners.md, "Naming").
+              Re-register it with the converge (`just gitea-runners` or `just cloud-ci -l {{ $labels.nodename }}`).
+
+        # Gitea hands jobs to a runner that no scrape job watches: no disk, memory or beacon alert covers
+        # it and it is missing from every runner panel. (2026-12-27: cloud-ci-16/17, registered 12-26 and
+        # taking jobs, before their Endpoints addresses merged.) A quarantined runner online again is
+        # CIRunnerQuarantinedOnline's, not this one's.
+        - alert: CIRunnerUnmonitored
+          expr: >-
+            (
+              ci_runner:gitea_online:max == 1
+                unless on (nodename) up{job=~"ci-runner-node|ci-runner-cloud"}
+                unless on (nodename) ci_runner:quarantined
+            )
+            and on () (ci_runner:gitea_status_age_seconds < 300)
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "Gitea runner {{ $labels.nodename }} takes jobs but is not monitored"
+            description: >-
+              {{ $labels.nodename }} is online in Gitea but is in neither runner scrape job, so it has no
+              node alerts and no Grafana panel. Add its address with `hostname: {{ $labels.nodename }}` to
+              ci-runners-node.yaml (ci-runner-N) or ci-runners-cloud.yaml (cloud-ci-N), per
+              docs/network-plan.md.
+
+        # Online, not paused, running nothing, and a queued job it carries every label for has waited the
+        # whole 15 minutes. Gitea gives a polling runner the next matching job within seconds, so this is a
+        # runner that polls but does not take work: a wedged act_runner, or a fetch that keeps failing.
+        - alert: CIRunnerIdleWhileJobsQueued
+          expr: >-
+            (
+              max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_eligible_queued_jobs[5m])) > 0
+                and on (runner, runner_id) max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_online[5m])) == 1
+                and on (runner, runner_id) max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_disabled[5m])) == 0
+                and on (runner, runner_id) max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_running_jobs[5m])) == 0
+            )
+            and on () (ci_runner:gitea_status_age_seconds < 300)
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "CI runner {{ $labels.runner }} is idle while {{ $value }} job(s) it can run wait"
+            description: >-
+              Gitea shows {{ $labels.runner }} (id {{ $labels.runner_id }}) online, not paused and running
+              nothing, while queued jobs it carries the labels for have waited for 15 minutes. It polls but
+              takes no work. Restart it in a job gap (`sudo systemctl restart gitea-act-runner`) and read
+              `journalctl -u gitea-act-runner` for fetch errors.
+
+        # Holding one job past act_runner's own cap (gitea_runner_job_timeout 4h30m) + 15 min: the job
+        # should have been killed, so the runner is wedged and its capacity of 1 is gone. Same 17100 s as
+        # CIRunnerDrainStuck.
+        - alert: CIRunnerJobStuck
+          expr: >-
+            max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_oldest_running_job_seconds[5m])) > 17100
+              and on () (ci_runner:gitea_status_age_seconds < 300)
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "CI runner {{ $labels.runner }} has run one job for {{ $value | humanizeDuration }}"
+            description: >-
+              A job on {{ $labels.runner }} (id {{ $labels.runner_id }}) has been in progress for longer than
+              the 4h30m job timeout plus 15 minutes, so act_runner did not stop it and the runner takes no
+              other work. Cancel the job in Gitea, then check `journalctl -u gitea-act-runner` on the VM.
+
+        # Paused in Gitea while its VM runs and work it could take waits. cloud-power pauses the cloud runners
+        # before an OFF and releases them after the wake; a pause that outlasts the VM being up by 2h is a
+        # stuck release, or an operator pause nobody lifted. A deliberate pause with the VM left
+        # running needs a silence, or the runner on ci_runner:quarantined with its VM stopped.
+        - alert: CIRunnerPausedWhileJobsQueued
+          expr: >-
+            (
+              max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_disabled[5m])) == 1
+                and on (runner, runner_id) max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_eligible_queued_jobs[5m])) > 0
+            )
+            and on (runner) label_replace(up{job=~"ci-runner-node|ci-runner-cloud"} == 1, "runner", "$1", "nodename", "(.+)")
+            and on () (ci_runner:gitea_status_age_seconds < 1800)
+          for: 2h
+          labels: { severity: warning }
+          annotations:
+            summary: "CI runner {{ $labels.runner }} is paused in Gitea while jobs it can run wait"
+            description: >-
+              {{ $labels.runner }} (id {{ $labels.runner_id }}) is disabled in Gitea, its VM is up, and queued
+              jobs it could take have waited through 2 hours of it. For a cloud-ci runner, check the cloud-power
+              phase (`kubectl --context admin@ai -n cloud-power logs deploy/cloud-power`); otherwise resume it
+              in Gitea (Site/Org settings, Actions, Runners) or quarantine it properly.
+
+        # Two Gitea rows under one name: a rebuilt runner registered anew and the old row stayed. The
+        # preflight (scripts/check-ci-runners.py) fails closed on it, and the watchdog's loss correlation
+        # keys on the id. Delete the offline row.
+        - alert: CIRunnerDuplicateRegistration
+          expr: >-
+            count by (runner) (max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_online[5m]))) > 1
+              and on () (ci_runner:gitea_status_age_seconds < 1800)
+          for: 1h
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $value }} Gitea runner registrations are named {{ $labels.runner }}"
+            description: >-
+              More than one org runner is registered as {{ $labels.runner }}. Keep the one that is online
+              and delete the others in Gitea (Org settings, Actions, Runners).
+
+        # Registered, offline, watched by no scrape job and not quarantined: the VM was retired or rebuilt
+        # under another name and the registration was left behind. 24h, so a runner briefly between its
+        # Endpoints edit and its first boot does not fire. Quarantined runners are excluded by name.
+        - alert: CIRunnerOrphanRegistration
+          expr: >-
+            (
+              ci_runner:gitea_online:max == 0
+                unless on (nodename) up{job=~"ci-runner-node|ci-runner-cloud"}
+                unless on (nodename) ci_runner:quarantined
+            )
+            and on () (ci_runner:gitea_status_age_seconds < 1800)
+          for: 24h
+          labels: { severity: warning }
+          annotations:
+            summary: "Gitea runner {{ $labels.nodename }} is registered, offline and unmonitored"
+            description: >-
+              {{ $labels.nodename }} is an org runner in Gitea, offline, in no scrape job and not on the
+              quarantine list (ci_runner:quarantined in ci-runners-gitea-rules.yaml). Either delete the
+              registration (a retired runner) or bring the runner back with its Endpoints address. If it
+              is deliberately out of the pool, add it to the quarantine list with the reason.
+
+        # A quarantined runner is online again: its VM was started without lifting the quarantine. It takes
+        # jobs, and the reason it was pulled (for cloud-ci-9, memory that corrupted builds) still holds.
+        - alert: CIRunnerQuarantinedOnline
+          expr: >-
+            ci_runner:quarantined
+              and on (nodename) (ci_runner:gitea_online:max == 1)
+              and on () (ci_runner:gitea_status_age_seconds < 300)
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "Quarantined runner {{ $labels.nodename }} is online in Gitea and can take jobs"
+            description: >-
+              {{ $labels.nodename }} is quarantined ({{ $labels.reason }}) but polls Gitea again, so it can
+              be handed jobs. Pause it in Gitea now. Lift the quarantine only through
+              ci-runners-gitea-rules.yaml, together with its Endpoints address.
+
+        # ---- the pool ----
+        # Queued jobs that no online, enabled runner carries every label for: a label nobody has (a typo,
+        # a GitHub-hosted label like ubuntu-latest), or every runner that has it offline or paused
+        # (workbricks-push lives only on ci-runner-3/-6). Only ORG runners are compared (the watchdog lists
+        # no other kind): a job that only a repo-scoped or instance-level runner can take counts too. The
+        # description says so; such a job is a false positive, to be silenced naming its runner.
+        - alert: CIJobsQueuedNoRunnerCanTake
+          expr: >-
+            max(last_over_time(ci_rerun_watchdog_unschedulable_queued_jobs[5m])) > 0
+              and on () (ci_runner:gitea_status_age_seconds < 300)
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $value }} queued CI job(s) have no online org runner with their labels"
+            description: >-
+              For 30 minutes, queued org jobs have asked for a label set that no online, unpaused org runner
+              carries, so they will wait forever. Find them in Gitea (Org, Actions, status queued) and
+              compare their runs-on with the labels of the runners: a wrong label in a workflow, or the only
+              runners that carry it offline or paused. Only org runners are compared: a job meant for a
+              repo-scoped or instance-level runner counts here too.
+
+        # CI is down: jobs wait and not one runner is online and unpaused. The 24/7 ci-runner pool keeps
+        # this silent while the cloud pool is off. Pages (critical; the owner confirmed it on 2026-12-27).
+        - alert: CIRunnerPoolDown
+          expr: >-
+            max(last_over_time(ci_rerun_watchdog_queued_jobs[5m])) > 0
+              and on () (sum(ci_runner:gitea_schedulable:max) or on () vector(0)) == 0
+              and on () (ci_runner:gitea_status_age_seconds < 300)
+          for: 10m
+          labels: { severity: critical }
+          annotations:
+            summary: "No CI runner is online in Gitea while {{ $value }} job(s) wait"
+            description: >-
+              Gitea reports no org runner online and unpaused, and jobs are queued, so no CI runs at all.
+              Check the ci-runner VMs (`just ping-runners`, `qm status 4101` on ai-node1), Gitea's runner
+              list, and whether every runner was paused (cloud-power, an operator).
+
+        # ---- the input itself ----
+        # The watchdog runs but has not completed a runner observation for 10 minutes: Gitea's org runner
+        # or jobs API fails for it (runner_observe_errors_total{stage}, ci_rerun_watchdog_errors_total
+        # {stage="runners"}). Every rule above is gated off meanwhile (the slow ones after 30 minutes), so
+        # this is a blind spot, not noise. It reads 2 hours back, so a watchdog that stopped exporting the
+        # gauge still shows here; past that, CIRunnerStatusMissing or CIRerunWatchdogMissing take over.
+        - alert: CIRunnerStatusStale
+          expr: time() - max(last_over_time(ci_rerun_watchdog_runners_observed_timestamp_seconds[2h])) > 600
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "Gitea runner status is {{ $value | humanizeDuration }} old: the stale-runner alerts are blind"
+            description: >-
+              ci-rerun-watchdog has not completed an observation of the org runners and jobs for over 10
+              minutes, so the alerts in ci-runners-gitea-rules.yaml cannot fire. Read `kubectl --context
+              admin@ai -n ci-rerun-watchdog logs deploy/ci-rerun-watchdog | grep -E 'runner status|scan
+              aborted'`.
+        # The watchdog's scans are scraped, but it has never published the observation: a pod older than
+        # this rule file (the image has not rolled), or every observation failing since it started. The
+        # watchdog being down altogether is CIRerunWatchdogMissing's (ci-rerun-watchdog-rules.yaml).
+        - alert: CIRunnerStatusMissing
+          expr: >-
+            absent(ci_rerun_watchdog_runners_observed_timestamp_seconds)
+              and on () count(ci_rerun_watchdog_last_scan_timestamp_seconds) > 0
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "ci-rerun-watchdog publishes no Gitea runner status: the stale-runner alerts are blind"
+            description: >-
+              ci-rerun-watchdog is scraped but exports no ci_rerun_watchdog_runners_observed_timestamp_seconds,
+              so no alert in ci-runners-gitea-rules.yaml can fire. Either the pod runs an app.py older than
+              the runner-status export (check the ci-rerun-watchdog-app ConfigMap hash on the Deployment),
+              or every observation fails (ci_rerun_watchdog_runner_observe_errors_total by stage).

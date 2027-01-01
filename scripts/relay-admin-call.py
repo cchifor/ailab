@@ -11,6 +11,12 @@ OPs (the allowlist; nothing else is reachable):
     me                                  the signed-in actor (name, role)
     list-installations                  GET  /api/infrastructure/installations
     get-installation ID                 GET  /api/infrastructure/installations/ID
+    list-fleets                         GET  /api/fleets: the fleets that are not deleted, each reduced to
+                                        FLEET_FIELDS and its agents to FLEET_AGENT_FIELDS (ids, names, states, times
+                                        and the hub's own words about a state, `blockers` and `detail`; never a
+                                        task, an instruction or a message)
+    fleet-options                       GET  /api/fleets/options: where a new fleet can be made now. Each
+                                        installation's id, name, free places and the ids and names of its templates
     enrollment-token ID [--ttl S]       POST /api/infrastructure/installations/ID/enrollment-token
                                         (new operationId each time; ONLY the raw token goes to stdout)
     list-agent-keys [--match TEXT]      GET  /api/agent-keys, each key reduced to KEY_FIELDS (the list
@@ -95,6 +101,35 @@ OPs (the allowlist; nothing else is reachable):
                                         other outcome, a 4xx included, may still complete (running, or deferred to
                                         Relay's settlement sweep): stop and read the inventory and
                                         cluster_agent_operations before a rerun. It cannot be undone
+    approve-host ID --expect-name NAME --expect-revision N --expect-account ACCOUNT --expect-sockets default
+                 --owner-decision KEY
+                                        Fleet's Approve of ONE waiting host. This is the ONLY approval the tool can
+                                        make, and only for the names the APPROVE_DECISIONS entry KEY lists, with the
+                                        account of these hosts, while the entry is `granted` and before its
+                                        `notAfter`: anything else is refused before a request is sent, and without
+                                        an entry every host is. GET /api/connectors: exactly one host has ID, with
+                                        exactly NAME, revision N, access_state `pending`, an expires_at that is at
+                                        least a minute to come, revoked true (as every waiting host has it),
+                                        lifecycle_owner `external`, owner_id null, connect_origin `anonymous` (no
+                                        connect code is bound to this request), and metadata with ACCOUNT, scope
+                                        `account` and the expected sockets (`default` is [""], the default socket). A
+                                        missing field refuses, and so does a malformed row of any other host, or
+                                        another host with this name that is approved already. Then ONE POST
+                                        /api/connectors/ID/authorize {revision}, never repeated, and GET again
+                                        whatever the answer was: done only when the host reads approved, not
+                                        revoked, at revision N+1, everything else above but the expiry the same, and
+                                        every other host is unchanged. The host may connect at once, so its
+                                        last_seen, online, health and version are not judged. Exit 6 when it was
+                                        sent and this is not what is known afterwards (the hub refused it, the
+                                        read-back shows something else, or it failed): read, do not send again. The
+                                        report also lists the other hosts with this name and their state.
+                                        A host's approval stays valid when the approver's membership is gone. A
+                                        grant, a creation policy and a delegation do not: Relay checks their approver
+                                        again at every use (`approver_invalid`), so they stay out of this tool
+
+Exit codes: 0 done; 1 a plain GET that is not 200, or an exception that is not this tool's own; 2 refused, or not
+confirmed; 6 approve-host was sent and is not confirmed; 4 the logout did not close the session (only when nothing else
+failed).
 
 Flow: Relay /api/auth/oidc -> Keycloak login form (#kc-form-login) -> Relay /api/auth/callback ->
 relay_session (memory only) -> /api/auth/me must say role admin -> the OP -> POST /api/auth/logout
@@ -107,11 +142,14 @@ from __future__ import annotations
 
 import argparse
 import html
+import http.client
 import http.cookiejar
 import json
 import math
+import os
 import re
 import sys
+import traceback
 import urllib.error
 import urllib.parse
 import time
@@ -129,12 +167,22 @@ UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 # no secret; the projection keeps the output to what picking and checking a key needs.
 KEY_FIELDS = ("id", "name", "prefix", "source", "state", "principalName", "role", "reportedHost",
               "reportedHarness", "createdAt", "activatedAt", "lastUsedAt", "expiresAt", "revokedAt", "revokedBy")
+# What list-fleets and fleet-options print (packages/contracts/fleets.ts FleetView, FleetAgentView, FleetOptions).
+FLEET_FIELDS = ("id", "name", "state", "installationId", "installation", "templateId", "template", "agentLimit",
+                "available", "blockers", "observedAt")
+FLEET_AGENT_FIELDS = ("id", "name", "state", "templateId", "template", "generation", "workerId", "runDeadline",
+                      "detail", "observedAt")
 RECENT_USE_S = 24 * 3600  # revoke-agent-key refuses a key used more recently unless --allow-recently-used
 OBSERVED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")  # the hub's exact microsecond text
 
 
 class Fail(Exception):
-    pass
+    rc = 2
+
+
+class NotConfirmed(Fail):
+    """approve-host was sent, and what is known afterwards is not the approval it asked for."""
+    rc = 6
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -258,6 +306,29 @@ def redact(o):
     return o
 
 
+def some(row, fields) -> dict:
+    """These fields of a row. One that is not an object is refused: a list with a hole in it is no evidence."""
+    if not isinstance(row, dict):
+        raise Fail("a row of the hub's answer is no object")
+    return {f: row.get(f) for f in fields}
+
+
+def list_fleets(c: Client) -> list[dict]:
+    st, out = c.api("GET", "/api/fleets")
+    if st != 200 or not isinstance(out, list) or not all(isinstance(f, dict) and isinstance(f.get("agents"), list) for f in out):
+        raise Fail(f"GET /api/fleets: HTTP {st}, or not a list of fleets with their agents")
+    return [{**some(f, FLEET_FIELDS), "agents": [some(a, FLEET_AGENT_FIELDS) for a in f["agents"]]} for f in out]
+
+
+def fleet_options(c: Client) -> list[dict]:
+    st, out = c.api("GET", "/api/fleets/options")
+    sites = out.get("installations") if isinstance(out, dict) else None
+    if st != 200 or not isinstance(sites, list) or not all(isinstance(s, dict) and isinstance(s.get("templates"), list) for s in sites):
+        raise Fail(f"GET /api/fleets/options: HTTP {st}, or not a list of installations with their templates")
+    return [{**some(s, ("id", "name", "available", "capacity")), "templates": [some(t, ("id", "name")) for t in s["templates"]]}
+            for s in sites]
+
+
 def key_view(k) -> dict:
     return {f: k.get(f) for f in KEY_FIELDS} if isinstance(k, dict) else {}
 
@@ -325,11 +396,11 @@ def revoke_key(c: Client, key_id: str, name: str, host: str | None, allow_recent
         if st != 200 or not isinstance(out, dict) or out.get("keyId") != key_id:
             report["delete"]["unexpected"] = True  # reported; the read-back still decides
     except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the DELETE may have committed
-        report["delete"] = {"status": None, "error": f"{type(e).__name__}: {e}"[:200]}
+        report["delete"] = {"status": None, "error": _failure(e)}
     try:
         after = next((k for k in list_keys(c) if k.get("id") == key_id), None)
     except Exception as e:  # noqa: BLE001
-        report.update(after=None, revoked=None, readBackError=f"{type(e).__name__}: {e}"[:200])
+        report.update(after=None, revoked=None, readBackError=_failure(e))
         return report
     report["after"] = after
     report["revoked"] = bool(after) and after.get("state") == "revoked" and bool(after.get("revokedAt"))
@@ -342,7 +413,18 @@ def _call(c: Client, method: str, path: str, payload: dict | None = None) -> dic
         st, out = c.api(method, path, payload)
         return {"status": st, "body": redact(out)}
     except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the change may have committed
-        return {"status": None, "error": f"{type(e).__name__}: {e}"[:200]}
+        return {"status": None, "error": _failure(e)}
+
+
+def _failure(e: Exception) -> str:
+    """How every report and every line names an exception. A network failure (OSError: a timeout, a reset, a URLError; and
+    IncompleteRead) and this tool's own (Fail): the type and the words. Any other: the type and the place, which is the last
+    line of this file that it came through, such as `KeyError (relay-admin-call.py:512)`."""
+    if isinstance(e, (OSError, http.client.IncompleteRead, Fail)):
+        return f"{type(e).__name__}: {e}"[:200]
+    here = _failure.__code__.co_filename
+    lines = [line for frame, line in traceback.walk_tb(e.__traceback__) if frame.f_code.co_filename == here]
+    return type(e).__name__ + (f" ({os.path.basename(here)}:{lines[-1]})" if lines else "")
 
 
 def _read_back(fn):
@@ -350,7 +432,7 @@ def _read_back(fn):
     try:
         return fn(), None
     except Exception as e:  # noqa: BLE001
-        return None, f"{type(e).__name__}: {e}"[:200]
+        return None, _failure(e)
 
 
 # ---- holder observation (Relay v0.25.5: server/agent-sessions/holder-observation.ts) ----
@@ -625,6 +707,20 @@ REMOVE_NS = uuid.UUID("0b6f3c1e-5d0a-4c0e-9a51-1003c1a5a9e1")
 # What remove-cluster-agent prints of a ClusterAgentView (lifecycle.ts agentRows); each value is checked for its shape.
 CLUSTER_AGENT_FIELDS = ("workerId", "name", "state", "removed", "holdsStorage", "pendingOperationIds", "deletedAt",
                         "leaseExpiresAt", "slot")
+# Owner decisions approve-host --owner-decision accepts, each with the exact names of the hosts it lets this tool
+# approve; nothing else is approvable, so while there is none this tool approves no host. They are apart from
+# OWNER_DECISIONS on purpose: delete-host and batch-delete-hosts accept every key of that one. An entry has `text` (the
+# owner's words, or the act of theirs that it rests on, and when), `hosts` (the exact names), `account` (the one their
+# connectors run as), `granted` and `notAfter`. It approves only while `granted` is true, and only until `notAfter`:
+# without either it approves nothing. It is taken out once all its hosts are approved; docs/runbooks/relay.md says what
+# was approved this way.
+APPROVE_DECISIONS: dict[str, dict] = {}
+APPROVE_MARGIN_S = 60  # approve-host refuses a request that ends sooner: this clock may be behind the hub's
+APPROVE_SOCKETS = {"default": [""]}  # --expect-sockets: metadata.sockets of a request for the default socket only
+APPROVE_FIELDS = ("id", "name", "access_state", "revoked", "revision", "lifecycle_owner", "owner_id", "requested_at",
+                  "expires_at", "decided_at", "last_seen", "online")
+APPROVE_META_FIELDS = ("version", "platform", "scope", "account")
+APPROVE_BODY_FIELDS = (*DELETE_BODY_FIELDS, "id", "name", "access_state", "revoked", "revision")
 
 
 def iso_epoch(v) -> float | None:
@@ -987,7 +1083,7 @@ def delete_host(c: Client, hid: str, name: str, revision: int, last_seen: str | 
         # deleteHost answers exactly {ok: true} (host-decisions.ts); judged on the whole answer, before the reduction
         report["deleteOk"] = st == 200 and isinstance(out, dict) and set(out) == {"ok"} and out["ok"] is True
     except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the DELETE may have committed
-        report.update(status=None, deleteOk=False, error=f"{type(e).__name__}: {e}"[:200])
+        report.update(status=None, deleteOk=False, error=_failure(e))
     ids, err = _read_back(lambda: {h["id"] for h in list_hosts_raw(c)})
     if err:
         report.update(deleted=None, readBackError=err)
@@ -996,6 +1092,163 @@ def delete_host(c: Client, hid: str, name: str, revision: int, last_seen: str | 
     report["otherHosts"] = {"before": len(others), "after": len(ids - {hid}),
                             "missing": sorted(others - ids), "added": sorted(ids - others - {hid})}
     report["otherHostsUnchanged"] = not report["otherHosts"]["missing"] and not report["otherHosts"]["added"]
+    return report
+
+
+def approval_decision_refusal(decision: str, name: str, account: str, now: float | None = None) -> str | None:
+    """Why the owner decision does not let this tool approve a host of this name and account now, or None. Needs no
+    request."""
+    if not APPROVE_DECISIONS:
+        return "no owner decision names a host now, so this tool approves none; an administrator does it in Fleet"
+    entry = APPROVE_DECISIONS.get(decision)
+    if entry is None:
+        return "unknown owner decision"
+    if name not in entry["hosts"]:
+        return f"the owner decision names {' and '.join(entry['hosts'])}, not {name!r}"
+    if account != entry["account"]:
+        return f"the account of these hosts is {entry['account']!r}, not {account!r}"
+    if entry.get("granted") is not True:
+        return "the owner decision is not recorded as granted: nothing is approved under it"
+    ends = iso_epoch(entry.get("notAfter"))
+    if ends is None:
+        return "the owner decision has no notAfter that can be read: nothing is approved under it"
+    if (time.time() if now is None else now) >= ends:
+        return f"the owner decision ended at {entry['notAfter']}"
+    return None
+
+
+def approval_view(h: dict | None) -> dict | None:
+    """What approve-host prints of a host: scalars, the kind of its connect origin (never who made a connect code) and
+    the few metadata fields it checks or reports."""
+    if h is None:
+        return None
+    meta = h.get("metadata") if isinstance(h.get("metadata"), dict) else {}
+    origin, sockets = h.get("connect_origin"), meta.get("sockets")
+    text = isinstance(sockets, list) and all(isinstance(s, str) for s in sockets)
+    return {**{f: _scalar(h.get(f)) for f in APPROVE_FIELDS},
+            "connect_origin": _scalar(origin.get("kind") if isinstance(origin, dict) else origin),
+            "meta": {**{f: _scalar(meta.get(f)) for f in APPROVE_META_FIELDS},
+                     "sockets": sockets if text else _scalar(sockets)}}
+
+
+def approval_mismatch(h: dict | None, want: dict) -> list[str]:
+    """Where a host's row differs from `want` (field -> exact value; `metadata.X` is a metadata field). A field the row
+    does not have differs from everything, null included."""
+    if h is None:
+        return ["the hub lists no host with this ID"]
+    meta = h.get("metadata") if isinstance(h.get("metadata"), dict) else {}
+    found = []
+    for field, value in want.items():
+        row, key = (meta, field[len("metadata."):]) if field.startswith("metadata.") else (h, field)
+        if key not in row:
+            found.append(f"{field} is missing")
+        elif type(row[key]) is not type(value) or row[key] != value:  # 1 is not true
+            shown = row[key].get("kind") if field == "connect_origin" and isinstance(row[key], dict) else row[key]
+            found.append(f"{field} is {_show(shown)}, not {value!r}")
+    return found
+
+
+def approval_expiry(h: dict | None, now: float) -> list[str]:
+    """Why the request is not one that still waits. The hub approves an unexpired request only (`authorizable` in
+    server/host-decisions.ts), and one without an expiry counts as expired there too. It judges by its own clock: what
+    ends within APPROVE_MARGIN_S is refused here, where nothing is sent yet."""
+    if h is None:
+        return []  # approval_mismatch has said it
+    if "expires_at" not in h:
+        return ["expires_at is missing"]
+    ends = iso_epoch(h["expires_at"])
+    return [] if ends is not None and ends - now >= APPROVE_MARGIN_S else [
+        f"expires_at is {_show(h['expires_at'])}, not a time at least {APPROVE_MARGIN_S} s from now"]
+
+
+def approval_hosts(c: Client, hid: str) -> dict[str, dict]:
+    """The hosts by ID. list_hosts_raw has refused a list with a row that lacks its id, name, access_state, revision,
+    lifecycle_owner or metadata (_host_row_ok), and it does not look at the form of every field that the hub sends of a
+    host (hostColumns, lifecycle_owner, connect_origin): here they must have it too, for every host but HID, which
+    approve_host compares value by value. Not in list_hosts_raw: the other OPs do not read these fields, and take a row
+    without them."""
+    hosts = {}
+    for h in list_hosts_raw(c):
+        i, owner, ends, origin = h.get("id"), h.get("owner_id", ""), h.get("expires_at", ""), h.get("connect_origin")
+        right = {
+            "id": isinstance(i, str),
+            "name": isinstance(h.get("name"), str),
+            "access_state": h.get("access_state") in ("pending", "approved", "blocked", "expired"),
+            "revoked": isinstance(h.get("revoked"), bool),
+            "lifecycle_owner": h.get("lifecycle_owner") in ("external", "relay-environment"),
+            "owner_id": owner is None or isinstance(owner, str) and UUID_RE.fullmatch(owner) is not None,
+            "expires_at": ends is None or iso_epoch(ends) is not None,
+            "connect_origin": isinstance(origin, dict) and isinstance(origin.get("kind"), str),
+            "metadata": isinstance(h.get("metadata"), dict),
+        }
+        if i != hid and not all(right.values()):
+            raise Fail(f"GET /api/connectors: the row of host {i} lacks the hub's form of "
+                       + ", ".join(f for f, ok in right.items() if not ok))
+        hosts[i] = h
+    return hosts
+
+
+def _standing(h: dict) -> dict:
+    """What must not change of a host nobody approved here. Not last_seen, online, health or metadata, which a running
+    connector writes all the time, and not the revision of a Relay environment's host, which every lease renewal
+    raises. A field that is not there is not null (approval_hosts has refused such a row)."""
+    fields = ("name", "access_state", "revoked", "owner_id", "lifecycle_owner")
+    return {f: h.get(f, "missing") for f in (*fields, *(("revision",) if h.get("lifecycle_owner") == "external" else ()))}
+
+
+def approve_host(c: Client, hid: str, name: str, revision: int, account: str, sockets: list[str],
+                 decision: str, now: float | None = None) -> dict:
+    """Refuses before sending (Fail), or sends ONE POST pinned to the reviewed revision and returns a report whose
+    `approved` is True, False, or None when the read-back failed. The read-back decides whatever the hub answered, with
+    one exception: after a 4xx the hub did not take this approval, so another one is not reported as this one. It never
+    raises once the POST is sent, and never sends it twice."""
+    why = approval_decision_refusal(decision, name, account, now)
+    if why:
+        raise Fail(f"approve-host: refused, nothing sent: {why}")
+    # Every change of a request's name, account, scope, sockets, owner or connect code raises its revision, and the hub
+    # takes the POST for exactly this revision only, so one read right before it is enough.
+    same = {"name": name, "lifecycle_owner": "external", "owner_id": None, "connect_origin": {"kind": "anonymous"},
+            "metadata.account": account, "metadata.scope": "account", "metadata.sockets": sockets}
+    hosts = approval_hosts(c, hid)
+    # The decision covers one host for each name, so an approved one refuses, also offline: the old entry of a machine
+    # that was set up anew reads approved until an administrator blocks it. Waiting, expired and blocked ones do not.
+    twins = [h for i, h in hosts.items() if h.get("name") == name and i != hid]
+    report: dict = {"op": "approve-host", "ownerDecision": decision, "sent": False,
+                    "before": approval_view(hosts.get(hid)),
+                    "sameName": [{f: _scalar(h.get(f)) for f in ("id", "access_state", "online", "last_seen")}
+                                 for h in twins]}
+    # `revoked` is true on every waiting host: the hub stores a request that way (server/access.ts), an approval ends it
+    wrong = approval_mismatch(hosts.get(hid), {"access_state": "pending", "revoked": True, "revision": revision, **same})
+    wrong += approval_expiry(hosts.get(hid), time.time() if now is None else now)
+    wrong += [f"another host with this name, {h.get('id')}, is approved" for h in twins if h.get("access_state") == "approved"]
+    if wrong:
+        e = Fail("approve-host: refused, nothing sent: " + "; ".join(wrong))
+        e.report = report  # main prints what the hub showed, so the operator can look
+        raise e
+    report["sent"] = True
+    try:
+        st, out = c.api("POST", f"/api/connectors/{hid}/authorize", {"revision": revision})
+        report.update(status=st, body={k: _scalar(out[k]) for k in APPROVE_BODY_FIELDS if k in out}
+                      if isinstance(out, dict) else type(out).__name__)
+    except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the approval may have committed
+        report.update(status=None, error=_failure(e))
+    after, err = _read_back(lambda: approval_hosts(c, hid))
+    if err:
+        report.update(approved=None, readBackError=err)
+        return report
+    report["after"] = approval_view(after.get(hid))
+    wrong = approval_mismatch(after.get(hid), {"access_state": "approved", "revoked": False, "revision": revision + 1,
+                                               **same})
+    if 400 <= (report["status"] or 0) < 500:
+        wrong.insert(0, "the hub refused the approval")
+    report.update(approved=not wrong, notAsWanted=wrong)
+    before_others, others = ({i: _standing(h) for i, h in m.items() if i != hid} for m in (hosts, after))
+    report["otherHosts"] = {
+        "before": len(before_others), "after": len(others),
+        "missing": sorted(set(before_others) - set(others)), "added": sorted(set(others) - set(before_others)),
+        "changed": {i: sorted(f for f in {**b, **others[i]} if b.get(f) != others[i].get(f))
+                    for i, b in sorted(before_others.items()) if i in others and b != others[i]}}
+    report["otherHostsUnchanged"] = not any(report["otherHosts"][k] for k in ("missing", "added", "changed"))
     return report
 
 
@@ -1124,7 +1377,7 @@ def remove_cluster_agent(c: Client, worker: str, name: str, installation: str, d
         try:
             why = worker_refusal(c, worker, name, installation, now_ms, rows[0].get("environmentId"))
         except Exception as ex:  # noqa: BLE001 - nothing sent yet: refuse, and keep the list's row in the report
-            why = f"the worker view could not be read ({type(ex).__name__})"
+            why = f"the worker view could not be read: {_failure(ex)}"
     if why:
         e = Fail(f"remove-cluster-agent: refused, nothing sent: {why}")
         e.report = report  # main prints what the list showed, so the operator can look
@@ -1137,7 +1390,7 @@ def remove_cluster_agent(c: Client, worker: str, name: str, installation: str, d
                       answer=cluster_agent_view(out) if mine else
                       ({"code": _scalar(out.get("code"))} if isinstance(out, dict) else type(out).__name__))
     except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the Remove may have committed
-        report.update(status=None, accepted=False, error=f"{type(e).__name__}: {e}"[:200])
+        report.update(status=None, accepted=False, error=_failure(e))
     after, err = _read_back(lambda: cluster_agent_rows(c, installation, worker))
     if err:
         report.update(removed=None, readBackError=err)
@@ -1158,6 +1411,8 @@ def main() -> int:
     sub = p.add_subparsers(dest="op", required=True)
     sub.add_parser("me")
     sub.add_parser("list-installations")
+    sub.add_parser("list-fleets")
+    sub.add_parser("fleet-options")
     g = sub.add_parser("get-installation"); g.add_argument("id")
     t = sub.add_parser("enrollment-token"); t.add_argument("id"); t.add_argument("--ttl", type=int, default=900)
     lk = sub.add_parser("list-agent-keys"); lk.add_argument("--match")
@@ -1187,6 +1442,11 @@ def main() -> int:
     ra.add_argument("--expect-name", required=True); ra.add_argument("--installation", required=True)
     ra.add_argument("--owner-decision", required=True, choices=sorted(REMOVE_DECISIONS),
                     help="the owner decision that names this agent (REMOVE_DECISIONS)")
+    ah = sub.add_parser("approve-host"); ah.add_argument("id"); ah.add_argument("--expect-name", required=True)
+    ah.add_argument("--expect-revision", type=int, required=True); ah.add_argument("--expect-account", required=True)
+    ah.add_argument("--expect-sockets", required=True, choices=sorted(APPROVE_SOCKETS))
+    ah.add_argument("--owner-decision", required=True,  # without `choices`: approval_decision_refusal says it in words
+                    help="the owner decision that names this host (APPROVE_DECISIONS)")
     a = p.parse_args()
     if getattr(a, "id", None) is not None and not UUID_RE.fullmatch(a.id):
         p.error("ID must be a lowercase UUID")
@@ -1215,19 +1475,27 @@ def main() -> int:
             p.error("--expect-revision must be positive")
         if a.expect_last_seen != "null" and iso_epoch(a.expect_last_seen) is None:
             p.error("--expect-last-seen must be the exact timestamp list-hosts printed (ISO 8601 with a zone), or null")
+    if a.op == "approve-host":
+        if a.expect_revision < 1:
+            p.error("--expect-revision must be positive")
+        why = approval_decision_refusal(a.owner_decision, a.expect_name, a.expect_account)
+        if why:  # before the login: no request at all is sent for a host the decision does not name
+            p.error(f"approve-host: refused, nothing sent: {why}")
     password = sys.stdin.readline().rstrip("\r\n")
     if not password:
         p.error("password expected on stdin")
 
     c = Client(a.relay)
-    rc = 0
+    rc, lost = 0, ""
     try:
         login(c, a.username, password)
         password = ""
         if a.op == "enrollment-token":
             op_id = str(uuid.uuid4())
+            lost = "; the answer is lost, so a token may have been issued: a new call takes a new operation id"
             st, out = c.api("POST", f"/api/infrastructure/installations/{a.id}/enrollment-token",
                             {"operationId": op_id, "enrollmentTtlSeconds": a.ttl})
+            lost = ""
             print(json.dumps({"status": st, "operationId": op_id, "receipt": redact(out)}), file=sys.stderr)
             # The reissue route answers 200 (approve answers 201). A replay returns the stored receipt,
             # whose token is null: only a fresh (replayed=false) receipt carries the token, once.
@@ -1236,6 +1504,10 @@ def main() -> int:
                 raise Fail(f"enrollment-token: HTTP {st}, no fresh token (a retry must use a NEW operationId)")
             sys.stdout.write(tok)
             sys.stdout.flush()
+        elif a.op == "list-fleets":
+            print(json.dumps({"status": 200, "fleets": list_fleets(c)}, indent=1))
+        elif a.op == "fleet-options":
+            print(json.dumps({"status": 200, "installations": fleet_options(c)}, indent=1))
         elif a.op == "list-agent-keys":
             keys = [k for k in list_keys(c) if not a.match or key_matches(k, a.match)]
             print(json.dumps({"status": 200, "count": len(keys), "keys": keys}, indent=1))
@@ -1269,6 +1541,24 @@ def main() -> int:
             if not out["otherHostsUnchanged"]:
                 raise Fail("delete-host: the host is gone, but other hosts changed meanwhile: "
                            f"{json.dumps(out['otherHosts'])}. Stop and look before the next deletion")
+        elif a.op == "approve-host":
+            try:
+                out = approve_host(c, a.id, a.expect_name, a.expect_revision, a.expect_account,
+                                   APPROVE_SOCKETS[a.expect_sockets], a.owner_decision)
+            except Fail as e:
+                if getattr(e, "report", None) is not None:  # a refusal: what the hub showed, nothing was sent
+                    print(json.dumps(e.report, indent=1))
+                raise
+            print(json.dumps(out, indent=1))  # before, the hub's answer and the read-back, whatever happened
+            sent = f"approve-host: the approval was sent ({out.get('status') or out.get('error')})"
+            look = f"Do not send it again; read the host with list-hosts --match {a.id}"
+            if out["approved"] is None:
+                raise NotConfirmed(f"{sent} but the read-back failed: state UNKNOWN. {look}")
+            if not out["approved"]:
+                raise NotConfirmed(f"{sent} and is not confirmed: {'; '.join(out['notAsWanted'])}. {look}")
+            if not out["otherHostsUnchanged"]:
+                raise NotConfirmed("approve-host: the host is approved, but other hosts changed meanwhile: "
+                                   f"{json.dumps(out['otherHosts'])}. Stop and look before the next approval")
         elif a.op == "remove-cluster-agent":
             try:
                 out = remove_cluster_agent(c, a.id, a.expect_name, a.installation, a.owner_decision)
@@ -1339,10 +1629,16 @@ def main() -> int:
             print(json.dumps({"status": st, "body": redact(out)}, indent=1))
             rc = 0 if st == 200 else 1
     except Fail as e:
-        print(f"relay-admin-call: {e}", file=sys.stderr)
-        rc = 2
+        print(f"relay-admin-call: {e}{lost}", file=sys.stderr)
+        rc = e.rc
+    except Exception as e:  # noqa: BLE001
+        print(f"relay-admin-call: {a.op}: {_failure(e)}{lost}", file=sys.stderr)
+        rc = 1
     finally:
-        msg, closed = logout(c)
+        try:
+            msg, closed = logout(c)
+        except Exception as e:  # noqa: BLE001 - no answer to the logout must not hide what the OP ended with
+            msg, closed = f"logout failed: {_failure(e)}", False
         print(f"relay-admin-call: {msg}", file=sys.stderr)
         if not closed:
             rc = rc or 4  # the operator's DB revoke still deletes the session; the caller must know

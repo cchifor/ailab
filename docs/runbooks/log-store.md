@@ -12,7 +12,8 @@ Loki runs as one pod, `monitoring/loki-0`. Three parts belong to it:
 
 ## Read the logs
 
-In Grafana: Explore, data source Loki. A program that reads needs a rule of its own ("Add a reader").
+In Grafana: Explore, data source Loki. A program that reads needs a rule of its own ("Add a reader"). There is no way in
+from the LAN any more: the node port `loki-lan` and its readers' rule are gone.
 
 ## The attestation
 
@@ -111,7 +112,7 @@ with a stopped pod are not counted.
 ```bash
 kubectl --context admin@ai -n loki-push get externalsecret,certificate,pods
 kubectl --context admin@ai -n loki-push logs -l app.kubernetes.io/name=loki-push-gateway -c caddy --tail=200 | grep '"status":204'   # one per push; user_id is the machine
-ssh c4@192.168.0.24 'sudo journalctl -u alloy -n 20 --no-pager'
+ssh c4@192.168.3.24 'sudo journalctl -u alloy -n 20 --no-pager'
 ```
 
 In Grafana: `count_over_time({host="reviewer-1", job="host-journal"}[5m])`.
@@ -123,7 +124,7 @@ run: `logs` makes the directory and the configuration, `openbao` renders the pas
 Alloy. A host that sends somewhere else is moved only if the gateway answers 401 and the vault gives its password (role
 `journal_ship`); otherwise the shipper stays as it is, the converge says so in one line and goes on with the rest of the
 machine. If a run failed between the two tags, the configuration is new and Alloy was not restarted: run both tags again,
-then `ssh c4@192.168.0.24 'sudo systemctl restart alloy'`.
+then `ssh c4@192.168.3.24 'sudo systemctl restart alloy'`.
 
 `log_store_check_old_door_lines` is the number of lines of the last 10 minutes that carry a host and not the gateway's
 `via`. It is 0 when no such line came (also when a machine sends nothing at all: look for both names in the gateway's log),
@@ -132,20 +133,20 @@ and absent when the check could not count them.
 ### Change a password
 
 ```bash
-ssh c4@192.168.0.24 'sudo systemctl stop alloy'
+ssh c4@192.168.3.24 'sudo systemctl stop alloy'
 openssl rand -hex 24 | tr -d '\n' | bao kv patch -mount=af loki-push/reviewer-1 password=-
 kubectl --context admin@ai -n loki-push annotate externalsecret loki-push-users force-sync="$(date +%s)" --overwrite
-ssh c4@192.168.0.24 'sudo systemctl restart openbao-agent'
+ssh c4@192.168.3.24 'sudo systemctl restart openbao-agent'
 # The kubelet brings the new Secret within about a minute, the reloader loads it within another.
 kubectl --context admin@ai -n loki-push logs -l app.kubernetes.io/name=loki-push-gateway -c reloader --since=5m   # "loaded", twice
-ssh c4@192.168.0.24 'sudo systemctl start alloy'
+ssh c4@192.168.3.24 'sudo systemctl start alloy'
 ```
 
 **The bao agent of the machine renders this password and the reviewer's own credentials.** If the document
 `af/loki-push/<host>` or the grant on it is missing, the agent exits and renders none of them, until a converge
 (`-t logs,openbao`) leaves the password out of its configuration and says so. The next converge after the repair puts it
 back. So change the document with `kv patch`, never delete it, and look at the agent afterwards:
-`ssh c4@192.168.0.24 'systemctl is-active openbao-agent'`.
+`ssh c4@192.168.3.24 'systemctl is-active openbao-agent'`.
 
 ### Add a sender
 
@@ -179,10 +180,14 @@ kubectl --context admin@ai -n monitoring logs -l app.kubernetes.io/name=alloy --
 
 1. Put `loki-lan` back first, while the check still runs: its number `log_store_check_outside_writers` shows that the rule is
    there ("Take the gateway away again", the first paragraph).
-2. Empty `closed_at`, with the check stopped so that it writes no new time. The platform's failure reader then stops relying
-   on the store within about two minutes, not only when the last time has run out.
+2. Empty `closed_at`, with the check stopped so that it writes no new time. Stopped means the Deployment annotated
+   `kustomize.toolkit.fluxcd.io/reconcile=disabled` first, then scaled to 0: without the annotation Flux scales it back up
+   at its next reconcile (a `kubectl patch` of `suspend` on the Kustomization is undone the same way). The platform's
+   failure reader then stops relying on the store within about two minutes, not only when the last time has run out.
 3. Take the gateway away (above), then revert the commit that added the policy. Flux removes the policy, and every caller
-   works as before. A stopped check leaves its namespace, its rights and the ConfigMap behind; the operator's commands
-   remove them after the merge.
+   works as before. The revert also deletes the Flux Kustomization `log-store-check`, and Flux then removes what it
+   applied: the check, its namespace and its rights. The ConfigMap `strive-ailab/failure-source` stays
+   (`prune: disabled`), because the platform's reader mounts it; after step 2 it holds no time. Without step 2 its last
+   time runs out within 30 minutes.
 
 The operator has the commands, also for the case that cannot wait for the merge of the revert.

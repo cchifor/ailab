@@ -1,0 +1,56 @@
+# The Relay agent VM applier, BASE UNIT (docs/runbooks/relay-agent-applier.md): the API tier of the VM-per-agent
+# provider, following ADR 0052 (docs/decisions/0052-in-cluster-pull-applier.md). Three units, in this order:
+#
+#   relay-agent-iac       here: a pair of namespaces per Proxmox token (relay-agent-sdn and relay-agent-vm for the
+#                         workspaces, each with its -controller), ONE tofu-controller instance per pair, runner
+#                         identities, default-deny policies, ESO credential delivery, the OpenBao provision Job
+#   relay-agent-iac-sdn   the SDN workspace (relay-agent-iac-sdn.yaml)
+#   relay-agent-iac-vm    the template and pool workspaces (relay-agent-iac-vm.yaml)
+#
+# SHIPPED SUSPENDED, like the controller it follows, and switched on by a reviewed change after `tofu-controller` runs and its
+# no-op proof has passed (docs/runbooks/tofu-controller.md). The conditions of ADR 0052 are asked before the first workspace, not
+# here (relay-agent-applier.md, "Conditions before a credentialed workspace").
+#
+# NOTHING IS APPLIED TO PROXMOX BY THIS UNIT. No workspace is in it, and every workspace has
+# `approvePlan: ""`: the controller plans, stores the readable plan, and waits for a commit that names that plan and the
+# spec it was made from (scripts/relay_agent_approval.py). While an input is unset:
+#   * site/site-values.yaml is GENERATED (scripts/relay_agent_site.py); an empty Proxmox CIDR is refused by the API
+#     server, and Flux applies nothing of a Kustomization whose dry run fails;
+#   * the provision Job refuses while the signing key name is empty;
+#   * the ExternalSecrets stay not-Ready until the owner bootstrap has written the tokens, and a runner
+#     pod cannot start without the Secrets they render.
+#
+# wait:false, the relay-budget-credentials reasoning: the ExternalSecrets are not-Ready until the owner
+# bootstrap has run, and a not-Ready object must never gate a layer. No decryption: nothing in this tree
+# is a secret, and no SOPS file is added.
+#
+# dependsOn:
+#   infrastructure        the estate convention for a dedicated Kustomization.
+#   tofu-controller       the Terraform CRD, which that unit's chart alone installs: the two instances here are the same
+#                         chart with `crds: Skip` (controller-sdn.yaml, controller-vm.yaml).
+#   external-secrets      the ESO CRDs exist (and, through it, `openbao` is applied).
+#
+# TEARDOWN (runbook, "Teardown"): the VM unit, the SDN unit, then this one. Removing this file is the LAST step, never
+# the first: the namespaces carry kustomize.toolkit.fluxcd.io/prune: disabled, because they hold the state, and the
+# controllers here must still run to finish the workspaces.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: relay-agent-iac
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 5m
+  dependsOn:
+    - name: relay-agent-guards # first of all: that file says why
+    - name: infrastructure
+    - name: tofu-controller
+    - name: external-secrets
+  sourceRef:
+    kind: GitRepository
+    name: relay-agent-verified # signed by the forge: relay-agent-source.yaml
+  path: ./kubernetes/apps/relay-agent-iac
+  prune: true
+  wait: false
+  suspend: false

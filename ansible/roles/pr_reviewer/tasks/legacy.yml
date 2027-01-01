@@ -265,6 +265,17 @@
     to_port: "{{ pr_reviewer_port }}"
     proto: tcp
     comment: reviewbot webhook receiver from LAN
+  tags: [firewall]
+
+- name: Allow the Kubernetes nodes inbound on the reviewbot webhook port
+  community.general.ufw:
+    rule: allow
+    from_ip: "{{ item }}"
+    to_port: "{{ pr_reviewer_port }}"
+    proto: tcp
+    comment: reviewbot webhook receiver from the cluster
+  loop: "{{ pr_reviewer_cluster_cidrs }}"
+  tags: [firewall]
 
 - name: Install the reviewbot unit
   ansible.builtin.template:

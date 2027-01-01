@@ -1,0 +1,52 @@
+# DRAFT (relay VM-per-agent provider, relay issue 1051). This workflow has never run.
+#
+# THE REVIEWED APPROVALS OF VM SITES CAN BE READ BY THE HUB. The hub says only in its log that it cannot use the file, so
+# this says it before the merge: scripts/relay_agent_pairing.py `check`. While pairing by a commit is off it compares the
+# files with each other and asks nobody. Once it is on it also builds kubernetes/apps/apps, as Flux does, and compares what the
+# hub would get with the reviewed file, and runs the hub's own reader, `vm-site-approvals.js check` of the image that
+# kubernetes/apps/apps/relay/relay.yaml pins. Both run in a container without a network.
+#
+# ONE job, no `needs:`, no matrix, no `continue-on-error`, no `|| true`, a timeout, and no secret.
+name: relay-agent-pairing-check
+
+on:
+  pull_request:
+    paths:
+      # Every component, and all of the tree that Flux builds the hub in: a component after ours in the hub's overlay, or a
+      # patch above that overlay, in whatever file it stands, could change what the hub gets.
+      - "kubernetes/components/**"
+      - "kubernetes/apps/relay-agent-pairing/**"
+      - "kubernetes/apps/clusters/ai/relay-agent-pairing.yaml"
+      - "kubernetes/apps/apps/**"
+      - "scripts/relay_agent_pairing.py"
+      - "scripts/relay_agent_pairing_collector.py"
+      - ".gitea/workflows/relay-agent-pairing-check.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "kubernetes/components/**"
+      - "kubernetes/apps/relay-agent-pairing/**"
+      - "kubernetes/apps/clusters/ai/relay-agent-pairing.yaml"
+      - "kubernetes/apps/apps/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-agent-pairing-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  relay-agent-pairing-check:
+    name: relay-agent-pairing-check
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The reviewed approvals are what the hub reads
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml'
+          python3 scripts/relay_agent_pairing.py check --with-the-hub

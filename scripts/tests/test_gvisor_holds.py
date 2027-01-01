@@ -10,8 +10,8 @@
    kubernetes/infra/agent-nodes is below v1.15.0, and whenever that variable is undeclared: there is no
    fallback to talos_version, the pool-wide version, whose bump says nothing about relay-worker-1. That
    default is necessary but not sufficient: it is declared intent, not node state. The lift PR must also
-   cite the live extensions.talos.dev/gvisor label on relay-worker-1 (20261207.1) and gates 1-6 confirmed
-   from a second place (docs/runbooks/talos-upgrade.md); gate 7, the runsc smoke, runs after the lift.
+   cite the live extensions.talos.dev/gvisor label on relay-worker-1 (20261207.1) and gates 1-6 read again
+   on a second path (docs/runbooks/talos-upgrade.md); gate 7, the runsc smoke, runs after the lift.
    Its matchCondition keeps the has() guard and kube-system and flux-system are never matched, so with
    failurePolicy Fail a fault in it cannot refuse Pod creation cluster-wide.
 3. Both are in the agentforge-runtimeclasses Flux unit, which nothing dependsOn, so a failed apply there

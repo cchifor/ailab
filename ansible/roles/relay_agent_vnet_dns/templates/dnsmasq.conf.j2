@@ -1,0 +1,55 @@
+# Managed by ansible (role: relay_agent_vnet_dns). The whole configuration of the dnsmasq that
+# relay-agent-vnet-dns.service runs for this host's agent VNet. docs/runbooks/relay-agent-vnet-dns.md (ailab).
+#
+# DHCP and DNS are served on this host's agent VNet and nowhere else: never on vmbr0, vmbr0v2 or the LAN.
+# relay-agent-vnet-dns-check fails if this file names another interface or a listen address. bind-dynamic binds the
+# addresses of that interface one by one (no 0.0.0.0) and follows them. Its DHCP socket stays with the bridge that was there
+# at its start, so the program that runs dnsmasq starts it again when a network reload makes the bridge anew. Never
+# `bind-interfaces` with it: dnsmasq refuses to start with both.
+bind-dynamic
+interface={{ relay_agent_vnet_dns_interface }}
+except-interface=lo
+except-interface=vmbr0
+except-interface=vmbr0v2
+user=dnsmasq
+no-hosts
+# The unit lets dnsmasq write in this one directory. Its default, /run/dnsmasq.pid, is a read-only path there, and dnsmasq
+# does not start without its pid file.
+pid-file=/run/relay-agent-vnet-dns/dnsmasq.pid
+
+# A VM gets the address of its VMID and no other: `static` hands out nothing by itself, and a card that is not in the
+# file gets no answer. The program that runs dnsmasq writes the file (/usr/local/sbin/relay-agent-vnet-dns).
+dhcp-range={{ relay_agent_vnet_dns_cidr.split('/')[0] }},static,255.255.255.0,1h
+dhcp-hostsfile=/run/relay-agent-vnet-dns/hosts
+dhcp-leasefile=/run/relay-agent-vnet-dns/leases
+dhcp-ignore=tag:!known
+# The only DHCP server of this network: a guest that asks for its address again gets it, also after a restart here.
+dhcp-authoritative
+# An address is one VM's alone, and the outer table drops what a guest sends to the host: a ping before an offer would
+# only cost three seconds.
+no-ping
+dhcp-option=option:router,{{ relay_agent_vnet_dns_gateway }}
+dhcp-option=option:dns-server,{{ relay_agent_vnet_dns_gateway }}
+
+# A guest is root in its own VM and uses this resolver, so the resolver must not be a way round the egress rules.
+
+# Drop an upstream answer that holds a private address (DNS rebinding), except for the estate zone, whose edge
+# names answer 192.168.2.51 on the LAN.
+stop-dns-rebind
+{% for domain in relay_agent_vnet_dns_rebind_ok_domains %}
+rebind-domain-ok=/{{ domain }}/
+{% endfor %}
+
+# Answer reverse lookups for private ranges here (NXDOMAIN) instead of forwarding them, and never forward a
+# name with no dot. Neither tells the LAN resolver what a guest asked about the estate's addresses.
+bogus-priv
+domain-needed
+
+# At most this many queries in flight to the upstream resolver.
+dns-forward-max={{ relay_agent_vnet_dns_forward_max | int }}
+
+# Every DHCP exchange in the journal: the MAC, the address offered and acknowledged, the interface. The address says
+# which VM it was (the runbook, "The address of a VM").
+log-dhcp
+
+# No IPv6: no IPv6 dhcp-range and no ra-* option.

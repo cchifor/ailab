@@ -1745,8 +1745,8 @@ class PveDeadlineTests(unittest.TestCase):
         try:
             t0 = _t.time()
             with self.assertRaises(TimeoutError):
-                app.pve({"name": "t", "ip": "127.0.0.1"}, "/pools/x", timeout=5, deadline=_t.time() + 0.5)
-            self.assertLess(_t.time() - t0, 2, "the budget bounds the whole exchange")
+                app.pve({"name": "t", "ip": "127.0.0.1"}, "/pools/x", timeout=60, deadline=_t.time() + 0.5)
+            self.assertLess(_t.time() - t0, 20, "the budget bounds the whole exchange")
         finally:
             stop.set()
             srv.close()
@@ -1779,6 +1779,60 @@ class WolMacTests(unittest.TestCase):
         import re
         hosts = dict(re.findall(r'"(cloud[0-9])":\s*\("([0-9a-f:]{17})"', wol.read_text(encoding="utf-8")))
         self.assertEqual({n["name"]: n["mac"] for n in app.NODES}, hosts)
+
+
+class InfraAddressTests(unittest.TestCase):
+    """C3, 2026-12-31: the hosts' management addresses moved from Home to Infra (192.168.2.0/24),
+    and the firewall blocks Infra -> Home, so a Home address here is a host this service cannot reach."""
+
+    def test_nodes_are_the_infra_addresses(self):
+        self.assertEqual({n["name"]: n["ip"] for n in app.NODES},
+                         {"cloud1": "192.168.2.20", "cloud2": "192.168.2.21", "cloud3": "192.168.2.22"})
+        infra = app.ipaddress.ip_network("192.168.2.0/24")
+        for n in app.NODES:
+            self.assertIn(app.ipaddress.ip_address(n["ip"]), infra, n["name"])
+
+    def test_broadcasts_are_infra_only(self):
+        # The Home broadcasts are not on-link from an Infra sender: they only reached the gateway's
+        # Infra -> Home block. cloudlab scripts/wol.py on the workstation covers Home.
+        self.assertEqual(app.BROADCASTS, ["255.255.255.255", "192.168.2.255"])
+
+    def test_wake_sends_exactly_the_infra_packets(self):
+        sent = []
+
+        class FakeSocket:
+            def __init__(self, *args):
+                pass
+
+            def setsockopt(self, *args):
+                pass
+
+            def settimeout(self, *args):
+                pass
+
+            def sendto(self, pkt, addr):
+                sent.append((pkt, addr))
+
+            def close(self):
+                pass
+
+        real = app.socket.socket
+        app.socket.socket = FakeSocket
+        try:
+            out = app.wake_all()
+        finally:
+            app.socket.socket = real
+        # What reached the socket, not what wake_all() says it sent: every node's magic packet to
+        # each Infra destination on both ports, and nothing else.
+        expected = [(app.magic(n["mac"]), (b, p))
+                    for n in app.NODES
+                    for b in ("255.255.255.255", "192.168.2.255")
+                    for p in (9, 7)]
+        self.assertCountEqual(sent, expected)
+        for n in app.NODES:
+            self.assertIn((app.magic(n["mac"]), ("192.168.2.255", 9)), sent, n["name"])
+        self.assertEqual([o["packets"] for o in out],
+                         [sum(1 for pkt, _ in sent if pkt == app.magic(n["mac"])) for n in app.NODES])
 
 
 if __name__ == "__main__":

@@ -6,8 +6,8 @@ scripts/tools-parity.py checks a machine against it. These tests keep the three 
 
 - the manifest's shape, which the image build and the checker rely on;
 - coverage both ways: every apt task, download, npm install, rustup run, git clone, TPM plugin install and role
-  import in the role's task files is a manifest entry of that task file, and every entry has its install site,
-  whose URL, checksum, package and version are the manifest's;
+  import in the role's task files is a manifest entry of that task file (or of a task file that imports it), and
+  every entry has its install site, whose URL, checksum, package and version are the manifest's;
 - the defaults read every pin from the manifest, and no default or task repeats one; `when` and `required` agree
   with tasks/main.yml, the role defaults and group_vars/dev_workers.yml;
 - tools-parity.py on a fake machine (stub commands on a private PATH): the pass and fail paths, the exit codes,
@@ -152,8 +152,28 @@ def task_files():
     return sorted(p.name for p in (ROLE / "tasks").glob("*.yml"))
 
 
+IMPORT_KEYS = ("ansible.builtin.import_tasks", "import_tasks", "ansible.builtin.include_tasks", "include_tasks")
+
+
+def imported_by(task_file, seen=None):
+    """The role's task files `task_file` imports, directly or through another one (main.yml is the role's entry and
+    imports everything, so it is never expanded). qwen_agent.yml imports pi_runtime.yml (the Pi runtime, which
+    dev_operator imports on its own): the runtime's install sites are qwen_agent.yml's, the manifest's task_file."""
+    seen = set() if seen is None else seen
+    if task_file == "main.yml":
+        return seen
+    for task in walk(yaml.safe_load((ROLE / "tasks" / task_file).read_text(encoding="utf-8"))):
+        for key in IMPORT_KEYS:
+            f = task.get(key)
+            if isinstance(f, str) and f not in seen and (ROLE / "tasks" / f).is_file():
+                seen.add(f)
+                imported_by(f, seen)
+    return seen
+
+
 def in_file(tool, task_file):
-    return task_file == tool["task_file"] or task_file in tool.get("also_in", [])
+    owners = [tool["task_file"], *tool.get("also_in", [])]
+    return task_file in owners or any(task_file in imported_by(f) for f in owners)
 
 
 class ManifestShape(unittest.TestCase):
@@ -444,10 +464,13 @@ class Coverage(unittest.TestCase):
 
     def test_the_pi_probe_runs_pi_on_its_private_node(self):
         """The pi probe runs <qwen root>/current/bin/pi --version, the very command the role runs on every
-        converge (qwen_agent.yml, "The staged Pi runs"). bin/pi is files/qwen-pi-bin, which execs the release's
-        own node/bin/node by a path relative to itself, never `env node`: no PATH decides which Node runs Pi
-        (it needs >= 22.19; the system Node is 20)."""
-        tasks = list(walk(yaml.safe_load((ROLE / "tasks" / "qwen_agent.yml").read_text(encoding="utf-8"))))
+        converge (pi_runtime.yml, "The staged Pi runs", which qwen_agent.yml, the manifest's task_file, imports).
+        bin/pi is files/qwen-pi-bin, which execs the release's own node/bin/node by a path relative to itself, never
+        `env node`: no PATH decides which Node runs Pi (it needs >= 22.19; the system Node is 20)."""
+        for name in ("pi", "qwen-node"):
+            self.assertEqual(TOOLS[name]["task_file"], "qwen_agent.yml", name)
+        self.assertIn("pi_runtime.yml", imported_by("qwen_agent.yml"))
+        tasks = list(walk(yaml.safe_load((ROLE / "tasks" / "pi_runtime.yml").read_text(encoding="utf-8"))))
         copies = [module(t)[1] for t in tasks if module(t)[0] == "copy" and str(module(t)[1].get("dest", "")).endswith("/bin/pi")]
         self.assertEqual([(c["src"], c["dest"]) for c in copies], [("qwen-pi-bin", "{{ stage }}/bin/pi")])
         runs = [module(t)[1].get("argv") for t in tasks if module(t)[0] == "command"]

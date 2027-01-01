@@ -1,0 +1,13 @@
+# What the collector publishes, and the report serves as /v1/site-approval-request.json: the last entry a site asked to be
+# approved with, and when it was looked for. Flux makes it once, empty, and never writes it again; so the collector needs no
+# `create`. EVERYTHING IN IT IS PUBLIC: a name, a public key, the cluster's uid, and what the site offers. The collector
+# publishes those six members and nothing else that it might find.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: relay-agent-pairing-report
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-pairing
+  annotations:
+    kustomize.toolkit.fluxcd.io/ssa: IfNotPresent

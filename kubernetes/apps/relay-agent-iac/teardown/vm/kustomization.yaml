@@ -1,0 +1,52 @@
+# TEARDOWN of the VM workspaces, in REVERSE order, ONE WORKSPACE PER REVIEWED COMMIT
+# (docs/runbooks/relay-agent-applier.md, "Teardown"). Inert until kubernetes/apps/clusters/ai/relay-agent-iac-vm.yaml
+# points its `path` here. The SDN workspace has an overlay of its own (../sdn), used after both stages below.
+#
+# `destroy: true` makes the controller plan a DESTROY of that workspace. It is still only a plan: the
+# approval is the `approvePlan` value IN THE PATCH BELOW, with its annotation (the unit's two values are
+# replaced, so an approval that was given for an apply can never approve a destroy: the id of a destroy
+# plan is the id of the apply plan of the same pin, and the annotation, which covers `destroy`, is what
+# tells them apart in review). `python scripts/relay_agent_approval.py approve --teardown <name>` writes
+# both lines; `clear --teardown <name>` empties them once the destroy is applied. The approval automation runs
+# those two commands and opens the pull requests (.gitea/workflows/relay-agent-plan-review.yaml). The last
+# line of a stage, spec-sha256, is GENERATED (scripts/relay_agent_site.py): leave it empty when uncommenting.
+#
+# THE STAGES. Each is a commit; a stage keeps the patches of the stages before it, because a workspace that has been
+# destroyed must stay destroyed while the next one goes:
+#   stage 1  relay-agent-pool        (the draft below). Precondition: test_vm.enabled is false and applied,
+#                                    and the hub reports no agent VM.
+#   stage 2  + relay-agent-template  Precondition: a commit has set the template's protection off and
+#                                    that plan is applied. Removes the build VM or template and the image.
+#   stage 3  ../sdn                  the SDN, in its own overlay and unit.
+#   stage 4  the namespaces with the state, the three workspaces and the rules over them (runbook, step 7), then the Flux files.
+# Uncomment the next block for the next stage; never skip one, never reorder
+# (scripts/tests/test_relay_agent_iac_manifests.py refuses a stage without the one before it). After a stage:
+# approve its plan with the command above, wait for the workspace to report the destroy applied, and clear the
+# approval, before the next stage's commit.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../vm
+patches:
+  # ---- stage 1: the pool ----------------------------------------------------------------------------
+  - target:
+      group: infra.contrib.fluxcd.io
+      kind: Terraform
+      name: relay-agent-pool
+      namespace: relay-agent-vm
+    patch: |
+      - { op: add, path: /spec/destroy, value: true }
+      - { op: replace, path: /spec/approvePlan, value: "" }
+      - { op: replace, path: /metadata/annotations/relay-agent-iac~1approved-spec-sha256, value: "" }
+      - { op: replace, path: /metadata/annotations/relay-agent-iac~1spec-sha256, value: "897ae236800bbbc2b698c69eb2257fc3e38afda08d6059202c0c4b9930db4593" }
+  # ---- stage 2: the template (uncomment; keep stage 1) -----------------------------------------------
+  # - target:
+  #     group: infra.contrib.fluxcd.io
+  #     kind: Terraform
+  #     name: relay-agent-template
+  #     namespace: relay-agent-vm
+  #   patch: |
+  #     - { op: add, path: /spec/destroy, value: true }
+  #     - { op: replace, path: /spec/approvePlan, value: "" }
+  #     - { op: replace, path: /metadata/annotations/relay-agent-iac~1approved-spec-sha256, value: "" }
+  #     - { op: replace, path: /metadata/annotations/relay-agent-iac~1spec-sha256, value: "" }

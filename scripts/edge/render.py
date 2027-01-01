@@ -52,10 +52,11 @@ AUTHELIA = "authelia.auth.svc.cluster.local:9091"
 PROM_TEXT = "text/plain; version=0.0.4; charset=utf-8"  # Prometheus text exposition format
 
 TOP_KEYS = {"version", "zone", "zones", "direct_target", "edge_default", "force_tunnel", "vip", "tunnel_id",
-            "trusted_sources", "admin_sources", "cluster_sources", "tunnel_trusted_proxies", "hosts"}
+            "trusted_sources", "admin_sources", "cluster_sources", "agent_sources", "tunnel_trusted_proxies",
+            "hosts"}
 HOST_KEYS = {"exposure", "edge", "auth", "authelia_group", "access_gated", "lan_dns", "backend",
              "uri_guard", "routes", "routes_default", "restricted_paths", "smoke", "cluster_access",
-             "cluster_dns", "zone", "name", "publish", "unavailable_page"}
+             "cluster_dns", "agent_access", "zone", "name", "publish", "unavailable_page"}
 REQUIRED_HOST_KEYS = {"exposure", "auth", "access_gated", "lan_dns", "backend", "smoke"}
 BACKEND_KEYS = {"url", "respond", "tls_insecure_skip_verify", "tls_ca", "tls_server_name", "host_header",
                 "forwarded_port", "no_store", "strip_cookies"}
@@ -162,6 +163,12 @@ def load_yaml_text(text: str):
 # validation
 
 
+# Networks that are never an admin source: no admin_sources.include or admin_sources.networks entry overlaps
+# one, and the rendered admin tier reaches none. Guests on the Lab VLAN are not admin sources (C1, 2026-12-29;
+# docs/network-plan.md, the Lab table).
+NEVER_ADMIN = {"192.168.3.0/24": "the Lab VLAN 3, the untrusted guests"}
+
+
 def _cidr(value, where, errors):
     try:
         return ipaddress.ip_network(value, strict=True)
@@ -235,17 +242,47 @@ def validate(reg: dict) -> list[str]:
                                              if _ok_cidr(c)]):
         errors.append("vip: must not be an excluded source")
     adm = reg["admin_sources"] or {}
-    if set(adm) != {"exclude", "include"}:
-        errors.append("admin_sources: needs exactly exclude and include")
+    if set(adm) != {"exclude", "include", "networks"}:
+        errors.append("admin_sources: needs exactly exclude, include and networks")
     for c in (adm.get("exclude") or []) + (adm.get("include") or []):
         _cidr(c, "admin_sources", errors)
+    networks = adm.get("networks") or []
+    for c in networks:
+        if _cidr(c, "admin_sources.networks", errors) and c not in (ts.get("allow") or []):
+            errors.append(f"admin_sources.networks: {c} is not an entry of trusted_sources.allow")
+    if len(set(networks)) != len(networks):
+        errors.append("admin_sources.networks: a network is listed twice")
+    never = [(ipaddress.ip_network(c), why) for c, why in NEVER_ADMIN.items()]
+    for key in ("include", "networks"):
+        for c in adm.get(key) or []:
+            if _ok_cidr(c):
+                for n, why in never:
+                    if ipaddress.ip_network(c).overlaps(n):
+                        errors.append(f"admin_sources.{key}: {c} overlaps {n} ({why}), which is never an admin source")
     if not errors:
         lan, admin = source_tiers(reg)
         if not admin:
             errors.append("admin_sources: the admin tier is empty")
+        # The rendered admin tier reaches no NEVER_ADMIN network.
+        for n, why in never:
+            if reached := [str(a) for a in admin if a.overlaps(n)]:
+                errors.append(f"admin_sources: the admin tier reaches {n} ({why}): {', '.join(reached)}")
         for c in adm.get("include") or []:
             if not any(ipaddress.ip_network(c).subnet_of(n) for n in lan):
                 errors.append(f"admin_sources.include: {c} is not inside the LAN tier")
+        # A trusted_sources.allow entry that is not in admin_sources.networks is wholly out of the admin tier, an
+        # address named in admin_sources.include aside (C1, 2026-12-29).
+        before_include = _subtract(lan, [ipaddress.ip_network(c) for c in adm["exclude"]])
+        for c in ts["allow"]:
+            if c in networks:
+                continue
+            net = ipaddress.ip_network(c)
+            overlap = sorted(n if net.supernet_of(n) else net for n in before_include if n.overlaps(net))
+            if overlap:
+                errors.append(f"trusted_sources.allow: {c} reaches the admin tier ({', '.join(map(str, overlap))}): "
+                              "add it "
+                              "to admin_sources.exclude, or list it in admin_sources.networks if people's devices sit "
+                              "there")
     cs = reg["cluster_sources"]
     if not isinstance(cs, list) or not cs:
         errors.append("cluster_sources: a non-empty list of CIDRs")
@@ -261,6 +298,33 @@ def validate(reg: dict) -> list[str]:
         _cidr(c, "tunnel_trusted_proxies", errors)
     if not reg["tunnel_trusted_proxies"]:
         errors.append("tunnel_trusted_proxies: empty")
+    # The agent tier: the addresses Relay agent VMs arrive from, which are the SNAT addresses of the Proxmox hosts
+    # (relay VM provider plan A5, "Edge trust under SNAT"). Single IPv4 addresses, never networks. Each must be
+    # OUTSIDE the LAN tier, so listing one here without also excluding it from trusted_sources is refused: inside
+    # the LAN tier it would reach every tunnel-mode host, which is the thing this tier exists to prevent.
+    ag = reg["agent_sources"]
+    if not isinstance(ag, list):
+        errors.append("agent_sources: a list of /32 addresses (empty when no host has agent_access)")
+        ag = []
+    agent_nets = [n for n in (_cidr(c, "agent_sources", errors) for c in ag) if n]
+    for n in agent_nets:
+        if n.version != 4 or n.prefixlen != 32:
+            errors.append(f"agent_sources: {n} is not a single IPv4 address (/32): the tier lists SNAT addresses, "
+                          "never a network")
+    if len(set(agent_nets)) != len(agent_nets):
+        errors.append("agent_sources: an address is listed twice")
+    if not errors:
+        lan, _admin = source_tiers(reg)
+        for an in agent_nets:
+            if any(an.overlaps(n) for n in lan):
+                errors.append(f"agent_sources: {an} is inside the LAN tier; add it to trusted_sources.exclude (an "
+                              "agent source in the LAN tier reaches every tunnel-mode host)")
+            if any(an.overlaps(n) for n in cluster_nets):
+                errors.append(f"agent_sources: {an} overlaps cluster_sources (the tiers must be disjoint)")
+            if any(an.overlaps(ipaddress.ip_network(c)) for c in reg["tunnel_trusted_proxies"]):
+                errors.append(f"agent_sources: {an} overlaps tunnel_trusted_proxies")
+            if vip and vip in an:
+                errors.append(f"agent_sources: {an} is the vip")
 
     hosts = reg["hosts"]
     if not isinstance(hosts, dict) or not hosts:
@@ -391,6 +455,27 @@ def validate(reg: dict) -> list[str]:
                 errors.append(f"{where}.cluster_dns: must be a bool")
             elif h["cluster_dns"] and h.get("cluster_access") is not True:
                 errors.append(f"{where}: cluster_dns needs cluster_access: true (pods pinned to the VIP would get 403)")
+        # agent_access admits the agent tier (agent_sources) besides the LAN, on the direct listener only. The same
+        # refusals as cluster_access, for the same reason (the host must authenticate every request itself), plus
+        # publish: false: a staged host is not ready for a caller that runs arbitrary code.
+        if "agent_access" in h:
+            if not isinstance(h["agent_access"], bool):
+                errors.append(f"{where}.agent_access: must be a bool")
+            elif h["agent_access"]:
+                if h["access_gated"]:
+                    errors.append(f"{where}: agent_access is refused on an access_gated host")
+                if h["exposure"] == "private" or h.get("restricted_paths"):
+                    errors.append(f"{where}: agent_access is refused on an admin-tier host "
+                                  "(private, or with restricted_paths)")
+                if h["auth"] != "native":
+                    errors.append(f"{where}: agent_access needs auth native (the host authenticates every request)")
+                if h.get("publish") is False:
+                    errors.append(f"{where}: agent_access is refused on a publish: false host")
+                if h["lan_dns"] is not True:
+                    errors.append(f"{where}: agent_access needs lan_dns: true (an agent VM resolves the name to the "
+                                  "vip through its VNet gateway, which asks the LAN resolver)")
+                if not agent_nets:
+                    errors.append(f"{where}: agent_access with an empty agent_sources")
         b = h["backend"]
         if not isinstance(b, dict):
             errors.append(f"{where}.backend: not a mapping")
@@ -715,13 +800,38 @@ def cluster_tier(reg, profile=None):
     return sorted(ipaddress.collapse_addresses(ipaddress.ip_network(c) for c in src))
 
 
-def _peer_matchers(lan, admin, cluster=None):
+def agent_tier(reg, profile=None):
+    """The agent tier: the SNAT addresses of Relay agent VMs, admitted, with the LAN, to hosts with agent_access
+    (direct listener). Listed one by one, as the registry has them: a reviewer reads three addresses, not a /31.
+    Empty while the registry's is (the tier is closed), whatever addresses a fixture has for it."""
+    if not reg["agent_sources"]:
+        return []
+    src = profile["agent"] if profile and "agent" in profile else reg["agent_sources"]
+    return sorted({ipaddress.ip_network(c) for c in src})
+
+
+def tier_matcher(host: dict) -> str:
+    """The named matcher that refuses a source on a tunnel-mode host of the direct listener: @not_lan, widened by
+    each tier the host admits (@not_lan_or_cluster, @not_lan_or_agent, @not_lan_or_cluster_or_agent)."""
+    return ("@not_lan" + ("_or_cluster" if host.get("cluster_access") else "")
+            + ("_or_agent" if host.get("agent_access") else ""))
+
+
+# the agent tier's own refusal on a host that sets headers before it refuses anybody (_host_body)
+AGENT_REFUSAL = "\t\t\t\trespond @agent 403"
+
+
+def _peer_matchers(lan, admin, widened=(), agents=()):
+    """`widened`: (matcher, extra networks) for each tier combination a host of the site uses (tier_matcher).
+    `agents`: the agent tier, on a site where a host has AGENT_REFUSAL; none elsewhere, and none while it is closed."""
     lines = [
         "\t@not_lan not remote_ip " + " ".join(str(n) for n in lan),
         "\t@not_admin not remote_ip " + " ".join(str(n) for n in admin),
     ]
-    if cluster:
-        lines.append("\t@not_lan_or_cluster not remote_ip " + " ".join(str(n) for n in [*lan, *cluster]))
+    for matcher, extra in widened:
+        lines.append(f"\t{matcher} not remote_ip " + " ".join(str(n) for n in [*lan, *extra]))
+    if agents:
+        lines.append("\t@agent remote_ip " + " ".join(str(n) for n in agents))
     return lines
 
 
@@ -943,14 +1053,22 @@ def _host_body(reg, name, listener, profile):
         add("\t\t\t\t\tdefer")
         add("\t\t\t\t}")
         add(f'\t\t\t\theader ?Content-Security-Policy "{APP_POLICY}"')
+    headers_first = len(out) > 1
     # 1. who may reach the host at all on this listener: admin surfaces (private hosts, Access-gated
     #    hosts still in the tunnel) the admin tier; other tunnel-mode hosts the LAN tier
+    refusal = None
     if listener == "direct" and (mode == "private" or (mode == "tunnel" and h["access_gated"])):
-        add("\t\t\t\trespond @not_admin 403")
-    elif listener == "direct" and mode == "tunnel" and h.get("cluster_access"):
-        add("\t\t\t\trespond @not_lan_or_cluster 403")
+        refusal = "@not_admin"
     elif listener == "direct" and mode == "tunnel":
-        add("\t\t\t\trespond @not_lan 403")
+        refusal = tier_matcher(h)  # the LAN, and each tier the host admits
+    if refusal:
+        add(f"\t\t\t\trespond {refusal} 403")
+    # 1b. the agent tier is refused by the same bare 403 on every host that does not admit it: where the host's own
+    #     header directives (0 to 0c) stand before the refusal, one more line stands before them, for that tier alone.
+    #     Everybody else's refusal keeps the host's headers. On an App host this is the one answer without a policy,
+    #     and it only goes to addresses that no App page is ever served to
+    if refusal and headers_first and not h.get("agent_access") and agent_tier(reg, profile):
+        out.insert(1, AGENT_REFUSAL)
     # 2. the raw-URI guard
     if h.get("uri_guard"):
         add("\t\t\t\trespond @uri_unsafe 404")
@@ -998,8 +1116,8 @@ def _ident(name):
     return name.replace("-", "_")
 
 
-def _site_matchers(reg, names, lan, admin, cluster=None):
-    lines = _peer_matchers(lan, admin, cluster)
+def _site_matchers(reg, names, lan, admin, widened=(), agents=()):
+    lines = _peer_matchers(lan, admin, widened, agents)
     lines.append(f"\t@uri_unsafe vars_regexp {{http.request.orig_uri}} `{URI_GUARD}`")
     for name in names:
         h = reg["hosts"][name]
@@ -1021,11 +1139,18 @@ def _direct_site(reg, address, pair, names, lan, admin, profile):
     """One :8443 site block: its certificate pair (cert file, key file), the header policy and the handlers of
     `names`."""
     o = [f"{address} {{", f"\ttls {pair[0]} {pair[1]}", "\timport edge_log"]
-    cluster = cluster_tier(reg, profile) if any(reg["hosts"][n].get("cluster_access") for n in names) else None
     apps = [n for n in names if app_host(reg, n)]
     if apps and apps != names:  # validate() keeps App hosts in zones of their own
         raise RegistryError(f"the site {address} mixes App hosts {apps} with others: its error route is the Apps'")
-    o.extend(_site_matchers(reg, names, lan, admin, cluster))
+    # one matcher per tier combination this site's hosts use, each written once; none when no host admits a tier
+    widened = []
+    for matcher in sorted({tier_matcher(reg["hosts"][n]) for n in names} - {"@not_lan"}):
+        extra = [*(cluster_tier(reg, profile) if "_or_cluster" in matcher else []),
+                 *(agent_tier(reg, profile) if "_or_agent" in matcher else [])]
+        widened.append((matcher, extra))
+    bodies = {n: _host_body(reg, n, "direct", profile) for n in names}
+    agents = agent_tier(reg, profile) if any(AGENT_REFUSAL in body for body in bodies.values()) else []
+    o.extend(_site_matchers(reg, names, lan, admin, widened, agents))
     o.extend(_availability(reg, names, "direct", profile))
     if apps:
         o.extend(_app_errors())
@@ -1035,7 +1160,7 @@ def _direct_site(reg, address, pair, names, lan, admin, profile):
     o.append("\t\theader -Server")
     for name in names:
         o.append(f"\t\thandle @h_{_ident(name)} {{")
-        o.extend(_host_body(reg, name, "direct", profile))
+        o.extend(bodies[name])
         o.append("\t\t}")
     # a name the site does not serve: on the catch-all, also every App host's name until its zone's pair is active, and
     # every other name at or under the apps domain

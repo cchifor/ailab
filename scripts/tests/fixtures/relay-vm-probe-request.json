@@ -1,0 +1,26 @@
+{
+  "about": "What `gate disk` sends to the runner of the parity probe in an agent VM's image, and where it finds the answer. The runner belongs to the infrastructure repository, whose own test holds it to a copy of this file.",
+  "directory": "/run/relay-agent-vm-probe",
+  "files": ["request/config.json", "request/request.json"],
+  "version": 2,
+  "keys": [
+    "version",
+    "run_id",
+    "mode",
+    "only",
+    "probe_sha256",
+    "config_sha256"
+  ],
+  "runId": "^[a-z0-9][a-z0-9.-]{0,62}$",
+  "mode": "disk",
+  "answer": "result/<run_id>.exit-<word>",
+  "notRun": "failed",
+  "exits": {
+    "written": 10,
+    "same": 11,
+    "differs": 12,
+    "missing": 13,
+    "not-mounted": 14,
+    "error": 15
+  }
+}

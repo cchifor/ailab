@@ -181,7 +181,7 @@ spec:
           annotations:
             summary: "vLLM cloud2's content probe is failing and the nightly-shutdown guard did not suppress it"
             description: >-
-              Gatus's content probe of 192.168.0.28:18020/v1/chat/completions (group 'AI (content)')
+              Gatus's content probe of 192.168.2.28:18020/v1/chat/completions (group 'AI (content)')
               has been failing for 20m without sufficient evidence that this is the nightly
               power-off. That is NOT the same as "a cloud host is up": suppression requires the
               FULL expected inventory of three hosts, all reporting down, so this alert also fires
@@ -202,7 +202,7 @@ spec:
               EVIDENCE BEFORE RESTARTING, because the restart is the fix and it destroys the only
               record of whether this was an illegal memory access, an Xid or a silent NaN:
               `pct exec 5103 -- tail -80 /models-local/vllm/serve.log`, `nvidia-smi -q | grep -iE
-              'Xid|Pending|Retired|Remapp'` and `dmesg -T | grep -iE 'xid|nvrm'` on 192.168.0.21.
+              'Xid|Pending|Retired|Remapp'` and `dmesg -T | grep -iE 'xid|nvrm'` on 192.168.2.21.
               A 401 here is NOT this fault: it means the engine was given --api-key and the probe in
               gatus configmap.yaml needs one too. Root cause on 2026-09-10 was an xgrammar FSM
               failure on a single response_format request, so check for one before blaming the

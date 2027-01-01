@@ -30,10 +30,12 @@ relay_connector_claude_bin: "{{ relay_connector_home }}/.npm-global/bin/claude"
 # Seconds Claude Code waits for `inbox-hint` before continuing the prompt without it (it answers in
 # under 300 ms and never fails the prompt).
 relay_connector_claude_hook_timeout: 2
-# v0.10.11 release manifest (run 145909) observed 2026-11-23; change through release review.
+# The values of v0.31.4 are from the receipt of its release run 222561 (2027-01-01); change through release review.
+# A way back puts v0.31.3 here and changes nothing else: docs/runbooks/relay-connectors.md has its values and the
+# order to follow.
 relay_connector_release:
-  version: 0.10.11
-  sourceCommit: 12ea8d52cda75fe67519ffd700c5e43ea9116ef0
+  version: 0.31.4
+  sourceCommit: 150875903af55755443610dd9a1a8a6919f037e8
   sha256:
-    amd64: a2a0b34104440a421781b43affbadee91db0a514c500fac429282b1269870a48
-    arm64: 13e9e4da9b4e5f6ea713d8933ad97d134b7c9b41c9ec078b8a7bc401bfa70d55
+    amd64: 4142999c9875d750d2f7e445e10412d745ca2cc2ae6e7c39f17644ec461cd7e8
+    arm64: 22a8f5727873fa38ab151091634548f1cad59fbd8c512cb4132e4dc885ecb450

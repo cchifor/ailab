@@ -4,5 +4,6 @@ kind: Kustomization
 # network grants and the Job. Reconciled by `specpulse-hosted-install` (after the identity layer, before the app layer).
 resources:
   - specpulse-hosted-keys.sops.yaml # policy, clients, root, provision; generated once, never rotated by a commit
+  - specpulse-hosted-workspace.sops.yaml # workspace-a: the id of the workspace that moves, and no credential
   - networkpolicies.yaml
   - job.yaml

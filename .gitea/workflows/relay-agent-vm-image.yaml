@@ -1,0 +1,115 @@
+# Relay VM-per-agent provider plan, stages S17a and S17b.
+# IT STARTS BY HAND ONLY: no pull request and no merge starts it. "WHY NO TRIGGER" below says why, and when somebody starts it.
+#
+# The Relay agent VM image role (ansible/roles/relay_agent_vm): role lint, the role applied to a plain Ubuntu 24.04
+# container, and the first boot of what came out of it. The plan's success measures for S17a and S17b are this job passing:
+#   * the converge check asserts that none of the excluded packages or units is installed (S17a);
+#   * the manifest check reports "0 failed" in that run (S17b).
+# The role's offline tests (scripts/tests/test_relay_agent_vm_image.py) run in script-tests.yaml, on every PR.
+#
+# FAIL CLOSED, following runner-scripts.yaml and dev-worker-scripts.yaml: ONE job, no `needs:`, no matrix, no
+# aggregator, no `continue-on-error`, no `if:`, no `|| true`, and a timeout. A tool that cannot be installed
+# fails the step; nothing is skipped.
+#
+# WHY NO TRIGGER (docs/runbooks/relay-agent-vm-image.md, "CI"). The merge rule of main waits for every check that reports on a pull
+# request (scripts/owner-ops/ailab-main-merge-rule.json), so a trigger would make this one required. It takes a quarter of an hour
+# and needs what the hosts below serve on that day, so it can be red without a fault of the request. SO SOMEBODY STARTS IT, on the
+# request's branch and before the merge, when a request changes one of the paths above `on:`.
+#
+# WHAT IT NEEDS OF A RUNNER:
+#   * the converge step installs the whole image in a container on the runner, so it needs the network: Ubuntu's
+#     archive, cloud-images.ubuntu.com, PyPI, download.docker.com, deb.nodesource.com, pkgs.k8s.io, the npm registry, nodejs.org,
+#     github.com release downloads, get.helm.sh and static.rust-lang.org, and, once a relay release is pinned, the estate's
+#     registry and ghcr.io for the pinned cosign image. The dev_worker role's own container check
+#     (tests/test-fstrim-converge-docker.sh) is MANUAL for that reason; this one is in CI because the plan makes
+#     it the stage's success measure. It uses no credential and the container is NOT privileged;
+#   * the boot step's container is not privileged either and has no network, but it has CAP_SYS_ADMIN and no AppArmor
+#     profile: systemd as PID 1 mounts. A runner whose Docker refuses that fails the job;
+#   * the two pins marked PIN below.
+name: relay-agent-vm-image
+
+# Start it for a request that changes one of these: the role and its playbook, the relay release the image is built from and
+# what unpacks it, what the role reads from the dev_worker role and from scripts/, and this file:
+#   ansible/roles/relay_agent_vm/**                       ansible/relay-agent-vm-image.yml
+#   ansible/relay-agent-vm-image-inputs.yml               scripts/relay_agent_guest_units.py
+#   scripts/tests/relay_guest_release.py                  scripts/tools-parity.py
+#   ansible/roles/dev_worker/files/tool-manifest.json     ansible/roles/dev_worker/files/apparmor-bwrap-userns
+#   ansible/roles/dev_worker/files/qwen-pi-bin            .gitea/workflows/relay-agent-vm-image.yaml
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-agent-vm-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  relay-agent-vm-image:
+    name: relay-agent-vm-image
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    # The converge installs Docker, Node, two npm CLIs, Pi, Go, Rust, the Kubernetes clients and Playwright's
+    # libraries, twice over (the second run must change nothing).
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      # ansible-core is the version relay-router-workers.yaml pins. PIN: ansible-lint and yamllint have no
+      # version in this repository yet; 26.9.0 and 1.38.0 are what the role was drafted against, and both ran here
+      # without a finding. The role uses ansible.builtin modules only, so no collection.
+      - name: Role lint (yamllint, ansible-lint, syntax check)
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap "rm -rf '$PWD/.venv-relay-agent-vm-image'" EXIT  # an absolute path: the step ends in ansible/
+          python3 -m venv .venv-relay-agent-vm-image
+          .venv-relay-agent-vm-image/bin/pip install --quiet ansible-core==2.20.0 ansible-lint==26.9.0 yamllint==1.38.0
+          export PATH="$PWD/.venv-relay-agent-vm-image/bin:$PATH"
+          yamllint -d "{extends: default, rules: {line-length: disable, comments: {min-spaces-from-content: 1}, comments-indentation: disable, truthy: {check-keys: false}, braces: {max-spaces-inside: 1}}}" \
+            ansible/roles/relay_agent_vm ansible/relay-agent-vm-image.yml
+          cd ansible
+          ANSIBLE_ROLES_PATH="$PWD/roles" ansible-playbook -i relay-agent-vm-image-lint, relay-agent-vm-image.yml --syntax-check
+          ANSIBLE_ROLES_PATH="$PWD/roles" ansible-lint --offline roles/relay_agent_vm relay-agent-vm-image.yml
+
+      # What the container below cannot show: the kernel of the build machine is the cloud image's, and the image leaves the
+      # zram module out. Reads the package list that Ubuntu publishes beside the pinned image.
+      - name: The pinned cloud image and the role's kernel packages fit
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 ansible/roles/relay_agent_vm/tests/base-image-kernel.py
+
+      # Asserted, not installed: the runner images carry Docker, and installing it here would turn "the tool
+      # this gate needs is gone" into a slow, network-dependent pass.
+      - name: assert docker is present
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v docker
+          docker version --format '{{.Server.Version}}'
+
+      # PIN: RELAY_AGENT_VM_UBUNTU_IMAGE is a repository variable holding ubuntu:24.04 by digest, so the run is
+      # repeatable; without it the tag is used. The relay release is the pinned one, from the registry and without a
+      # credential; its signature is verified here, before anything of it is unpacked or started. While none is pinned it is
+      # a made-up one (scripts/tests/relay_guest_release.py): the install tasks run, the boot is tried, and the log says that
+      # the chain of the real units was not. ansible-core is Ubuntu's own package, the one the build VM installs.
+      - name: Converge in an Ubuntu 24.04 container, then boot it (exclusions, checks, idempotence, first boot)
+        shell: bash
+        env:
+          UBUNTU_IMAGE: ${{ vars.RELAY_AGENT_VM_UBUNTU_IMAGE || 'ubuntu:24.04' }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "${work}"' EXIT
+          python3 -c 'import yaml'
+          python3 scripts/relay_agent_guest_units.py fetch --into "${work}/fetched"
+          if [ -d "${work}/fetched" ]; then
+            python3 scripts/relay_agent_guest_units.py signature --artifact "${work}/fetched"
+            # A pull request's first push has the digest and not yet its block: it is computed here too.
+            cp -R . "${work}/tree"
+            python3 "${work}/tree/scripts/relay_agent_guest_units.py" render --artifact "${work}/fetched"
+            python3 "${work}/tree/scripts/relay_agent_guest_units.py" unpack --from "${work}/fetched/rootfs.tar" --into "${work}/release"
+            export RELAY_GUEST_RELEASE="${work}/release"
+          fi
+          bash ansible/roles/relay_agent_vm/tests/test-converge-docker.sh

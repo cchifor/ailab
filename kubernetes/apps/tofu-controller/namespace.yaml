@@ -1,8 +1,9 @@
 # TWO NAMESPACES, because a Role cannot keep module code away from an identity it shares a namespace with: whoever may
 # create Secrets in a namespace can have a token made for every ServiceAccount of it, and RBAC cannot tie `create` to a
 # name.
-#   tofu-controller        the controller and its ServiceAccount, the one identity here that can approve a plan by
-#                          patching a Terraform object. No Secret of the applier, and no right for anybody to read one.
+#   tofu-controller        the controller and its ServiceAccount, the one identity here whose Role lets it patch a Terraform
+#                          object, for its finalizer. approval.yaml refuses it a change of the spec, an approval included.
+#                          No Secret of the applier, and no right for anybody to read one.
 #   tofu-controller-proof  the one namespace the controller watches: the Terraform object, the runner pods, plan, state,
 #                          mTLS material and the passphrase of ONE workspace.
 # A workspace with another credential gets a pair of its own (ADR 0052).

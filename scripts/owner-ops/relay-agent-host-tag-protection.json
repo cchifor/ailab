@@ -1,0 +1,7 @@
+{
+  "name_pattern": "/^relay-agent-host-[1-9][0-9]*$/",
+  "whitelist_usernames": [
+    "chifor"
+  ],
+  "whitelist_teams": []
+}

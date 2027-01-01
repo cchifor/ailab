@@ -135,6 +135,19 @@ class PolicyShape(unittest.TestCase):
             self.assertFalse(allowed(writer, "POST", "/loki/api/v1/delete"))
             self.assertFalse(allowed(writer, "POST", "/otlp/v1/logs"))
 
+    def test_no_rule_names_the_node_itself(self):
+        # The kubelet's readiness probe of loki-0 (GET /ready on 3100) comes from the node. Cilium admits the node's
+        # own traffic outside the rules; naming `host` in an HTTP rule would put the probe behind the proxy.
+        for rule in self.rules:
+            self.assertNotIn("host", rule.get("fromEntities", []), rule)
+            self.assertNotIn("all", rule.get("fromEntities", []), rule)
+
+    def test_no_reader_is_left_on_the_lan_port(self):
+        # The LAN readers' rule went with loki-lan. A program that still reads Loki through the node port would be
+        # refused from the merge on, so none may be left in the repository.
+        left = [f.name for f in sorted((ROOT / "scripts").glob("*.py")) if "30310" in f.read_text(encoding="utf-8")]
+        self.assertEqual(left, [], "these still read Loki through loki-lan's node port")
+
     def test_readers_keep_the_requests_they_make_and_get_no_other(self):
         gatus = {e["name"]: e["url"] for e in yaml.safe_load(yaml.safe_load(
             (ROOT / "kubernetes/apps/apps/gatus/configmap.yaml").read_text(encoding="utf-8"))["data"]["config.yaml"])["endpoints"]
@@ -219,6 +232,15 @@ class TreeShape(unittest.TestCase):
         cm = self.objects[("ConfigMap", "strive-ailab", "failure-source")]
         self.assertNotIn("data", cm)
         self.assertEqual(cm["metadata"]["annotations"]["kustomize.toolkit.fluxcd.io/ssa"], "IfNotPresent")
+
+    def test_a_revert_leaves_the_attestation_and_takes_the_rest(self):
+        # The Flux Kustomization prunes, so deleting it removes what it applied; only the object the reader mounts stays.
+        flux = yaml.safe_load((ROOT / "kubernetes/apps/clusters/ai/log-store-check.yaml").read_text(encoding="utf-8"))
+        self.assertTrue(flux["spec"]["prune"])
+        self.assertNotIn("deletionPolicy", flux["spec"])
+        kept = {key for key, doc in self.objects.items()
+                if (doc["metadata"].get("annotations") or {}).get("kustomize.toolkit.fluxcd.io/prune") == "disabled"}
+        self.assertEqual(kept, {("ConfigMap", "strive-ailab", "failure-source")})
 
     def test_the_pod_is_the_reader_the_policy_names_and_its_own_policy_lets_the_probes_out(self):
         pod = self.objects[("Deployment", "log-store-check", "log-store-check")]["spec"]["template"]
@@ -406,6 +428,27 @@ class Round(unittest.TestCase):
             with self.subTest(status):
                 self.start().push_status = status
                 self.refused("foreign_write")
+
+    def test_a_2xx_that_is_not_204_is_doubt_not_an_accepted_push(self):
+        # Loki answers 260 while ingestion is blocked: the line is not stored, so this is no finding.
+        for status in (200, 202, 260):
+            with self.subTest(status):
+                world = self.start()
+                world.push_status = status
+                self.refused("foreign_write", accepted=False)
+                self.assertEqual([line for _, line in world.lines if line.startswith("pushed ")], [])
+
+    def test_a_2xx_push_whose_line_is_stored_anyway_is_found_by_the_collector_step(self):
+        world = self.start()
+        world.push_status = 260
+        real = self.check.store.push
+
+        def push(body):
+            (stream,) = json.loads(body)["streams"]
+            world.lines.append((stream["stream"], stream["values"][0][1]))
+            return real(body)
+        self.check.store.push = push
+        self.refused("foreign_write", "collector", accepted=True)
 
     def test_no_answer_to_the_push_is_not_a_refusal(self):
         self.start()

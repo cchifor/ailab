@@ -27,7 +27,7 @@ tests:
             exp_annotations:
               summary: "edge-proxy has no ready pod"
               description: >-
-                No edge-proxy pod is ready, so the VIP 192.168.0.51 answers nothing and, from P5,
+                No edge-proxy pod is ready, so the VIP 192.168.2.51 answers nothing and, from P5,
                 the tunnel has no backend either. Runbook: docs/runbooks/edge-ingress.md, Rollback.
 
   - interval: 1m

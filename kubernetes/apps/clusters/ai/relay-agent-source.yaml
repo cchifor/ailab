@@ -1,0 +1,32 @@
+# The verified source of the Relay agent VM applier (relay#1051; ADR 0052, condition 8). Objects: kubernetes/apps/relay-agent-source.
+#
+# THE ONE UNIT OF THIS WORK THAT READS `flux-system`: it brings the source that the other seven read. Without it none of them
+# has a source, so none of them can start before it.
+#
+# A UNIT OF ITS OWN, AND NOT TWO OBJECTS IN clusters/ai, because of the guards. They refuse another key or another address, and
+# Flux applies nothing of a unit with a refused object. Here that is this unit; there it would be the whole estate.
+#
+# `wait: true`: Ready means that the head of main has a good signature of the forge.
+#
+# SHIPPED SUSPENDED, and on since the forge signs its merges (docs/runbooks/gitea-merge-signing.md) and the pull request
+# relay-agent/forge-key is merged. A test refuses it without the key.
+#
+# TEARDOWN: the last of the units to go, after relay-agent-guards.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: relay-agent-source
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 5m
+  dependsOn:
+    - name: infrastructure
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/relay-agent-source
+  prune: true
+  wait: true
+  suspend: false

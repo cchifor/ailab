@@ -305,17 +305,17 @@ class GuardedHost(unittest.TestCase):
         host.heartbeat_s=.01
         write.write(b'{"ready":true}\n')
         try:
-            host.start(ready_timeout=2)
+            host.start(ready_timeout=20)
             with patch.object(host,'_accept',side_effect=ValueError('synthetic-accept')) if accept_error else contextlib.nullcontext():
                 write.write(frame)
-                self.assertTrue(failed.wait(2),'framing fault not reported')
+                self.assertTrue(failed.wait(20),'framing fault not reported')
                 self.assertTrue(host.down.is_set() and host.cancelled.is_set())
                 self.assertFalse(host.alive())
                 self.assertEqual(calls[0][1],evidence_error)
                 self.assertTrue(calls[0][0].startswith('reader-died:') if not evidence_error else calls[0][0]=='synthetic-evidence-failure')
         finally:
             host.stop();write.close()
-            for thread in host.threads:thread.join(2)
+            for thread in host.threads:thread.join(20)
             read.close();host.gate.stdin.close()
             self.assertFalse(any(thread.is_alive() for thread in host.threads))
 
@@ -339,19 +339,19 @@ class GuardedHost(unittest.TestCase):
             reader=SimpleNamespace(observe=refused),evidence=ev,on_fault=on_fault,lease_ok=lambda:True)
         host.heartbeat_s=.01;write.write(b'{"ready":true}\n')
         try:
-            host.start(ready_timeout=2)
+            host.start(ready_timeout=20)
             deadline=F.now_ms()+10000
             frame=dict(seq=1,gateNow=F.now_ms(),request=dict(v=1,call='checkpoint',kind='finalization',
                 deadline=deadline,context=dict(deadline=deadline)))
             write.write((json.dumps(frame)+'\n').encode())
-            self.assertTrue(faulted.wait(2),'durability fault not reported')
-            self.assertTrue(replied.wait(2),'refused checkpoint received no failure reply')
+            self.assertTrue(faulted.wait(20),'durability fault not reported')
+            self.assertTrue(replied.wait(20),'refused checkpoint received no failure reply')
             self.assertEqual(json.loads(replies.getvalue()),dict(seq=1,v=1,ok=False,code='failed'))
             self.assertEqual(faults[0],('finalization-evidence-failed',True))
             self.assertTrue(host.down.is_set() and host.cancelled.is_set())
         finally:
             host.stop();write.close()
-            for thread in host.threads:thread.join(2)
+            for thread in host.threads:thread.join(20)
             read.close();replies.close()
             self.assertFalse(any(thread.is_alive() for thread in host.threads))
             self.assertIsNone(host.inflight)

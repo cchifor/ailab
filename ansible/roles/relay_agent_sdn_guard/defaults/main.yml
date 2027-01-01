@@ -1,0 +1,53 @@
+---
+# DRAFT (relay VM-per-agent provider, relay issue 1051, host tier). Nothing here has run on a host.
+#
+# The local guard of an SDN apply (files/relay-agent-sdn-guard.py has the how;
+# docs/runbooks/relay-agent-host-pull.md, "The SDN guard"). The in-cluster applier applies the SDN workspace
+# through the Proxmox API, and Proxmox then reloads networking on every host. scripts/relay-agent-sdn-deadman.sh
+# can undo that locally, but somebody had to arm it on every host first. This role makes the host do it itself:
+# a last-known-good copy of the interfaces files while the host is healthy, a path unit on the SDN interfaces
+# file that starts a watch window, and a restore through the dead-man script's `fire` when health stays red.
+#
+#   off      (default) the role does nothing at all.
+#   present  install the dead-man script, the guard, its configuration and the units; start the path unit;
+#            take the first last-known-good copy if the host is healthy; start the timer, which judges every ten
+#            minutes what started no watch, for example a change that was made at boot.
+#   absent   wait for a watch that is running and for an operator's own dead-man timer, then remove all of it, the last-known-good
+#            and the dead-man script's copies of it included. The directory /var/lib/relay-agent-sdn-deadman stays, with the times
+#            of what was armed and restored and with every interfaces.new.removed-<time>: that is somebody's network edit, which
+#            a restore moved there.
+relay_agent_sdn_guard_state: "off"
+
+# The dead-man script of the checkout this play runs from (stage S20b), and where it is installed. The file
+# name is fixed: the script hands its own path to systemd-run.
+relay_agent_sdn_guard_deadman_source: "{{ playbook_dir }}/../scripts/relay-agent-sdn-deadman.sh"
+relay_agent_sdn_guard_deadman_path: /usr/local/sbin/relay-agent-sdn-deadman.sh
+relay_agent_sdn_guard_tool_path: /usr/local/sbin/relay-agent-sdn-guard
+
+# The health reading: `<this> health --once`, the pull wrapper's own check, so both judge the host alike.
+relay_agent_sdn_guard_health_tool: "{{ relay_agent_host_pull_tool_path | default('/usr/local/sbin/relay-agent-host-pull') }}"
+
+# This host's agent VNet, from its row of vnets.yaml. That its own two forwarding switches are turned on is the one thing an SDN apply
+# may change here, the IPv6 one only while the host as a whole forwards no IPv6; any other new rule or switch makes the guard undo the
+# apply (docs/runbooks/relay-agent-host-pull.md, "The SDN guard").
+relay_agent_sdn_guard_vnet: "{{ relay_agent_vnet_dns_interface | default('') }}"
+
+# true on a host whose row of kubernetes/infra/relay-agent-sdn/vnets.yaml is marked `apply` (the playbook sets
+# it from that row): the guard then reports not ready while the outer filter table is not in the kernel, so
+# the in-cluster precheck refuses the notice of an SDN plan that would give this host a VNet without it.
+relay_agent_sdn_guard_require_outer_table: false
+
+# On the same host: what the edge proxy must answer to this host's own address before an SDN plan is announced, so that no
+# agent VM exists before the edge's agent tier does. {address, served, refused}: a name of the tier, and one that is not. The
+# playbook reads them from kubernetes/edge. Empty: the edge is not asked.
+relay_agent_sdn_guard_edge: {}
+
+# The watch: after the settle time, one health reading per interval for at most the window. This many
+# consecutive good readings keep the new files; a window that ends red restores the old ones. The window is the
+# time a cut-off host stays cut off, so it is short, and it is counted in seconds: a reading that is still running
+# when it ends is cut off. So the time of the readings counts too, and the role wants room in the window for every good
+# reading: its interval and 30 s. 540 s is the most the script accepts.
+relay_agent_sdn_guard_settle_s: 15
+relay_agent_sdn_guard_interval_s: 10
+relay_agent_sdn_guard_window_s: 180
+relay_agent_sdn_guard_green_rounds: 3

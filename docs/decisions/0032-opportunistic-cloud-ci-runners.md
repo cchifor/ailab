@@ -217,3 +217,77 @@ session 1 power-on; nothing changes before it.
 p95 > 1,300 s (+40 %, above the slowdown expected in point 1), or host CPU p99 > 85 %; or if the serving
 ratio falls below 95 %: single-stream decode tok/s with CI busy over the same probe with CI idle, taken at the
 plan's gate T7, which is its baseline.
+
+## Amendment 2026-12-26: cloud2 grows from two runners to five
+
+Owner order (2026-12-26): add runners on the cloud hosts, which sat mostly idle while about 80 jobs waited.
+cloud2 averaged under 4 % CPU. Its 7-day values: CPU p99 10 % of 128 threads, MemAvailable low 58.9 GiB
+with cloud-ci-10/11 at 24 GiB. So memory is its only limit. Sizes follow the 2026-12-21 CI capacity report
+(dev-worker-2, option 4). The VMs are in cloudlab #75 (two commits, both applied).
+
+1. **cloud-ci-16 (.54) and cloud-ci-17 (.55): new, 8 vCPU / 12 GiB, 300 GB on `local-nvme`.** The expected
+   cloud2 low is 58.9 - 2 x 12 = **~35 GiB**, which passes the 30 GiB gate.
+   - Each VM's RAM was scanned in the guest before the role ran: 8 parallel `memtester 1200M 1`, ~9.4 GiB
+     of 12. All 8 full loops passed with 0 failures on both VMs, and the kernel logged no error. Any failure
+     would have meant: stop, translate the address on the host, retire the page, and rescan.
+   - The scan covers only the host pages that backed each guest while it ran. A restart can place the VM on
+     other host pages, so the scan is a check at admission, not a lasting one. What keeps watching is the
+     canary below and the gates' "no segfault or EXT4 error". The check of cloud2's own RAM is still the
+     host memtest of point 5.
+   - Both registered at 21:21Z and took jobs at once. A short canary (segfaults, EXT4 errors, failure rate)
+     follows before they count as in service.
+2. **cloud-ci-10 and cloud-ci-11 go from 24 to 12 GiB** at their next start. `reboot_after_update = false`,
+   so each shrink waits for that VM's next start, at a drained power cycle. dev-worker-2 measured 74
+   workbricks `verify` runs (2026-12-26): whole-VM peak p50 5.7 GiB, max 8.8. A shrink has taken effect
+   when `qm pending <vmid>` on cloud2 no longer lists `new memory: 12288`. **Both took effect on
+   2026-12-27**, at a drained restart (runner paused at the forge, `qm shutdown` once the current job
+   ended, then `qm start`):
+   - cloud-ci-10 (6110): idle 09:55:23Z, runner active again 09:56:22Z;
+   - cloud-ci-11 (6111): idle 10:01:11Z, runner active again 10:02:00Z;
+   - after each, `qm config` gives memory 12288 and balloon 10240, and `qm pending` shows
+     `cur memory: 12288` with no `new` line;
+   - cloud2's `free -g` after both: total 125, used 57, available 68 GiB, above the 30 GiB gate.
+3. **Disks are 300 GB.** A workbricks run writes ~71 GB and grows used space by up to 44 GiB. The 200 GB
+   cloud disks peak at 91-94 %, at the runner cleanup's 92 % line. The module gained a per-runner
+   `rootfs_gb`. 16/17 were built at 200 GB and their disks were grown online to 300 GB. Their root
+   filesystems grow at the next boot (cloud-init's growpart). On 2026-12-27 at 08:24Z each was still
+   193 GB, 67 % and 72 % used. Until that boot they have the same room as every other cloud runner on a
+   200 GB disk, which the cleanup's 92 % line already covers, so they stay in service meanwhile. After
+   the boot, `df -BG /` on each shows about 295 GB. **16/17: evening, pending.** Their drained restart
+   comes in a quiet hour on the evening of 2026-12-27, not during the day's release jobs. Until it is
+   done and `df` reads about 295 GB, the extra 100 GB is disk space only, not filesystem room.
+4. **cloud-ci-18 (.56) is created stopped.** It starts (`started = true`, then scan, register, scrape
+   target) only after BOTH shrinks of point 2 have taken effect, cloud-ci-10's and cloud-ci-11's (no
+   `new memory` line in `qm pending 6110` or `qm pending 6111`). The low is then ~47 GiB:
+   58.9 - 2 x 12 (16/17) + 2 x 12 (the shrinks) - 12 (18). That condition holds since 2026-12-27
+   10:02Z (point 2). Starting 18 is a separate cloudlab step; this change does not start it.
+5. **cloud-ci-9 stays quarantined.** Its undo condition is still a clean memtest of cloud2. The bad cell
+   found on 2026-11-19 is retired at every boot, but no clean re-test has been recorded since.
+6. **More vCPU per runner was not chosen.** At capacity 1, a job is held inside the same 10 GiB cgroup, so
+   more cores would only run more compilers into that cap. Capacity > 1 stays unsafe: the hostexecutor
+   compose names collide.
+
+**The daytime pool:** 8 ailab + 5 cloud1 + 4 cloud2 + 7 cloud3 = **24**, and 25 once cloud-ci-18 runs.
+
+**Gates (cloud2), after two busy days:**
+- host MemAvailable never below 30 GiB;
+- host CPU p99 < 50 %;
+- in-guest write latency p99 < 15 ms;
+- no segfault or EXT4 error on the cloud2 runners;
+- cloud-llm-3 / cloud-exec-2 unaffected.
+
+Roll back one runner with `started = false`.
+
+## Amendment 2026-12-27: cloud-ci-9 retired
+
+Owner decision, 2026-12-27. **cloud-ci-9** (6109, cloud2, `.13`) leaves the pool for good. This replaces point 5
+of the 2026-12-26 amendment above ("cloud-ci-9 stays quarantined"). It had been
+quarantined since 2026-11-17: cloud2's bad RAM corrupted layers it had just built (platform #2810), and the
+VM stayed stopped with onboot off (cloudlab `started = false`). Its entry leaves cloudlab's
+`kubernetes/infra/ci-runners/variables.tf`, so the next apply destroys the VM and its disk, and its Gitea
+registration is deleted. Its address `.13` goes to ailab's operator VM `operator-1`, renamed `dev-operator` on 2026-12-28 (`docs/network-plan.md`).
+cloud2 keeps cloud-ci-10/11 and cloud-ci-16/17/18 (cloudlab #75). A runner on cloud2 after a clean host memory
+test takes a new name and a new address.
+
+Done on 2026-12-27: cloudlab #76 merged at 13:06Z, its apply destroyed VM 6109 and its disks at 13:08Z, Gitea
+registration id 93 was deleted, and cloud-ci-9 left the quarantine list (`ci_runner:quarantined` is empty).

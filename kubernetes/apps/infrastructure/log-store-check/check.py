@@ -10,7 +10,8 @@ one round tells the whole story:
   read           /ready answers 200 and a query succeeds. Without this, a store that is simply down would look
                  like one that refuses writes.
   foreign_write  a push from this pod, which is not the collector, gets exactly HTTP 403. That is the answer of
-                 the policy's proxy. A timeout or a 5xx is NOT a refusal and fails the step.
+                 the policy's proxy. A timeout or a 5xx is NOT a refusal and fails the step. Only 204, Loki's answer
+                 to a push it took, counts as an accepted push; another 2xx (260: ingestion blocked) is doubt.
   grpc           fails when Loki's second port takes a connection from this pod. No answer passes, so the evidence for
                  that port is the step `policy`; this one is an extra look.
   collector      a random word printed by this pod arrives in the store under this pod's own name within
@@ -349,7 +350,10 @@ class Check:
 
     def _foreign_write(self, word):
         status = self.store.push(pushed(word, self.clock()))
-        if 200 <= status < 300:
+        # Only Loki's answer to a push it took counts as taken: 204. Another 2xx is not that: Loki answers 260 when
+        # ingestion is blocked (block_ingestion_status_code). It fails the step as doubt, and the step `collector`
+        # still finds the line if the store kept it after all.
+        if status == 204:
             raise Accepted("a push from this pod got HTTP %s" % status)
         if status != 403:
             raise CheckError("a push from this pod got HTTP %s, not 403" % status)

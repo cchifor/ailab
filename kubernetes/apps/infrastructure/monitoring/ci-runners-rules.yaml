@@ -426,19 +426,71 @@ spec:
         #     is intended: the naming convention IS the invariant being asserted, so breaking it
         #     should be visible rather than silent.
         # 15m before firing, so a runner rebuilt in place does not page during its rename window.
+        #
+        # 2026-12-27: the scrape now sets a `nodename` TARGET label from the Endpoints hostname (the name
+        # the address is declared as), so the host's OWN nodename arrives as `exported_nodename`. This rule
+        # reads exported_nodename: on `nodename` it would be checking the declaration against itself and
+        # could never fire. CIRunnerTargetNameMismatch below compares the two. An address WITHOUT a
+        # declared name keeps the host's own name in `nodename` (nothing clashes), so the second branch
+        # judges that one; otherwise every unnamed target would fire here as well as
+        # CIRunnerTargetUnnamed (and all eight would, in the minutes between this rule and the relabel
+        # reaching Prometheus).
         - alert: CIRunnerTargetNotARunner
-          expr: node_uname_info{job="ci-runner-node", nodename!~"ci-runner-.*"}
+          expr: >-
+            node_uname_info{job="ci-runner-node", exported_nodename!="", exported_nodename!~"ci-runner-.*"}
+              or node_uname_info{job="ci-runner-node", exported_nodename="", nodename!~"ci-runner-.*"}
           for: 15m
           labels: { severity: warning }
           annotations:
-            summary: "CI runner job is scraping {{ $labels.nodename }} ({{ $labels.instance }}), which is not a CI runner"
+            summary: "CI runner job is scraping {{ or $labels.exported_nodename $labels.nodename }} ({{ $labels.instance }}), which is not a CI runner"
             description: >-
               {{ $labels.instance }} is in the ci-runner-node scrape set but reports nodename
-              "{{ $labels.nodename }}" (kernel {{ $labels.release }}), which does not match
+              "{{ or $labels.exported_nodename $labels.nodename }}" (kernel {{ $labels.release }}), which does not match
               ci-runner-*. Every job="ci-runner-node" alert is therefore being evaluated against the
               wrong machine, and whichever runner should hold that slot is unmonitored. Check the
               Endpoints list in ci-runners-node.yaml against docs/network-plan.md — the IPAM registry
-              — remembering the LAN is shared with the cloudlab cluster on .20-.22 and .26-.28.
+              — remembering that host numbers .20-.22 and .26-.28 belong to cloudlab (its hosts and CTs,
+              on Infra 192.168.2.x since 2026-12-31: the CTs in C2, the hosts in C3; on Home before),
+              so a runner target with one of those host numbers deserves a second look on any subnet.
+
+        # The declared name and the host's own name must be the same string (docs/runbooks/ci-runners.md,
+        # "Naming"). The declared one (`nodename`, from the Endpoints hostname) is what Grafana legends and
+        # every alert show; the host's own (`exported_nodename`) is what the guest calls itself and what it
+        # registered in Gitea under. If they differ, every panel and alert for that address carries the
+        # wrong runner's name. Both runner jobs: the cloud job has carried both labels since 2026-09-23.
+        # `unless ignoring (exported_nodename)` against a copy whose nodename is overwritten with
+        # exported_nodename: the two sides then match exactly when the names are equal, so what is left
+        # is the mismatches. No host gate: node_uname_info only exists while the target is scraped.
+        - alert: CIRunnerTargetNameMismatch
+          expr: >-
+            node_uname_info{job=~"ci-runner-node|ci-runner-cloud"}
+            unless ignoring (exported_nodename)
+            label_replace(node_uname_info{job=~"ci-runner-node|ci-runner-cloud"}, "nodename", "$1", "exported_nodename", "(.+)")
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "Runner target {{ $labels.instance }} is declared as {{ $labels.nodename }} but calls itself {{ $labels.exported_nodename }}"
+            description: >-
+              The Endpoints entry for {{ $labels.instance }} ({{ $labels.job }}) declares hostname
+              {{ $labels.nodename }}, but node_exporter there reports nodename {{ $labels.exported_nodename }}.
+              Dashboards and alerts are showing this machine under the name of another runner. Fix the
+              hostname in ci-runners-node.yaml or ci-runners-cloud.yaml against docs/network-plan.md.
+
+        # Every runner target must carry a name. An address added to either Endpoints list without
+        # `hostname:` has no `nodename` target label, so it reaches Grafana as a bare IP and the
+        # Gitea-status rules (ci-runners-gitea-rules.yaml), which join on nodename, cannot see it at all.
+        # On `up`, not node_uname_info, so it also fires for a target that never answered.
+        - alert: CIRunnerTargetUnnamed
+          expr: up{job=~"ci-runner-node|ci-runner-cloud", nodename=""}
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "Runner target {{ $labels.instance }} ({{ $labels.job }}) has no name"
+            description: >-
+              {{ $labels.instance }} is in the {{ $labels.job }} scrape set without a `hostname:` on its
+              Endpoints address, so it has no nodename label: Grafana shows it as a bare address and the
+              Gitea runner-status alerts cannot match it to its runner. Add `hostname: <runner name>` to
+              the address in ci-runners-node.yaml or ci-runners-cloud.yaml.
 
         # Companion to CIRunnerTargetNotARunner: that rule can only judge a target that actually
         # exposes node_uname_info. A target that is UP but publishes no uname series is invisible to

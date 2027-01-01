@@ -30,7 +30,7 @@ Where the cluster can go next, and what blocks it: issue #1197 ("Kubernetes 1.36
     upgrade keeps it cordoned until its own gates pass.
   - The relay hold (`relay-gvisor-unpatched-hold`) is lifted only by a reviewed PR, once relay-worker-1
     reports Talos v1.15.0 AND the live node label `extensions.talos.dev/gvisor=20261207.1`, and its gates
-    1-6 have passed and were confirmed from a second place (dsh). Gate 7, the runsc smoke, runs after the
+    1-6 have passed and were read again on a second path (Headlamp). Gate 7, the runsc smoke, runs after the
     lift (section "relay-worker-1: v1.14.2 to v1.15.0 (gVisor fix)" below).
   - The `relay_worker_talos_version` default is necessary but not sufficient: `test_gvisor_holds.py`
     keeps the hold while it is below v1.15.0 (or undeclared), but a default is declared intent, not node
@@ -319,10 +319,11 @@ hop 2, until gate 7, after the lift (below). Gates 1-6 need no Pod on the node; 
 (gate 7) runs one. Nothing uncordons the node between the hops.
 - **Gate 7 runs once, after hop 2 and after the lift PR.** Nothing runs on gVisor 20260831.0, so after
   hop 1 the gates are 1-6 and 8 (and the hold refuses every `relay-gvisor` Pod then anyway).
-- After hop 2, gates 1-6 are also confirmed from a second place, dsh: its in-cluster kubectl
-  ([dsh-k8s-admin.md](dsh-k8s-admin.md)) re-reads what the Kubernetes API shows of them, the node's OS
-  image (Talos v1.15.0), its `extensions.talos.dev/gvisor` label, `Ready,SchedulingDisabled`, and the
-  Cilium agent Pod on the node. The lift PR carries both reads.
+- After hop 2, gates 1-6 are also read again on a second path, Headlamp: it runs in the cluster and may
+  read Nodes and Pods (`kubernetes/apps/apps/headlamp/rbac.yaml`). It asks the same API server, so it
+  confirms the reading and not the server; the node's own answer is gate 1. Re-read there what the Kubernetes API
+  shows of them, the node's OS image (Talos v1.15.0), its `extensions.talos.dev/gvisor` label,
+  `Ready,SchedulingDisabled`, and the Cilium agent Pod on the node. The lift PR carries both reads.
 1. `talosctl -n 192.168.0.52 version`: the server tag is the hop's target.
 2. `talosctl -n 192.168.0.52 get extensions`: one schematic, still `8e8827b5…` (a schematic ID does not
    carry the Talos version), with gvisor and qemu-guest-agent. gvisor reads **20261207.1 only after
@@ -347,7 +348,7 @@ hop 2, until gate 7, after the lift (below). Gates 1-6 need no Pod on the node; 
 `relay-gvisor-hold.yaml` and its `kustomization.yaml` entry (ailab#2700) once all of these hold:
 - relay-worker-1 reports Talos v1.15.0 (gate 1);
 - the live node label reads `extensions.talos.dev/gvisor=20261207.1` (gate 2's `kubectl ... -L` read);
-- gates 1-6 have passed and were confirmed from a second place (dsh, above).
+- gates 1-6 have passed and were read again on a second path (Headlamp, above).
 
 The PR cites the label read with its time, and sets `relay_worker_talos_version = "v1.15.0"`
 (`agent-nodes/variables.tf`; `test_gvisor_holds.py` keeps the hold while that default is below v1.15.0 or

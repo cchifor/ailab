@@ -81,6 +81,8 @@ pr_reviewer_required_hook_events:
 pr_reviewer_repos:
   - cchifor/ailab
   - cchifor/platform
+  # dsh is replaced (owner decision of 2026-12-26, ADR 0025) and no merge author any more. What follows about it is the
+  # record.
   # dsh-team-conductor joined 2026-09-18 (operator-directed): the DSH agent team's own repo,
   # transferred from the restricted `dsh` user into this org so the org webhooks, the hook
   # assertion and the org runners cover it like every other entry. Both reviewer identities have
@@ -151,6 +153,15 @@ pr_reviewer_repos:
   # entry merges (its template-owned CI reports `CI / check (pull_request)`, not `verify`). Its PRs come from
   # workstation-bot, already a merge author. Record: docs/runbooks/home-reviewer-onboarding.md.
   - cchifor/home
+  # Tracerig (owner request, 2026-12-30: "Add https://git.chifor.me/cchifor/tracerig to reviewers list"): a private
+  # product-analytics repository, not from the template. The request covers review. The rest are choices made at
+  # onboarding (operator, mirroring the latest onboardings, under the owner's standing approval of ailab changes):
+  # reviewer merges as for cchifor/home, and the bots-only main rule of cchifor/specpulse, applied by
+  # scripts/owner-ops/reviewer-onboard.ops before this entry merges (its CI is workflow `CI`, job `verify`, and
+  # reports `CI / verify (pull_request)`). Its PRs come from dev-worker-5-bot (pr_reviewer_merge_authors below; the
+  # packaged reviewers read the coordination policy's list); most are stacked onto feature branches, which the rule
+  # does not protect. Record: docs/runbooks/tracerig-reviewer-onboarding.md.
+  - cchifor/tracerig
 # PRs authored by the reviewer identities are never reviewed (no bot->bot trigger loops).
 pr_reviewer_ignore_authors:
   - reviewer-claude
@@ -434,16 +445,283 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/fleet-converge-daily.sh
     - scripts/fleet-converge-bootstrap.sh
     - scripts/tests/test_reviewbot.py
+    # The key that signs the forge's merges, and what it signs (docs/runbooks/gitea-merge-signing.md): a change here decides what
+    # that signature is worth to a reader, another key makes every reader pin it anew, and both restart the forge. As with
+    # every entry of this repository, the reviewers that run take the list from policy.json of chifor/reviewer-coord (ADR 0052,
+    # condition 6), so the same lines go there.
+    - kubernetes/apps/apps/gitea/gitea.yaml
+    - kubernetes/apps/apps/gitea/gitea-admin.sops.yaml   # read by gitea.yaml
+    - kubernetes/apps/apps/gitea/kustomization.yaml   # builds gitea.yaml
+    - kubernetes/apps/apps/kustomization.yaml   # builds every application, gitea/ with it
+    - kubernetes/apps/apps/gitea/merge-key/
+    - kubernetes/apps/clusters/ai/gitea-merge-key.yaml
+    - scripts/owner-ops/ailab-merge-styles.json
+    - scripts/owner-ops/ailab-merge-styles.ops
     # The in-cluster applier (tofu-controller, #2693). For it, MERGING IS THE ACT: it plans and applies what main says,
     # so a merged approval, unsuspend or pin change runs without another gate. Listed: the controller, its proof
     # workspace, the Flux files that start both, the plan's own code, and the test that holds the rules. An entry is a
-    # directory or one exact path, never a pattern, so each Flux file has its own line.
+    # directory or one exact path, never a pattern.
     - kubernetes/apps/tofu-controller/
     - kubernetes/apps/tofu-controller-proof/
     - kubernetes/apps/clusters/ai/tofu-controller.yaml
     - kubernetes/apps/clusters/ai/tofu-controller-proof.yaml
     - kubernetes/infra/tofu-controller-proof/
     - scripts/tests/test_tofu_controller.py
+    # The rights of dsh in the cluster. The owner decided on 2026-12-26 that it has none. Do not remove: the approval rests on it.
+    - kubernetes/apps/apps/dsh/k8s-admin.yaml
+    # What runs with the owner's token. The two tools mint one for an operation, and an ops file is what it is used for:
+    # which checks a merge waits for, the rules of main and of the release tags.
+    - scripts/gitea-owner-merge.sh
+    - scripts/gitea-owner-op.sh
+    - scripts/gitea-api.sh   # what the first reads the reviews and the checks with
+    - scripts/fleet_pin_hold.py   # one more gate of the first
+    - scripts/tests/test_gitea_owner_merge.py
+    - scripts/tests/test_gitea_owner_op.py
+    - scripts/reviewer-policy-edit.py   # what writes the reviewers' policy, this list with it
+    - scripts/tests/test_reviewer_policy_edit.py
+    - scripts/reviewer-list-complete.py   # what completes that list
+    - scripts/tests/test_reviewer_list_complete.py
+    - scripts/owner-ops/
+    # The tests of the forge's own signature on a merge, whose files are above, and the workflow that runs one of them. The
+    # applier takes that signature for a merge of main (ADR 0052, condition 8).
+    - scripts/tests/test_gitea_merge_key.py
+    - scripts/tests/test-gitea-merge-signing.sh
+    - .gitea/workflows/gitea-merge-signing.yaml
+    # The VM-per-agent provider (relay#1051, ADR 0052). There, MERGING IS THE ACT: the applier of the cluster plans and
+    # applies what main says, a merged `approvePlan` line is the approval of a plan that holds Proxmox rights, a merged
+    # key or release is what a Proxmox host trusts, and a merged acknowledgement resumes work after a heat stop. An
+    # approval pull request also carries `no-automerge`, but a label can fail open and a path cannot. Everything that
+    # makes, shows, checks or carries out such a decision is listed, and scripts/tests/test_relay_agent_iac_manifests.py
+    # (WhoMayApprove) finds a new file of these families that is not. THIS LIST IS THE COPY. The reviewers that run read
+    # owner_approval_paths_by_repo in policy.json of chifor/reviewer-coord. The owner puts the whole block of cchifor/ailab
+    # there ONCE: after the last part of this work, and before the first unsuspend, the first act on a host and the first
+    # credential. `epoch` stays as it is, and both reviewers report the new digest (docs/runbooks/dev-workers.md, "Protected
+    # files and the reviewer policy"). docs/runbooks/relay-agent-automation.md, "Who may approve", comes with a later part.
+    #   what applies all of it: Flux itself, and every unit file it starts from. From the owner's act on, every new or changed
+    #   unit of any application needs the owner too
+    - kubernetes/apps/clusters/ai/
+    #   the operator that writes the Secrets of the applier: its release and the chart it comes from
+    - kubernetes/apps/infrastructure/security/external-secrets/
+    - kubernetes/apps/infrastructure/sources/external-secrets.yaml
+    #   the applier: the admission guards of its namespaces, its controller, its objects and approvals, the Jobs, the signer
+    - kubernetes/apps/relay-agent-guards/
+    #   where all of it is read from: the verified source and the forge's key. The forge's own files are above
+    - kubernetes/apps/relay-agent-source/
+    - kubernetes/apps/infrastructure/monitoring/relay-agent-source-rules.yaml
+    #   what the cluster's web view may do
+    - kubernetes/apps/apps/headlamp/
+    - scripts/tests/test_headlamp_built_rights.py
+    - scripts/tests/test_headlamp_rights.py
+    - kubernetes/apps/relay-agent-iac/
+    - kubernetes/apps/relay-agent-jobs/
+    - kubernetes/apps/relay-agent-release/
+    #   the approval of a VM site: the file the hub reads, the overlay that gives it to the hub, who approves, and the unit that
+    #   carries a request
+    - kubernetes/apps/apps/relay/kustomization.yaml
+    - kubernetes/components/relay-vm-site-approvals/
+    - kubernetes/apps/relay-agent-pairing/
+    #   what is planned: the identities and their rights, the site values, the modules
+    - kubernetes/infra/relay-agent-identity/
+    - kubernetes/infra/relay-agent-sdn/
+    - kubernetes/infra/relay-agent-template/
+    - kubernetes/infra/relay-agent-pool/
+    - kubernetes/infra/relay-agent-firewall/
+    - tofu/relay-agent-vm.tf
+    #   the keys the hosts and the image trust, the tool that checks with them, the CAs they put in place, and what a signed
+    #   release does on the hosts as root: the inventory, the variables and the settings it runs with are part of that. The
+    #   owner bootstrap takes OpenBao's address and CA from openbao_agent
+    - docs/keys/relay-agent-host-release.pub
+    - docs/keys/relay-image-signing.pub
+    - docs/keys/relay-image-signing-standby.pub
+    - scripts/relay-image-sign.py
+    - kubernetes/apps/relay-researcher/agent/hub-ca/mozilla-ca-bundle.crt
+    - inventory/
+    - ansible/ansible.cfg
+    - ansible/group_vars/all.yml
+    - ansible/host_vars/ai-node1.yml
+    - ansible/host_vars/ai-node2.yml
+    - ansible/host_vars/ai-node3.yml
+    - ansible/roles/openbao_agent/
+    - ansible/relay-agent-host.yml
+    - ansible/relay-agent-vm-image.yml
+    - ansible/relay-agent-vm-image-inputs.yml
+    - ansible/roles/relay_agent_host_pull/
+    - ansible/roles/relay_agent_outer_filter/
+    - ansible/roles/relay_agent_sdn_guard/
+    - ansible/roles/relay_agent_vm/
+    - ansible/roles/relay_agent_vm_build_seed/
+    - ansible/roles/relay_agent_vm_deadline_stop/
+    - ansible/roles/relay_agent_vnet_dns/
+    #   what the image of an agent VM takes from the dev-worker: the tools with their versions, and the program that checks them
+    - ansible/roles/dev_worker/files/tool-manifest.json
+    - ansible/roles/dev_worker/files/apparmor-bwrap-userns
+    - ansible/roles/dev_worker/files/qwen-pi-bin
+    - scripts/tools-parity.py
+    #   what an agent VM may reach of the estate, and the program that renders and checks it
+    - kubernetes/edge/hostnames.yaml
+    - kubernetes/edge/lan-hosts.json   # read as root by the host play
+    - kubernetes/apps/apps/edge/proxy/
+    - scripts/edge/agent_pins.py
+    - scripts/edge/render.py
+    - scripts/edge/smoke.py
+    #   what must stay EMPTY: Ansible runs or reads a file here on a Proxmox host with no play naming it. The pull wrapper
+    #   refuses a release that has one, in these and in every other spelling (`loaded_by_place`)
+    - ansible.cfg
+    - ansible/action_plugins/
+    - ansible/become_plugins/
+    - ansible/cache_plugins/
+    - ansible/callback_plugins/
+    - ansible/cliconf_plugins/
+    - ansible/collections/
+    - ansible/connection_plugins/
+    - ansible/doc_fragments/
+    - ansible/filter_plugins/
+    - ansible/httpapi_plugins/
+    - ansible/inventory_plugins/
+    - ansible/library/
+    - ansible/lookup_plugins/
+    - ansible/module_utils/
+    - ansible/netconf_plugins/
+    - ansible/shell_plugins/
+    - ansible/strategy_plugins/
+    - ansible/terminal_plugins/
+    - ansible/test_plugins/
+    - ansible/vars_plugins/
+    - ansible/group_vars/all/
+    - ansible/group_vars/pve_nodes/
+    - ansible/group_vars/pve_nodes.yml
+    - ansible/host_vars/ai-node1/
+    - ansible/host_vars/ai-node2/
+    - ansible/host_vars/ai-node3/
+    #   the alerts that say when a guard, a limit or a disk fails, and the list without which none of them is applied
+    - kubernetes/apps/infrastructure/monitoring/kustomization.yaml
+    - kubernetes/apps/infrastructure/monitoring/host-network-change-rules.yaml
+    - kubernetes/apps/infrastructure/monitoring/relay-agent-controller-rules.yaml
+    - kubernetes/apps/infrastructure/monitoring/relay-agent-host-heat-rules.yaml
+    - kubernetes/apps/infrastructure/monitoring/relay-agent-host-pull-rules.yaml
+    - kubernetes/apps/infrastructure/monitoring/relay-agent-image-rules.yaml
+    - kubernetes/apps/infrastructure/monitoring/relay-agent-store-rules.yaml
+    - kubernetes/apps/infrastructure/monitoring/relay-agent-vm-guard-rules.yaml
+    #   the three checks the merge rule of main waits for, the scripts that ARE two of them, and the machines every check
+    #   runs on
+    - .gitea/workflows/manifests.yaml
+    - .gitea/workflows/rules-lint.yaml
+    - .gitea/workflows/script-tests.yaml
+    - scripts/manifest-lint.sh
+    - scripts/manifest-paths.py   # which paths it builds
+    - scripts/rules-lint.sh
+    - scripts/alertmanager-routes-lint.sh
+    - ansible/roles/gitea_runner/
+    #   the scripts and workflows that propose, check, sign and apply, and the tests that hold them
+    - .gitea/workflows/relay-agent-applier-upstream.yaml
+    - .gitea/workflows/relay-agent-guards.yaml
+    - .gitea/workflows/relay-agent-guest-units.yaml
+    - .gitea/workflows/relay-agent-host-release.yaml
+    - .gitea/workflows/relay-agent-host-tier.yaml
+    - .gitea/workflows/relay-agent-offline-check.yaml
+    - .gitea/workflows/relay-agent-path-of-merges.yaml
+    - .gitea/workflows/relay-agent-outer-filter.yaml
+    - .gitea/workflows/relay-agent-pairing-check.yaml
+    - .gitea/workflows/relay-agent-pairing-review.yaml
+    - .gitea/workflows/relay-agent-plan-review.yaml
+    - .gitea/workflows/relay-agent-sdn.yaml
+    - .gitea/workflows/relay-agent-site-render.yaml
+    - .gitea/workflows/relay-agent-vm-build-trial.yaml
+    - .gitea/workflows/relay-agent-vm-image.yaml
+    - .gitea/workflows/relay-agent-vnet-dns.yaml
+    - scripts/relay-admin-call.py
+    - scripts/relay-agent-host-run/
+    - scripts/relay-agent-host-sign.py
+    - scripts/relay-agent-host-tag-check.py
+    - scripts/relay-agent-offline-check.sh
+    - scripts/relay-agent-owner-bootstrap.sh
+    - scripts/relay-agent-sdn-deadman.sh
+    - scripts/relay-agent-store.sh
+    - scripts/relay-agent-vm-build-guest.sh
+    - scripts/relay-agent-vm-npm-lock.sh
+    - scripts/relay-operator.py
+    - scripts/relay_agent_applier_upstream.py
+    - scripts/relay_agent_approval.py
+    - scripts/relay_agent_bootstrap_lib.py
+    - scripts/relay_agent_built.py
+    - scripts/relay_agent_final_cut.py
+    - scripts/relay_agent_firewall.py
+    - scripts/relay_agent_forge.py
+    - scripts/relay_agent_guards.py
+    - scripts/relay_agent_guards_measure.py
+    - scripts/relay_agent_guest_units.py
+    - scripts/relay_agent_host_facts.py
+    - scripts/relay_agent_host_release.py
+    - scripts/relay_agent_host_run.known_hosts
+    - scripts/relay_agent_host_run.py
+    - scripts/relay_agent_host_signer.py
+    - scripts/relay_agent_identity.py
+    - scripts/relay_agent_merge_rule.py
+    - scripts/relay_agent_network_rows.py
+    - scripts/relay_agent_outer_filter.py
+    - scripts/relay_agent_pairing.py
+    - scripts/relay_agent_pairing_collector.py
+    - scripts/relay_agent_plan_review.py
+    - scripts/relay_agent_report.py
+    - scripts/relay_agent_sdn.py
+    - scripts/relay_agent_site.py
+    - scripts/relay_agent_sitting.py
+    - scripts/relay_agent_source.py
+    - scripts/relay_agent_trial_check.py
+    - scripts/tests/relay-agent-host-run/
+    - scripts/tests/relay_agent_forge_key.py
+    - scripts/tests/relay_agent_path_of_merges.py
+    - scripts/tests/relay_agent_template_plan.py
+    - scripts/tests/relay_agent_unset.py
+    - scripts/tests/relay_guest_release.py
+    - scripts/tests/test-openbao-relay-agent-iac-provision.sh
+    - scripts/tests/test-relay-agent-iac-provision.sh
+    - scripts/tests/test-relay-agent-owner-bootstrap.sh
+    - scripts/tests/test-relay-agent-sdn-deadman.sh
+    - scripts/tests/test-relay-agent-store.sh
+    - scripts/tests/test-relay-agent-vm-build-guest.sh
+    - scripts/tests/test_agent_pins.py
+    - scripts/tests/test_registry_zot_retention.py   # the applier's test reads the registry's rules with it
+    - scripts/tests/test_relay_agent_403_proof.py
+    - scripts/tests/test_relay_agent_applier_upstream.py
+    - scripts/tests/test_relay_agent_automation_index.py
+    - scripts/tests/test_relay_agent_ci_workflows.py
+    - scripts/tests/test_relay_agent_final_cut.py
+    - scripts/tests/test_relay_agent_firewall.py
+    - scripts/tests/test_relay_agent_guards.py
+    - scripts/tests/test_relay_agent_guest_units.py
+    - scripts/tests/test_relay_agent_host_heat.py
+    - scripts/tests/test_relay_agent_host_pull.py
+    - scripts/tests/test_relay_agent_host_run.py
+    - scripts/tests/test_workbricks_release.py   # who may write a source or a unit of Flux
+    - scripts/tests/test_relay_agent_host_sign.py
+    - scripts/tests/test_relay_agent_host_signer.py
+    - scripts/tests/test_relay_agent_iac_manifests.py
+    - scripts/tests/test_relay_agent_iac_provision.py
+    - scripts/tests/test_relay_agent_identity.py
+    - scripts/tests/test_relay_agent_jobs_manifests.py
+    - scripts/tests/test_relay_agent_merge_rule.py
+    - scripts/tests/test_relay_agent_network.py
+    - scripts/tests/test_relay_agent_network_change_alert.py
+    - scripts/tests/test_relay_agent_network_rows.py
+    - scripts/tests/test_relay_agent_outer_filter.py
+    - scripts/tests/test_relay_agent_owner_bootstrap.py
+    - scripts/tests/test_relay_agent_pairing.py
+    - scripts/tests/test_relay_agent_plan_review.py
+    - scripts/tests/test_relay_agent_release_manifests.py
+    - scripts/tests/test_relay_agent_sdn.py
+    - scripts/tests/test_relay_agent_sdn_guard.py
+    - scripts/tests/test_relay_agent_site.py
+    - scripts/tests/test_relay_agent_sitting.py
+    - scripts/tests/test_relay_agent_store.py
+    - scripts/tests/test_relay_agent_tofu_modules.py
+    - scripts/tests/test_relay_agent_trial_check.py
+    - scripts/tests/test_relay_agent_vm_build_seed.py
+    - scripts/tests/test_relay_agent_vm_build_vm.py
+    - scripts/tests/test_relay_agent_vm_deadline_stop.py
+    - scripts/tests/test_relay_agent_vm_image.py
+    - scripts/tests/test_relay_agent_vm_job.py
+    - scripts/tests/test_relay_agent_vnet_dns.py
 # Owner decision, 2026-11-10 ("Your Approve survives a conflict-free main merge that both bots
 # re-approved"): in these repos an owner's APPROVED at an earlier commit also counts at the current
 # head when every commit since it, following first parents, is a two-parent merge of a commit
@@ -491,6 +769,9 @@ pr_reviewer_owner_approval_survives_main_merges_by_repo:
 # again, not a new grant. dev-worker-bot STAYS until no open PR is authored by it: eligibility keys
 # on the PR author, which cannot change, so dropping it early strands those PRs. That plan's Phase 5
 # removes it. Keep this list in step with `dev_worker_gitea_users` (ansible/group_vars/dev_workers.yml).
+# dev-worker-5-bot and dev-worker-6-bot: slots 5 and 6 (owner decisions 2026-12-27/28), the same parity. Their
+# accounts are created at each slot's enrolment (docs/runbooks/s2s-identity.md § Enrol a worker identity), so
+# until then no PR can carry either login as its author.
 pr_reviewer_merge_authors:
   - chifor
   - renovate-bot
@@ -500,25 +781,15 @@ pr_reviewer_merge_authors:
   - dev-worker-2-bot
   - dev-worker-3-bot
   - dev-worker-4-bot
+  - dev-worker-5-bot
+  - dev-worker-6-bot
 # Repo-SCOPED merge authors, additive to the global list: {repo: [authors]}. A grant made for
 # ONE repo must not make that author's PRs automerge-eligible in every other allowlisted repo
 # (reviewer-claude on ailab#782: `dsh` has read on two of them, and a fork-PR is one read away).
-pr_reviewer_merge_authors_by_repo:
-  cchifor/dsh-team-conductor: [dsh]
-  # ailab added 2026-09-22 (operator-directed): dsh stages llm-router releases on the PVC and
-  # rolls them live by bumping ONE subPath line in kubernetes/apps/apps/llm-router/router.yaml;
-  # until now that hand-off went through a human (ailab#826). `dsh` is a WRITE collaborator on
-  # ailab since the same day (branches + PRs only: main's push whitelist is chifor/gitea_admin and
-  # the 1 required approval comes from the reviewers). Same gate as everyone else - both personas
-  # clean at the current head, CI green, no `no-automerge` label - and the unattended-author
-  # guard below still holds `.gitea/workflows/` edits for a human. BLAST RADIUS IS REPO-WIDE BY
-  # DESIGN (reviewer-claude on ailab#827): guarded_paths is global, there is no per-author path
-  # allowlist, so any ailab manifest dsh authors merges on the two clean verdicts. Accepted
-  # because dsh already holds cluster-admin on the same cluster (ADR 0025) - a reviewed PR is a
-  # narrower door than the kubectl it has today, not a wider one. A per-author allowlist
-  # (llm-router only) is the follow-up if that changes. docs/runbooks/dsh.md § Git access to the
-  # forge records the grant.
-  cchifor/ailab: [dsh]
+# Empty: dsh was the only one, and it is replaced (ADR 0025). This list and pr_reviewer_unattended_authors
+# feed the legacy reviewer only. The packaged ones read `policy.json` in chifor/reviewer-coord, which is changed on its
+# own (ailab#2744).
+pr_reviewer_merge_authors_by_repo: {}
 # UNATTENDED authors: automation whose PRs merge with no human in the loop. When one of them
 # touches a guarded path, the review carries a BLOCKER finding and is never APPROVED, so branch
 # protection holds the merge for a human - the workflow is the one file whose edit would let
@@ -526,11 +797,14 @@ pr_reviewer_merge_authors_by_repo:
 # paths, taken from the diff HEADERS so a rename into the directory counts. WHAT THIS DOES NOT
 # DO: make CI independent of an unattended author - the workflow runs the PR's own tests and
 # scripts. For such authors CI green is advisory and the two reviews are the operative gate.
+# dsh leaves this list last: when it is retired, after its access to the repository has ended.
 pr_reviewer_unattended_authors: [dsh]
 pr_reviewer_guarded_paths:
   - .gitea/workflows/
   - .github/workflows/
 pr_reviewer_allow_cidr: "{{ lan_cidr | default('192.168.0.0/24') }}"
+# The Kubernetes nodes' zone, Infra (C2), on the webhook port: Gitea's deliveries egress as its node.
+pr_reviewer_cluster_cidrs: ["192.168.2.0/24"]
 
 # Fail the play when the Gitea org-webhook configuration cannot be READ or is wrong.
 # On by default: an unverifiable delivery path is the precise condition that let reviews die

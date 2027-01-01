@@ -1,0 +1,99 @@
+# Workspace 3 of 3: the agent pool's VMs (kubernetes/infra/relay-agent-pool), with T-vm, in namespace
+# relay-agent-vm. ../sdn/terraform-sdn.yaml explains every field once; only the differences are here.
+#
+#   dependsOn relay-agent-template   the template workspace is Ready at the same source revision.
+#   varsFrom relay-agent-vm-image    a ConfigMap whose DATA only the image-build Job writes, after it has
+#                                    read the in-guest build result and converted the build VM to a
+#                                    template. The object itself exists from the start, EMPTY
+#                                    (kubernetes/apps/relay-agent-jobs/probe-config.yaml), and the
+#                                    controller skips a key a ConfigMap does not have (runner/vars.go). So
+#                                    before a verified template exists this workspace does plan, and THE
+#                                    MODULE REFUSES the plan for its two required variables, template_vmid
+#                                    and image_digest: a failing object (Ready False, plan failed), not a
+#                                    waiting one, and nothing to approve. Both keys are handed to the module.
+#   vars.pool_id                     the BUILD pool (site value build_pool_id), never the agent pool:
+#                                    the test VM holds no secret and T-vm may read a guest file there only.
+#   vars.test_vm_enabled             R0 is the value "true" (one linked clone; `test_vm.enabled` of
+#                                    site.yaml), its approved plan, the parity-probe Job, and the commit
+#                                    that sets it to "false", whose approved plan destroys the test VM.
+#                                    A change of the site value is a change of this object, so it is
+#                                    planned at once.
+#
+# A NEW TEMPLATE reaches this workspace at its next plan: the retry of the failed plan (five minutes), a
+# change of this object or of the pin, or the interval plan. Nothing here watches the ConfigMap.
+apiVersion: infra.contrib.fluxcd.io/v1alpha2
+kind: Terraform
+metadata:
+  name: relay-agent-pool
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-iac
+  annotations:
+    # A commit that drops this object does not remove it (../sdn/terraform-sdn.yaml).
+    kustomize.toolkit.fluxcd.io/prune: disabled
+    # SHA-256 of the pin and of this object's rendered spec without approvePlan; empty exactly while
+    # approvePlan is. Written and checked by scripts/relay_agent_approval.py, never by hand.
+    relay-agent-iac/approved-spec-sha256: ""
+    # Goes up by one with every approval and every clearing, so that an older commit brings none back. The same script.
+    relay-agent-iac/approval-serial: "2"
+    # The same number for the spec as committed; GENERATED (scripts/relay_agent_site.py), never by hand.
+    relay-agent-iac/spec-sha256: "5449c1a7ec6e9174fa7798c2a0423559353c2929d56d723ddd6afee2c2f0af56"
+spec:
+  interval: 6h
+  retryInterval: 5m
+  approvePlan: ""
+  storeReadablePlan: human
+  destroyResourcesOnDeletion: false
+  upgradeOnInit: false
+  path: ./kubernetes/infra/relay-agent-pool
+  sourceRef:
+    kind: GitRepository
+    name: relay-agent-iac
+  serviceAccountName: tf-runner
+  backendConfig:
+    secretSuffix: relay-agent-pool
+    inClusterConfig: true
+  dependsOn:
+    - name: relay-agent-template
+  vars:
+    # Replaced from ../site/site-values.yaml by kustomization.yaml. UNSET never reaches a plan that works.
+    - { name: pve_endpoint, value: "UNSET" }
+    - { name: pve_insecure, value: "UNSET" }
+    - { name: node_name, value: "UNSET" }
+    - { name: pool_id, value: "UNSET" }
+    - { name: vm_datastore_id, value: "UNSET" }
+    - { name: test_vm_id, value: "UNSET" }
+    - { name: workspace_disk_gb, value: "UNSET" }
+    - { name: test_vm_enabled, value: "UNSET" }
+  varsFrom:
+    - kind: ConfigMap
+      name: relay-agent-vm-image
+      varsKeys: [template_vmid, image_digest]
+    - kind: Secret
+      name: relay-agent-iac-pve-vm
+      varsKeys: [pve_api_token]
+  runnerPodTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: relay-agent-iac
+    spec:
+      env:
+        - name: TF_ENCRYPTION
+          valueFrom:
+            secretKeyRef:
+              name: relay-agent-iac-state-encryption
+              key: TF_ENCRYPTION
+              optional: false
+        - { name: TMPDIR, value: /tfwork }
+        - { name: SSL_CERT_DIR, value: /etc/relay-agent-pve-ca }
+      volumes:
+        - name: tfwork
+          emptyDir: { medium: Memory, sizeLimit: 768Mi }
+        - name: pve-ca
+          configMap: { name: relay-agent-iac-pve-ca, optional: false }
+      volumeMounts:
+        - { name: tfwork, mountPath: /tfwork }
+        - { name: pve-ca, mountPath: /etc/relay-agent-pve-ca, readOnly: true }
+      resources:
+        requests: { cpu: 50m, memory: 256Mi }
+        limits: { memory: 1536Mi }

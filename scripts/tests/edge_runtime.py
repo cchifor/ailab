@@ -11,7 +11,9 @@ Three source networks give the proxy three kinds of TCP peer (each run picks fre
 benchmarking range 198.18.0.0/15, and every container and network carries this run's random id as a
 label, so concurrent runs on one docker daemon never share or delete each other's resources):
   trusted    stands in for the LAN (the profile's allow range); .99 is the excluded address,
-             standing in for the gateway's NAT-loopback source
+             standing in for the gateway's NAT-loopback source; .98 is excluded too and is the
+             profile's agent tier, standing in for a Proxmox host's address, which a Relay agent VM
+             arrives as (SNAT)
   untrusted  stands in for the internet
   tunnel     stands in for the cloudflared pods (the tunnel's trusted proxies)
 HTTP backends become one echo server, HTTPS backends one TLS echo that also reports the SNI it got,
@@ -37,6 +39,7 @@ from __future__ import annotations
 import copy
 import functools
 import importlib.util
+import itertools
 import json
 import os
 import pathlib
@@ -212,11 +215,13 @@ class Fixture:
         PROXY_IP.update({n: f"{prefixes[n]}.10" for n in ("trusted", "untrusted", "tunnel", "cluster")})
         # trusted = an admin-tier device; automation = inside the LAN but in the excluded statics block
         CLIENT_IP.update({"trusted": f"{prefixes['trusted']}.100", "automation": f"{prefixes['trusted']}.20",
-                          "excluded": f"{prefixes['trusted']}.99",
+                          "excluded": f"{prefixes['trusted']}.99", "agent": f"{prefixes['trusted']}.98",
                           "untrusted": f"{prefixes['untrusted']}.20", "tunnel": f"{prefixes['tunnel']}.20",
                           "cluster": f"{prefixes['cluster']}.20"})
         PROFILE.update({"echo": "http://echo:8080", "echo_tls": "https://echotls:8443", "authelia": "auth:9091",
-                        "allow": [f"{prefixes['trusted']}.0/24"], "exclude": [f"{prefixes['trusted']}.99/32"],
+                        "allow": [f"{prefixes['trusted']}.0/24"],
+                        "exclude": [f"{prefixes['trusted']}.99/32", f"{prefixes['trusted']}.98/32"],
+                        "agent": [f"{prefixes['trusted']}.98/32"],
                         "admin_exclude": [f"{prefixes['trusted']}.0/27"], "admin_include": [],
                         "tunnel_trusted": [f"{prefixes['tunnel']}.0/24"],
                         "cluster": [f"{prefixes['cluster']}.0/24"]})
@@ -306,10 +311,29 @@ class Fixture:
 
     def start_reloader(self):
         """cert-reloader.sh with the DaemonSet's env (one pass a second), in the proxy's container: the same files,
-        the same uid, the same admin API on localhost, as the sidecar has in the pod."""
+        the same uid, the same admin API on localhost, as the sidecar has in the pod. Returns once it has said its first
+        line: `docker exec -d` reports neither a script that did not start nor a log that could not be opened."""
         env = daemonset_env("cert-reloader")
         args = [a for k in ("CERT_PAIRS", "BASE_CERTIFICATE", "STAGED_DIR") for a in ("-e", f"{k}={env[k]}")]
-        docker("exec", "-d", "-e", "RELOAD_INTERVAL=1", *args, f"{P}-proxy", "sh", "/reloader.sh")
+        before = self.reloader_said("watching ")
+        docker("exec", "-d", "-e", "RELOAD_INTERVAL=1", *args, f"{P}-proxy",
+               "sh", "-c", "exec sh /reloader.sh >>/config/reloader.log 2>&1")
+        if not wait_for(lambda: self.reloader_said("watching ") > before):
+            raise RuntimeError("the reloader did not start, or could not write /config/reloader.log")
+
+    def reloader_lines(self):
+        p = self.work / "config" / "reloader.log"
+        return p.read_text(encoding="utf-8", errors="replace").splitlines() if p.exists() else []
+
+    def reloader_said(self, start):
+        """How many lines of the reloaders of this run begin with this."""
+        return sum(line.startswith(f"cert-reloader: {start}") for line in self.reloader_lines())
+
+    def reloader_log(self):
+        """What the reloaders of this run said, in order; a line repeated pass after pass stands once, with its count.
+        The last 200 of these."""
+        said = [f"{len(list(same)):4d}x {line}" for line, same in itertools.groupby(self.reloader_lines())]
+        return "\n".join(said[-200:])
 
     def mounted(self, cert):
         d = self.work / self.zone_certs[cert][0]
@@ -329,7 +353,7 @@ class Fixture:
         return "edge_cert_reloads_total 0" not in m
 
     def request(self, source, cases):
-        net = "trusted" if source in ("excluded", "automation") else source
+        net = "trusted" if source in ("excluded", "automation", "agent") else source
         f = self.work / f"cases-{source}.json"
         f.write_text(json.dumps(cases))
         r = docker("run", "--rm", *labels(), "--network", f"{P}-{net}", "--ip", CLIENT_IP[source],
@@ -382,8 +406,17 @@ def echo(res):
 
 
 def echo_headers(res):
+    """name -> the LAST value the backend got: enough to read one, never to show that there was only one."""
     e = echo(res)
     return {k.lower(): v for k, v in e["headers"]} if e else None
+
+
+def raw_headers(res):
+    """name -> every value the backend got, in order (the echo keeps duplicates)."""
+    got = {}
+    for k, v in (echo(res) or {}).get("headers", []):
+        got.setdefault(k.lower(), []).append(v)
+    return got
 
 
 SIGNIN_FORM = f"state=st-{SIGNIN_SENTINELS[2]}&code=cd-{SIGNIN_SENTINELS[2]}&iss=https%3A%2F%2Fauth.example%2Frealms%2Fx"
@@ -452,16 +485,12 @@ def one_forwarded_port(res):
 
 
 def forwarded_once(res, host, client):
-    """The raw header list the backend got (the echo keeps duplicates; echo_headers() would keep only the last):
-    exactly one client address in each of CF-Connecting-IP, X-Real-IP and X-Forwarded-For, the client's, and exactly
-    one X-Forwarded-Host (the host, whatever its case or trailing dot), X-Forwarded-Proto `https` and X-Forwarded-Port
-    `443`, whatever the client sent."""
-    e = echo(res)
-    if e is None:
+    """The raw header list the backend got: exactly one client address in each of CF-Connecting-IP, X-Real-IP and
+    X-Forwarded-For, the client's, and exactly one X-Forwarded-Host (the host, whatever its case or trailing dot),
+    X-Forwarded-Proto `https` and X-Forwarded-Port `443`, whatever the client sent."""
+    if echo(res) is None:
         return ["not an echo response"]
-    got = {}
-    for k, v in e["headers"]:
-        got.setdefault(k.lower(), []).append(v)
+    got = raw_headers(res)
     want = {"cf-connecting-ip": lambda v: v == client, "x-real-ip": lambda v: v == client,
             "x-forwarded-for": lambda v: v == client, "x-forwarded-host": lambda v: v.lower().rstrip(".") == host,
             "x-forwarded-proto": lambda v: v == "https", "x-forwarded-port": lambda v: v == "443"}
@@ -492,6 +521,10 @@ def distinct_answers(results, ids):
 
 
 def expect(res, status, backend=None, client=None, absent=(), present=None, location=None, sni=None):
+    """The answer has `status` (and `location`), and what reached the backend is as named. `client`: exactly one value
+    in each of CF-Connecting-IP, X-Real-IP and X-Forwarded-For, that address, and one X-Forwarded-Proto, https.
+    `present`: exactly one value of each header, that one. Both read the raw list, so a forged value beside the right
+    one is a fault, whichever comes first."""
     errs = []
     if res.get("error"):
         return [f"transport error {res['error']}"]
@@ -500,23 +533,19 @@ def expect(res, status, backend=None, client=None, absent=(), present=None, loca
     if location and not any(location in v for v in res["headers"].get("location", [])):
         errs.append(f"location {res['headers'].get('location')} lacks {location!r}")
     if backend or client or absent or present or sni:
-        eh = echo_headers(res)
+        eh, raw = echo_headers(res), raw_headers(res)
         if eh is None:
             return errs + ["not an echo response"]
         if backend and eh.get("x-test-backend") != backend:
             errs.append(f"backend {eh.get('x-test-backend')} != {backend}")
-        if client:
-            for h in ("cf-connecting-ip", "x-real-ip", "x-forwarded-for"):
-                if eh.get(h) != client:
-                    errs.append(f"{h}={eh.get(h)!r} != {client}")
-            if eh.get("x-forwarded-proto") != "https":
-                errs.append(f"x-forwarded-proto={eh.get('x-forwarded-proto')!r}")
+        once = {**({"cf-connecting-ip": client, "x-real-ip": client, "x-forwarded-for": client,
+                    "x-forwarded-proto": "https"} if client else {}), **(present or {})}
+        for h, v in once.items():
+            if raw.get(h.lower()) != [v]:
+                errs.append(f"{h} reached the backend as {raw.get(h.lower(), [])}, not once as {v!r}")
         for h in absent:
             if h.lower() in eh:
                 errs.append(f"{h} reached the backend: {eh[h.lower()]!r}")
-        for h, v in (present or {}).items():
-            if eh.get(h.lower()) != v:
-                errs.append(f"{h}={eh.get(h.lower())!r} != {v!r}")
         if sni and echo(res).get("sni") != sni:
             errs.append(f"SNI {echo(res).get('sni')!r} != {sni!r}")
     return errs
@@ -530,6 +559,29 @@ def not_backend(res, status):
     if echo(res) is not None:
         errs.append("the backend was reached")
     return errs
+
+
+# what an answer needs for its connection; any other header is a word of the host, or of what answered
+CONNECTION_HEADERS = {"alt-svc", "connection", "content-length", "date", "keep-alive", "transfer-encoding"}
+
+
+def bare_403(res):
+    """The edge's own refusal and nothing else: a 403 with an empty body and no header but the connection's."""
+    if res.get("error"):
+        return [f"transport error {res['error']}"]
+    errs = not_backend(res, 403)
+    if res["body"]:
+        errs.append(f"a body: {res['body'][:60]!r}")
+    if extra := sorted(set(res["headers"]) - CONNECTION_HEADERS):
+        errs.append(f"headers {extra} on the 403")
+    return errs
+
+
+def refused_to_agents(reg, closed=lambda r: []):
+    """The check of an agent-tier request to a host that does not admit the tier: the bare 403, on every host alike.
+    With the tier closed (no agent source) the address is one more that nobody lists, and its 403 carries the host's own
+    headers like everybody's, which `closed` checks."""
+    return bare_403 if reg["agent_sources"] else lambda r: not_backend(r, 403) + closed(r)
 
 
 def served(res, certificate):
@@ -611,6 +663,10 @@ def suite_specpulse(reg):
         ("trusted", direct("sp-cache-edge404", SP, "/healthz"), lambda r: not_backend(r, 404) + cache_policy(r, SP)),
         ("trusted", direct("spa-cache-edge404", SPA, "/admin/"), lambda r: not_backend(r, 404) + cache_policy(r, SPA)),
         ("untrusted", direct("sp-cache-edge403", SP), lambda r: not_backend(r, 403) + cache_policy(r, SP)),
+        # ... but for the agent tier, whose refusal is the same bare 403 on every host (a 403 is stored only where a
+        # header allows it)
+        ("agent", direct("sp-cache-agent403", SP), refused_to_agents(reg, lambda r: cache_policy(r, SP))),
+        ("agent", direct("spa-cache-agent403", SPA, DISCOVERY), refused_to_agents(reg, lambda r: cache_policy(r, SPA))),
         ("trusted", direct("router-cache-none", "router.chifor.me"),
          lambda r: cached(r, "router.chifor.me", backend=reg["hosts"]["router"]["backend"]["url"])),
         ("trusted", direct("router-cache-upstream", "router.chifor.me", headers=[["X-Test-Reply", "cacheable"]]),
@@ -709,6 +765,13 @@ def sp_tunnel_cases(reg, label, full=False):
     return cases
 
 
+def by_agent_flag(reg, name, admitted):
+    """The check of an agent-tier request to a host that may have agent_access: `admitted` with the flag, the edge's own
+    403 without it. So the fixture follows the registry when the tier is closed (the three flags gone, no agent source:
+    docs/runbooks/relay-agent-vm-edge-tier.md), and shows that the real Caddy then refuses the three hosts too."""
+    return admitted if reg["hosts"][name].get("agent_access") else lambda r: not_backend(r, 403)
+
+
 def suite_committed(reg):
     """The registry as committed (P2: every host tunnel-mode)."""
     be = lambda n: reg["hosts"][n]["backend"]["url"]  # noqa: E731
@@ -728,6 +791,38 @@ def suite_committed(reg):
         ("cluster", direct("git-cluster", "git.chifor.me"), lambda r: expect(r, 403)),
         ("cluster", direct("dsh-cluster", "dsh.chifor.me", headers=[["X-Test-Auth", "allow"]]), lambda r: not_backend(r, 403)),
         ("excluded", direct("router-gw", "router.chifor.me"), lambda r: expect(r, 403)),
+        # agent tier (a Proxmox host's address: its Relay agent VMs behind SNAT, and the host itself): relay, git and
+        # router admit it on the direct listener, with the peer as the client and the header policy, while they have
+        # the flag; every other host refuses it, as do the admin surfaces, a restricted path and the HTTP redirect
+        ("agent", direct("relay-agent", "relay.chifor.me", headers=SPOOF + CF_SPOOF), by_agent_flag(
+            reg, "relay", lambda r: expect(r, 200, be("relay"), CLIENT_IP["agent"], absent=[
+                "Cf-Ray", "Cf-Access-Jwt-Assertion", "Forwarded", "True-Client-IP", "Remote-User", "Cdn-Loop"],
+                present={"X-Forwarded-Host": "relay.chifor.me"}))),
+        ("agent", direct("git-agent", "git.chifor.me"), by_agent_flag(
+            reg, "git", lambda r: expect(r, 200, be("git"), CLIENT_IP["agent"]))),
+        ("agent", direct("router-agent", "router.chifor.me"), by_agent_flag(
+            reg, "router", lambda r: expect(r, 200, be("router"), CLIENT_IP["agent"]))),
+        ("agent", direct("sso-agent", "sso.chifor.me"), lambda r: not_backend(r, 403)),
+        ("agent", direct("ntfy-agent", "ntfy.chifor.me"), lambda r: not_backend(r, 403)),
+        ("agent", direct("id-agent", "id.chifor.me", "/realms/relay"), lambda r: not_backend(r, 403)),
+        ("agent", direct("dsh-agent", "dsh.chifor.me", headers=[["X-Test-Auth", "allow"]]), lambda r: not_backend(r, 403)),
+        ("agent", direct("proxmox-agent", "proxmox.chifor.me"), lambda r: not_backend(r, 403)),
+        ("agent", direct("openbao-agent", "openbao.chifor.me"), lambda r: not_backend(r, 403)),
+        ("agent", direct("specpulse-agent", "specpulse.chifor.me"), lambda r: not_backend(r, 403)),  # the private host
+        ("agent", direct("vault-agent", "vault.chifor.me", "/api/sync"), lambda r: not_backend(r, 403)),
+        ("agent", direct("vault-admin-agent", "vault.chifor.me", "/admin"), lambda r: not_backend(r, 403)),
+        ("agent", {"id": "redir-agent", "port": 8081, "host": "relay.chifor.me", "target": "/"}, lambda r: expect(r, 403)),
+        ("agent", direct("canary-agent", "edge-canary.chifor.me"),  # a direct host serves every source
+         lambda r: [] if r.get("status") == 200 and f"peer={CLIENT_IP['agent']}" in r["body"] else [f"canary {r}"]),
+        # ... and its refusal is one and the same everywhere: the bare 403, on every host the registry has that neither
+        # admits the tier nor serves every source (a wildcard's names: apps-agent, suite_sandbox)
+        *(("agent", direct(f"bare-{n}", render.fqdn(reg, n)), refused_to_agents(reg)) for n in sorted(reg["hosts"])
+          if not (reg["hosts"][n].get("agent_access") or render.effective_mode(reg, n) == "direct"
+                  or render.is_wildcard(reg, n))),
+        # the two other tiers do not widen with it: a pod is still refused on git, the gateway's NAT source on relay
+        ("excluded", direct("relay-gw", "relay.chifor.me"), lambda r: expect(r, 403)),
+        ("excluded", direct("git-gw", "git.chifor.me"), lambda r: expect(r, 403)),
+        ("untrusted", direct("git-wan", "git.chifor.me"), lambda r: expect(r, 403)),
         # automation (a dev-worker or CI runner): the LAN tier reaches tunnel-mode hosts, never admin surfaces
         ("automation", direct("router-automation", "router.chifor.me"),
          lambda r: expect(r, 200, be("router"), CLIENT_IP["automation"])),
@@ -865,7 +960,7 @@ CLEAR_SITE_DATA = '"cookies", "storage"'
 # of its own origin through a sibling frame. An answer without a policy gets APP_POLICY, the edge's own answers
 # included; an upstream's own (the echo's `X-Test-Reply: csp` OWN_POLICY, or `weak-csp` WEAK_POLICY, which allows
 # workers) arrives as sent. Either way WORKER_POLICY follows as a field of its own: a browser enforces every field, so
-# it tightens any policy and never loosens one.
+# it tightens any policy and never loosens one. One exception: the agent tier's bare 403 (refused_to_agents).
 APP_POLICY = "default-src 'none'"
 WORKER_POLICY = "worker-src 'none'"
 EDGE_POLICIES = (APP_POLICY, WORKER_POLICY)
@@ -956,7 +1051,7 @@ def suite_sandbox(reg):
     tier only on the direct listener, with no cookie either way; nothing else under the zone is served, and the tunnel
     listener does not know it. Every answer there carries a policy (APP_POLICY or the router's own) and worker-src
     'none', the edge's 403s, 404s and redirects included (its 502 with the router down: the "fail" stage, apps-502;
-    its 503 and 504: availability's "outage" stage, apps-503 and apps-504)."""
+    its 503 and 504: availability's "outage" stage, apps-503 and apps-504), but for the agent tier's bare 403."""
     router = reg["hosts"]["sandbox-c1-apps"]["backend"]["url"]
     other = reg["hosts"]["router"]["backend"]["url"]
     T = CLIENT_IP["trusted"]
@@ -995,6 +1090,9 @@ def suite_sandbox(reg):
         ("excluded", direct("apps-gw", APPS), lambda r: not_backend(r, 403) + policy(r)),
         ("untrusted", direct("apps-wan", APPS, headers=SPOOF), lambda r: not_backend(r, 403) + policy(r)),
         ("cluster", direct("apps-cluster", APPS), lambda r: not_backend(r, 403) + policy(r)),
+        # the agent source (a Proxmox host's address): refused here with the tier and without it. With it, by the bare
+        # 403 that it gets on every host, the one answer here without a policy: no App page is ever served to it
+        ("agent", direct("apps-agent", APPS), refused_to_agents(reg, policy)),
         ("tunnel", tunnel("apps-tun", APPS, headers=APPS_COOKIES), lambda r: not_backend(r, 404)),
         # one label only: two labels down, and the wildcard's own base, are unknown names on the catch-all's pair; its
         # 404, which also answers the Apps' names until their pair is active, carries the policy
@@ -1005,6 +1103,8 @@ def suite_sandbox(reg):
         ("trusted", {"id": "apps-redir", "port": 8081, "host": APPS, "target": "/x"},
          lambda r: expect(r, 308, location=f"https://{APPS}/x") + policy(r)),
         ("untrusted", {"id": "apps-redir-wan", "port": 8081, "host": APPS, "target": "/x"},
+         lambda r: not_backend(r, 403) + policy(r)),
+        ("agent", {"id": "apps-redir-agent", "port": 8081, "host": APPS, "target": "/x"},
          lambda r: not_backend(r, 403) + policy(r)),
         ("trusted", {"id": "apps-redir-base", "port": 8081, "host": "c1.sandbox.chifor.me", "target": "/x"},
          lambda r: not_backend(r, 404) + policy(r)),
@@ -1273,6 +1373,11 @@ def suite_direct(reg):
         ("untrusted", direct("d-priv-wan", "test-private.chifor.me", headers=SPOOF), lambda r: expect(r, 403)),
         ("excluded", direct("d-priv-gw", "test-private.chifor.me"), lambda r: expect(r, 403)),
         ("automation", direct("d-priv-automation", "test-private.chifor.me"), lambda r: not_backend(r, 403)),
+        # the agent tier never reaches a private host or a restricted path, whatever the mode; a direct host is public
+        ("agent", direct("d-priv-agent", "test-private.chifor.me"), lambda r: not_backend(r, 403)),
+        ("agent", direct("d-dsh-agent", "dsh.chifor.me", headers=[["X-Test-Auth", "allow"]]), lambda r: not_backend(r, 403)),
+        ("agent", direct("d-vault-admin-agent", "vault.chifor.me", "/admin"), lambda r: not_backend(r, 403)),
+        ("agent", direct("d-vault-agent", "vault.chifor.me", "/api/sync"), lambda r: expect(r, 200, be("vault"))),
         ("automation", direct("d-router-automation", "router.chifor.me"),
          lambda r: expect(r, 200, be("router"), CLIENT_IP["automation"])),
         ("tunnel", tunnel("d-priv-tun", "test-private.chifor.me"), lambda r: expect(r, 404)),
@@ -1305,6 +1410,9 @@ def suite_specpulse_pinned(reg, label):
         ("untrusted", direct(f"{label}-sp-wan", SP), lambda r: not_backend(r, 403)),
         ("untrusted", direct(f"{label}-spa-wan", SPA, DISCOVERY), lambda r: not_backend(r, 403)),
         ("excluded", direct(f"{label}-sp-gw", SP), lambda r: not_backend(r, 403)),
+        # no agent_access: the agent tier is refused, published or not (`publish: false` in the flipped variant)
+        ("agent", direct(f"{label}-sp-agent", SP), refused_to_agents(reg)),
+        ("agent", direct(f"{label}-spa-agent", SPA, DISCOVERY), refused_to_agents(reg)),
         *sp_tunnel_cases(reg, label),
         ("trusted", direct(f"{label}-sp-lan", SP), lambda r: expect(r, 200, app)),
         ("cluster", direct(f"{label}-spa-cluster", SPA, DISCOVERY), lambda r: expect(r, 200, idp)),
@@ -1657,17 +1765,24 @@ def check_reloader(fx, reg):
                           and all(served_fingerprint(n) == kept for n in names) and gauge(fx, cert, 1),
                           f"wildcard {served_fingerprint()[:12]} (want {w1[:12]}), {cert} {served_fingerprint(names[0])[:12]} "
                           f"(want {kept[:12]})")
-        # 3. its Secret gone: the same, and the absence is not an invalid pair
+        # 3. its Secret gone: the same, and the absence is not an invalid pair: the counter stands still over a full pass
+        #    before the renewal is written, and over another once it is served. In between it may rise, but only by the
+        #    passes that say they refused the wildcard: renew() copies two files, and a pass that reads between them
+        #    rightly counts the half-written pair (in the pod the volume swaps both at once)
         remove_pair(fx, cert)
-        invalid = settled_invalid(fx)  # not a fixed wait: a pass that read the broken pair may still count it
+        settled = settled_invalid(fx)  # not a fixed wait: a pass that read the broken pair may still count it
+        refused = fx.reloader_said("the base pair ")
         w2 = renew(fx, "edge-wildcard", f"while-{cert}-missing")
+        served = wait_for(lambda: served_fingerprint() == w2) and wait_for(lambda: gauge(fx, "edge-wildcard", 0))
+        invalid = invalid_total(fx)
+        later = invalid_total(fx) if full_pass(fx) else None
+        refused = fx.reloader_said("the base pair ") - refused
         failures += check(f"a wildcard renewal is served while the {cert} pair is missing",
-                          invalid is not None
-                          and wait_for(lambda: served_fingerprint() == w2) and wait_for(lambda: gauge(fx, "edge-wildcard", 0))
+                          settled is not None and served
                           and all(served_fingerprint(n) == kept for n in names) and gauge(fx, cert, 1)
-                          and f"edge_cert_invalid_total {invalid}\n" in reloader_metrics(fx),
-                          f"invalid {invalid} -> {invalid_total(fx)}, "
-                          f"wildcard {served_fingerprint()[:12]} (want {w2[:12]})")
+                          and invalid - settled == refused and later == invalid,
+                          f"invalid {settled} before the renewal, {invalid} after it and {later} a full pass later, the "
+                          f"wildcard refused {refused} times, {served_fingerprint()[:12]} served (want {w2[:12]})")
         # 4. Caddy restarts (a liveness kill: the pod's emptyDirs survive) with the Secret still missing: it starts
         #    on the staged copy, the site active, and the wildcard as mounted
         docker("restart", "-t", "2", f"{P}-proxy")
@@ -1803,10 +1918,15 @@ def main() -> int:
         failures += check_reloader(fx, reg)
         failures += check_cold_start(fx, reg)
     finally:
-        if failures:
-            print(fx.logs()[-4000:])
-        fx.down()
-        shutil.rmtree(work, ignore_errors=True)
+        try:
+            if failures:
+                print(fx.logs()[-4000:])
+                print(f"the certificate reloader said:\n{fx.reloader_log()}")
+        finally:  # whatever became of the logs: nothing of this run stays behind
+            try:
+                fx.down()
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
     print(f"edge runtime fixture: {'FAILED ' + str(len(failures)) if failures else 'all passed'}")
     return 1 if failures else 0
 

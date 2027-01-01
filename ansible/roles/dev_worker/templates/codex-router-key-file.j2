@@ -1,0 +1,18 @@
+#!/bin/sh
+# Managed by ansible (role: dev_worker, tasks/codex.yml, dev_worker_codex_router_key_file set). The `auth` command of
+# codex's [model_providers.{{ dev_worker_codex_router_provider }}] table: prints this host's LLM-router key on stdout and nothing else,
+# which codex sends as `Authorization: Bearer <key>` to {{ dev_worker_codex_router_base_url }}.
+#
+# The key is a file this host's own bao agent renders ({{ dev_worker_codex_router_key_file }}, from the host's OpenBao
+# document), read on every call: a rotation in the vault reaches it with no ansible run, and through an OpenBao
+# outage the file keeps its last render, so nothing is cached here. Never run it in a terminal you share: it
+# prints the key.
+set -u
+# Env-overridable so tests/test-codex-router-key.sh can drive the real script against a file of its own.
+file="${CODEX_ROUTER_KEY_FILE:-{{ dev_worker_codex_router_key_file }}}"
+if key="$(cat "$file" 2>/dev/null)" && [ -n "$key" ]; then
+  printf '%s' "$key"
+  exit 0
+fi
+echo "codex-router-key: no router key: '$file' is missing, unreadable or empty (docs/runbooks/dev-workers.md, The operator VM)" >&2
+exit 1

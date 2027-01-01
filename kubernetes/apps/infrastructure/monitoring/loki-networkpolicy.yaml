@@ -2,6 +2,10 @@
 # the collector and the gateway push; Grafana, Gatus, Homepage, the platform's failure reader and log-store-check read;
 # Loki reaches its own gRPC and memberlist ports. Another pod needs a rule of its own here.
 #
+# NO RULE FOR PROMETHEUS, ON PURPOSE: nothing scrapes Loki's /metrics. loki.yaml enables no ServiceMonitor, and on
+# 2027-01-01 Prometheus had no target and no series of Loki's, and 15 minutes of flows to the pod had no Prometheus in
+# them. A scrape added later needs a rule here for the Prometheus pod with `GET /metrics` only.
+#
 # WHY A CiliumNetworkPolicy AND NOT THE NetworkPolicy tempo.yaml USES: Tempo takes writes and queries on
 # different ports, Loki takes both on 3100. Only the method and the path tell them apart, and a
 # networking.k8s.io NetworkPolicy knows neither. Cilium's HTTP rules do; these are the first in this repository.
