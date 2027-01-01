@@ -340,6 +340,9 @@ class Sign(unittest.TestCase):
                     self.stored = {}
                     self.approve(**{"request": request, "signed": EMPTY, name: text})
                     self.refuses("has a carriage return" if "carriage" in form else "a member is there twice" if "twice" in form else "is not written as")
+        (self.repo / fleet.REQUEST).write_bytes(fleet.pretty(request).encode("utf-8").replace(b"relay", b"rel\xffay", 1))
+        self.git("commit", "-q", "-a", "-m", "x")
+        self.refuses("is not UTF-8")
 
     def test_what_it_refuses_before_it_logs_in(self):
         self.approve(sample.request())

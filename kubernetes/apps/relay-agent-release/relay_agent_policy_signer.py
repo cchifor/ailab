@@ -52,6 +52,7 @@ import base64
 import json
 import os
 import re
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -102,8 +103,18 @@ class Tree(host.Mirror):
         size = self.git("cat-file", "-s", name)[1].strip()
         if not size.isdigit() or int(size) > MAX_BYTES:
             raise Refusal(f"{path} is longer than this signer reads")
-        text = self.git("cat-file", "blob", name)[1]
-        if len(text.encode("utf-8")) != int(size):  # `git` gives its answer with every line end as a newline
+        try:  # as bytes: `git` above gives a text, and no carriage return is left in it
+            done = subprocess.run(["git", "-C", self.directory, "cat-file", "blob", name], capture_output=True, timeout=600, env=self.environ,
+                                  check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            raise Refusal("git cat-file did not finish") from None
+        if done.returncode:
+            raise Refusal(f"git cat-file failed with exit {done.returncode}")
+        try:
+            text = done.stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            raise Refused(f"{path} is not UTF-8") from None
+        if "\r" in text:
             raise Refused(f"{path} has a carriage return")
         return text
 

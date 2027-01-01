@@ -79,6 +79,7 @@ def sample_forms(good):
     return {
         "no newline at the end": good[:-1], "one more newline": good + "\n", "other white space": json.dumps(found, sort_keys=True) + "\n",
         "a blank at the end of a line": good.replace(",\n", ", \n", 1), "carriage returns": good.replace("\n", "\r\n"),
+        "a carriage return alone": good.replace("\n", "\r"), "one carriage return": good.replace("\n", "\r\n", 1),
         "another order": json.dumps(dict(reversed(found.items())), indent=2) + "\n", "an escaped letter": good.replace('"relay', '"\\u0072elay', 1),
         "a member twice": re.sub(r'( *"epoch": \d+,\n)', r"\1\1", good), "a member of the site twice": re.sub(r'( *"maxUses": \d+,\n)', r"\1\1", good)}
 
