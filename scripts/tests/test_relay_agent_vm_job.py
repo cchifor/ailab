@@ -4107,13 +4107,15 @@ class Notice(unittest.TestCase):
                     {"namespace": "relay-agent-vm", "name": "relay-agent-pool", "network_change": False},
                 ],
                 "prometheus_url": "http://prometheus.monitoring.svc:9090", "guard_query": "sample_guard_ready",
-                "image_query": "sample_image", "applied_query": "sample_applied",
+                "applied_query": "sample_applied",
                 "notice_minutes": 10, "configmap": "relay-agent-change-notice", "guard_hosts_expected": 3,
                 "report_configmap": "relay-agent-approval-report", "report_namespace": "relay-agent-release",
             },
         }
         self.guards = ["1", "1", "1"]  # one sample per Proxmox host
-        self.image = [{"metric": {"configmap": "relay-agent-vm-image"}, "value": [0, "1"]}]
+        self.config["notice"]["image_configmap"] = IMAGE_MAP
+        self.image, self.published = {}, {}  # what the image build wrote into its ConfigMap: the labels, and the data
+        self.next_build = None  # both of a build that ends right after the next read of them
         self.applied = []  # the host that writes the build seed has applied no release
 
         def kubectl(args, stdin=None, timeout=120):
@@ -4127,6 +4129,13 @@ class Notice(unittest.TestCase):
                     self.stored, self.labels = document["data"], dict(document["metadata"]["labels"])
                     self.assertEqual(self.labels.pop("app.kubernetes.io/part-of"), "relay-agent-jobs")
                 return 0, b""
+            if args[-3] == IMAGE_MAP:
+                if self.published is None:
+                    return 1, b""
+                read = json.dumps({"metadata": {"labels": self.image}, "data": self.published}).encode()
+                if self.next_build:
+                    (self.image, self.published), self.next_build = self.next_build, None
+                return 0, read
             if args[-3].startswith("tfplan-default-"):
                 plan = self.plans.get(args[-3][len("tfplan-default-"):])
                 return (1, b"") if plan is None else (0, json.dumps(plan).encode())
@@ -4143,9 +4152,8 @@ class Notice(unittest.TestCase):
             query = urllib.parse.unquote_plus(query)
             if query == "sample_guard_ready":
                 return 200, json.dumps({"data": {"result": [{"value": [0, v]} for v in self.guards]}}).encode()
-            if query in ("sample_image", "sample_applied"):
-                rows = self.image if query == "sample_image" else self.applied
-                return 200, json.dumps({"data": {"result": rows}}).encode()
+            if query == "sample_applied":
+                return 200, json.dumps({"data": {"result": self.applied}}).encode()
             self.queries.append(query)
             name, _, labels = query.partition("{")
             labels = dict(re.findall(r'(\w+)="([^"]*)"', labels))
@@ -4203,6 +4211,38 @@ class Notice(unittest.TestCase):
         stored = dict(self.stored)
         self.assertEqual(job.notice(self.config), 0)
         self.assertEqual((self.stored, len(self.queries)), (stored, 1))
+
+    def test_the_report_names_the_built_image_and_a_broken_record_holds_no_plan_back(self):
+        self.assertEqual(job.notice(self.config), 0)
+        self.assertIsNone(self.reported["built_image"], "nothing is built yet")
+        self.published = {"template_vmid": "9000", "template_name": "relay-agent-vm-0123456789ab", "image_digest": "c" * 64,
+                      "source_commit": "a" * 40, "relay_commit": "b" * 40, "build_result": "{}"}
+        self.assertEqual(job.notice(self.config), 0)
+        self.assertEqual(self.reported["built_image"], {"template_name": "relay-agent-vm-0123456789ab", "image_digest": "c" * 64,
+                                                  "relay_commit": "b" * 40})
+        good = dict(self.published)
+        for bad, code in (({**good, "image_digest": "sha256:" + "c" * 64}, "image_record_invalid"),
+                          ({**good, "template_name": "a b"}, "image_record_invalid"),
+                          ({k: v for k, v in good.items() if k != "relay_commit"}, "image_record_invalid"), (None, "configmap_read_failed")):
+            with self.subTest(bad=bad):
+                self.published, self.reported = bad, None
+                with self.assertRaises(job.Failure) as caught:
+                    job.notice(self.config)
+                self.assertEqual(caught.exception.code, code)
+                self.assertEqual((self.reported["built_image"], len(self.reported["plans"])), (None, 2))
+
+    def test_a_build_that_ends_while_the_notice_runs_does_not_mix_two_templates(self):
+        """The name of the template that is gone, with the state and the days of the next one, would pass for one that stands."""
+        def template(letter, state, day):
+            return ({job.IMAGE_STATE: state, job.IMAGE_RELEASE: "sample-host-3", job.IMAGE_UBUNTU: "2026-12-13", job.IMAGE_PACKAGES: day},
+                    {"template_name": f"relay-agent-vm-{letter * 12}", "image_digest": letter * 64, "relay_commit": "b" * 40})
+
+        before, after = ("a", "building", "2026-12-20"), ("c", "template", "2026-12-30")
+        (self.image, self.published), self.next_build = template(*before), template(*after)
+        for letter, state, day in (before, after):
+            self.assertEqual(job.notice(self.config), 0)
+            self.assertEqual([self.reported["built_image"]["image_digest"], *(self.reported["image"][key] for key in ("state", "packages"))],
+                             [letter * 64, state, day])
 
     def test_an_alert_that_does_not_fire_opens_nothing_and_fails_the_run(self):
         self.firing = False
@@ -4387,25 +4427,29 @@ class Notice(unittest.TestCase):
         self.assertEqual(self.reported["guard_refusal"], "guard_hosts_not_reporting")
 
     def test_the_report_says_what_the_image_is_and_which_release_the_host_applied(self):
-        """From Prometheus: this Job may not read the image's ConfigMap, and reaches no host."""
+        """The first is what the labels of the image's ConfigMap say. The release comes from Prometheus: this Job reaches no host."""
+        keys = ("state", "release", "ubuntu", "packages", "applied_sequence")
+
         def said():
             job.notice(self.config)
-            return tuple(self.reported["image"][key] for key in ("state", "release", "ubuntu", "packages", "applied_sequence"))
+            return tuple(self.reported["image"][key] for key in keys)
 
         self.assertEqual(said(), ("none", None, None, None, None))
-        exported = {"label_relay_agent_jobs_image_state": "failed", "label_relay_agent_jobs_image_release": "sample-host-3"}
-        self.image[0]["metric"].update(exported)
+        self.image.update({job.IMAGE_STATE: "failed", job.IMAGE_RELEASE: "sample-host-3"})
         self.applied = [{"metric": {}, "value": [0, "4"]}]
         self.assertEqual(said(), ("failed", "sample-host-3", None, None, 4))
-        self.image[0]["metric"][job.exported(job.IMAGE_UBUNTU)] = "2026-12-13"
+        self.image[job.IMAGE_UBUNTU] = "2026-12-13"
         self.assertEqual(said(), ("failed", "sample-host-3", "2026-12-13", None, 4))
-        self.image[0]["metric"][job.exported(job.IMAGE_PACKAGES)] = "none"
+        self.image[job.IMAGE_PACKAGES] = "none"
         self.assertEqual(said(), ("failed", "sample-host-3", "2026-12-13", "none", 4))
         # What cannot be read is said to be unknown, never taken for "nothing is there".
-        for image, applied in (([], []), (self.image * 2, self.applied * 2), ([{}], [{"value": [0, "NaN"]}]),
-                               (None, [{"value": [0, "0"]}])):
-            self.image, self.applied = image, applied
-            self.assertEqual(said(), (None, None, None, None, None), (image, applied))
+        for applied in ([], self.applied * 2, [{"value": [0, "NaN"]}], None, [{"value": [0, "0"]}]):
+            self.applied = applied
+            self.assertEqual(said(), ("failed", "sample-host-3", "2026-12-13", "none", None), applied)
+        self.published = None
+        with self.assertRaises(job.Failure):
+            job.notice(self.config)
+        self.assertEqual(self.reported["image"], dict.fromkeys(keys))
         self.assertEqual((job.IMAGE_STATE, job.IMAGE_RELEASE, job.IMAGE_UBUNTU, job.IMAGE_PACKAGES),
                          ("relay-agent-jobs/image-state", "relay-agent-jobs/image-release", "relay-agent-jobs/image-ubuntu",
                           "relay-agent-jobs/image-packages"))

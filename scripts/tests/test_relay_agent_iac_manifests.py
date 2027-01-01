@@ -1092,20 +1092,23 @@ class OpenBaoProvision(unittest.TestCase):
         (self.job,) = of_kind(docs, "Job")
 
     def test_each_k8s_auth_role_is_bound_to_exactly_one_serviceaccount_and_one_namespace(self):
-        calls = re.findall(r"(?m)^write_role\s+(\S+)\s+(\S+)\s+(\S+)\s*$", self.script)
+        whole = re.findall(r"(?m)^write_role +(\S+) +(\S+) +(\S+)(?: +(\S+))?$", self.script)
+        calls = [call[:3] for call in whole]
+        audiences = {call[0]: call[3] for call in whole}
         self.assertEqual(
             sorted(calls),
             [
                 ("af-app-relay-agent-iac-sdn", "relay-agent-iac-sdn-eso", SDN_NS),
                 ("af-app-relay-agent-iac-vm", "relay-agent-iac-vm-eso", VM_NS),
                 ("af-app-relay-agent-vm-gate", "relay-agent-gate-eso", "relay-agent-gate"),
+                ("af-app-relay-vm-agent", "relay-vm-agent-eso", "relay-vm-agent"),
                 ("relay-agent-host-signer", "relay-agent-host-signer", "relay-agent-release"),
             ],
         )
         for field in [f for call in calls for f in call]:
             self.assertNotRegex(field, r"[,*]", "one name, never a list or a glob")
-        self.assertEqual(len({c[0] for c in calls}), 4)
-        self.assertEqual(len({c[1] for c in calls}), 4, "one ServiceAccount per role")
+        self.assertEqual(len({c[0] for c in calls}), 5)
+        self.assertEqual(len({c[1] for c in calls}), 5, "one ServiceAccount per role")
         # Every k8s-auth role write in the script goes through write_role, which pins every binding field, or through open_login,
         # which does the same for the two of the bootstrap: the account has the role's name.
         self.assertEqual(len(re.findall(r'bao write "\$role"', self.script)), 2)
@@ -1122,14 +1125,18 @@ class OpenBaoProvision(unittest.TestCase):
             'bound_service_account_namespace_selector=""',
             'token_bound_cidrs=""',
             'token_policies="$1"',
+            'audience="${4:-}"',
+            '[ "$got" = "${4:-}" ]',
         ):
             self.assertIn(pinned, body)
         for check in ('"[$1]"', '"[$2]"', '"[$3]"'):
             self.assertIn(check, body, "read back as the exact list")
         # ... and each role is the one a SecretStore of that namespace logs in with: the two applier stores
-        # here, and the R1 gate's store in kubernetes/apps/relay-agent-jobs. The fourth is the signer's: below.
+        # here, the R1 gate's store in kubernetes/apps/relay-agent-jobs and the VM agent's in
+        # kubernetes/apps/relay-agent-runtime. The fifth is the signer's: below.
         jobs_rbac = APPS / "relay-agent-jobs" / "rbac.yaml"
         stores = of_kind(base_docs(), "SecretStore") + (of_kind(docs_of(jobs_rbac), "SecretStore") if jobs_rbac.is_file() else [])
+        stores += of_kind(docs_of(APPS / "relay-agent-runtime" / "credentials.yaml"), "SecretStore")
         logins = {(d["metadata"]["namespace"], d["spec"]["provider"]["vault"]["auth"]["kubernetes"]["role"]):
                   d["spec"]["provider"]["vault"]["auth"]["kubernetes"]["serviceAccountRef"]["name"] for d in stores}
         if jobs_rbac.is_file():
@@ -1139,6 +1146,12 @@ class OpenBaoProvision(unittest.TestCase):
         for role, sa, namespace in calls:
             if (namespace, role) in logins:
                 self.assertEqual(logins[(namespace, role)], sa)
+        # The audience of a login (ADR 0051) is the one its store asks the token for, and External Secrets adds no other.
+        asked = {d["spec"]["provider"]["vault"]["auth"]["kubernetes"]["role"]:
+                 d["spec"]["provider"]["vault"]["auth"]["kubernetes"]["serviceAccountRef"].get("audiences", []) for d in stores}
+        for role, audience in audiences.items():
+            self.assertEqual(asked.get(role, []), [audience] if audience else [], role)
+        self.assertEqual(audiences["af-app-relay-vm-agent"], "openbao-relay-vm-agent")
 
     def policies(self):
         found = {}
@@ -1148,7 +1161,7 @@ class OpenBaoProvision(unittest.TestCase):
 
     def test_the_policies_grant_what_the_design_says_and_nothing_wider(self):
         p = self.policies()
-        self.assertEqual(sorted(p), ["BOOTSTRAP_POLICY", "GATE_POLICY", "KEY_POLICY", "SDN_POLICY", "SIGNER_POLICY", "VM_POLICY"])
+        self.assertEqual(sorted(p), ["AGENT_POLICY", "BOOTSTRAP_POLICY", "GATE_POLICY", "KEY_POLICY", "SDN_POLICY", "SIGNER_POLICY", "VM_POLICY"])
         paths = {k: re.findall(r'path "([^"]+)" \{ capabilities = \[([^\]]*)\] \}', v) for k, v in p.items()}
         self.assertIn("\nFACTS=host-facts\nFACTS_PATH=relay-agent-iac/$FACTS\n", self.script)
         for name, body in p.items():
@@ -1181,7 +1194,7 @@ class OpenBaoProvision(unittest.TestCase):
             # document, not even one it wrote.
             + [("auth/token/lookup-self", '"read"'), ("sys/capabilities-self", '"update"')]
             + [(f"auth/kubernetes/role/{role}", '"read"') for role in
-               ("af-app-relay-agent-iac-sdn", "af-app-relay-agent-iac-vm", "af-app-relay-agent-vm-gate",
+               ("af-app-relay-agent-iac-sdn", "af-app-relay-agent-iac-vm", "af-app-relay-agent-vm-gate", "af-app-relay-vm-agent",
                 "relay-agent-host-signer")]
             + [(f"af/metadata/relay-agent-iac/{name}", '"read"') for name in ("state-encryption-sdn", "state-encryption-vm")]
             + [("auth/token/revoke-self", '"update"')],
@@ -1198,6 +1211,8 @@ class OpenBaoProvision(unittest.TestCase):
         self.assertIn("\nKEY_POLICY=relay-agent-release-key-read\n", self.script)
         # The R1 gate reads the provider's TEST token and nothing else; never the production one.
         self.assertEqual(paths["GATE_POLICY"], [("af/data/relay-agent-vm/provider-test", '"read"')])
+        # The VM agent's login reads the production one and nothing else.
+        self.assertEqual(paths["AGENT_POLICY"], [("af/data/relay-agent-vm/provider", '"read"')])
         # The runtime tokens of the Relay provider are not readable by either applier role.
         for name in ("SDN_POLICY", "VM_POLICY"):
             self.assertNotIn("relay-agent-vm/", p[name])

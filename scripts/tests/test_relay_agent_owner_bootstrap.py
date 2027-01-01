@@ -382,10 +382,10 @@ class FakeResponse:
 def provisioned():
     """What the provision Job leaves in OpenBao, by API path: what `bao_objects` reads back."""
     out = {}
-    for name, (account, namespace) in lib.K8S_AUTH_ROLES.items():
+    for name, (account, namespace, audience) in lib.K8S_AUTH_ROLES.items():
         out[f"auth/kubernetes/role/{name}"] = {
             "bound_service_account_names": [account], "bound_service_account_namespaces": [namespace],
-            "token_policies": [name]}
+            "bound_service_account_namespace_selector": "", "token_policies": [name], **({"audience": audience} if audience else {})}
     for path in ("af/metadata/relay-agent-iac/state-encryption-sdn", "af/metadata/relay-agent-iac/state-encryption-vm"):
         out[path] = {"current_version": 1, "versions": {"1": {"deletion_time": "", "destroyed": False}}}
     return out
@@ -1562,6 +1562,13 @@ class SecretTest(unittest.TestCase):
              "af/relay-agent-iac/state-encryption-sdn: no state passphrase"),
             ("af/metadata/relay-agent-iac/state-encryption-vm", (404, {"errors": []}),
              "af/relay-agent-iac/state-encryption-vm: no state passphrase"),
+            ("auth/kubernetes/role/af-app-relay-vm-agent",
+             (200, {"data": {**provisioned()["auth/kubernetes/role/af-app-relay-vm-agent"], "audience": "another"}}),
+             "auth/kubernetes/role/af-app-relay-vm-agent: audience is 'another'"),
+            ("auth/kubernetes/role/af-app-relay-agent-iac-vm",
+             (200, {"data": {**provisioned()["auth/kubernetes/role/af-app-relay-agent-iac-vm"],
+                             "bound_service_account_namespace_selector": '{"matchLabels":{"a":"b"}}'}}),
+             "auth/kubernetes/role/af-app-relay-agent-iac-vm: bound_service_account_namespace_selector is"),
             ("af/metadata/relay-agent-iac/state-encryption-vm",
              (200, {"data": {"current_version": 2, "versions": {
                  "2": {"deletion_time": "2026-12-25T00:00:00Z", "destroyed": False}}}}),
@@ -1660,8 +1667,9 @@ class SecretTest(unittest.TestCase):
 
     def test_the_provision_job_makes_what_is_read_back_and_lets_it_be_read(self):
         job = (ROOT / "kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml").read_text(encoding="utf-8")
-        for name, (account, namespace) in lib.K8S_AUTH_ROLES.items():
-            self.assertRegex(job, rf"write_role {re.escape(name)} {re.escape(account)} {re.escape(namespace)}\n")
+        for name, row in lib.K8S_AUTH_ROLES.items():
+            self.assertIn("    write_role " + " ".join((name, *filter(None, row))) + "\n", job)
+        self.assertEqual(job.count("\n    write_role "), len(lib.K8S_AUTH_ROLES), "every login is read back before a token is written")
         policy = re.search(r'bao policy write "\$BOOTSTRAP_POLICY" - <<\'EOF\'\n(.*?)\n\s*EOF\n', job, re.S).group(1)
         readable = set(re.findall(r'path "([^"]+)" \{ capabilities = \["read"\] \}', policy))
         self.assertEqual(set(provisioned()) | {"auth/token/lookup-self"}, readable)

@@ -17,15 +17,15 @@
 # Scenarios:
 #   0. an empty key name, a malformed key name, an unknown mode: REFUSED before `bao` is called at all.
 #   1. no transit engine, another engine at transit/, no kubernetes auth mount: REFUSED, nothing written.
-#   2. first run: the six policies BYTE FOR BYTE, the four k8s-auth roles bound to exactly one
+#   2. first run: the seven policies BYTE FOR BYTE, the five k8s-auth roles bound to exactly one
 #      ServiceAccount and one namespace, no login of the bootstrap and no token role, the key, one passphrase per namespace created once,
 #      NO Proxmox token document; the passphrase is in no argv and in no output.
 #   3. second run: everything re-asserted; the key and the passphrase unchanged.
 #   4. role drift (a second ServiceAccount, a namespace selector, a second policy) is cleared by the next run.
 #   5. a policy changed by hand: REFUSED before anything is rewritten; the bootstrap is closed all the same.
-#   5b. the form of the bootstrap's policy that the next change writes, after that change was reverted: known, set back, and
-#      said in the log. A form that differs from it in one line, one capability or one name is REFUSED. Only present mode is
-#      asked: absent mode ends before the guard and compares no policy.
+#   5b. the outgoing form of the bootstrap's policy: known, and this commit's written. One with a line more is REFUSED, and so
+#      is that form under another policy's name. Only present mode is asked: absent mode ends before the guard and compares no
+#      policy.
 #   6. an exportable key: REFUSED before a policy or a role is written.
 #   7. a key rename: refused without the previous name, accepted with it.
 #   8. absent mode: refused without the confirm value, with the two logins of the bootstrap closed and nothing else
@@ -39,6 +39,9 @@
 #      runbook has the reader look for, and an opening one does not; closing survives an interruption between the two
 #      deletions, and a deletion that fails makes the Job red; a role that cannot be written leaves neither; the token role
 #      of the earlier form goes.
+#
+# With an argument it runs none of these. `back <manifest>` runs the Job of this commit and then that of <manifest> on the same
+# vault, and the second has to end with 0. scripts/tests/test_relay_agent_iac_way_back.py asks for it, with the manifest of main.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -53,14 +56,17 @@ native() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else pri
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 # ---- the script under test, taken from the manifest ------------------------------------------------
-"$PY" - "$(native "$manifest")" "$(native "$work/provision.sh")" <<'PY'
+script_of() { # <manifest> ; its provision.sh is what `run` runs from here on
+  "$PY" - "$(native "$1")" "$(native "$work/provision.sh")" <<'PY'
 import sys, yaml
 manifest, out = sys.argv[1:3]
 docs = [d for d in yaml.safe_load_all(open(manifest, encoding="utf-8")) if d]
 cm = next(d for d in docs if d.get("kind") == "ConfigMap" and "provision.sh" in d.get("data", {}))
 open(out, "w", encoding="utf-8", newline="\n").write(cm["data"]["provision.sh"])
 PY
-bash -n "$work/provision.sh" || fail "provision.sh does not parse"
+  bash -n "$work/provision.sh" || fail "the provision.sh of $1 does not parse"
+}
+script_of "$manifest"
 
 # ---- the stand-in ----------------------------------------------------------------------------------
 stubs="$work/stubs"
@@ -351,6 +357,17 @@ present() { run RELAY_AGENT_IAC_PROVISION_MODE=present RELAY_AGENT_HOST_SIGNING_
 in_hours() { "$PY" -c 'import sys,time; print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600 * float(sys.argv[1]))))' "$1" | tr -d '\r'; }
 unchanged_since() { [ "$(snapshot)" = "$1" ] || fail "$2: a refused run changed the vault"; }
 
+# ---- the way back, alone -------------------------------------------------------------------------------
+if [ "$#" -gt 0 ]; then
+  [ "$#" = 2 ] && [ "$1" = back ] || fail "usage: test-relay-agent-iac-provision.sh [back <manifest>]"
+  fresh_vault
+  present || { cat "$work/run.$N" >&2; fail "back: the Job of this commit, on a new vault"; }
+  script_of "$2"
+  present || { cat "$work/run.$N" >&2; fail "back: the Job of $2 does not run on the vault that the Job of this commit leaves"; }
+  echo "test-relay-agent-iac-provision: OK, the way back is open"
+  exit 0
+fi
+
 # ---- 0. inputs refused before `bao` is called ----------------------------------------------------------
 fresh_vault
 before="$(snapshot)"
@@ -423,6 +440,9 @@ P
   want_policy af-app-relay-agent-vm-gate <<'P'
 path "af/data/relay-agent-vm/provider-test" { capabilities = ["read"] }
 P
+  want_policy af-app-relay-vm-agent <<'P'
+path "af/data/relay-agent-vm/provider" { capabilities = ["read"] }
+P
   want_policy relay-agent-iac-bootstrap <<'P'
 path "af/data/relay-agent-iac/pve-sdn" { capabilities = ["create", "update"] }
 path "af/data/relay-agent-iac/pve-vm" { capabilities = ["create", "update"] }
@@ -434,6 +454,7 @@ path "sys/capabilities-self" { capabilities = ["update"] }
 path "auth/kubernetes/role/af-app-relay-agent-iac-sdn" { capabilities = ["read"] }
 path "auth/kubernetes/role/af-app-relay-agent-iac-vm" { capabilities = ["read"] }
 path "auth/kubernetes/role/af-app-relay-agent-vm-gate" { capabilities = ["read"] }
+path "auth/kubernetes/role/af-app-relay-vm-agent" { capabilities = ["read"] }
 path "auth/kubernetes/role/relay-agent-host-signer" { capabilities = ["read"] }
 path "af/metadata/relay-agent-iac/state-encryption-sdn" { capabilities = ["read"] }
 path "af/metadata/relay-agent-iac/state-encryption-vm" { capabilities = ["read"] }
@@ -447,14 +468,15 @@ P
   want_policy relay-agent-release-key-read <<P
 path "transit/keys/$1" { capabilities = ["read"] }
 P
-  [ "$(state 'sorted(s["policies"])')" = "['af-app-relay-agent-iac-sdn', 'af-app-relay-agent-iac-vm', 'af-app-relay-agent-vm-gate', 'default', 'relay-agent-host-signer', 'relay-agent-iac-bootstrap', 'relay-agent-release-key-read', 'root']" ] ||
+  [ "$(state 'sorted(s["policies"])')" = "['af-app-relay-agent-iac-sdn', 'af-app-relay-agent-iac-vm', 'af-app-relay-agent-vm-gate', 'af-app-relay-vm-agent', 'default', 'relay-agent-host-signer', 'relay-agent-iac-bootstrap', 'relay-agent-release-key-read', 'root']" ] ||
     fail "the run wrote a policy it does not own: $(state 'sorted(s["policies"])')"
 }
 check_roles() {
-  [ "$(state 'sorted(s["k8s_roles"])')" = "['af-app-relay-agent-iac-sdn', 'af-app-relay-agent-iac-vm', 'af-app-relay-agent-vm-gate', 'relay-agent-host-signer']" ] || fail "k8s-auth roles: $(state 'sorted(s["k8s_roles"])')"
-  local role sa ns
+  [ "$(state 'sorted(s["k8s_roles"])')" = "['af-app-relay-agent-iac-sdn', 'af-app-relay-agent-iac-vm', 'af-app-relay-agent-vm-gate', 'af-app-relay-vm-agent', 'relay-agent-host-signer']" ] || fail "k8s-auth roles: $(state 'sorted(s["k8s_roles"])')"
+  local role sa ns aud
   for row in "af-app-relay-agent-iac-sdn relay-agent-iac-sdn-eso relay-agent-sdn" "af-app-relay-agent-iac-vm relay-agent-iac-vm-eso relay-agent-vm" \
     "af-app-relay-agent-vm-gate relay-agent-gate-eso relay-agent-gate" \
+    "af-app-relay-vm-agent relay-vm-agent-eso relay-vm-agent" \
     "relay-agent-host-signer relay-agent-host-signer relay-agent-release"; do
     read -r role sa ns <<<"$row"
     [ "$(state "s['k8s_roles']['$role']['bound_service_account_names']")" = "['$sa']" ] || fail "$role: ServiceAccounts $(state "s['k8s_roles']['$role']['bound_service_account_names']")"
@@ -464,6 +486,10 @@ check_roles() {
     [ "$(state "s['k8s_roles']['$role']['token_bound_cidrs']")" = "[]" ] || fail "$role: CIDRs"
     [ "$(state "s['k8s_roles']['$role']['token_ttl']")" = "1h" ] || fail "$role: token TTL"
     [ "$(state "s['k8s_roles']['$role']['alias_name_source']")" = "serviceaccount_uid" ] || fail "$role: alias source"
+    case "$role" in af-app-relay-vm-agent) aud=openbao-relay-vm-agent ends="1h 1h" ;; *) aud='' ends="None None" ;; esac
+    [ "$(state "s['k8s_roles']['$role']['audience']")" = "$aud" ] || fail "$role: audience"
+    [ "$(state "s['k8s_roles']['$role'].get('token_max_ttl')") $(state "s['k8s_roles']['$role'].get('token_explicit_max_ttl')")" = "$ends" ] ||
+      fail "$role: when its token ends for good"
   done
 }
 LOGINS="relay-agent-iac-bootstrap relay-agent-release-key-read"
@@ -513,7 +539,7 @@ for unit in sdn vm; do
   done
 done
 if grep -q 'pve-sdn\|pve-vm\|provider' "$work/argv.log"; then fail "present mode addressed a Proxmox token document"; fi
-echo "2: six policies byte for byte, four single-binding k8s-auth roles, no login of the bootstrap, key, passphrase once; no token document; passphrase in no argv or output"
+echo "2: seven policies byte for byte, five single-binding k8s-auth roles, no login of the bootstrap, key, passphrase once; no token document; passphrase in no argv or output"
 
 # ---- 3. second run -------------------------------------------------------------------------------------
 before="$(snapshot)"
@@ -540,6 +566,8 @@ g["token_policies"] += ["af-app-relay-agent-iac-vm"]
 u = s["k8s_roles"]["relay-agent-host-signer"]
 u["bound_service_account_names"] += ["default"]
 u["bound_service_account_namespaces"] += ["relay-agent-vm"]
+s["k8s_roles"]["af-app-relay-vm-agent"]["audience"] = ""
+s["k8s_roles"]["af-app-relay-agent-iac-sdn"]["audience"] = "somebody-elses"
 json.dump(s, open(p, "w", encoding="utf-8", newline="\n"), indent=1, sort_keys=True)
 PY
 present || { cat "$work/run.$N" >&2; fail "drift run"; }
@@ -561,35 +589,33 @@ expect "REFUSING: policy af-app-relay-agent-iac-sdn"
 unchanged_since "$before" 5
 echo "5: drifted policy -> refused, nothing rewritten, and the bootstrap is closed although its time is open"
 
-# ---- 5b. the change that comes next was merged, and one revert took it back ------------------------------
-later() { # <policy> <the role that it may read as well> <capabilities> [<one more line>] ; the bootstrap's policy with that right, as <policy>
+# ---- 5b. the outgoing form of the bootstrap's policy -------------------------------------------------------
+outgoing() { # <policy> [<one more line>] ; the bootstrap's policy without the right on the VM agent's login, as <policy>
   "$PY" - "$STUB_BAO_STATE" "$@" <<'PY'
 import json, sys
-p, name, role, may = sys.argv[1:5]
+p, name = sys.argv[1:3]
 s = json.load(open(p, encoding="utf-8"))
-mark = 'path "auth/kubernetes/role/relay-agent-host-signer" '
-before, after = s["policies"]["relay-agent-iac-bootstrap"].split(mark)
-s["policies"][name] = f'{before}path "auth/kubernetes/role/{role}" {{ capabilities = {may} }}\n{mark}{after}{"".join(sys.argv[5:])}'
+before, after = s["policies"]["relay-agent-iac-bootstrap"].split('path "auth/kubernetes/role/af-app-relay-vm-agent" { capabilities = ["read"] }\n')
+s["policies"][name] = before + after + "".join(sys.argv[3:])
 json.dump(s, open(p, "w", encoding="utf-8", newline="\n"), indent=1, sort_keys=True)
 PY
 }
 says="LATER FORM: policy" # of any policy
+grep -q "echo \"$says " "$work/provision.sh" || fail "5b: the Job does not have the words that are looked for here"
 fresh_vault
-present || { cat "$work/run.$N" >&2; fail "run before the later form"; }
+present || { cat "$work/run.$N" >&2; fail "run before the outgoing form"; }
 before="$(snapshot)"
-later relay-agent-iac-bootstrap af-app-relay-vm-agent '["read"]'
-[ "$(snapshot)" != "$before" ] || fail "5b: the later form is not another one"
-present || { cat "$work/run.$N" >&2; fail "5b: the later form must be known"; }
-[ "$(grep -c "$says" "$work/run.$N")" = 1 ] || fail "5b: the log must say it, of one policy"
-expect "^$says relay-agent-iac-bootstrap has the form that this Job names as a later one; this run writes the form of this commit\$"
+outgoing relay-agent-iac-bootstrap
+[ "$(snapshot)" != "$before" ] || fail "5b: the outgoing form is not another one"
+present || { cat "$work/run.$N" >&2; fail "5b: the outgoing form must be known"; }
+expect "^policy relay-agent-iac-bootstrap matches a reviewed form"
 check_policies "$KEYNAME"
-[ "$(snapshot)" = "$before" ] || fail "5b: the run must leave the vault as it was before that change"
-present || fail "5b: the run after it"
-if grep -q "$says" "$work/run.$N"; then fail "5b: said again although the policy has this commit's form"; fi
-refused_form() { # <what> <policy> <arguments of later>
+[ "$(snapshot)" = "$before" ] || fail "5b: the run must write this commit's form"
+if grep -q "$says" "$work/run.$N"; then fail "5b: no form of a later change is named here"; fi
+refused_form() { # <what> <policy> <arguments of outgoing>
   local what="$1" policy="$2"
   shift
-  later "$@"
+  outgoing "$@"
   before="$(snapshot)"
   if present; then fail "5b: $what must be refused"; fi
   expect "REFUSING: policy $policy does not match"
@@ -597,12 +623,10 @@ refused_form() { # <what> <policy> <arguments of later>
   fresh_vault
   present || fail "5b: a fresh run after $what"
 }
-refused_form "one more line" relay-agent-iac-bootstrap af-app-relay-vm-agent '["read"]' 'path "af/data/*" { capabilities = ["read"] }
+refused_form "one more line" relay-agent-iac-bootstrap 'path "af/data/*" { capabilities = ["read"] }
 '
-refused_form "one more capability" relay-agent-iac-bootstrap af-app-relay-vm-agent '["read", "update"]'
-refused_form "another login" relay-agent-iac-bootstrap af-app-relay-vm-agent-2 '["read"]'
-refused_form "the form under another policy's name" af-app-relay-agent-vm-gate af-app-relay-vm-agent '["read"]'
-echo "5b: the later form of the bootstrap's policy -> known, set back to this commit's and said; every form beside it -> refused, nothing written"
+refused_form "the form under another policy's name" af-app-relay-agent-vm-gate
+echo "5b: the outgoing form of the bootstrap's policy -> known, and this commit's written; every form beside it -> refused, nothing written"
 
 # ---- 6. an exportable key --------------------------------------------------------------------------------
 fresh_vault
@@ -745,7 +769,7 @@ check_open
 expect "auth/kubernetes/role/relay-agent-iac-bootstrap OPEN until $soon"
 # What the runbook tells the reader to look for after the closing is said by a closing run, and not by this one.
 if grep -qF "$closed_says" "$work/run.$N"; then fail "10: the run that opens says what the runbook reads as closed"; fi
-[ "$(state 'len(s["k8s_roles"])')" = 6 ] || fail "10: another role was written"
+[ "$(state 'len(s["k8s_roles"])')" = 7 ] || fail "10: another role was written"
 present RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL="$soon" || { cat "$work/run.$N" >&2; fail "10: the same open time again"; }
 check_open
 # A day later the Job runs again with the value that is still in git.
@@ -767,7 +791,7 @@ for gone in $LOGINS; do
   present RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL="$soon" || fail "10: open again"
   if STUB_BAO_FAIL="delete auth/kubernetes/role/$gone" present RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL=closed; then fail "10: a login that is still there must make the Job red"; fi
   expect "THE BOOTSTRAP IS NOT CLOSED. Still there, or not to be looked for: auth/kubernetes/role/$gone\$"
-  [ "$(state 'sorted(s["k8s_roles"])[-1:] + [len(s["k8s_roles"])]')" = "['$gone', 5]" ] || [ "$(state "('$gone' in s['k8s_roles'], len(s['k8s_roles']))")" = "(True, 5)" ] ||
+  [ "$(state 'sorted(s["k8s_roles"])[-1:] + [len(s["k8s_roles"])]')" = "['$gone', 6]" ] || [ "$(state "('$gone' in s['k8s_roles'], len(s['k8s_roles']))")" = "(True, 6)" ] ||
     fail "10: the other login must be gone: $(state 'sorted(s["k8s_roles"])')"
   present RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL=closed || { cat "$work/run.$N" >&2; fail "10: closing when one is gone already"; }
   check_closed "the run after an interruption"

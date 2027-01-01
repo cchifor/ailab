@@ -778,8 +778,8 @@ def read_configmap(config, name, namespace=None):
     return read_object(config, name, namespace)["data"]
 
 
-# What the image is, as two labels of its ConfigMap, which kube-state-metrics exports: the change notice, which may not
-# read that ConfigMap, puts them into its report, and scripts/relay_agent_plan_review.py knows from there whether another
+# What the image is, as two labels of its ConfigMap, which kube-state-metrics exports too: the change notice
+# puts them into its report, and scripts/relay_agent_plan_review.py knows from there whether another
 # release of the hosts has to be proposed, and whether the template's protection stands in the way.
 IMAGE_STATE = "relay-agent-jobs/image-state"  # building | failed | template; without it no build was started
 IMAGE_RELEASE = "relay-agent-jobs/image-release"  # the host release (seed_version) that is said of
@@ -3202,20 +3202,16 @@ def guard_count(result):
         return None
 
 
-def image_reading(section):
-    """What the review has to know about the image: {"state", "release", "ubuntu", "packages", "applied_sequence"}. `state` is `none`
-    while no build was started, and None when it cannot be read; `ubuntu` and `packages` are the two days of the last template
-    (image_days), None while no run has said them; `applied_sequence` is the release that the host which writes the build seed has
-    applied, or None."""
-    out = {"state": None, "release": None, "ubuntu": None, "packages": None, "applied_sequence": None}
-    rows = prometheus(section, section["image_query"])
+def image_reading(section, labels):
+    """What the review has to know about the image: {"state", "release", "ubuntu", "packages", "applied_sequence"}. The first four are
+    LABELS of its ConfigMap, None when that cannot be read. `state` is `none` while no build was started; `ubuntu` and `packages` are
+    the two days of the last template (image_days), None while no run has said them. `applied_sequence` is the release that the host
+    which writes the build seed has applied, or None: Prometheus says it."""
+    said = {key: (labels or {}).get(key) or None for key in (IMAGE_STATE, IMAGE_RELEASE, IMAGE_UBUNTU, IMAGE_PACKAGES)}
+    out = {"state": None if labels is None else said[IMAGE_STATE] or "none", "release": said[IMAGE_RELEASE],
+           "ubuntu": said[IMAGE_UBUNTU], "packages": said[IMAGE_PACKAGES], "applied_sequence": None}
+    rows = prometheus(section, section["applied_query"])
     try:
-        if rows is not None and len(rows) == 1:
-            said = {key: rows[0]["metric"].get(exported(key)) or None
-                    for key in (IMAGE_STATE, IMAGE_RELEASE, IMAGE_UBUNTU, IMAGE_PACKAGES)}
-            out.update(state=said[IMAGE_STATE] or "none", release=said[IMAGE_RELEASE], ubuntu=said[IMAGE_UBUNTU],
-                       packages=said[IMAGE_PACKAGES])
-        rows = prometheus(section, section["applied_query"])
         if rows is not None and len(rows) == 1 and float(rows[0]["value"][1]) >= 1:
             out["applied_sequence"] = int(float(rows[0]["value"][1]))
     except (ValueError, OverflowError, KeyError, TypeError, IndexError, AttributeError):
@@ -3247,17 +3243,29 @@ def alert_fires(section, change_id):
                                     f'change_id="{change_id}"}}'))
 
 
+def built_image(name, stored):
+    """What the image build published about the template that stands: {"template_name", "image_digest", "relay_commit"},
+    or None while there is none. Of these scripts/relay_agent_plan_review.py makes a pull request, so each has its form."""
+    image = {key: stored.get(key) for key in ("template_name", "image_digest", "relay_commit")}
+    if set(image.values()) == {None}:
+        return None
+    for key, shape in zip(image, (NAME, SHA256, COMMIT)):
+        if not isinstance(image[key], str) or not shape.match(image[key]):
+            raise Failure("image_record_invalid", name=name, key=key)
+    return image
+
+
 def notice(config):
     section = config["notice"]
     configmap = _need(section, "configmap", str, "notice", NAME)
     minutes = _need(section, "notice_minutes", int, "notice")
-    for key in ("image_query", "applied_query"):
-        _need(section, key, str, "notice")
+    _need(section, "applied_query", str, "notice")
     expected = _need(section, "guard_hosts_expected", int, "notice")
     if minutes < 10 or not 1 <= expected <= 64:
         raise Refusal("config_invalid", path="notice")
     if sum(1 for row in section["terraform"] if isinstance(row, dict) and row.get("network_change") is True) > 1:
         raise Refusal("config_invalid", path="notice.terraform")  # one label, so one announced change at a time
+    image_configmap = _need(section, "image_configmap", str, "notice", NAME)
     report_configmap = _need(section, "report_configmap", str, "notice", NAME)
     report_namespace = _need(section, "report_namespace", str, "notice", NAME)
     pending, approved_idle = pending_plans(section)
@@ -3344,10 +3352,19 @@ def notice(config):
                      "earliest_apply": notices.get(key, {}).get("earliest_apply"),
                      "guard_ready_hosts": notices.get(key, {}).get("guard_ready_hosts"),
                      "refusal": refusals.get(key, {}).get("reason")})
+    # ONE read for all that is said of the image. A build writes its name, its digest, its state and its days together, and a build can
+    # end at any moment: two reads could give the name of one template with the days of the next.
+    labels = image = broken = None
+    try:
+        record = read_object(config, image_configmap)
+        labels = record["metadata"].get("labels") or {}
+        image = built_image(image_configmap, record["data"])
+    except Failure as failure:
+        broken = failure  # the plans are reported all the same
     # `guard_refusal` is NOW's reading, also for a plan that was announced earlier: a host that stopped
     # reporting since then holds the approval back.
     report = {"version": 1, "updated_at": utcnow(), "plans": rows, "guard_refusal": refusal,
-              "approvals_to_clear": sorted(approved_idle), "image": image_reading(section)}
+              "approvals_to_clear": sorted(approved_idle), "image": image_reading(section, labels), "built_image": image}
     store_configmap(config, report_configmap, {"approvals.json": json.dumps(report, sort_keys=True)},
                     namespace=report_namespace, part_of="relay-agent-release")
     emit("notice_done", open_notices=len(notices), refused=refused)
@@ -3357,6 +3374,8 @@ def notice(config):
         raise Failure("notice_refused", plans=refused, reason=refusal)
     if unheard:
         raise Failure("notice_unheard", change_id=unheard, minutes=UNHEARD_MINUTES)
+    if broken:
+        raise broken
     return 0
 
 

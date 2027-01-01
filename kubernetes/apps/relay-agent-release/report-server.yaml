@@ -5,7 +5,7 @@
 #   /v1/signatures.json   the message of every signature tag, by release tag
 #   /v1/public-key.pem    the public half of the release key
 #   /v1/refused.json      the release tags the signer refused, and why
-#   /v1/approvals.json    the plans that wait for approval, their text, and the change-notice record
+#   /v1/approvals.json    the plans that wait for approval, their text, the change-notice record, and the built VM image
 #   /v1/site-approval-request.json   what a VM site asks to be approved with; HTTP 503 while pairing by a commit is off
 #
 # WHY IT MAY BE READ BY THE WHOLE LAN: every byte is public by nature (results.yaml). WHAT MAKES IT

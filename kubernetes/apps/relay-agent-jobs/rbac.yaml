@@ -184,6 +184,11 @@ rules:
     resources: [configmaps]
     resourceNames: [relay-agent-change-notice]
     verbs: [get, update, patch]
+  # The name and the digest of the built image, which its report shows: a pull request is made of them.
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-agent-vm-image]
+    verbs: [get]
   - apiGroups: [""]
     resources: [configmaps]
     resourceNames: [tfplan-default-relay-agent-template, tfplan-default-relay-agent-pool]

@@ -18,6 +18,11 @@
 #                                             (kubernetes/apps/relay-agent-jobs/rbac.yaml). The gate tests
 #                                             the provider with the provider's TEST token; the applier's
 #                                             login cannot read it, and this one reads nothing else.
+#   * policy + k8s auth role `af-app-relay-vm-agent`  read on af/data/relay-agent-vm/provider ONLY, bound to
+#                                             ServiceAccount relay-vm-agent-eso in namespace relay-vm-agent: the
+#                                             login that delivers the VM agent's Proxmox token
+#                                             (kubernetes/apps/relay-agent-runtime/credentials.yaml). No other
+#                                             login reads that token. The namespace need not exist yet.
 #   * policy + k8s auth role `relay-agent-iac-bootstrap`  the ONE bootstrap credential: the login of the
 #                                             ServiceAccount of that name in namespace relay-agent-bootstrap, where no
 #                                             pod may run (kubernetes/apps/relay-agent-guards). Its token has an audience of
@@ -90,7 +95,7 @@
 #
 # MODES (ConfigMap openbao-relay-agent-iac-provision-config):
 #   RELAY_AGENT_IAC_PROVISION_MODE=present   the default and the only value the draft carries.
-#   RELAY_AGENT_IAC_PROVISION_MODE=absent    removes the six k8s-auth roles, the six policies
+#   RELAY_AGENT_IAC_PROVISION_MODE=absent    removes the seven k8s-auth roles, the seven policies
 #       and the documents under af/relay-agent-iac/ and af/relay-agent-vm/{provider-test,provider}. It
 #       refuses unless RELAY_AGENT_IAC_ABSENT_CONFIRM is exactly `workspaces-destroyed`: deleting the state
 #       passphrase while a workspace still has state makes that state unreadable, and this Job cannot see
@@ -105,7 +110,9 @@
 # THE WAY BACK of such a change is one plain revert, when a commit BEFORE it named the new form as *_LATER and
 # gave it to `guard` as the fourth argument. Without that the Job that the revert brings back refuses the form.
 # The commit that makes that form *_DESIRED drops *_LATER and the argument. So does the one that gives the change
-# up: a form that nobody is going to write is not accepted any longer.
+# up, after a run has set the form back: a form that nobody is going to write is not accepted any longer. The change
+# that let the bootstrap read the VM agent's login had that in the request before it (BOOTSTRAP_LATER), so a revert of
+# that change ALONE is known. No later form is named now, and no call has that argument.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -163,6 +170,7 @@ data:
     BOOTSTRAP_POLICY=relay-agent-iac-bootstrap
     SIGNER_POLICY=relay-agent-host-signer
     GATE_POLICY=af-app-relay-agent-vm-gate
+    AGENT_POLICY=af-app-relay-vm-agent
     KEY_POLICY=relay-agent-release-key-read
     STATE_PATHS="relay-agent-iac/state-encryption-sdn relay-agent-iac/state-encryption-vm"
     FACTS=host-facts
@@ -268,11 +276,12 @@ data:
       bao delete "auth/kubernetes/role/$SDN_POLICY" >/dev/null
       bao delete "auth/kubernetes/role/$VM_POLICY" >/dev/null
       bao delete "auth/kubernetes/role/$GATE_POLICY" >/dev/null
+      bao delete "auth/kubernetes/role/$AGENT_POLICY" >/dev/null
       bao delete "auth/kubernetes/role/$SIGNER_POLICY" >/dev/null
-      for p in "$SDN_POLICY" "$VM_POLICY" "$GATE_POLICY" "$BOOTSTRAP_POLICY" "$SIGNER_POLICY" "$KEY_POLICY"; do
+      for p in "$SDN_POLICY" "$VM_POLICY" "$GATE_POLICY" "$AGENT_POLICY" "$BOOTSTRAP_POLICY" "$SIGNER_POLICY" "$KEY_POLICY"; do
         bao policy delete "$p" >/dev/null
       done
-      echo "the six k8s-auth roles and the six policies removed"
+      echo "the seven k8s-auth roles and the seven policies removed"
       for doc in relay-agent-iac/pve-sdn relay-agent-iac/pve-vm \
         relay-agent-vm/provider-test relay-agent-vm/provider "$FACTS_PATH" $STATE_PATHS; do
         bao kv metadata delete -mount="$KV" "$doc" >/dev/null
@@ -290,7 +299,7 @@ data:
       else
         echo "transit key $KEY left in place (confirm value did not name it)"
       fi
-      echo "absent: done. A login of the bootstrap lives at most ten minutes, one of the other four k8s-auth roles"
+      echo "absent: done. A login of the bootstrap lives at most ten minutes, one of the other five k8s-auth roles"
       echo "at most one hour; with its policy gone neither can do anything."
       exit 0
     fi
@@ -346,11 +355,12 @@ data:
     }
     echo "kubernetes/ auth mount, ${TRANSIT}/ (transit) and ${KV}/ (kv v2) present"
 
-    # ---- 2. Drift guard for ALL SIX policies, BEFORE replacing anything --------------------------
+    # ---- 2. Drift guard for ALL SEVEN policies, BEFORE replacing anything ------------------------
     # Whole-document comparison after stripping full-line comments, then every whitespace character.
     # An unreadable policy must NOT look like an absent one: absence is established from the policy
-    # LIST, and once a policy is known to exist its read must succeed or the Job stops. All six are
-    # checked before any is written, so a refusal leaves the vault exactly as it was.
+    # LIST, and once a policy is known to exist its read must succeed or the Job stops. All seven are
+    # checked before any is written, so a refusal leaves the policies as they were. The two logins of the
+    # bootstrap are closed then: that came first.
     normalise() {
       sed -e 's/^[[:space:]]*#.*$//' | tr -d '[:space:]'
     }
@@ -358,14 +368,13 @@ data:
     SDN_DESIRED="$SDN_BASELINE"
     VM_BASELINE='path"af/data/relay-agent-iac/pve-vm"{capabilities=["read"]}path"af/data/relay-agent-iac/state-encryption-vm"{capabilities=["read"]}'
     VM_DESIRED="$VM_BASELINE"
-    BOOTSTRAP_BASELINE='path"af/data/relay-agent-iac/pve-sdn"{capabilities=["create","update"]}path"af/data/relay-agent-iac/pve-vm"{capabilities=["create","update"]}path"af/data/relay-agent-vm/provider-test"{capabilities=["create","update"]}path"af/data/relay-agent-vm/provider"{capabilities=["create","update"]}path"af/data/relay-agent-iac/host-facts"{capabilities=["create","update"]}path"auth/token/lookup-self"{capabilities=["read"]}path"sys/capabilities-self"{capabilities=["update"]}path"auth/token/roles/relay-agent-iac-bootstrap"{capabilities=["read"]}path"auth/kubernetes/role/af-app-relay-agent-iac-sdn"{capabilities=["read"]}path"auth/kubernetes/role/af-app-relay-agent-iac-vm"{capabilities=["read"]}path"auth/kubernetes/role/af-app-relay-agent-vm-gate"{capabilities=["read"]}path"auth/kubernetes/role/relay-agent-host-signer"{capabilities=["read"]}path"af/metadata/relay-agent-iac/state-encryption-sdn"{capabilities=["read"]}path"af/metadata/relay-agent-iac/state-encryption-vm"{capabilities=["read"]}path"auth/token/revoke-self"{capabilities=["update"]}'
-    # The outgoing form also read the definition of the token role that is no more.
-    BOOTSTRAP_DESIRED="$(printf '%s' "$BOOTSTRAP_BASELINE" | sed 's|path"auth/token/roles/relay-agent-iac-bootstrap"{capabilities=\["read"\]}||')"
-    # The form of the change that comes next: it also reads the definition of the VM agent's login. After a revert of that
-    # change it is what stands in the vault, and this run takes that right back.
-    BOOTSTRAP_LATER="$(printf '%s' "$BOOTSTRAP_DESIRED" | sed 's|path"auth/kubernetes/role/relay-agent-host-signer"|path"auth/kubernetes/role/af-app-relay-vm-agent"{capabilities=["read"]}&|')"
+    BOOTSTRAP_BASELINE='path"af/data/relay-agent-iac/pve-sdn"{capabilities=["create","update"]}path"af/data/relay-agent-iac/pve-vm"{capabilities=["create","update"]}path"af/data/relay-agent-vm/provider-test"{capabilities=["create","update"]}path"af/data/relay-agent-vm/provider"{capabilities=["create","update"]}path"af/data/relay-agent-iac/host-facts"{capabilities=["create","update"]}path"auth/token/lookup-self"{capabilities=["read"]}path"sys/capabilities-self"{capabilities=["update"]}path"auth/kubernetes/role/af-app-relay-agent-iac-sdn"{capabilities=["read"]}path"auth/kubernetes/role/af-app-relay-agent-iac-vm"{capabilities=["read"]}path"auth/kubernetes/role/af-app-relay-agent-vm-gate"{capabilities=["read"]}path"auth/kubernetes/role/relay-agent-host-signer"{capabilities=["read"]}path"af/metadata/relay-agent-iac/state-encryption-sdn"{capabilities=["read"]}path"af/metadata/relay-agent-iac/state-encryption-vm"{capabilities=["read"]}path"auth/token/revoke-self"{capabilities=["update"]}'
+    # The outgoing form did not read the definition of the VM agent's login.
+    BOOTSTRAP_DESIRED="$(printf '%s' "$BOOTSTRAP_BASELINE" | sed 's|path"auth/kubernetes/role/relay-agent-host-signer"|path"auth/kubernetes/role/af-app-relay-vm-agent"{capabilities=["read"]}&|')"
     GATE_BASELINE='path"af/data/relay-agent-vm/provider-test"{capabilities=["read"]}'
     GATE_DESIRED="$GATE_BASELINE"
+    AGENT_BASELINE='path"af/data/relay-agent-vm/provider"{capabilities=["read"]}'
+    AGENT_DESIRED="$AGENT_BASELINE"
     signer_form() { # <key name>
       printf 'path"transit/sign/%s/sha2-256"{capabilities=["update"]}path"transit/keys/%s"{capabilities=["read"]}path"af/data/%s"{capabilities=["read"]}' "$1" "$1" "$FACTS_PATH"
     }
@@ -410,7 +419,8 @@ data:
     guard "$SDN_POLICY" "$SDN_BASELINE" "$SDN_DESIRED"
     guard "$VM_POLICY" "$VM_BASELINE" "$VM_DESIRED"
     guard "$GATE_POLICY" "$GATE_BASELINE" "$GATE_DESIRED"
-    guard "$BOOTSTRAP_POLICY" "$BOOTSTRAP_BASELINE" "$BOOTSTRAP_DESIRED" "$BOOTSTRAP_LATER"
+    guard "$AGENT_POLICY" "$AGENT_BASELINE" "$AGENT_DESIRED"
+    guard "$BOOTSTRAP_POLICY" "$BOOTSTRAP_BASELINE" "$BOOTSTRAP_DESIRED"
     guard "$SIGNER_POLICY" "$SIGNER_BASELINE" "$SIGNER_DESIRED"
     guard "$KEY_POLICY" "$KEY_BASELINE" "$KEY_DESIRED"
 
@@ -439,7 +449,7 @@ data:
     # `read` on the DATA endpoints only: ESO's `data[].remoteRef` reads KV-v2 data and never
     # enumerates or fetches metadata. Each applier namespace reads its OWN Proxmox token and its OWN
     # state passphrase, and nothing of the other's. The gate reads the provider's TEST
-    # token and nothing else. The bootstrap policy writes documents and cannot read one; lookup-self
+    # token and nothing else, and the VM agent's login the provider's real one and nothing else. The bootstrap policy writes documents and cannot read one; lookup-self
     # and capabilities-self tell a token about ITSELF only. The signer signs one key on one path,
     # and reads its public half and the public facts of the hosts. The last one reads that public half
     # and nothing else, not even about its own token.
@@ -454,6 +464,9 @@ data:
     bao policy write "$GATE_POLICY" - <<'EOF'
     path "af/data/relay-agent-vm/provider-test" { capabilities = ["read"] }
     EOF
+    bao policy write "$AGENT_POLICY" - <<'EOF'
+    path "af/data/relay-agent-vm/provider" { capabilities = ["read"] }
+    EOF
     bao policy write "$BOOTSTRAP_POLICY" - <<'EOF'
     path "af/data/relay-agent-iac/pve-sdn" { capabilities = ["create", "update"] }
     path "af/data/relay-agent-iac/pve-vm" { capabilities = ["create", "update"] }
@@ -465,6 +478,7 @@ data:
     path "auth/kubernetes/role/af-app-relay-agent-iac-sdn" { capabilities = ["read"] }
     path "auth/kubernetes/role/af-app-relay-agent-iac-vm" { capabilities = ["read"] }
     path "auth/kubernetes/role/af-app-relay-agent-vm-gate" { capabilities = ["read"] }
+    path "auth/kubernetes/role/af-app-relay-vm-agent" { capabilities = ["read"] }
     path "auth/kubernetes/role/relay-agent-host-signer" { capabilities = ["read"] }
     path "af/metadata/relay-agent-iac/state-encryption-sdn" { capabilities = ["read"] }
     path "af/metadata/relay-agent-iac/state-encryption-vm" { capabilities = ["read"] }
@@ -489,26 +503,31 @@ data:
     verify_policy "$SDN_POLICY" "$SDN_DESIRED"
     verify_policy "$VM_POLICY" "$VM_DESIRED"
     verify_policy "$GATE_POLICY" "$GATE_DESIRED"
+    verify_policy "$AGENT_POLICY" "$AGENT_DESIRED"
     verify_policy "$BOOTSTRAP_POLICY" "$BOOTSTRAP_DESIRED"
     verify_policy "$SIGNER_POLICY" "$SIGNER_DESIRED"
     verify_policy "$KEY_POLICY" "$KEY_DESIRED"
-    echo "policies $SDN_POLICY, $VM_POLICY, $GATE_POLICY, $BOOTSTRAP_POLICY, $SIGNER_POLICY and $KEY_POLICY written and verified"
+    echo "policies $SDN_POLICY, $VM_POLICY, $GATE_POLICY, $AGENT_POLICY, $BOOTSTRAP_POLICY, $SIGNER_POLICY and $KEY_POLICY written and verified"
 
     # ---- 5. The k8s-auth roles, WRITTEN and OWNED WHOLE ------------------------------------------
     # ONE ServiceAccount and ONE namespace per role. Every field that decides WHO may log in is
     # written explicitly, empty ones included: above all bound_service_account_namespace_selector,
     # which would otherwise let the same ServiceAccount NAME log in from any namespace a hand-added
     # selector matches. Each is read back as the EXACT list, not a substring.
-    write_role() { # <role name> <service account> <namespace>
+    # With an audience (ADR 0051) a login needs a token that was minted for OpenBao: an ordinary token of the account, as a
+    # pod has it, is of no use here. The SecretStore of the login names the same one.
+    # Such a login's token also ends for good after an hour, whoever renews it. The four roles without an audience set no such end.
+    write_role() { # <role name> <service account> <namespace> [<audience>]
       role="auth/kubernetes/role/$1"
       bao write "$role" \
         bound_service_account_names="$2" \
         bound_service_account_namespaces="$3" \
         bound_service_account_namespace_selector="" \
-        audience="" \
+        audience="${4:-}" \
         token_bound_cidrs="" \
         token_policies="$1" \
         token_ttl=1h \
+        ${4:+token_max_ttl=1h token_explicit_max_ttl=1h} \
         alias_name_source=serviceaccount_uid
       [ "$(bao read -field=token_policies "$role")" = "[$1]" ] || {
         echo "$role carries a policy other than $1 after writing; aborting" >&2
@@ -530,11 +549,30 @@ data:
         echo "$role still carries a namespace selector after writing; aborting" >&2
         exit 1
       }
+      # An EMPTY audience is absent from the role: `-field=audience` would fail on it, so the whole role is read.
+      rj="$(bao read -format=json "$role")" || {
+        echo "cannot read back $role; aborting" >&2
+        exit 1
+      }
+      got="$(echo "$rj" | tr -d '[:space:]' | sed -n 's/.*"audience":"\([^"]*\)".*/\1/p')"
+      [ "$got" = "${4:-}" ] || {
+        echo "$role demands another audience than it was given after writing; aborting" >&2
+        exit 1
+      }
+      if [ -n "${4:-}" ]; then
+        for want in '"token_max_ttl":3600[,}]' '"token_explicit_max_ttl":3600[,}]'; do
+          echo "$rj" | tr -d '[:space:]' | grep -q "$want" || {
+            echo "$role does not read back $want after writing; aborting" >&2
+            exit 1
+          }
+        done
+      fi
       echo "$role written: $2@$3 carries $1"
     }
     write_role af-app-relay-agent-iac-sdn relay-agent-iac-sdn-eso relay-agent-sdn
     write_role af-app-relay-agent-iac-vm relay-agent-iac-vm-eso relay-agent-vm
     write_role af-app-relay-agent-vm-gate relay-agent-gate-eso relay-agent-gate
+    write_role af-app-relay-vm-agent relay-vm-agent-eso relay-vm-agent openbao-relay-vm-agent
     write_role relay-agent-host-signer relay-agent-host-signer relay-agent-release
 
     # ---- 6. The state passphrases: created ONCE each, inside the vault ---------------------------

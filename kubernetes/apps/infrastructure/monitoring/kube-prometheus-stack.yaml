@@ -537,8 +537,8 @@ spec:
       # kube_configmap_labels{label_relay_agent_jobs_change_before|_after}, the change id of an SDN apply that the
       # relay-agent change notice announces. The entry adds one series per ConfigMap of the cluster. Without it no
       # SDN plan is ever offered for approval: the notice Job waits until Prometheus says the alert fires.
-      # image-state and image-release: what the VM image's ConfigMap says about its build (relay_agent_vm_job.py). The
-      # notice Job puts them into its report; without them no replacement of a failed build is ever proposed.
+      # image-state and image-release: what the VM image's ConfigMap says about its build (relay_agent_vm_job.py), for the
+      # alerts of relay-agent-image-rules.yaml.
       # image-ubuntu and image-age: the day of the Ubuntu image in it, and whether that is `fresh`, `old` or `unknown`.
       # image-packages and image-packages-age: the same for the state of Ubuntu's archives that its packages were brought to, or
       # `none`. All four for the alerts of relay-agent-image-rules.yaml. Without them the one on an unknown age fires.

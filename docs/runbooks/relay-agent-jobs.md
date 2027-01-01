@@ -682,8 +682,9 @@ the SDN object. An object that is not there has no plan yet: the VM objects are 
 at a teardown they go first. Every other error of the reading fails the run. **The notice is the Prometheus alert `HostNetworkChange`** (severity `info`, tier `api`), which
 Alertmanager sends to its receiver `ntfy`. The Job sends nothing anywhere: it knows no address, its network
 policy opens none, and it mounts no Secret. It can only `get` the Terraform objects and their readable plans.
-Its report also says what the VM image is, and which release the host with the build seed has applied, both as Prometheus
-knows them; what it cannot read it reports as unknown.
+Its report also says what the VM image is, in one read of the ConfigMap `relay-agent-vm-image`, and which release the host with the
+build seed has applied, as Prometheus knows it; what it cannot read it reports as unknown. A run that cannot read that ConfigMap
+writes the report and fails.
 
 | Run | What it does |
 | --- | --- |
@@ -719,7 +720,9 @@ Every run that could read the Terraform objects, also one that refuses the notic
 writes the ConfigMap `relay-agent-approval-report` of the namespace `relay-agent-release`. A run that could not read them
 writes none, and a report older than half an hour closes the open approvals. It holds each waiting plan with its id, the hash of the committed spec its object
 carries (`relay-agent-iac/spec-sha256`), whether the object changed after the plan was made, its whole
-readable text, and for a network change `earliest_apply` and the refusal. The text is the controller's
+readable text, and for a network change `earliest_apply` and the refusal. Its member `built_image` is the name, the
+digest and the relay commit of the VM image that the image build published, or null. `image` is the state of the build, the host
+release it is of, and the release that the host with the build seed has applied. The text is the controller's
 ConfigMap `tfplan-default-<name>`; it is taken only when that object names the same plan. A text that is
 missing, longer than 200 KiB, or looks as if it holds a credential is withheld whole, with the reason in
 `text_missing`.

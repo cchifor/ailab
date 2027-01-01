@@ -690,7 +690,7 @@ one, also not when the file of the unit goes.
 6. When every workspace reports its destroy applied: a commit sets
    `RELAY_AGENT_IAC_PROVISION_MODE: "absent"` and
    `RELAY_AGENT_IAC_ABSENT_CONFIRM: "workspaces-destroyed"`. The Job removes the Kubernetes-auth
-   roles, the six policies and the documents, the state passphrases among them. The
+   roles, the seven policies and the documents, the state passphrases among them. The
    signing key stays unless the confirm value is `workspaces-destroyed-and-signing-key`.
 7. Stage 4: one commit changes `kustomize.toolkit.fluxcd.io/prune` from `disabled` to `enabled` for the two workspace
    namespaces, which hold the state (`kubernetes/apps/relay-agent-iac/namespaces.yaml`), for the namespace that holds the

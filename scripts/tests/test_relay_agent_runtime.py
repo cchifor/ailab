@@ -355,7 +355,8 @@ class Credentials(unittest.TestCase):
         self.assertEqual([row["remoteRef"] for row in external["spec"]["data"]], [{"key": "relay-agent-vm/provider", "property": "api_token"}])
         self.assertNotIn("dataFrom", external["spec"])
         self.assertEqual(external["spec"]["target"]["template"]["mergePolicy"], "Replace")
-        self.assertEqual((login["role"], audience), ("af-app-relay-vm-agent", "openbao-relay-vm-agent"))
+        job = (ROOT / "kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml").read_text(encoding="utf-8")
+        self.assertIn(f"write_role {login['role']} {account['metadata']['name']} {account['metadata']['namespace']} {audience}\n", job)
 
     def test_the_installer_cannot_read_the_proxmox_token(self):
         documents = docs(f"{tool.RUNTIME}/installer.yaml") + docs(f"{tool.SITES}/installer-role.yaml")

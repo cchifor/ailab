@@ -187,11 +187,11 @@ data:
         ],
         "prometheus_url": "http://kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090",
         "guard_query": "relay_agent_sdn_guard_ready{job=\"proxmox-node\"}",
-        "image_query": "kube_configmap_labels{namespace=\"relay-agent-vm\",configmap=\"relay-agent-vm-image\"}",
         "applied_query": "relay_agent_host_pull_applied_sequence{job=\"proxmox-node\"} * on(instance) group_left(nodename) node_uname_info{job=\"proxmox-node\",nodename=\"ai-node3\"}",
         "notice_minutes": 10,
         "guard_hosts_expected": 3,
         "configmap": "relay-agent-change-notice",
+        "image_configmap": "relay-agent-vm-image",
         "report_configmap": "relay-agent-approval-report",
         "report_namespace": "relay-agent-release"
       }

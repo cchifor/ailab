@@ -709,6 +709,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/tests/test_relay_agent_host_signer.py
     - scripts/tests/test_relay_agent_iac_manifests.py
     - scripts/tests/test_relay_agent_iac_provision.py
+    - scripts/tests/test_relay_agent_iac_way_back.py
     - scripts/tests/test_relay_agent_identity.py
     - scripts/tests/test_relay_agent_jobs_manifests.py
     - scripts/tests/test_relay_agent_merge_rule.py

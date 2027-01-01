@@ -755,6 +755,12 @@ class Rbac(unittest.TestCase):
                    for name in rule["resourceNames"] if name.startswith("tfplan-")}
         self.assertEqual(granted, wanted)
 
+    def test_the_notice_reads_the_image_that_the_build_writes(self):
+        (role,) = [r for r in of_kind("Role") if (r["metadata"]["name"], r["metadata"]["namespace"]) == ("relay-agent-change-notice", NAMESPACE)]
+        self.assertEqual(JOBS["notice"]["image_configmap"], JOBS["build"]["configmap"])
+        self.assertIn({"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [JOBS["build"]["configmap"]], "verbs": ["get"]},
+                      role["rules"])
+
     def test_every_pod_uses_a_service_account_of_this_tree(self):
         accounts = {a["metadata"]["name"]: a for a in of_kind("ServiceAccount")}
         bound = {binding["subjects"][0]["name"] for binding in of_kind("RoleBinding")}
@@ -885,10 +891,8 @@ class Unset(unittest.TestCase):
         nulls = {name: job._nulls(json.loads(text)) for name, text in {**CONFIG, **GATE_CONFIG}.items() if name.endswith(".json")}
         self.assertEqual(nulls, {name: [] for name in ("jobs.json", "probe-r0.json", "probe-network.json", "cli.json")})
 
-    def test_the_notice_asks_about_the_image_the_build_writes_and_the_host_that_writes_its_seed(self):
-        section, build = JOBS["notice"], JOBS["build"]
-        self.assertEqual(section["image_query"], f'kube_configmap_labels{{namespace="{JOBS["kubernetes"]["namespace"]}",'
-                                                 f'configmap="{build["configmap"]}"}}')
+    def test_the_notice_asks_about_the_host_that_writes_the_build_seed(self):
+        section = JOBS["notice"]
         node = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-identity/identity.yaml").read_text(encoding="utf-8"))["node"]
         metric, _, rest = section["applied_query"].partition("{")
         self.assertIn(f'# TYPE {metric} gauge', (ROOT / "ansible/roles/relay_agent_host_pull/files/relay-agent-host-pull.py")

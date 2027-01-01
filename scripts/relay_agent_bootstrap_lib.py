@@ -395,11 +395,12 @@ _NOT_PROVISIONED = ("the bootstrap policy lets a token look itself up (kubernete
 # are there only until `bootstrap_login.open_until` of site.yaml.
 BOOTSTRAP_ROLE = "relay-agent-iac-bootstrap"
 KEY_READ_ROLE = "relay-agent-release-key-read"
-K8S_AUTH_ROLES = {  # role (and policy) -> (ServiceAccount, namespace)
-    "af-app-relay-agent-iac-sdn": ("relay-agent-iac-sdn-eso", "relay-agent-sdn"),
-    "af-app-relay-agent-iac-vm": ("relay-agent-iac-vm-eso", "relay-agent-vm"),
-    "af-app-relay-agent-vm-gate": ("relay-agent-gate-eso", "relay-agent-gate"),
-    "relay-agent-host-signer": ("relay-agent-host-signer", "relay-agent-release"),
+K8S_AUTH_ROLES = {  # role (and policy) -> (ServiceAccount, namespace, the audience that its token must have, or "")
+    "af-app-relay-agent-iac-sdn": ("relay-agent-iac-sdn-eso", "relay-agent-sdn", ""),
+    "af-app-relay-agent-iac-vm": ("relay-agent-iac-vm-eso", "relay-agent-vm", ""),
+    "af-app-relay-agent-vm-gate": ("relay-agent-gate-eso", "relay-agent-gate", ""),
+    "af-app-relay-vm-agent": ("relay-vm-agent-eso", "relay-vm-agent", "openbao-relay-vm-agent"),
+    "relay-agent-host-signer": ("relay-agent-host-signer", "relay-agent-release", ""),
 }
 # One for each credential namespace: no controller can read the other one's state.
 STATE_PASSPHRASES = (("af", "relay-agent-iac/state-encryption-sdn"), ("af", "relay-agent-iac/state-encryption-vm"))
@@ -429,13 +430,16 @@ def bao_objects(bao):
         problems.append(f"{path}: HTTP {status}")
         return None
 
-    for name, (account, namespace) in K8S_AUTH_ROLES.items():
+    for name, (account, namespace, audience) in K8S_AUTH_ROLES.items():
         data = role(f"auth/kubernetes/role/{name}")
         if data is not None:
             want = {"bound_service_account_names": [account], "bound_service_account_namespaces": [namespace],
                     "token_policies": [name]}
             problems += [f"auth/kubernetes/role/{name}: {key} is {data.get(key)!r}" for key, value in want.items()
                          if data.get(key) != value]
+            # An empty one is not in the answer.
+            problems += [f"auth/kubernetes/role/{name}: {key} is {data.get(key)!r}" for key, value in
+                         (("bound_service_account_namespace_selector", ""), ("audience", audience)) if (data.get(key) or "") != value]
     problems += [f"{'/'.join(document)}: no state passphrase" for document in STATE_PASSPHRASES
                  if not _kv_exists(bao, *document)]
     require(not problems, "the OpenBao side is not what kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml "

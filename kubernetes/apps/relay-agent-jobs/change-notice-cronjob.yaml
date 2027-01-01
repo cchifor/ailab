@@ -19,7 +19,8 @@
 #   - when that plan no longer waits, moves the id to the label relay-agent-jobs/change-after for 30 minutes: the
 #     same alert, phase `after`;
 #   - lists under `approvals_to_clear` every object that still carries an approval while no plan waits;
-#   - writes the approval report (ConfigMap relay-agent-approval-report of namespace relay-agent-release): each
+#   - writes the approval report (ConfigMap relay-agent-approval-report of namespace relay-agent-release): the VM
+#     image that was built, by name and digest, and each
 #     waiting plan with its id, the hash of the committed spec it was made from, its text and the notice's
 #     record. The forge's plan-review workflow turns it into the pull request the approver reads.
 # One notice per object, plan id and spec: the workspaces' source is pinned, so every plan of one pin has

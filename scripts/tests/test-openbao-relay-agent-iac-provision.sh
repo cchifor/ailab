@@ -10,13 +10,13 @@
 # container has NO NETWORK, so no other vault can be reached whatever the environment says.
 #
 #   0. no kubernetes/ auth mount, no transit/, af/ as a KV of version 1: REFUSED, nothing written.
-#   1. first run: the key, the six policies, the four roles, no login of the bootstrap, two different passphrases of 64 hex
+#   1. first run: the key, the seven policies, the five roles, no login of the bootstrap, two different passphrases of 64 hex
 #      characters, no document of Proxmox, no token, and no passphrase in the log.
 #   2. second run, and one with generation closed: the key and the passphrases are the same ones.
 #   3. the two logins of the bootstrap, opened for four hours: a ServiceAccount's token logs in (the API server's word on it,
 #      a TokenReview, is a stand-in's), another account's does not; what each login may do and may not do, judged by the
-#      server, and that one of them is good for one request; then the two applier logins, the gate's, the signer's. With a time
-#      that is past, too far away or no time the two roles are gone, and nobody logs in.
+#      server, and that one of them is good for one request; then the two applier logins, the gate's, the VM agent's, the
+#      signer's. With a time that is past, too far away or no time the two roles are gone, and nobody logs in.
 #   4. role drift is cleared; a policy changed by hand is REFUSED before anything is rewritten, and closes the bootstrap.
 #   5. a passphrase that is gone: with generation closed REFUSED and not made anew; one that is only soft-deleted is not
 #      overwritten, also while generation is open.
@@ -73,9 +73,9 @@ until bao status >/dev/null 2>&1; do
 done
 
 KEY=sample-host-release
-SDN=af-app-relay-agent-iac-sdn VM=af-app-relay-agent-iac-vm GATE=af-app-relay-agent-vm-gate
+SDN=af-app-relay-agent-iac-sdn VM=af-app-relay-agent-iac-vm GATE=af-app-relay-agent-vm-gate AGENT=af-app-relay-vm-agent
 BOOT=relay-agent-iac-bootstrap SIGNER=relay-agent-host-signer READER=relay-agent-release-key-read
-POLICIES="$SDN $VM $GATE $BOOT $SIGNER $READER"
+POLICIES="$SDN $VM $GATE $AGENT $BOOT $SIGNER $READER"
 DIGEST=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= # 32 zero bytes: a SHA-256-sized input
 N=0
 run() { # [NAME=value...] ; the Job's settings, and what changes in them
@@ -134,7 +134,8 @@ check_vault() {
   done
   for p in $POLICIES; do there $p || fail "policy $p is not there"; done
   for row in "$SDN relay-agent-iac-sdn-eso relay-agent-sdn" "$VM relay-agent-iac-vm-eso relay-agent-vm" \
-    "$GATE relay-agent-gate-eso relay-agent-gate" "$SIGNER relay-agent-host-signer relay-agent-release"; do
+    "$GATE relay-agent-gate-eso relay-agent-gate" "$AGENT relay-vm-agent-eso relay-vm-agent openbao-relay-vm-agent" \
+    "$SIGNER relay-agent-host-signer relay-agent-release"; do
     set -- $row
     j="$(bao read -format=json auth/kubernetes/role/$1 | flat)"
     for want in "\"bound_service_account_names\":\[\"$2\"\]" "\"bound_service_account_namespaces\":\[\"$3\"\]" \
@@ -142,7 +143,12 @@ check_vault() {
       '"alias_name_source":"serviceaccount_uid"'; do
       echo "$j" | grep -q "$want" || fail "role $1: want $want in $j"
     done
+    end="${4:+3600}" # the token of a login with an audience ends for good after an hour; the others set no end
+    for want in "\"token_max_ttl\":${end:-0}[,}]" "\"token_explicit_max_ttl\":${end:-0}[,}]"; do
+      echo "$j" | grep -q "$want" || fail "role $1: want $want in $j"
+    done
     if echo "$j" | grep -q '"token_bound_cidrs":\["'; then fail "role $1 kept its CIDRs"; fi
+    [ "$(echo "$j" | sed -n 's/.*"audience":"\([^"]*\)".*/\1/p')" = "${4:-}" ] || fail "role $1: want the audience '${4:-}' in $j"
   done
 }
 check_vault
@@ -204,7 +210,7 @@ UNTIL="$(in_seconds 14400)"
 bao write auth/token/roles/$BOOT allowed_policies="$BOOT" >/dev/null # of the earlier form of the Job
 good RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL="$UNTIL"
 if bao list -format=json auth/token/roles 2>/dev/null | grep -q '"'; then fail "the token role of the earlier form is still there"; fi
-[ "$(bao list -format=json auth/kubernetes/role | flat)" = "[\"$SDN\",\"$VM\",\"$GATE\",\"$SIGNER\",\"$BOOT\",\"$READER\"]" ] || fail "the roles are not the six: $(bao list -format=json auth/kubernetes/role | flat)"
+[ "$(bao list -format=json auth/kubernetes/role | flat)" = "[\"$SDN\",\"$VM\",\"$GATE\",\"$AGENT\",\"$SIGNER\",\"$BOOT\",\"$READER\"]" ] || fail "the roles are not the seven: $(bao list -format=json auth/kubernetes/role | flat)"
 check_vault
 for row in "$BOOT 0" "$READER 1"; do
   set -- $row
@@ -236,7 +242,7 @@ for doc in relay-agent-iac/pve-sdn relay-agent-iac/pve-vm relay-agent-vm/provide
   may "write $doc again" bao write af/data/$doc @/tmp/doc.json
   denied "read $doc" bao read af/data/$doc
 done
-for part in auth/kubernetes/role/$SDN auth/kubernetes/role/$VM auth/kubernetes/role/$GATE auth/kubernetes/role/$SIGNER \
+for part in auth/kubernetes/role/$SDN auth/kubernetes/role/$VM auth/kubernetes/role/$GATE auth/kubernetes/role/$AGENT auth/kubernetes/role/$SIGNER \
   af/metadata/relay-agent-iac/state-encryption-sdn af/metadata/relay-agent-iac/state-encryption-vm; do may "see that $part is there" bao read $part; done
 may "ask what it may do" bao write sys/capabilities-self paths=af/data/relay-agent-iac/pve-sdn
 denied "read a passphrase" bao read af/data/relay-agent-iac/state-encryption-sdn
@@ -261,6 +267,7 @@ reads_only() { # <documents>
 login $SDN; reads_only "relay-agent-iac/pve-sdn relay-agent-iac/state-encryption-sdn"
 login $VM; reads_only "relay-agent-iac/pve-vm relay-agent-iac/state-encryption-vm"
 login $GATE; reads_only "relay-agent-vm/provider-test"
+login $AGENT; reads_only "relay-agent-vm/provider"
 login $SIGNER; reads_only "relay-agent-iac/host-facts"
 may "sign a digest" bao write transit/sign/$KEY/sha2-256 input=$DIGEST prehashed=true
 may "read the public key" bao read transit/keys/$KEY
@@ -345,7 +352,7 @@ refused "absent mode deletes the state passphrases" RELAY_AGENT_IAC_PROVISION_MO
 [ "$(passphrase sdn)" = "$P_SDN" ] || fail "the refusal removed something"
 good RELAY_AGENT_IAC_PROVISION_MODE=absent RELAY_AGENT_IAC_ABSENT_CONFIRM=workspaces-destroyed
 nothing_written 6
-for role in $SDN $VM $GATE $SIGNER; do if bao read auth/kubernetes/role/$role >/dev/null 2>&1; then fail "role $role is still there"; fi; done
+for role in $SDN $VM $GATE $AGENT $SIGNER; do if bao read auth/kubernetes/role/$role >/dev/null 2>&1; then fail "role $role is still there"; fi; done
 [ "$(bao kv list -mount=af -format=json | flat)" = '["estate/"]' ] || fail "a document is still there"
 [ "$(public)" = "$PUB" ] || fail "the signing key went with the first confirm value"
 good RELAY_AGENT_IAC_PROVISION_MODE=absent RELAY_AGENT_IAC_ABSENT_CONFIRM=workspaces-destroyed-and-signing-key
