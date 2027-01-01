@@ -58,15 +58,24 @@ def play_hosts(play, inventory):
     return known[name]
 
 
+def made_home(play, user):
+    """The home of an account that the play itself makes for its connector, or None: then it is a person's account."""
+    made = [task["ansible.builtin.user"] for task in play.get("pre_tasks") or [] if "ansible.builtin.user" in task]
+    return next((account["home"] for account in made if account["name"] == user), None)
+
+
 def blocks():
-    """{host: its relay_connector_* values, the play's own included} for every host the play manages."""
+    """{host: its relay_connector_* values, the play's own included} for every host the play manages. Beside them `home`, the
+    home of the connector's user, and `own_account`, whether the play makes that account."""
     out = {}
     for play in PLAYS:
         for host in play_hosts(play, INVENTORY):
             values = yaml.safe_load((REPO / f"ansible/host_vars/{host}.yml").read_text(encoding="utf-8")) or {}
             values = {**values, **(play.get("vars") or {})}
             if values.get("relay_connector_enabled"):
-                out[host] = values
+                user = values["relay_connector_user"]
+                made = made_home(play, user)
+                out[host] = {**values, "home": made or f"/home/{user}", "own_account": bool(made)}
     return out
 
 
@@ -85,7 +94,7 @@ class Hosts(unittest.TestCase):
                 self.assertRegex(values["relay_connector_host_id"], rf"^{UUID}$", "the installation id is still open")
                 self.assertEqual(values["relay_connector_name"], host)
                 self.assertRegex(values["relay_connector_user"], r"^[a-z][a-z0-9-]*$")
-                self.assertRegex(values["relay_connector_state_file"], r"^/.+/connector\.json$")
+                self.assertRegex(values["relay_connector_state_file"], rf"^{re.escape(values['home'])}/.+/connector\.json$")
                 self.assertTrue(values["relay_connector_sockets"])
 
     def test_no_two_hosts_share_an_installation(self):
@@ -112,9 +121,11 @@ class Hosts(unittest.TestCase):
                 uuid, state, sockets, origin = table[host]
                 self.assertRegex(uuid, r"^`[a-f0-9]{8}-…`$", "the installation id is still open")
                 self.assertTrue(values["relay_connector_host_id"].startswith(uuid.strip("`").removesuffix("…")))
-                self.assertTrue(values["relay_connector_state_file"].endswith(state.strip("`").removeprefix("~")))
+                self.assertEqual(state.strip("`").replace("~", values["home"], 1), values["relay_connector_state_file"])
                 self.assertIn("`" + str(values["relay_connector_sockets"]) + "`", sockets)
-                self.assertNotIn("GAP", origin)
+                self.assertEqual(re.findall(r"in the account `([^`]+)`", origin),
+                                 [values["relay_connector_user"]] if values["own_account"] else [])
+        self.assertNotIn("GAP", RUNBOOK, "a row, or the text above the table, is still open")
 
 
 class WhereTheHostsComeFrom(unittest.TestCase):

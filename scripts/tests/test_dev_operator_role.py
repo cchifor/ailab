@@ -349,9 +349,10 @@ class RelayConnector(unittest.TestCase):
             self.assertIn(word, check["ansible.builtin.shell"])
 
     def test_the_check_reads_the_groups_of_running_processes_too(self):
-        """The check up to the places, run on a made-up /proc: this test's user is the account, uid 1 is somebody else."""
+        """The check up to the places, run on a made-up /proc and with a made-up `id`: the account has the numbers below, and
+        uid 1 is somebody else. Who runs this test does not matter."""
         script = self.tasks[-1]["ansible.builtin.shell"]
-        me, own = os.getuid(), os.getgid()
+        me, own = 801, 802
         fine = {"10": ("systemd", f"{me} {me} {me} {me}", f"{own} {own} {own} {own}", ""),
                 "11": ("(sd-pam)", f"{me} {me} {me} {me}", f"{own} {own} {own} {own}", str(own)),
                 "12": ("somebody's", "1 1 1 1", "1 1 1 1", "4 990"),

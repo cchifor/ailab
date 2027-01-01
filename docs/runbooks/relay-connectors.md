@@ -432,12 +432,12 @@ into Ansible variables, logs or operator handoff files.
 
 ## Current inventory
 
-Each dev-worker has its pin in `ansible/host_vars/dev-worker-N.yml`. The pins record each
+Each worker has its pin in `ansible/host_vars/<worker>.yml`. The pins record each
 identity's `service` block as read back on the host. The owner approved the account-scope
 identities of dev-worker-1 to -4 in Relay on 2026-10-14 at 13:33 UTC, before the pins merged. Those of
-dev-worker-5 and -6 were approved on 2026-12-31 at 20:11 and 20:12 UTC. Each identity's local `phase` was
-`approved` before its pin merged, so the role's phase check passes. The installed version is whatever the
-role last applied (`/opt/relay/connector/applied-<UUID>.json`), not this table.
+dev-worker-5 and -6 were approved on 2026-12-31 at 20:11 and 20:12 UTC, that of dev-operator on 2027-01-01 at
+11:59 UTC. Each identity's local `phase` was `approved` before its pin merged, so the role's phase check passes. The
+installed version is whatever the role last applied (`/opt/relay/connector/applied-<UUID>.json`), not this table.
 `scripts/tests/test_relay_connector_hosts.py` holds the pins and this table together.
 
 | Worker | Installation UUID | State file | Sockets | Origin of the installation |
@@ -448,6 +448,7 @@ role last applied (`/opt/relay/connector/applied-<UUID>.json`), not this table.
 | dev-worker-4 | `a7366b7a-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['/tmp/tmux-1000/default']` | service mode since 2026-10-04. Its install recorded the default socket's explicit path |
 | dev-worker-5 | `95347d33-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['']` (default) | new 2026-12-31 |
 | dev-worker-6 | `2dcb4728-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['']` (default) | new 2026-12-31 |
+| dev-operator | `4a1163be-…` | `~/.local/state/relay/f765a05a957da5b4/connector.json` | `['']` (default) | new 2027-01-01, in the account `relay-connector` ([below](#the-operator-vm)) |
 
 dev-worker-1 and dev-worker-3 kept their original state paths: `service install --state` on the
 existing identity keeps the UUID and credential, and only the scope change needed a fresh approval.
@@ -515,9 +516,9 @@ pinned release in the forge. A connected host shares the tmux sessions of the ac
    the `service` block of the state file (the second command of step 6), then "Approve host…" and "Approve host". A request
    expires after 24 hours; the connector then asks again by itself, for 7 days, with the same installation id. When its
    journal says "No approval in 7 days", a restart of the unit (`systemctl --user restart relay-connector-<UUID>.service`)
-   asks again. The requests of dev-worker-5 and -6 were approved without the browser, with `approve-host`
-   ([relay.md](relay.md#operator-automation-identity-just-in-time-admin-2026-11-16), "Approving a host an owner decision
-   names"), under a decision for these two names alone.
+   asks again. The requests of dev-worker-5 and -6 and of dev-operator were approved without the browser, with
+   `approve-host` ([relay.md](relay.md#operator-automation-identity-just-in-time-admin-2026-11-16), "Approving a host an
+   owner decision names"), under decisions for these names alone, which were taken out again.
 6. **Check**, as the execution user:
 
    ```sh
@@ -553,19 +554,18 @@ no other group, and that no process of the account has one. With `--check` it al
 next run without it takes away. A process keeps the groups it was started with, so the user manager can still have a group
 that the play has taken from the account. The play then fails and names the process. Run `systemctl restart user@<uid of
 relay-connector>.service` as root, which restarts the connector too, and then the play again. This advice comes only when
-the account's own groups are right. If the line `groups:` comes instead, somebody has changed the account by hand, and a
-person looks why. Restart nothing before that: a restart would give the connector those groups.
+the account's own groups are right. If the line `groups:` comes instead, compare the groups it prints with
+`id relay-connector` as root. Only when those are wrong too has somebody changed the account by hand, and a person looks
+why. Restart nothing before that: a restart would give the connector those groups.
 
-In this order: the request with the play and the approval's entry is merged, the play, the enrolment, `approve-host`, what
-the host says is read back, and then the request with the pin.
+In this order: the play, the enrolment, the approval, what the host says is read back, and then the pin.
 
 1. **The account first.** Before the enrolment, from `ansible/`: `ansible-playbook relay-connectors.yml --limit
    dev-operator --check --diff`, then without `--check`. Without a pin the play only sets up the account, with its home, its
    two ACL entries and linger, and the role does nothing, so it needs no binary. The first run warns that Ansible made
    `.ansible/tmp` in the account's home; that is all right. A second run reports `changed=0`.
-2. **Then steps 1 to 4 above**, with `relay-connector` as the execution user, and without a connect code ("Allow" in step
-   3), because `approve-host` takes no request that came with one. The account has no login. Open a shell for the steps,
-   from a directory that the account may enter, and leave it with `exit`:
+2. **Then steps 1 to 4 above**, with `relay-connector` as the execution user. It has no login. Open a shell for them, from
+   a directory that the account may enter, and leave it with `exit`:
 
    ```sh
    cd /
@@ -574,22 +574,15 @@ the host says is read back, and then the request with the pin.
 
    The account in Relay's request is `relay-connector`. The journal of the unit is read with
    `sudo journalctl _SYSTEMD_USER_UNIT=relay-connector-<UUID>.service`, because the account is a system account.
-3. **Approve** it with `approve-host` instead of the browser ([relay.md](relay.md#operator-automation-identity-just-in-time-admin-2026-11-16),
-   "Approving a host an owner decision names"): name `dev-operator`, account `relay-connector`, decision
-   `2027-01-01-dev-operator`. First compare the request's installation id with the one that `service install` printed. It
-   prints neither the account nor the sockets: see that the `service` block of the state file, which the second command of
-   step 6 prints, has `relay-connector` and `[""]`. `approve-host` holds the request against the same two and refuses any
-   other. The decision ends on 2027-01-06 at 00:00 UTC. Then step 6 above.
+3. **Approve** and **check** as in steps 5 and 6 above. A new installation of this host needs a new approval; the decision
+   for the first one has been taken out.
 4. **The pin** goes into `ansible/host_vars/dev-operator.yml` without `relay_connector_user`: the play names the account.
-   The same request takes the entry out of `APPROVE_DECISIONS` again.
 
-**Back out:** as above, which keeps the identity. Whoever gives the enrolment up before the pin takes the entry out of
-`APPROVE_DECISIONS` as well, in a request, even when the account stays: while it is there, `approve-host` can approve a new
-request with this name and account until 2027-01-06, also after "Revoke…". To take the account away too, in this order:
+**Back out:** as above, which keeps the identity. To take the account away too, in this order:
 
 1. If the host was approved, revoke it in Fleet ("Revoke…"). A request that still waits is refused there with "Block…".
-2. Take the play out of `relay-connectors.yml`, and the entry if it is still there, in one request, and wait until it is
-   merged. The tests that hold the play and the entry go with them (`test_dev_operator_role`, `test_relay_admin_call`).
+2. Take the play out of `relay-connectors.yml` and the pin out of `ansible/host_vars/dev-operator.yml` and of the table, in
+   one request, and wait until it is merged. The tests that hold the play go with it (`test_dev_operator_role`).
 3. As root: `setfacl -n -x u:relay-connector /home/c4 /workspace` (`-n` leaves the mask as it is), `loginctl disable-linger
    relay-connector`, `systemctl stop user@<uid of relay-connector>.service` and `userdel -r relay-connector`.
 
