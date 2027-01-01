@@ -20,6 +20,7 @@ import json
 import re
 import unittest
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -187,10 +188,48 @@ class OidcEgress(unittest.TestCase):
         self.assertFalse({"ingress", "ingressDeny", "egressDeny"} & set(spec))
         dns, fqdn = spec["egress"]  # exactly these two rules
         self.assertEqual(dns["toEndpoints"], [{"matchLabels": {"k8s:" + NS_KEY: "kube-system", "k8s-app": "kube-dns"}}])
+        self.assertEqual(len(dns["toPorts"]), 1)
         self.assertEqual(dns["toPorts"][0]["ports"], [{"port": "53", "protocol": "ANY"}])
-        self.assertIn("dns", dns["toPorts"][0]["rules"])  # through the DNS proxy, which feeds toFQDNs
         self.assertEqual(fqdn, {"toFQDNs": [{"matchName": "id.chifor.me"}],
                                 "toPorts": [{"ports": [{"port": "443", "protocol": "TCP"}]}]})
+
+    def test_dns_for_exactly_the_names_the_app_resolves(self):
+        # Through the DNS proxy (which feeds toFQDNs), for the issuer's host and the forms the pod's resolver asks for
+        # first: the host with each search domain of a pod in nibe (ClusterFirst, ndots 5; the agent nodes add none).
+        # Every name is a matchName; there is no matchPattern and no wildcard anywhere in the policy.
+        env = {e["name"]: e.get("value") for e in CHART_POD["containers"][0]["env"]}
+        host = urlsplit(env["NIBE_OIDC_ISSUER"]).hostname
+        self.assertEqual(host, "id.chifor.me")
+        self.assertFalse(env.get("NIBE_OIDC_INTERNAL_URL"))  # no in-cluster back-channel name
+        self.assertFalse({"dnsPolicy", "dnsConfig", "hostAliases", "hostNetwork"} & set(CHART_POD))
+        names = [host] + [f"{host}.{d}" for d in ("nibe.svc.cluster.local", "svc.cluster.local", "cluster.local")]
+        rules = self.p["spec"]["egress"][0]["toPorts"][0]["rules"]
+        self.assertEqual(rules, {"dns": [{"matchName": n} for n in names]})
+        self.assertEqual(names, ["id.chifor.me", "id.chifor.me.nibe.svc.cluster.local", "id.chifor.me.svc.cluster.local",
+                                 "id.chifor.me.cluster.local"])
+        self.assertNotIn("*", json.dumps(self.p["spec"]))
+        self.assertNotIn("matchPattern", json.dumps(self.p["spec"]))
+
+    def test_it_is_the_only_dns_of_a_nibe_pod(self):
+        # Cilium's DNS proxy lets every name through for a port-53 allow that lists no names, even beside the rule
+        # above. So no other policy of a nibe pod allows port 53, or egress without naming its ports: the chart's
+        # NetworkPolicy (networkPolicy.allowDns: false) allows the heat pump alone, and the cluster-wide policy only
+        # denies.
+        allows = [("chart", r, [p["port"] for p in r.get("ports") or []]) for r in CHART_NETPOL["egress"]]
+        for f in sorted(OPS.glob("*.yaml")):
+            for d in docs(f):
+                if d["kind"] == "CiliumClusterwideNetworkPolicy":
+                    self.assertFalse({"egress", "ingress"} & set(d["spec"]), f.name)
+                if d["kind"] in ("NetworkPolicy", "CiliumNetworkPolicy"):
+                    for r in d["spec"].get("egress") or []:
+                        ports = [p["port"] for tp in r.get("toPorts") or [] for p in tp.get("ports") or []]
+                        allows.append((d["metadata"]["name"], r, ports))
+        for name, rule, ports in allows:
+            self.assertTrue(ports, (name, rule))
+        dns = [(name, rule) for name, rule, ports in allows if 53 in ports or "53" in ports]
+        self.assertEqual(dns, [("nibe-oidc-egress", self.p["spec"]["egress"][0])])
+        self.assertEqual(one(APP / "helmrelease.yaml", "HelmRelease", "nibe")["spec"]["values"]["networkPolicy"],
+                         {"allowDns": False})
 
     def test_keycloak_stays_closed_to_the_cluster(self):
         # The back-channel goes through Cloudflare: Keycloak's own policy still admits only the tunnel and the proxy.
@@ -356,6 +395,9 @@ class FluxUnit(unittest.TestCase):
         values = one(APP / "helmrelease.yaml", "HelmRelease", "nibe")["spec"]["values"]
         for field in ("nodeSelector", "affinity", "tolerations"):  # the inline values reach the render
             self.assertEqual(CHART_POD[field], values[field], field)
+        self.assertEqual(values["networkPolicy"], {"allowDns": False})  # and so the render has no DNS egress
+        self.assertEqual(CHART_NETPOL["egress"], [{"to": [{"ipBlock": {"cidr": "192.168.30.250/32"}}],
+                                                   "ports": [{"protocol": "TCP", "port": 8443}]}])
 
     def test_the_pods_run_only_where_the_firewall_admits(self):
         # Networking's rule to the heat pump admits only the three agent nodes (heat-pump-egress.yaml), so the app's
@@ -437,12 +479,13 @@ class FluxUnit(unittest.TestCase):
 # --- The CEL of the nibe ValidatingAdmissionPolicies, evaluated -------------------------------------------------------
 # The harness has no CEL library, so this interprets the subset the policies are written in, from the policy file
 # itself: has(), size(), dyn(), startsWith(), the all/exists macros, field selection and indexing, list and map
-# literals, ! && || == != in ?:, string, int and bool literals and parentheses. Where CEL differs from Python, CEL's
-# rule is kept: && and || are commutative over errors (false && error is false), == across types is false, not an
-# error, and a list or map literal must be homogeneous, because the API server compiles with
+# literals, ! && || == != in ?:, string, int, bool and null literals and parentheses. Where CEL differs from Python,
+# CEL's rule is kept: && and || are commutative over errors (false && error is false), == across types is false, not an
+# error (a map == null is false), and a list or map literal must be homogeneous, because the API server compiles with
 # cel.HomogeneousAggregateLiterals (dyn() makes an entry dyn). Anything else raises ValueError, at parse time where it
-# can, so a policy that outgrows the subset fails here rather than passing untested. A missing field raises KeyError:
-# in the API server that is an evaluation error, and with failurePolicy Fail the request is refused.
+# can, so a policy that outgrows the subset fails here rather than passing untested. A missing field raises KeyError,
+# and a field, `in` or has() on null raises TypeError: in the API server each is an evaluation error, and with
+# failurePolicy Fail the request is refused.
 _CEL_TOKEN = re.compile(
     r"\s*(?:(?P<str>'[^'\\]*')|(?P<num>\d+)|(?P<id>[A-Za-z_]\w*)|(?P<op>&&|\|\||==|!=|[!?:.(),\[\]{}+]))")
 _CEL_LEVELS = (("||",), ("&&",), ("==", "!=", "in"), ("+",))
@@ -454,7 +497,7 @@ _CEL_ERRORS = (KeyError, TypeError, IndexError)
 def _static_type(node):
     """The type CEL's checker gives a literal. Everything else is dyn here, as `object` is in admission."""
     if node[0] == "lit":
-        return {bool: "bool", int: "int", str: "string"}[type(node[1])]
+        return {bool: "bool", int: "int", str: "string", type(None): "null_type"}[type(node[1])]
     if node[0] == "list":
         return f"list({_static_type(node[1][0]) if node[1] else '?'})"
     if node[0] == "map":
@@ -570,6 +613,8 @@ class _Cel:
             return ("lit", int(val))
         if val in ("true", "false"):
             return ("lit", val == "true")
+        if val == "null":
+            return ("lit", None)
         if kind == "id" and self.peek() != "(":
             return ("id", val)
         if kind == "id" and val in _CEL_FUNCTIONS:
@@ -838,10 +883,7 @@ CHART_NETPOL = {"podSelector": {"matchLabels": {"app.kubernetes.io/name": "nibe"
                 "ingress": [{"from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "edge"}},
                                        "podSelector": {"matchLabels": {"app.kubernetes.io/name": "edge-proxy"}}}],
                              "ports": [{"protocol": "TCP", "port": 8000}]}],
-                "egress": [{"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
-                                    "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
-                            "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
-                           {"to": [{"ipBlock": {"cidr": "192.168.30.250/32"}}],
+                "egress": [{"to": [{"ipBlock": {"cidr": "192.168.30.250/32"}}],
                             "ports": [{"protocol": "TCP", "port": 8443}]}]}
 
 
@@ -1121,13 +1163,17 @@ class NamespaceFence(unittest.TestCase):
             "as another account": lambda s: s.update(serviceAccountName="nibe"),
             "no inline values": lambda s: s.pop("values"),
             "an image in the inline values": lambda s: s["values"].update(image={"repository": "busybox"}),
+            "the chart's DNS rule back": lambda s: s["values"].update(networkPolicy={"allowDns": True}),
+            "no networkPolicy values": lambda s: s["values"].pop("networkPolicy"),
+            "another networkPolicy value": lambda s: s["values"]["networkPolicy"].update(allowKeycloak=True),
         }
         for what, change in changes.items():
             hr = helmrelease()
             change(hr["spec"])
             with self.subTest(what):
                 self.assertIn("nibe-helmrelease-scope", verdicts(hr, FLUX))
-        pin = "The inline values of HelmReleases in nibe are exactly the agent-node pin of kubernetes/apps/nibe."
+        pin = ("The inline values of HelmReleases in nibe are exactly those of kubernetes/apps/nibe: the agent-node pin "
+               "and networkPolicy.allowDns: false.")
         mutated = list(_mutations(helmrelease()["spec"]["values"]))
         self.assertGreater(len(mutated), 20)
         for values in mutated:
@@ -1303,10 +1349,20 @@ class NamespaceFence(unittest.TestCase):
             self.assertEqual(verdicts(obj, user), {"nibe-fence-objects": [accounts]}, (obj["metadata"]["name"], user))
 
     def test_no_network_policy_but_the_charts_own(self):
-        netpol = ("The one NetworkPolicy in nibe is the chart's, and it allows egress only to kube-dns on port 53 and to "
-                  "the heat pump (192.168.30.250/32) on TCP 8443, and ingress only from the edge proxy.")
+        netpol = ("The one NetworkPolicy in nibe is the chart's, and it allows egress only to the heat pump "
+                  "(192.168.30.250/32) on TCP 8443, no DNS, and ingress only from the edge proxy.")
         anywhere = {"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}], "ports": [{"protocol": "TCP", "port": 443}]}
+        kube_dns = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                    "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}
         cases = {
+            # the chart's DNS rule (networkPolicy.allowDns: true), and DNS in other forms
+            "DNS to kube-dns": lambda s: s["egress"].append(
+                {"to": [kube_dns], "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}),
+            "DNS to kube-dns over TCP": lambda s: s["egress"].append({"to": [kube_dns],
+                                                                      "ports": [{"protocol": "TCP", "port": 53}]}),
+            "DNS to anywhere": lambda s: s["egress"].append({"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}],
+                                                             "ports": [{"protocol": "UDP", "port": 53}]}),
+            "port 53 of the heat pump": lambda s: s["egress"][0]["ports"].append({"protocol": "UDP", "port": 53}),
             "egress anywhere": lambda s: s["egress"].append(anywhere),
             "egress without `to`": lambda s: s["egress"].append({"ports": [{"protocol": "TCP", "port": 8443}]}),
             "egress without ports": lambda s: s["egress"].append({"to": [{"ipBlock": {"cidr": "192.168.30.250/32"}}]}),
@@ -1315,14 +1371,11 @@ class NamespaceFence(unittest.TestCase):
             "egress on ports []": lambda s: s["egress"].append({"to": [{"ipBlock": {"cidr": "192.168.30.250/32"}}],
                                                                 "ports": []}),
             "ingress from []": lambda s: s["ingress"].append({"from": []}),
-            "the heat pump on 22": lambda s: s["egress"][1]["ports"].append({"protocol": "TCP", "port": 22}),
-            "the heat pump on a range": lambda s: s["egress"][1]["ports"][0].update(endPort=9000),
-            "the heat pump over UDP": lambda s: s["egress"][1]["ports"][0].update(protocol="UDP"),
-            "the heat pump's /24": lambda s: s["egress"][1]["to"][0]["ipBlock"].update(cidr="192.168.30.0/24"),
-            "DNS in another namespace": lambda s: s["egress"][0]["to"][0]["namespaceSelector"]["matchLabels"].update(
-                {"kubernetes.io/metadata.name": "default"}),
-            "DNS to every pod": lambda s: s["egress"][0]["to"][0].pop("podSelector"),
-            "DNS on 443": lambda s: s["egress"][0]["ports"].append({"protocol": "TCP", "port": 443}),
+            "the heat pump on 22": lambda s: s["egress"][0]["ports"].append({"protocol": "TCP", "port": 22}),
+            "the heat pump on a range": lambda s: s["egress"][0]["ports"][0].update(endPort=9000),
+            "the heat pump over UDP": lambda s: s["egress"][0]["ports"][0].update(protocol="UDP"),
+            "the heat pump's /24": lambda s: s["egress"][0]["to"][0]["ipBlock"].update(cidr="192.168.30.0/24"),
+            "the heat pump and kube-dns": lambda s: s["egress"][0]["to"].append(kube_dns),
             "ingress from everywhere": lambda s: s["ingress"].append({}),
             "ingress from another namespace": lambda s: s["ingress"][0]["from"].append(
                 {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "default"}}}),
@@ -1441,10 +1494,15 @@ class HeatPumpProbeHosts(unittest.TestCase):
         self.assertIs(ev("cidr('192.168.30.250/32').containsIP('192.168.30.250')"), True)
         self.assertIs(ev("cidr('192.168.30.250/32').containsIP(ip('192.168.30.251'))"), False)
         self.assertIs(ev("cidr('192.168.30.250/32').containsIP(ip('::1'))"), False)
-        for bad in ("ip('localhost')", "ip('::ffff:1.2.3.4')", "cidr('10.0.0.1/8')", "[1] + 'a'", "isIP(1)"):
+        self.assertIs(ev("null == null"), True)
+        self.assertIs(ev("{} == null"), False)  # another type: unequal, not an error
+        self.assertIs(ev("{'a': 1} != null && 'a' in {'a': 1}"), True)
+        for bad in ("ip('localhost')", "ip('::ffff:1.2.3.4')", "cidr('10.0.0.1/8')", "[1] + 'a'", "isIP(1)",
+                    "'a' in null", "null.a", "has(null.a)", "null + []", "null.all(x, true)", "{}.a"):
             with self.assertRaises(_CEL_ERRORS, msg=bad):
                 ev(bad)
         self.assertIs(ev("isIP('x') && ip('x') == ip('x')"), False)  # && decides before the error
+        self.assertIs(ev("null != null && 'a' in null"), False)
 
     def test_the_cidr_is_the_egress_deny(self):
         spec = one(GUARDS, "ValidatingAdmissionPolicy", "nibe-heat-pump-probe-hosts")["spec"]
@@ -1452,7 +1510,7 @@ class HeatPumpProbeHosts(unittest.TestCase):
         deny = one(OPS / "heat-pump-egress.yaml", "CiliumClusterwideNetworkPolicy")["spec"]["egressDeny"]
         self.assertEqual(cidr, "cidr('%s')" % deny[0]["toCIDR"][0])
         self.assertEqual(deny[0]["toCIDR"][0], HEAT_PUMP + "/32")
-        self.assertEqual(CHART_NETPOL["egress"][1]["to"], [{"ipBlock": {"cidr": HEAT_PUMP + "/32"}}])
+        self.assertEqual(CHART_NETPOL["egress"][0]["to"], [{"ipBlock": {"cidr": HEAT_PUMP + "/32"}}])
 
     def test_it_holds_every_namespace_and_every_pod_kind(self):
         spec = one(GUARDS, "ValidatingAdmissionPolicy", "nibe-heat-pump-probe-hosts")["spec"]
@@ -1491,6 +1549,73 @@ class HeatPumpProbeHosts(unittest.TestCase):
         for handler in ({"exec": {"command": ["true"]}}, {"grpc": {"port": 9090}}):
             pod = workload("Pod", {"containers": [{"name": "c", "image": "x", "livenessProbe": handler}]})
             self.assertEqual(self.verdict(pod), [], handler)
+
+    def test_no_shape_raises_an_error(self):
+        # Under failurePolicy Fail an evaluation error is a refusal, and the evaluator raises one wherever the API server
+        # would (a missing key; a field, `in` or has() on null). Each shape below names no host, so it is admitted, and
+        # an admission proves that the rule evaluated without an error.
+        def obj(kind, **top):
+            return {"apiVersion": "v1", "kind": kind, "metadata": {"name": "x", "namespace": "default"}, **top}
+
+        tpl = {"no spec": {}, "spec null": {"spec": None}, "no template": {"spec": {}},
+               "template null": {"spec": {"template": None}},
+               "template without spec": {"spec": {"template": {"metadata": {}}}},
+               "template spec null": {"spec": {"template": {"spec": None}}},
+               "a template with no containers key": {"spec": {"template": {"spec": {}}}},
+               "containers null": {"spec": {"template": {"spec": {"containers": None, "initContainers": None}}}}}
+        cron = {"no spec": {}, "spec null": {"spec": None}, "no jobTemplate": {"spec": {"schedule": "@daily"}},
+                "jobTemplate null": {"spec": {"jobTemplate": None}},
+                "jobTemplate without spec": {"spec": {"jobTemplate": {}}},
+                "jobTemplate spec null": {"spec": {"jobTemplate": {"spec": None}}},
+                "no template": {"spec": {"jobTemplate": {"spec": {}}}},
+                "template null": {"spec": {"jobTemplate": {"spec": {"template": None}}}},
+                "template without spec": {"spec": {"jobTemplate": {"spec": {"template": {}}}}},
+                "a template with no containers key": {"spec": {"jobTemplate": {"spec": {"template": {"spec": {}}}}}}}
+        pod = {"no spec": {}, "spec null": {"spec": None}, "a Pod with no containers key": {"spec": {}},
+               "containers null": {"spec": {"containers": None, "initContainers": None}},
+               "containers []": {"spec": {"containers": [], "initContainers": []}}}
+        shapes = [(f"Pod, {what}", obj("Pod", **top)) for what, top in pod.items()]
+        shapes += [(f"CronJob, {what}", obj("CronJob", **top)) for what, top in cron.items()]
+        shapes += [(f"{kind}, {what}", obj(kind, **top)) for kind in POD_KINDS if kind not in ("Pod", "CronJob")
+                   for what, top in tpl.items()]
+        main = {"name": "main", "image": "x"}
+        nulls = {
+            "a null container": [None],
+            "null probes": [{**main, **dict.fromkeys(PROBES)}],
+            "lifecycle null": [{**main, "lifecycle": None}],
+            "lifecycle {}": [{**main, "lifecycle": {}}],
+            "null hooks": [{**main, "lifecycle": dict.fromkeys(HOOKS)}],
+            "empty handlers": [{**main, **{p: {} for p in PROBES}, "lifecycle": {h: {} for h in HOOKS}}],
+            "null actions": [{**main, **{p: {"httpGet": None, "tcpSocket": None} for p in PROBES},
+                              "lifecycle": {h: {"httpGet": None, "tcpSocket": None} for h in HOOKS}}],
+            "empty actions": [{**main, **{p: {"httpGet": {}, "tcpSocket": {}} for p in PROBES},
+                               "lifecycle": {h: {"httpGet": {}, "tcpSocket": {}} for h in HOOKS}}],
+            "null hosts": [{**main, **{p: {"httpGet": {"port": 80, "host": None}} for p in PROBES},
+                            "lifecycle": {h: {"tcpSocket": {"port": 80, "host": None}} for h in HOOKS}}],
+        }
+        for what, containers in nulls.items():
+            for kind in POD_KINDS:
+                shapes.append((f"{kind}, {what}", workload(kind, {"containers": containers})))
+                shapes.append((f"{kind}, {what} (init)", workload(kind, {"containers": [main],
+                                                                         "initContainers": containers})))
+        self.assertGreater(len(shapes), 150)
+        for what, shape in shapes:
+            with self.subTest(what):
+                self.assertEqual(self.verdict(shape), [])
+        # The heat pump beside those shapes is still refused.
+        heat = {"httpGet": {"port": 8443, "host": HEAT_PUMP}}
+        refused = {
+            "after a null container": {"containers": [None, {**main, "readinessProbe": heat}]},
+            "beside null probes": {"containers": [{**main, "livenessProbe": None, "startupProbe": {},
+                                                   "readinessProbe": heat}]},
+            "beside a null hook": {"containers": [{**main, "lifecycle": {"postStart": None, "preStop": heat}}]},
+            "beside a null action": {"containers": [{**main, "livenessProbe": {"tcpSocket": None, **heat}}]},
+            "in a sidecar, containers null": {"containers": None, "initContainers": [{**main, "startupProbe": heat}]},
+        }
+        for what, spec in refused.items():
+            for kind in POD_KINDS:
+                with self.subTest(what, kind=kind):
+                    self.assertEqual(self.verdict(workload(kind, spec)), [self.hosts])
 
     def test_what_runs_today_passes(self):
         # The hosts the live cluster's pods and workloads name (read 2027-01-01: 97 handlers, all 127.0.0.1 or

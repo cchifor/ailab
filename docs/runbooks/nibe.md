@@ -1,4 +1,4 @@
-# nibe: backups, restore and a suspended release
+# nibe: backups, restore, a suspended release and the probe-host policy's rollback
 
 The NIBE heat-pump app at nibe.chifor.me: Flux units `nibe-operator`, `nibe-git-auth` and `nibe`
 (`kubernetes/apps/clusters/ai/nibe*.yaml`), the namespace's guards in
@@ -40,6 +40,24 @@ $K get validatingadmissionpolicybinding -l app.kubernetes.io/part-of=nibe   # 10
 ```
 
 The other bindings stay, among them `nibe-heat-pump-probe-hosts`, which holds every namespace.
+
+## Lifting nibe-heat-pump-probe-hosts (its rollback)
+
+The policy holds every namespace. Flux's unit `nibe-operator` applies a deleted binding again at its next run, so
+deleting the binding alone does not last. The order:
+
+```sh
+K="kubectl --context admin@ai"
+flux --context admin@ai suspend kustomization nibe-operator
+$K delete validatingadmissionpolicybinding nibe-heat-pump-probe-hosts    # the policy stops refusing at once
+# Merge the PR that reverts the policy and its binding in admission-guards.yaml. Then wait until the unit's source
+# holds the revert:
+flux --context admin@ai get sources git flux-system                      # revision: the revert's commit, or later
+flux --context admin@ai resume kustomization nibe-operator               # applies the revert; its prune removes the policy
+$K get validatingadmissionpolicy nibe-heat-pump-probe-hosts              # NotFound
+```
+
+Resume only after the revert is in the source: resumed earlier, the unit applies the binding again.
 
 ## A HelmRelease suspended by hand
 

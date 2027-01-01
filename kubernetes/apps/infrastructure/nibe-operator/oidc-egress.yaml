@@ -1,14 +1,25 @@
 # The nibe pods' way to Keycloak: https://id.chifor.me/realms/nibe, the app's OIDC back-channel (token, certs and logout
 # endpoints; the browser reaches the same realm on its own). As for the router (apps/llm-router/router.yaml), through
-# Cloudflare and the tunnel, not in-cluster: Keycloak's NetworkPolicy admits only cloudflared and the edge proxy, and its
-# X-Forwarded-* trust rests on that, and a direct path would also skip cloudflared's realm allowlist (no master realm, no
-# admin API). Pods resolve the name publicly, to Cloudflare. So the app's in-cluster back-channel setting
-# (auth.oidcInternalUrl) stays empty on ailab, and the chart's egress to the keycloak namespace (allowKeycloak) stays off.
+# Cloudflare and the tunnel, not in-cluster: Keycloak's NetworkPolicy admits only cloudflared and the edge proxy. Pods
+# resolve the name publicly, to Cloudflare. So the app's in-cluster back-channel setting (auth.oidcInternalUrl) stays
+# empty on ailab, and the chart's egress to the keycloak namespace (allowKeycloak) stays off.
 #
-# The narrowest rule: TCP 443 to the addresses id.chifor.me resolves to, learnt from the pods' own DNS answers (toFQDNs,
-# so DNS goes through Cilium's DNS proxy; every name still resolves, as before). Those are Cloudflare's shared front
-# addresses, so L3/L4 cannot tell id.chifor.me from another name on them; TLS names the host (the app verifies the
-# certificate, auth.oidcVerifySsl). Additive: DNS and the heat pump also stay allowed by the chart's own NetworkPolicy.
+# What this policy allows a nibe pod, and nothing more:
+# - DNS to kube-dns (port 53), through Cilium's DNS proxy, for four names: id.chifor.me, and the three forms the pod's
+#   resolver asks for first, with each of its search domains appended (nibe.svc.cluster.local, svc.cluster.local,
+#   cluster.local; ndots 5; the agent nodes add no search domain of their own). The proxy answers every other name with
+#   REFUSED (cilium-config tofqdns-dns-reject-response-code).
+# - TCP 443 to the addresses id.chifor.me resolves to, learnt from those answers (toFQDNs). They are Cloudflare's shared
+#   front addresses, so L3/L4 cannot tell id.chifor.me from another name on them; TLS names the host (the app verifies
+#   the certificate, auth.oidcVerifySsl).
+# The names are the app's at cchifor/nibe 5558f3a5 (clusters/ai/nibe.yaml): its server calls the issuer
+# (auth.oidcIssuer) and the heat pump, which it reaches by IP address, with no lookup.
+#
+# THE ONLY DNS OF A nibe POD. Cilium's DNS proxy lets every name through for a port-53 allow that lists no names, even
+# beside this rule, so the chart's NetworkPolicy allows no DNS: kubernetes/apps/nibe/helmrelease.yaml sets
+# networkPolicy.allowDns: false, and admission-guards.yaml (nibe-helmrelease-scope, nibe-fence-objects) refuses a
+# HelmRelease without it and a NetworkPolicy with port 53. The chart's NetworkPolicy keeps the heat pump's egress.
+# scripts/tests/test_nibe_manifests.py (OidcEgress) holds the names exact, with no wildcard.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -22,7 +33,7 @@ spec:
     egress: true
     ingress: false
   egress:
-    # DNS through the proxy, so that the toFQDNs rule below learns id.chifor.me's addresses.
+    # DNS through the proxy, for these names alone; the toFQDNs rule below learns id.chifor.me's addresses from it.
     - toEndpoints:
         - matchLabels:
             k8s:io.kubernetes.pod.namespace: kube-system
@@ -32,7 +43,10 @@ spec:
             - { port: "53", protocol: ANY }
           rules:
             dns:
-              - matchPattern: "*"
+              - matchName: id.chifor.me
+              - matchName: id.chifor.me.nibe.svc.cluster.local
+              - matchName: id.chifor.me.svc.cluster.local
+              - matchName: id.chifor.me.cluster.local
     - toFQDNs:
         - matchName: id.chifor.me
       toPorts:

@@ -30,8 +30,8 @@
 #   nibe-helmrelease-scope  HelmReleases: from Flux's unit nibe alone (anybody else may only set spec.suspend: true, never
 #                           clear it); as nibe/nibe-helm, into nibe; the chart ./deploy/helm/nibe of GitRepository
 #                           flux-system/nibe, with its two values files in order; the inline values exactly the
-#                           agent-node pin; no other spec field, so no valuesFrom, postRenderers, commonMetadata,
-#                           kubeConfig or chartRef.
+#                           agent-node pin and networkPolicy.allowDns: false; no other spec field, so no valuesFrom,
+#                           postRenderers, commonMetadata, kubeConfig or chartRef.
 #   nibe-service-exposure   ClusterIP Services only, no externalIPs. The way in is the edge proxy, behind Cloudflare Access
 #                           (kubernetes/edge/hostnames.yaml `nibe`), and the pods admit the proxy alone
 #                           (ingress-edge-proxy-only.yaml). quota.yaml also counts LoadBalancers and NodePorts at 0.
@@ -47,8 +47,8 @@
 #                           every pod as ServiceAccount nibe, with the app's image registry.chifor.me/nibe/nibe alone.
 #   nibe-fence-objects      Secrets, ServiceAccounts, Roles, RoleBindings, NetworkPolicies and CiliumNetworkPolicies from
 #                           their writer above, by name. The one RoleBinding binds Role nibe-helm-applier to nibe-helm
-#                           alone. The chart's NetworkPolicy allows egress only to kube-dns on port 53 and to the heat pump
-#                           on TCP 8443, and ingress only from the edge proxy.
+#                           alone. The chart's NetworkPolicy allows egress only to the heat pump on TCP 8443, and ingress
+#                           only from the edge proxy; the pods' DNS is oidc-egress.yaml's, for id.chifor.me alone.
 #   nibe-fence-tokens       TokenRequests for nibe's ServiceAccounts: from a kubelet, for a pod, alone. For nibe-helm from
 #                           nobody: helm-controller impersonates it and needs no token.
 #   nibe-fence-deletes      the two CiliumNetworkPolicies are deleted by Flux's unit nibe-operator (its prune) or by the
@@ -58,6 +58,12 @@
 #                           and never 192.168.30.250, the heat pump (heat-pump-egress.yaml's CIDR).
 # No rule names a cluster-scoped resource: a namespaceSelector never skips one, so such a rule would hold the cluster.
 # Every policy but nibe-heat-pump-probe-hosts is bound to nibe by its namespaceSelector.
+#
+# LIFTING nibe-heat-pump-probe-hosts (its rollback). Flux's unit nibe-operator applies a deleted binding again at its next
+# run, so the order is: `flux --context admin@ai suspend kustomization nibe-operator`; `kubectl --context admin@ai delete
+# validatingadmissionpolicybinding nibe-heat-pump-probe-hosts`; merge the revert of the policy and its binding here;
+# resume the unit only after the revert is in its source (GitRepository flux-system at the revert's commit or later), so
+# that resuming applies the revert. docs/runbooks/nibe.md has the commands.
 #
 # A VELERO RESTORE INTO nibe is refused by nibe-helmrelease-scope, nibe-fence-workloads and nibe-fence-objects: the
 # writers above do not include velero-server, and the images do not include the helper container Velero adds to a pod
@@ -148,7 +154,9 @@ spec:
     # matchExpressions item.
     - expression: >-
         has(object.spec.values) &&
-        object.spec.values.all(k, k in ['nodeSelector', 'affinity', 'tolerations']) &&
+        object.spec.values.all(k, k in ['nodeSelector', 'affinity', 'tolerations', 'networkPolicy']) &&
+        has(object.spec.values.networkPolicy) &&
+        object.spec.values.networkPolicy == {'allowDns': false} &&
         has(object.spec.values.nodeSelector) &&
         object.spec.values.nodeSelector == {'ailab.io/agent-pool': 'true'} &&
         has(object.spec.values.tolerations) &&
@@ -158,7 +166,9 @@ spec:
         object.spec.values.affinity == {'nodeAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': {
           'nodeSelectorTerms': [{'matchExpressions': [{'key': dyn('kubernetes.io/hostname'), 'operator': dyn('In'),
             'values': dyn(['talos-agent-node-1', 'talos-agent-node-2', 'talos-agent-node-3'])}]}]}}}
-      message: "The inline values of HelmReleases in nibe are exactly the agent-node pin of kubernetes/apps/nibe."
+      message: >-
+        The inline values of HelmReleases in nibe are exactly those of kubernetes/apps/nibe: the agent-node pin and
+        networkPolicy.allowDns: false.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -481,18 +491,15 @@ spec:
         (variables.chart && variables.name == 'nibe' &&
         (!has(object.spec.egress) || object.spec.egress.all(r,
           has(r.to) && size(r.to) != 0 && has(r.ports) && size(r.ports) != 0 &&
-          ((r.to.all(p, p == {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'kube-system'}},
-              'podSelector': {'matchLabels': {'k8s-app': 'kube-dns'}}}) &&
-            r.ports.all(x, has(x.port) && x.port == 53 && !has(x.endPort))) ||
-           (r.to.all(p, p == {'ipBlock': {'cidr': '192.168.30.250/32'}}) &&
-            r.ports.all(x, has(x.port) && x.port == 8443 && has(x.protocol) && x.protocol == 'TCP' &&
-            !has(x.endPort)))))) &&
+          r.to.all(p, p == {'ipBlock': {'cidr': '192.168.30.250/32'}}) &&
+          r.ports.all(x, has(x.port) && x.port == 8443 && has(x.protocol) && x.protocol == 'TCP' &&
+          !has(x.endPort)))) &&
         (!has(object.spec.ingress) || object.spec.ingress.all(r, has(r.from) && size(r.from) != 0 &&
           r.from.all(p, p == {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'edge'}},
             'podSelector': {'matchLabels': {'app.kubernetes.io/name': 'edge-proxy'}}}))))
       message: >-
-        The one NetworkPolicy in nibe is the chart's, and it allows egress only to kube-dns on port 53 and to the heat
-        pump (192.168.30.250/32) on TCP 8443, and ingress only from the edge proxy.
+        The one NetworkPolicy in nibe is the chart's, and it allows egress only to the heat pump (192.168.30.250/32)
+        on TCP 8443, no DNS, and ingress only from the edge proxy.
     - expression: >-
         variables.what != 'ciliumnetworkpolicies' || variables.same ||
         (variables.unit == 'nibe-operator' && variables.name in ['nibe-ingress-edge-proxy-only', 'nibe-oidc-egress'])
@@ -590,6 +597,9 @@ spec:
 # In every namespace: no namespaceSelector here or on the binding. The CIDR is heat-pump-egress.yaml's egressDeny (a test
 # holds the two equal). A host must be an IP address or localhost; an IPv4-mapped IPv6 form, a zone or a leading zero is
 # no IP address to isIP(), so such a host is refused as a name is.
+# EVERY FIELD IS READ BEHIND `in` AND A NULL CHECK, and the kind comes from request.resource, so no shape of a pod
+# raises an error here under failurePolicy Fail: a missing or null spec, template, containers list, container, probe,
+# lifecycle, hook, handler or host is read as absent (nothing to check), and an empty handler {} has no host.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -615,18 +625,35 @@ spec:
   variables:
     - name: heatPump
       expression: "cidr('192.168.30.250/32')"
-    - name: pod # the pod spec, wherever the kind keeps it
+    - name: spec # {} where the object has none
+      expression: "'spec' in object && object.spec != null ? object.spec : {}"
+    - name: template # the pod template of a workload kind, where the kind keeps it; {} for a Pod or where there is none
       expression: >-
-        object.kind == 'Pod' ? object.spec :
-        (object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec : object.spec.template.spec)
+        request.resource.resource == 'pods' ? {} :
+        request.resource.resource != 'cronjobs' ?
+        ('template' in variables.spec && variables.spec.template != null ? variables.spec.template : {}) :
+        ('jobTemplate' in variables.spec && variables.spec.jobTemplate != null &&
+        'spec' in variables.spec.jobTemplate && variables.spec.jobTemplate.spec != null &&
+        'template' in variables.spec.jobTemplate.spec && variables.spec.jobTemplate.spec.template != null ?
+        variables.spec.jobTemplate.spec.template : {})
+    - name: pod # the pod spec; {} where there is none
+      expression: >-
+        request.resource.resource == 'pods' ? variables.spec :
+        ('spec' in variables.template && variables.template.spec != null ? variables.template.spec : {})
     - name: containers # init containers too: a sidecar (restartPolicy Always) has probes and hooks
-      expression: "variables.pod.containers + (has(variables.pod.initContainers) ? variables.pod.initContainers : [])"
+      expression: >-
+        ('containers' in variables.pod && variables.pod.containers != null ? variables.pod.containers : []) +
+        ('initContainers' in variables.pod && variables.pod.initContainers != null ? variables.pod.initContainers : [])
+    - name: handlers # every probe and lifecycle hook of every container that has one
+      expression: >-
+        variables.containers.filter(c, c != null).map(c,
+        ['livenessProbe', 'readinessProbe', 'startupProbe'].filter(p, p in c && c[p] != null).map(p, c[p]) +
+        ('lifecycle' in c && c.lifecycle != null ?
+        ['postStart', 'preStop'].filter(h, h in c.lifecycle && c.lifecycle[h] != null).map(h, c.lifecycle[h]) : []))
   validations:
     - expression: >-
-        variables.containers.all(c,
-        (['livenessProbe', 'readinessProbe', 'startupProbe'].filter(p, p in c).map(p, c[p]) +
-        (has(c.lifecycle) ? ['postStart', 'preStop'].filter(h, h in c.lifecycle).map(h, c.lifecycle[h]) : []))
-        .all(x, ['httpGet', 'tcpSocket'].all(a, !(a in x) || !('host' in x[a]) || x[a].host in ['', 'localhost'] ||
+        variables.handlers.all(l, l.all(x, ['httpGet', 'tcpSocket'].all(a,
+        !(a in x) || x[a] == null || !('host' in x[a]) || x[a].host == null || x[a].host in ['', 'localhost'] ||
         (isIP(x[a].host) && !variables.heatPump.containsIP(ip(x[a].host))))))
       message: >-
         The host of a probe or lifecycle hook (httpGet, tcpSocket) is unset, localhost or an IP address, and never

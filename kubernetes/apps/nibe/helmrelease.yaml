@@ -46,6 +46,10 @@ spec:
                   values: [talos-agent-node-1, talos-agent-node-2, talos-agent-node-3]
     tolerations:
       - {key: dedicated, operator: Equal, value: agent, effect: NoSchedule}
+    # NO DNS IN THE CHART'S NetworkPolicy: the pods' one DNS rule is infrastructure/nibe-operator/oidc-egress.yaml, for
+    # id.chifor.me alone. The chart's NetworkPolicy keeps its ingress and the heat pump's egress.
+    networkPolicy:
+      allowDns: false
   install:
     remediation:
       retries: 3

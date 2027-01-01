@@ -19,8 +19,8 @@ kind: Kustomization
 #                               velero.io/exclude-from-backup: "true", so Velero leaves it out of every backup.
 # and lists both under `resources`.
 #
-# THE LABEL GOES INTO nibe-auth.sops.yaml ITSELF, before it is encrypted, not into a kustomize patch or `labels` here:
-# SOPS leaves metadata in plain text but its MAC covers it, so a label added after encryption fails decryption.
+# THE LABEL GOES INTO nibe-auth.sops.yaml ITSELF, in the Secret's own metadata, not into a kustomize patch or `labels`
+# here: the label belongs with the Secret's own definition, so no patch can drop it.
 # scripts/tests/test_nibe_manifests.py (Backups) refuses a nibe-auth without the label, and a running nibe-git-auth
 # without a nibe-auth.
 resources: []
