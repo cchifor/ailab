@@ -473,6 +473,15 @@ data:
         conditions:
           - "[STATUS] == 200"
           - "[BODY].issuer == https://id.chifor.me/realms/llm-router"
+      - name: Keycloak (id.chifor.me) nibe realm discovery
+        group: Infrastructure
+        # The NIBE heat-pump app's sign-in (apps/keycloak/realm-nibe.json). The app reads this discovery at sign-in;
+        # an outage here blocks new sign-ins to nibe.chifor.me only.
+        url: https://id.chifor.me/realms/nibe/.well-known/openid-configuration
+        interval: 60s
+        conditions:
+          - "[STATUS] == 200"
+          - "[BODY].issuer == https://id.chifor.me/realms/nibe"
       - name: Registry (Zot)
         group: Infrastructure
         url: https://registry.chifor.me/v2/   # anon-readable OCI API; on the LXC (.36), public LE cert

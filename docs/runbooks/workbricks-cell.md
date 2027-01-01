@@ -205,12 +205,55 @@ malformed `--require-pass`, such as an unset variable, is a usage error, exit 2)
 python3 kubernetes/apps/infrastructure/workbricks-c1-images/live_gate.py --context admin@ai --revision "$REV" --require-pass unsigned-digest,statefulset-unsigned,daemonset-unsigned
 ```
 
-Today it cannot pass: the three cases are on the `unsigned` role, which `live-images.json` declares `unserved` (the
-registry serves no unsigned `workbricks/sandbox` digest), so they are skipped until the owner decides how one gets
-served. Then set `unsigned` to that digest and drop it from `unserved`. Only a unit repository (`workbricks/sandbox`
-or `sandbox-router`) reaches the signature rule: an image in any other repository is refused by the digest rule
-first, so those cases would fail. A wrong-key signature and the admission of a signed image are proven on kind only
-(the CI artifact above), never live.
+The three cases are on the `unsigned` role. Since the owner's go (2026-12-29) it is served: busybox 1.38.0's
+linux/amd64 image manifest, `sha256:60b3536cdae28c42a469bc8291dbedbf721fee7507b4ddb0f6e1b8a79e88e339`, the linux/amd64
+entry of the index
+`sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5` (`BUSYBOX_IMAGE` in
+`scripts/tests/test-workbricks-c1-images-kind.sh`). It is copied by digest and untagged into
+`registry.chifor.me/workbricks/sandbox`, where nothing signs it, and it is off `live-images.json`'s `unserved` list.
+Kyverno can fetch it there, so each case reaches the signature rule. While `unserved` listed it, the cases were
+skipped. Only a unit repository (`workbricks/sandbox` or `sandbox-router`) reaches the signature rule: an image in any
+other repository is refused by the digest rule first, so those cases would fail.
+
+**The copy comes first.** It must answer 200 before `live-images.json` names it served, because a served role that
+Kyverno refuses for a missing image fails. It is one push as `workbricks-ci`, which can create but not delete under
+`workbricks/**`, run on dev-operator (never the owner's workstation). `crane copy` writes the manifest's bytes
+unchanged, so the digest holds; a `docker pull` and `docker push` may rewrite the manifest and change it. Then read it
+back, anonymously:
+
+```bash
+D=sha256:60b3536cdae28c42a469bc8291dbedbf721fee7507b4ddb0f6e1b8a79e88e339
+export DOCKER_CONFIG="$(mktemp -d)"   # the login stays in this shell's own configuration
+SOPS_AGE_KEY_FILE=kubernetes/infra/_out/age.agekey \
+  sops -d --extract '["registry_scoped_push_passwords"]["workbricks-ci"]' ansible/secrets/registry.sops.yaml \
+  | crane auth login registry.chifor.me -u workbricks-ci --password-stdin
+crane copy "mirror.gcr.io/library/busybox@$D" "registry.chifor.me/workbricks/sandbox@$D"   # by digest, no tag
+rm -rf "$DOCKER_CONFIG"; unset DOCKER_CONFIG
+R=https://registry.chifor.me/v2/workbricks/sandbox
+curl -sSI -H 'Accept: application/vnd.oci.image.manifest.v1+json' "$R/manifests/$D" | head -1   # status 200
+curl -sS "$R/manifests/$D" -H 'Accept: application/vnd.oci.image.manifest.v1+json' | sha256sum  # the digest, 610 bytes
+curl -sS "$R/tags/list" | grep -c "sha256-${D#sha256:}.sig"    # 0: no signature tag
+curl -sS "$R/referrers/$D"                                     # "manifests":[]: nothing attached
+for k in workbricks-c1-image workbricks-c1-image-standby; do    # each: "no signatures found", rc 10
+  cosign verify --key "kubernetes/apps/infrastructure/workbricks-release/keys/$k.pub" --insecure-ignore-tlog \
+    "registry.chifor.me/workbricks/sandbox@$D"; echo "rc=$?"
+done
+```
+
+Read back 2027-01-01 about 13:40Z: 200, `application/vnd.oci.image.manifest.v1+json`, 610 bytes whose sha256 is the
+digest; no tag in the repository and no referrers. **If the digest ever stops answering 200** (a registry rebuild, a
+retention change), put `unsigned` back on `unserved`, or copy it again, in the change that notices it: otherwise the
+three cases fail as missing-image.
+
+**Taking `unsigned` off `unserved` also runs cases beyond the three.** `set-image-unsigned`, `pre-annotated`,
+`cronjob-foreign-init` and the two `cnpg-reconciler` cases stop being skipped too. The multi-image ones pass only if
+Kyverno reports the first failing rule, which the kind run shows (`cnpg-operator-unsigned-main`) and no live run has
+yet. If one of them fails live, its Job fails, `workbricks-release` is not Ready (nothing outside it is affected), and
+`live_gate.py` fails, because it needs every Job Complete with an ok RESULT. The REGISTRY_* step then waits for a
+follow-up that corrects that case's expected reason in `cases.json`, proven on kind. Never put `unsigned` back on
+`unserved` to hide such a failure.
+
+A wrong-key signature and the admission of a signed image are proven on kind only (the CI artifact above), never live.
 
 ```bash
 printf workbricks-ci | scripts/gitea-owner-op.sh scripts/owner-ops/actions-secret-set.ops \
