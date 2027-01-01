@@ -6,8 +6,11 @@ depends on how far Flux came:
 - **The build or a dry run failed, or the unit waits for a dependency:** the change is not applied, and the cluster stays as it was.
   Only when a dry run failed in a later stage, the stages before it are applied.
 - **A health check, an install or an upgrade did not end well:** the change is applied already, wholly or in part, and may be what is
-  broken. Only when an install or an upgrade failed while the values were checked or the chart was rendered, nothing of it is applied
-  but the chart's CRDs, which Flux writes first.
+  broken. An install or an upgrade can also fail before Helm applies anything, for example while the chart or the values are loaded, the
+  values are checked, or the chart is rendered. Then at most the CRDs of the chart's `crds/` directory have changed. Flux writes them
+  before Helm begins, as `spec.install.crds` and `spec.upgrade.crds` of the release say. Where the field is not set, helm-controller
+  v1.5.5 creates the CRDs that are missing and leaves the others as they are. It does so at an upgrade too, although the field's own
+  description gives `Skip` as the default there.
 
 | Alert | Says | Rule |
 | --- | --- | --- |
