@@ -56,10 +56,14 @@ spec:
               value: "cchifor/ailab,cchifor/platform,cchifor/dsh-team-conductor,cchifor/forge"
             # The workflows whose scheduled runs of the default branch page when red or cancelled
             # (CIScheduledRunFailed, ci-rerun-watchdog-rules.yaml): owner/repo:workflow-file, comma
-            # separated. Only workflows that are green by design belong here; a listed one that is red
-            # pages at once. A malformed entry stops the pod at start.
+            # separated. A workflow joins when its newest finished scheduled run is green, it runs at
+            # least daily (CIScheduledRunOverdue reads a daily cadence), and no push can cancel or
+            # displace its scheduled run (no push trigger, or a concurrency group per event and ref).
+            # A red one joins in the PR that makes it green: listed red, it pages at once. A malformed
+            # entry stops the pod at start.
             - name: SCHEDULED_WORKFLOWS
-              value: "cchifor/platform:ci.yml,cchifor/platform:contract.yml"
+              value: >-
+                cchifor/platform:ci.yml,cchifor/platform:contract.yml,cchifor/platform:airlock-e2e.yml,cchifor/platform:live-ailab-e2e.yml,cchifor/platform:live-provider-connections.yml,cchifor/platform:live-tenant-reaper.yml,cchifor/workbricks:release-publish.yml
             - { name: SCAN_INTERVAL, value: "60" }
             - { name: LOOKBACK_SECONDS, value: "7200" }
             # A failed job correlates with its runner's loss when it ended no earlier than this

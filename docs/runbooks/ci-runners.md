@@ -96,8 +96,10 @@ delete the entry in the same change. ci-runner-9 has one (ai-node3 runs hot; rev
 **Scheduled runs of a default branch** page too: `CIScheduledRunFailed` (`ci-rerun-watchdog-rules.yaml`)
 when the newest finished scheduled run of a workflow in the watchdog's `SCHEDULED_WORKFLOWS`
 (`kubernetes/apps/apps/ci-rerun-watchdog/deployment.yaml`) is red or cancelled, because Gitea posts no
-commit status for a scheduled run. Listed: platform `ci.yml` and `contract.yml`. List only a workflow that
-is green by design.
+commit status for a scheduled run. Listed: platform `ci.yml`, `contract.yml`, `airlock-e2e.yml`,
+`live-ailab-e2e.yml`, `live-provider-connections.yml`, `live-tenant-reaper.yml`, and workbricks
+`release-publish.yml`. A workflow joins when its newest finished scheduled run is green, it runs at least
+daily, and no push can cancel its scheduled run; a red one joins in the PR that makes it green.
 
 ## 1. Create the GitHub App (one-time)
 1. GitHub → Settings → Developer settings → **GitHub Apps → New GitHub App**. Name it (e.g.

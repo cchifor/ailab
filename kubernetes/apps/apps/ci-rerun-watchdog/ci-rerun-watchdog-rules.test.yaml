@@ -282,4 +282,4 @@ tests:
           - exp_labels: { severity: warning, repo: cchifor/platform, workflow: ci.yml }
             exp_annotations:
               summary: "No scheduled ci.yml run of cchifor/platform has finished for 1d 3h 40m 0s"
-              description: "The newest finished scheduled run of ci.yml on the default branch of cchifor/platform is more than 27 hours old, and the workflow is listed as daily (SCHEDULED_WORKFLOWS in kubernetes/apps/apps/ci-rerun-watchdog/deployment.yaml). Check that its `schedule:` trigger is still on the default branch and that its runs are not stuck queued: https://git.chifor.me/cchifor/platform/actions?workflow=ci.yml"
+              description: "The newest finished scheduled run of ci.yml on the default branch of cchifor/platform is more than 27 hours old, and the workflow is listed as running at least daily (SCHEDULED_WORKFLOWS in kubernetes/apps/apps/ci-rerun-watchdog/deployment.yaml). Check that its `schedule:` trigger is still on the default branch and that its runs are not stuck queued: https://git.chifor.me/cchifor/platform/actions?workflow=ci.yml"

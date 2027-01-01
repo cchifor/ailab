@@ -81,7 +81,7 @@ spec:
             description: "At least one live reservation's rerun-failed-jobs POST timed out (or answered an unexpected status) twice and the run still reads `failure`. Check the run in Gitea by hand (`reconcile repo=... run=... outcome=unresolved` in the log names it). Once handled: `kubectl --context admin@ai -n ci-rerun-watchdog patch cm ci-rerun-watchdog-state -p '{\"data\":{\"ack_unresolved_before\":\"<unix seconds, now>\"}}'` retires entries updated before that time from the gauge."
 
         # ---- scheduled runs of the default branch (app.py observe_scheduled_runs) ----
-        # For the workflows in SCHEDULED_WORKFLOWS (deployment.yaml): the daily runs that test the default
+        # For the workflows in SCHEDULED_WORKFLOWS (deployment.yaml): the daily or hourly runs that test the default
         # branch as it stands. Gitea posts no commit status for a scheduled run, so a red one shows on no PR
         # and no branch; these are its signal. Every series is keyed by (repo, workflow), and each workflow
         # is read on its own, so one that cannot be read blinds only itself. Inputs are read through
@@ -93,6 +93,10 @@ spec:
         # later scheduled run of that workflow succeeds, or a rerun of this one does. A run that is skipped
         # or still live, a rerun of this one included, leaves the verdict where it was. The value is the run
         # id, for the link. Named in the phone routes (kube-prometheus-stack.yaml).
+        # `cancelled` pages too, because no push cancels a listed workflow's scheduled run: platform's ci.yml
+        # and contract.yml give it a concurrency group of its own, per event and ref (cchifor/platform#4110),
+        # and the other listed workflows have no push trigger. A cancelled scheduled run was stopped by hand
+        # or lost its runner. A workflow joins SCHEDULED_WORKFLOWS only on the same terms.
         - alert: CIScheduledRunFailed
           expr: >-
             max by (repo, workflow) (last_over_time(ci_rerun_watchdog_scheduled_run_id[5m]))
@@ -107,7 +111,7 @@ spec:
               failed or cancelled: https://git.chifor.me/{{ $labels.repo }}/actions/runs/{{ printf "%.0f" $value }}.
               The branch as it stands does not pass this workflow. Read the failed job, fix it on the branch or
               rerun the run if the failure was the runner's; this clears when a scheduled run of the workflow succeeds.
-        # The listed workflows run daily. A newest finished scheduled run older than 27 hours (a day, plus
+        # The listed workflows run at least daily. A newest finished scheduled run older than 27 hours (a day, plus
         # the queue and the run) means the schedule no longer runs, so the alert above cannot fire for it.
         # Operators' feed. A listed workflow that has never had a scheduled run has no series here yet.
         - alert: CIScheduledRunOverdue
@@ -118,7 +122,7 @@ spec:
           labels: { severity: warning }
           annotations:
             summary: "No scheduled {{ $labels.workflow }} run of {{ $labels.repo }} has finished for {{ $value | humanizeDuration }}"
-            description: "The newest finished scheduled run of {{ $labels.workflow }} on the default branch of {{ $labels.repo }} is more than 27 hours old, and the workflow is listed as daily (SCHEDULED_WORKFLOWS in kubernetes/apps/apps/ci-rerun-watchdog/deployment.yaml). Check that its `schedule:` trigger is still on the default branch and that its runs are not stuck queued: https://git.chifor.me/{{ $labels.repo }}/actions?workflow={{ $labels.workflow }}"
+            description: "The newest finished scheduled run of {{ $labels.workflow }} on the default branch of {{ $labels.repo }} is more than 27 hours old, and the workflow is listed as running at least daily (SCHEDULED_WORKFLOWS in kubernetes/apps/apps/ci-rerun-watchdog/deployment.yaml). Check that its `schedule:` trigger is still on the default branch and that its runs are not stuck queued: https://git.chifor.me/{{ $labels.repo }}/actions?workflow={{ $labels.workflow }}"
         # A listed workflow whose scheduled runs have not been read completely for 30 minutes, or ever: a
         # renamed or deleted workflow file (404), its repo unreadable, or a search past its page bound. The two
         # alerts above are gated off for that workflow meanwhile; the other workflows are unaffected. The
