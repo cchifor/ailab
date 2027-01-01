@@ -39,13 +39,17 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 IDENTITY = ROOT / "kubernetes/infra/relay-agent-identity"
 PROMETHEUS_PORT, LOKI_PORT = 30090, 30310  # monitoring/prometheus-lan.yaml, loki-lan.yaml
 AGENT_LOG = '{namespace="relay-vm-agent",app="relay-vm-agent"}'
-# relay-operator.py: the revoke, the hub's logout or the end of its SSO sessions was not confirmed.
-AUTHORITY_LEFT = (3, 4, 5)
+# relay-operator.py: the revoke or the end of its SSO sessions was not confirmed.
+AUTHORITY_LEFT = (3, 5)
 # Its 7 is about its Lease, and has three meanings. With one of these words beside it nothing is left: the call was refused before it
 # gave anything, or it took the admin back and only the Lease was not released. Every other 7 did not take the admin back.
 SETTLED = ("; refusing (a session or reaper holds the identity)", "relay-operator: revoked (0 memberships, 0 sessions)")
 # Neither did a call that says this and none of those words, whatever its code is: it was killed.
 GRANTED = "relay-operator: granted admin ("
+# Its 4: the hub's logout was not confirmed. The confirmed revoke ends that session as well, so with both of these lines nothing is left.
+# Both, because it keeps the 4 also when the end of its SSO sessions was not confirmed. Whole lines, after the one that gave the admin:
+# what the admin tool printed stands there too.
+LOGOUT_SETTLED = {SETTLED[1], "relay-operator: Keycloak SSO sessions ended"}
 READY_SECONDS = 480  # from minute 2 (the approval) to minute 10
 SETTLE_SECONDS = 150  # Proxmox's exporter is read every minute, and Proxmox's own list is behind by some seconds
 STEP = 30
@@ -65,6 +69,10 @@ SEEN = {"refused-cluster-not-ready": "pause", "approval-names-site-image-no-limi
 
 def authority_left(code, said):
     """Whether the identity may still be admin after a call that ended with `code` and printed `said`."""
+    if code == 4:
+        lines = [line.rstrip("\r") for line in said.split("\n")]
+        gave = [n for n, line in enumerate(lines) if line.startswith(GRANTED)]
+        return not gave or not LOGOUT_SETTLED <= set(lines[gave[-1] + 1:])
     return code in AUTHORITY_LEFT or (code == 7 or GRANTED in said) and not any(text in said for text in SETTLED)
 
 
@@ -107,7 +115,10 @@ def get(base, path, **query):
 
 def where():
     """The addresses of Prometheus and Loki: their LAN ports on the first control plane, where kubernetes/infra/variables.tf has it."""
-    import relay_agent_network_rows as rows  # not at the top: only `record` needs that module and the files that it reads
+    # Not at the top: only `record` needs that module and the files that it reads. It is beside this file, wherever that was started from.
+    if (beside := str(ROOT / "scripts")) not in sys.path:
+        sys.path.insert(0, beside)
+    import relay_agent_network_rows as rows
     try:
         node = rows.cluster(ROOT)[1][0]
     except rows.Problem as problem:

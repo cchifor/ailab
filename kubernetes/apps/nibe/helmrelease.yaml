@@ -1,0 +1,60 @@
+# The NIBE S1155 heat-pump web app, from the chart in cchifor/nibe (GitRepository flux-system/nibe, clusters/ai/nibe.yaml)
+# and its values files there: the chart's defaults, then its ailab profile (Keycloak realm nibe, the auth Secret nibe-auth,
+# the heat pump's address, the volume). Installed as nibe/nibe-helm, a Role in `nibe` alone, never as helm-controller
+# itself: infrastructure/nibe-operator/admission-guards.yaml refuses any other account, chart source or namespace.
+# reconcileStrategy Revision: the chart is rebuilt whenever the GitRepository's pinned commit moves (each move is a PR
+# here, clusters/ai/nibe.yaml), not only on a chart version bump.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: nibe
+  namespace: nibe
+spec:
+  serviceAccountName: nibe-helm
+  interval: 10m
+  timeout: 10m
+  releaseName: nibe
+  chart:
+    spec:
+      chart: ./deploy/helm/nibe
+      reconcileStrategy: Revision
+      sourceRef:
+        kind: GitRepository
+        name: nibe
+        namespace: flux-system
+      valuesFiles:
+        - deploy/helm/nibe/values.yaml
+        - deploy/helm/nibe/values/ailab.yaml
+  # THE PODS RUN ONLY ON THE THREE AGENT NODES. Networking's firewall rule to the heat pump admits only their addresses,
+  # 192.168.2.47, .48 and .49 (talos-agent-node-1..3, infra/agent-nodes/variables.tf), never the control planes: see
+  # infrastructure/nibe-operator/heat-pump-egress.yaml. Set here, not in the app's values files, so ailab owns it: Helm
+  # merges these inline values over both files: the tolerations list replaces theirs, and their nodeSelector or affinity
+  # can only narrow the placement, never widen it. Both terms must hold: the pool's label, and one of the three names,
+  # so a new agent node gets the app only together with a firewall change. The toleration is the pool's taint
+  # (dedicated=agent:NoSchedule). The chart renders all three on its Deployment, its only pod template; a PR that moves
+  # the source's commit checks that it still does (clusters/ai/nibe.yaml).
+  values:
+    nodeSelector:
+      ailab.io/agent-pool: "true"
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: kubernetes.io/hostname
+                  operator: In
+                  values: [talos-agent-node-1, talos-agent-node-2, talos-agent-node-3]
+    tolerations:
+      - {key: dedicated, operator: Equal, value: agent, effect: NoSchedule}
+    # NO DNS IN THE CHART'S NetworkPolicy: the pods' one DNS rule is infrastructure/nibe-operator/oidc-egress.yaml, for
+    # id.chifor.me alone. The chart's NetworkPolicy keeps its ingress and the heat pump's egress.
+    networkPolicy:
+      allowDns: false
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 1
+      remediateLastFailure: false
+    cleanupOnFail: false

@@ -28,6 +28,9 @@ ansible/roles/relay_agent_vm/tests/test-converge-docker.sh. Pinned here:
   * the image check (files/relay-agent-vm-image-check.py) against a fake image root: a clean image passes, and
     each excluded package, unit, command, key or credential, and each missing part of the contract, fails it;
     it reads files only and never prints a file's content;
+  * the state of Ubuntu's archives (tasks/apt_snapshot.yml): the packages are upgraded to it with the kernel held, no step of the role names
+    a state or a source of its own, the finished image is held to none; and what the role's program says of the lists of packages
+    (files/relay-agent-vm-apt-snapshot.py) with stand-ins for python-apt;
   * the wiring: a dedicated playbook for a group that the estate inventory does not have, and site.yml does not
     carry the role; the role types no agent address (docs/network-plan.md allocates them).
 
@@ -97,6 +100,7 @@ A4_EXCLUDED_PACKAGES = ["openssh-server", "ttyd", "caddy", "cloudflared", "cloud
 PROGRAMS, SEARCH = VARS["relay_agent_vm_guest_programs"], VARS["relay_agent_vm_search_programs"]
 HUB_CA = VARS["relay_agent_vm_guest_site_content"]["hub-ca"]["path"]
 RECORD = VARS["relay_agent_vm_release_record"]
+BROWSER_PROFILE = "etc/apparmor.d/relay-agent-chromium"
 PRESET = "/usr/lib/systemd/system-preset/00-relay-guest.preset"
 CERTIFICATE = "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"
 sys.path[:0] = [str(ROOT / "scripts"), str(JOB_SCRIPT.parent), str(Path(__file__).parent)]  # for what the Job's driver imports, and the made-up release
@@ -112,6 +116,9 @@ try:
     _spec = importlib.util.spec_from_file_location("relay_agent_vm_base_image", ROLE / "tests/base-image-kernel.py")
     base_image = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(base_image)
+    _spec = importlib.util.spec_from_file_location("relay_agent_vm_apt_snapshot", ROLE / "files/relay-agent-vm-apt-snapshot.py")
+    snapshot = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(snapshot)
     if POSIX:
         _spec = importlib.util.spec_from_file_location("relay_agent_vm_probe_run", RUNNER)
         runner = importlib.util.module_from_spec(_spec)
@@ -239,7 +246,18 @@ def role_context(**over):
     context.update(relay_agent_vm_download_digests=DIGESTS, relay_agent_vm_rust=RUST)
     context["relay_agent_vm_tools"] = TOOLS
     context.update(over)
+    context["relay_agent_vm_browser_dirs"] = [env().from_string(d).render(**context) for d in context["relay_agent_vm_browser_dirs"]]
     return context
+
+
+def profile_attaches(text):
+    """The pattern of the paths that the one profile of an AppArmor file attaches to. There `*` is any characters but a slash,
+    `{a,b}` one of the two, `[0-9]` one character, and a variable one of its values."""
+    path, = re.findall(r"^profile \S+ (\S+) flags=\(unconfined\) \{$", text, re.M)
+    for name, words in re.findall(r"^(@\{\w+\}) = (.+)$", text, re.M):
+        path = path.replace(name, "{%s}" % ",".join(words.split()))
+    meaning = {"*": "[^/]*", "{": "(?:", ",": "|", "}": ")"}
+    return re.compile(r"\A" + re.sub(r"\[[^]]+\]|.", lambda m: meaning.get(m[0], m[0] if m[0][1:] else re.escape(m[0])), path) + r"\Z")
 
 
 class RoleShape(unittest.TestCase):
@@ -255,6 +273,9 @@ class RoleShape(unittest.TestCase):
         self.assertEqual(sorted(imported), on_disk)
         self.assertEqual(imported[:3], ["preflight.yml", "manifest.yml", "build_guard.yml"])
         self.assertEqual(imported[-2:], ["exclusions.yml", "checks.yml"])
+        # The upgrade: with nothing that starts by itself beside it, and before anything is installed.
+        at = imported.index("apt_snapshot.yml")
+        self.assertEqual(imported[at - 2:at + 2], ["build_guard.yml", "own_upgrades.yml", "apt_snapshot.yml", "packages.yml"])
 
     def test_preflight_and_manifest_run_on_every_tag(self):
         main = yaml.safe_load((ROLE / "tasks/main.yml").read_text(encoding="utf-8"))
@@ -275,6 +296,37 @@ class RoleShape(unittest.TestCase):
         self.assertTrue(guard[0] < min(installs) and max(installs) < guard[1])
         for i in guard:
             self.assertIn("always", tasks[i][0]["tags"] + tasks[i][1].get("tags", []))
+
+    def test_ubuntus_own_upgrades_are_over_before_the_first_install(self):
+        """Whoever upgrades holds apt's lock, and the build machine's own timers run. So on every tag, and in this order: no new one can
+        begin, the one that runs is waited for and not stopped, the units are off."""
+        main = yaml.safe_load((ROLE / "tasks/main.yml").read_text(encoding="utf-8"))
+        files = [entry["ansible.builtin.import_tasks"] for entry in main]
+        apt = {name for name, task in all_tasks() if module_of(task)[0] == "ansible.builtin.apt"}
+        own = files.index("own_upgrades.yml")
+        self.assertEqual(main[own]["tags"], ["always"])
+        self.assertLess(own, min(files.index(name) for name in apt if name in files))
+        look, stop, wait, mask = yaml.safe_load((ROLE / "tasks/own_upgrades.yml").read_text(encoding="utf-8"))
+        self.assertEqual(look["ansible.builtin.stat"], {"path": "/run/systemd/system"})
+        e = env()
+        e.tests["search"] = lambda value, pattern: re.search(pattern, value) is not None
+        e.filters["regex_replace"] = lambda value, pattern, text: re.sub(pattern, text, value)
+
+        def each(task):
+            return e.compile_expression(task["loop"].strip()[2:-2].strip())(**role_context())
+        for task, verb, units in ((stop, "stop", ["apt-daily.timer", "apt-daily-upgrade.timer"]),
+                                  (wait, "is-active", ["apt-daily.service", "apt-daily-upgrade.service"])):
+            self.assertEqual(task["ansible.builtin.command"]["argv"], ["systemctl", verb, "{{ item }}"])
+            self.assertEqual(each(task), units)
+            self.assertEqual(task["when"], look["register"] + ".stat.exists")  # a container has no systemd that runs
+        over, stops = e.compile_expression(wait["until"]), e.compile_expression(str(wait["failed_when"]))
+        # What `systemctl is-active` says of a unit of `Type=oneshot` while it works is `activating`. An upgrade that is not over at the
+        # end of the wait stops the build: `failed_when: false` would go on.
+        for said, ends in (("inactive", True), ("failed", True), ("activating", False), ("active", False), ("deactivating", False), ("", False)):
+            self.assertEqual((over(**{wait["register"]: {"stdout": said}}), stops(**{wait["register"]: {"stdout": said}})), (ends, not ends), said)
+        self.assertGreaterEqual(wait["retries"] * wait["delay"], 600)
+        self.assertEqual(mask["ansible.builtin.file"], {"src": "/dev/null", "dest": "/etc/systemd/system/{{ item }}", "state": "link"})
+        self.assertEqual(each(mask), VARS["relay_agent_vm_units_off"])
 
     def test_lf_line_endings(self):
         # A CRLF script or unit would not run on the machine it is copied to.
@@ -715,6 +767,81 @@ class Renders(unittest.TestCase):
         self.assertEqual(DEFAULTS["relay_agent_vm_npm_dir"], ".npm-global")
         self.assertEqual(DEFAULTS["relay_agent_vm_pi_root"], "/opt/qwen-pi")
 
+    def test_the_browser_profile_attaches_to_playwrights_chromium_and_to_nothing_beside_it(self):
+        text = render("apparmor-relay-agent-chromium.j2", **role_context())
+        attaches = profile_attaches(text)
+        caches = ["/home/relay/.cache/ms-playwright", "/run/relay/harness/.cache/ms-playwright"]
+        self.assertEqual(role_context()["relay_agent_vm_browser_dirs"], caches)
+        for cache in caches:
+            for browser in ("chromium-1260/chrome-linux64/chrome", "chromium_headless_shell-1260/chrome-headless-shell-linux64/chrome-headless-shell",
+                            "chromium-1148/chrome-linux/chrome", "chromium_headless_shell-1148/chrome-linux/headless_shell"):
+                self.assertRegex(cache + "/" + browser, attaches)
+            for other in ("chromium-1260/chrome-linux64/chrome_crashpad_handler", "chromium-1260/chrome", "chromium-1260/chrome-linux64/x/chrome",
+                          "chromium/chrome-linux64/chrome", "firefox-1589/firefox/firefox", "webkit-2413/pw_run.sh", "chrome"):
+                self.assertNotRegex(cache + "/" + other, attaches)
+        for path in ("/usr/bin/unshare", "/usr/bin/chrome", "/home/other/.cache/ms-playwright/chromium-1260/chrome-linux64/chrome",
+                     "/workspace/home/relay/.cache/ms-playwright/chromium-1260/chrome-linux64/chrome"):
+            self.assertNotRegex(path, attaches)
+        # The namespace is all it gives: no rule beside it, and Ubuntu's own switch is not touched.
+        body = text[text.index(" {\n") + 3:]
+        self.assertEqual([line.strip() for line in body.splitlines() if line.strip()], ["userns,", "include if exists <local/relay-agent-chromium>", "}"])
+        for path in role_files(".yml", ".j2"):
+            self.assertNotIn("apparmor_restrict_unprivileged_userns", "\n".join(code_lines(path)), path.name)
+
+    def test_the_browser_profile_is_refused_when_the_relay_user_cannot_use_docker(self):
+        tasks = yaml.safe_load((ROLE / "tasks/sandbox.yml").read_text(encoding="utf-8"))
+        at = next(i for i, t in enumerate(tasks) if t.get("ansible.builtin.template", {}).get("src") == "apparmor-relay-agent-chromium.j2")
+        # Right before the profile, so nothing of it is there when the role stops, and in every run: with nothing that skips it.
+        guard = tasks[at - 1]
+        self.assertEqual(sorted(guard), ["ansible.builtin.assert", "name"])
+        rule = guard["ansible.builtin.assert"]
+
+        def passes(**over):
+            return all(env().compile_expression(c, undefined_to_none=False)(**role_context(**over)) for c in rule["that"])
+
+        self.assertTrue(passes())
+        self.assertFalse(passes(relay_agent_vm_user_in_docker_group=False))
+        self.assertFalse(passes(relay_agent_vm_user_in_docker_group="no"))
+        self.assertIn("decided again", rule["fail_msg"])
+        # It is the setting that puts the user into the group.
+        group = next(t for name, t in all_tasks() if name == "docker.yml" and t.get("ansible.builtin.user", {}).get("groups") == "docker")
+        self.assertEqual([group["when"]], rule["that"])
+        sandbox, = [t for t in yaml.safe_load((ROLE / "tasks/main.yml").read_text(encoding="utf-8"))
+                    if t.get("ansible.builtin.import_tasks") == "sandbox.yml"]
+        self.assertNotIn("when", sandbox)
+
+    def test_the_browser_profile_is_tried_on_the_build_machines_kernel(self):
+        tasks = [t for name, t in all_tasks() if name == "sandbox.yml"]
+        profile = next(t for t in tasks if "ansible.builtin.template" in t)["ansible.builtin.template"]
+        self.assertEqual((profile["src"], profile["dest"]), ("apparmor-relay-agent-chromium.j2", "/" + BROWSER_PROFILE))
+        self.assertEqual(profile["validate"], "apparmor_parser --skip-kernel-load -Q %s")
+        loads = [t for t in tasks if str(t.get("ansible.builtin.command")).startswith("apparmor_parser -r ")]
+        self.assertEqual([t["ansible.builtin.command"].rpartition(" ")[2] for t in loads],
+                         ["/etc/apparmor.d/bwrap-userns", "/" + BROWSER_PROFILE])
+        for load in loads:  # Every time: a run that was stopped before it left the file, and the next one finds it unchanged.
+            self.assertEqual(load["when"], "relay_agent_vm_kernel_checks | bool")
+            self.assertRegex(load["changed_when"], r"^relay_agent_vm_\w+_apparmor is changed$")
+        block = next(t for t in yaml.safe_load((ROLE / "tasks/sandbox.yml").read_text(encoding="utf-8")) if "block" in t)
+        self.assertIn("relay_agent_vm_kernel_checks | bool", block["when"])
+        context = role_context()
+        context["relay_agent_vm_browser_check"] = env().from_string(block["vars"]["relay_agent_vm_browser_check"]).render(**context)
+        copy = next(t for t in block["block"] if "ansible.builtin.copy" in t)["ansible.builtin.copy"]
+        tried = [[env().from_string(a).render(**context) for a in t["ansible.builtin.command"]["argv"]]
+                 for t in block["block"] if "ansible.builtin.command" in t]
+        browser = env().from_string(copy["dest"]).render(**context)
+        self.assertRegex(browser, profile_attaches(render("apparmor-relay-agent-chromium.j2", **role_context())))
+        # Twice the same program with the same words, as the relay user without new privileges: only its path differs.
+        start = ["runuser", "-u", "relay", "--", "setpriv", "--no-new-privs"]
+        self.assertEqual(tried, [start + [program, "--user", "--map-root-user", "/bin/true"] for program in (browser, copy["src"])])
+        may, may_not = (t for t in block["block"] if "ansible.builtin.command" in t)
+        self.assertNotIn("failed_when", may)
+        for rc, stderr, failed in ((1, "unshare: write failed /proc/self/uid_map: Operation not permitted", False), (0, "", True), (127, "setpriv: not found", True)):
+            told = {may_not["register"]: {"rc": rc, "stderr": stderr}}
+            self.assertIs(env().compile_expression(may_not["failed_when"])(**told), failed, stderr)
+        # The image keeps no browser that is none.
+        gone = block["block"][-1]["ansible.builtin.file"]
+        self.assertEqual((gone["state"], env().from_string(gone["path"]).render(**context)), ("absent", browser[:-len("/chrome-linux64/chrome")]))
+
 
 class GuestContractInTheTasks(unittest.TestCase):
     def test_nothing_is_started(self):
@@ -725,7 +852,8 @@ class GuestContractInTheTasks(unittest.TestCase):
                 self.assertNotIn(module, ("ansible.builtin.service", "ansible.builtin.systemd", "ansible.builtin.systemd_service"))
                 argv = args.get("argv") or str(args.get("_raw") or args.get("cmd") or "").split()
                 if argv and argv[0] == "systemctl":
-                    self.assertEqual(argv[1], "enable")
+                    # One file asks about Ubuntu's own upgrades and stops their timers.
+                    self.assertIn(argv[1], ("enable", "is-active", "stop") if name == "own_upgrades.yml" else ("enable",))
                     self.assertNotIn("--now", argv)
 
     def test_nothing_is_formatted_or_mounted(self):
@@ -942,8 +1070,13 @@ class GuestContractInTheTasks(unittest.TestCase):
         used = set(re.findall(r"/usr/s?bin/[A-Za-z0-9._-]+", re.sub(r"\A#!.*\n", "", program)))
         self.assertTrue({"/usr/sbin/blkid", "/usr/sbin/wipefs", "/usr/sbin/mkfs.ext4"} <= used, used)
         self.assertEqual(sorted(used - {p["path"] for p in PROGRAMS}), [])
-        self.assertIn(":".join(VARS["relay_agent_vm_harness_program_dirs"]),
-                      (files / "opt/relay/runtime/vm-guest-launch.mjs").read_text(encoding="utf-8"))
+        launcher = (files / "opt/relay/runtime/vm-guest-launch.mjs").read_text(encoding="utf-8")
+        self.assertIn(":".join(VARS["relay_agent_vm_harness_program_dirs"]), launcher)
+        # A harness's browsers: in the user's own home when the launcher says so, and else below the home that it gives the harness.
+        own, below = "PLAYWRIGHT_BROWSERS_PATH" in launcher, "/.cache/ms-playwright"
+        home = DEFAULTS["relay_agent_vm_home"] if own else "/run/relay/harness"
+        self.assertIn('"%s"' % home, launcher)
+        self.assertIn(home + below, role_context()["relay_agent_vm_browser_dirs"])
         for unit in (files / "usr/lib/systemd/system").iterdir():
             for line in unit.read_text(encoding="utf-8").splitlines():
                 if line.startswith("User="):
@@ -1000,10 +1133,262 @@ class GuestContractInTheTasks(unittest.TestCase):
         self.assertTrue(base_image.address().startswith("https://cloud-images.ubuntu.com/releases/noble/release-"))
 
 
+STATE = "20261224T000000Z"
+
+
+def package(name, installed, *listed, source=None, phased=None, upgradable=None):
+    """A package as python-apt shows it: the version that is installed or None, and the ones that the lists have, the newest first. One of
+    them is of Ubuntu's noble-updates, and `phased` is its share, or it says its archive itself, and its origin when that is not Ubuntu."""
+    def version(number, archive, origin="Ubuntu"):
+        return types.SimpleNamespace(version=number, source_name=source or name, origins=[types.SimpleNamespace(archive=archive, origin=origin)],
+                                     policy_priority=100 if archive in ("now", "noble-backports") else 500,
+                                     record={} if phased is None or archive != "noble-updates" else {"Phased-Update-Percentage": str(phased)})
+    now = installed and version(installed, "now", "")
+    versions = [version(*((one, "noble-updates") if isinstance(one, str) else one)) for one in listed] + ([now] if now else [])
+    # apt's choice: the highest priority, and of those the newest.
+    newest = max(versions, key=lambda one: one.policy_priority) if versions else None
+    can = bool(now and newest.version != installed) if upgradable is None else upgradable
+    return types.SimpleNamespace(name=name, installed=now, versions=versions, candidate=newest, is_upgradable=can)
+
+
+class Lists(dict):
+    """python-apt's cache: the packages by name, and all of them one after the other."""
+    def __init__(self, *packages):
+        super().__init__((one.name, one) for one in packages)
+
+    def __iter__(self):
+        return iter(self.values())
+
+
+class AptSnapshot(unittest.TestCase):
+    """The packages of Ubuntu's image are brought to one state of Ubuntu's archives (tasks/apt_snapshot.yml). What apt itself does with
+    the setting is not shown here: the converge check has it (tests/converge/apt-snapshot.sh)."""
+
+    @staticmethod
+    def lists(state=STATE, *more):
+        def one(filename, origin, archive):
+            return types.SimpleNamespace(filename=filename, origin=origin, archive=archive)
+        site_, now = f"/var/lib/apt/lists/snapshot.ubuntu.com_ubuntu_{state}_dists_", one("/var/lib/dpkg/status", "", "now")
+        return [one(f"{site_}{suite}_{part}_binary-amd64_Packages", "Ubuntu", suite)
+                for suite in ("noble", "noble-updates", "noble-security") for part in ("main", "universe")] + [
+            one("/var/lib/apt/lists/download.docker.com_linux_ubuntu_dists_noble_stable_binary-amd64_Packages", "Docker", "noble"), now, *more]
+
+    def test_the_form_is_the_sites_and_none_changes_nothing(self):
+        self.assertEqual(DEFAULTS["relay_agent_vm_apt_snapshot"], job.NO_SNAPSHOT)
+        (check_form, without, block) = yaml.safe_load((ROLE / "tasks/apt_snapshot.yml").read_text(encoding="utf-8"))
+        e = env()
+        e.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
+        that = check_form["ansible.builtin.assert"]["that"]
+        for given in ("none", STATE, "", "None", "20261224", STATE[:-1], STATE + "Z", " " + STATE, "20261224T00:00:00Z", None, 20261224, "latest"):
+            fine = isinstance(given, str) and job.APT_SNAPSHOT.fullmatch(given) is not None
+            self.assertEqual(all(e.compile_expression(c)(relay_agent_vm_apt_snapshot=given) for c in that), fine, given)
+        # Every other step of the file is in one of two blocks, the one for `none` alone and the other for a state alone.
+        for one, runs in ((without, [True, False]), (block, [False, True])):
+            when = e.compile_expression(one["when"])
+            self.assertEqual([when(relay_agent_vm_apt_snapshot=given) for given in ("none", STATE)], runs)
+        modules = [module_of(task)[0].rpartition(".")[2] for task in without["block"]]
+        self.assertEqual(modules, ["command", "command", "stat", "assert"], "they only read")
+
+    def test_without_a_state_apt_has_to_go_by_none(self):
+        """An earlier boot of the build machine had a time and this one has none: what that boot told apt is of no use to this build, which
+        says `none`. The boot command takes the file away (test_relay_agent_vm_build_seed.py), and the role stops when a state is set."""
+        ask, search, look, stop = yaml.safe_load((ROLE / "tasks/apt_snapshot.yml").read_text(encoding="utf-8"))[1]["block"]
+        # As the build program asks it, of apt's whole configuration: the state, or nothing.
+        self.assertEqual(ask["ansible.builtin.command"]["argv"], ["apt-config", "dump", "--format", "%v", "APT::Snapshot"])
+        self.assertEqual(look["ansible.builtin.stat"]["path"], "{{ relay_agent_vm_apt_setting }}")
+        self.assertFalse([task["name"] for task in (ask, look, stop) if "failed_when" in task])
+        # grep's own exit status: 0 it found one, 1 it found none, 2 it could not look.
+        failed = env().compile_expression(search["failed_when"])
+        self.assertEqual([failed(**{search["register"]: {"rc": rc}}) for rc in (0, 1, 2)], [False, False, True])
+        for state, rc, there in ((state, rc, there) for state in ("", STATE) for rc in (0, 1) for there in (False, True)):
+            with self.subTest(state=state, rc=rc, there=there):
+                said = {ask["register"]: {"stdout": state}, search["register"]: {"rc": rc}, look["register"]: {"stat": {"exists": there}}}
+                self.assertEqual(all(env().compile_expression(c)(**said) for c in stop["ansible.builtin.assert"]["that"]),
+                                 state == "" and rc == 1 and not there)
+        setting = VARS["relay_agent_vm_apt_setting"]
+        said = env().from_string(stop["ansible.builtin.assert"]["fail_msg"]).render(relay_agent_vm_apt_setting=setting, **{
+            ask["register"]: {"stdout": STATE}, search["register"]: {"stdout_lines": ["/etc/apt/a", "/etc/apt/b"]},
+            look["register"]: {"stat": {"exists": False}}})
+        self.assertIn(f"Its configuration says '{STATE}'; sources that name one: '/etc/apt/a /etc/apt/b'; {setting} is not there", said)
+
+    @unittest.skipUnless(POSIX and shutil.which("grep"), "needs grep")
+    def test_a_state_that_a_source_names_is_found(self):
+        search = yaml.safe_load((ROLE / "tasks/apt_snapshot.yml").read_text(encoding="utf-8"))[1]["block"][1]
+        *command, where = search["ansible.builtin.command"]["argv"]
+        self.assertEqual(where, "/etc/apt")
+        ubuntu = "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble noble-updates\nComponents: main universe\n"
+        for file, text, found in (
+                ("sources.list.d/ubuntu.sources", ubuntu, False), ("sources.list.d/ubuntu.sources", ubuntu + f"Snapshot: {STATE}\n", True),
+                ("sources.list.d/ubuntu.sources", ubuntu + "Snapshot: enable\n", False),  # goes by apt's configuration, which is asked
+                ("sources.list.d/ubuntu.sources", ubuntu + f"# Snapshot: {STATE}\n", False),
+                ("sources.list", "deb http://archive.ubuntu.com/ubuntu noble main\n", False),
+                ("sources.list", f"deb [arch=amd64 snapshot={STATE}] http://archive.ubuntu.com/ubuntu noble main\n", True),
+                ("sources.list", f"deb https://snapshot.ubuntu.com/ubuntu/{STATE} noble main\n", True),
+                ("sources.list", f"# deb https://snapshot.ubuntu.com/ubuntu/{STATE} noble main\n", False)):
+            with self.subTest(file=file, text=text), tempfile.TemporaryDirectory() as scratch:
+                (Path(scratch) / "sources.list.d").mkdir()
+                (Path(scratch) / file).write_text(text, encoding="utf-8")
+                done = subprocess.run([*command, scratch], capture_output=True, text=True, timeout=60)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, f"{scratch}/{file}\n", "") if found else (1, "", ""))
+
+    def test_the_kernel_is_held_for_the_upgrade_and_not_after_it(self):
+        block = yaml.safe_load((ROLE / "tasks/apt_snapshot.yml").read_text(encoding="utf-8"))[2]["block"]
+        read, before, hold, apt, after, unhold = block
+        self.assertEqual(read["ansible.builtin.apt"], {"update_cache": True})  # no `cache_valid_time`: the lists may be of another state
+        # `apt-get upgrade --with-new-pkgs` in ansible's module: it takes no package away, and it may install one that a newer one needs.
+        self.assertEqual(apt["ansible.builtin.apt"], {"upgrade": "safe", "force_apt_get": True})
+        for task, verb in ((hold, "hold"), (unhold, "unhold")):
+            said = {before["register"]: {"stdout_lines": ["linux-virtual", "linux-image-virtual"]}}
+            self.assertEqual(expr(task["ansible.builtin.command"]["argv"], **said), ["apt-mark", verb, "linux-virtual", "linux-image-virtual"])
+            self.assertTrue(env().compile_expression(task["when"])(**said))
+            self.assertFalse(env().compile_expression(task["when"])(**{before["register"]: {"stdout_lines": []}}))
+        # The program is asked before and after, for the kernel that runs where the machine has one of its own.
+        for task, kernel, said in ((before, True, f"before {STATE} --kernel 6.8.0-155-generic"), (before, False, f"before {STATE}"),
+                                   (after, True, f"after {STATE}")):
+            script = task["ansible.builtin.script"]
+            self.assertEqual(script["executable"], "/usr/bin/python3")
+            self.assertEqual(env().from_string(script["cmd"]).render(
+                relay_agent_vm_apt_snapshot=STATE, relay_agent_vm_kernel_checks=kernel, ansible_facts={"kernel": "6.8.0-155-generic"}),
+                "relay-agent-vm-apt-snapshot.py " + said)
+            self.assertNotIn("failed_when", task)
+            self.assertNotIn("ignore_errors", task)
+        self.assertEqual(DEFAULTS["relay_agent_vm_kernel_extra_packages"], [snapshot.MODULES + "{{ ansible_facts['kernel'] }}"])
+
+    def test_no_step_goes_round_the_state(self):
+        """A state that a command names wins over the one that apt is set to, and so does a source of one's own. So no step of the role
+        names either for Ubuntu's archives, and apt is asked by nothing but ansible's module and the few commands that are listed here."""
+        with self.subTest(what="ansible's module"):
+            taken = set()
+            for name, task in all_tasks():
+                module, args = module_of(task)
+                self.assertNotIn(module, ("ansible.builtin.apt_repository", "ansible.builtin.package", "ansible.builtin.dpkg_selections"))
+                if module == "ansible.builtin.apt":
+                    taken |= set(args)
+                self.assertNotIn("environment", {key for key in task if "APT" in str(task[key])})
+            # Not among them: default_release, deb, dpkg_options, allow_downgrade, a source or an option of apt.
+            self.assertEqual(taken, {"name", "state", "update_cache", "cache_valid_time", "install_recommends", "purge", "upgrade", "force_apt_get"})
+        with self.subTest(what="sources"):
+            sources = [(name, module_of(task)[1]) for name, task in all_tasks() if module_of(task)[0] == "ansible.builtin.deb822_repository"]
+            self.assertEqual([name for name, _ in sources], ["apt_repo.yml"])
+            self.assertTrue(sources[0][1]["uris"].startswith("{{ relay_agent_vm_manifest.apt_repos[relay_agent_vm_repo].uri "))
+            for repo in VARS["relay_agent_vm_apt_keyrings"]:
+                self.assertNotIn("ubuntu.com", MANIFEST["apt_repos"][repo]["uri"])
+        with self.subTest(what="files"):
+            files = [p for p in role_files(".yml", ".j2", ".py", ".sh") if "tests" not in p.parts] + [ROOT / "ansible/relay-agent-vm-image.yml"]
+            named = [line.strip() for p in files for line in code_lines(p)
+                     if re.search(r"--snapshot|APT::|archive\.ubuntu\.com|security\.ubuntu\.com|sources\.list|APT_CONFIG", line)]
+            self.assertEqual(named, ['argv: [apt-config, dump, --format, "%v", APT::Snapshot]'], "the question, and nothing that sets it")
+            # The build program asks for the lists and for what apt is set to. The seed is the one place that sets it.
+            wrapper = "\n".join(code_lines(ROOT / "scripts/relay-agent-vm-build-guest.sh"))
+            self.assertEqual(re.findall(r"(?:apt-get|apt-config|apt|aptitude) [^;)]+", wrapper), [
+                "apt-config dump --format '%v' APT::Snapshot", 'apt-get update > "$LOG/apt-snapshot.log" 2>&1'])
+        with self.subTest(what="commands"):
+            asked = []
+            for _, task in all_tasks():
+                module, args = module_of(task)
+                if module in ("ansible.builtin.command", "ansible.builtin.shell", "ansible.builtin.raw"):
+                    text = json.dumps(args)
+                    asked += [task["name"]] if re.search(r"\b(apt|apt-get|apt-mark|aptitude|dpkg|snap)\b", text) else []
+            self.assertEqual(asked, ["Ask apt which state it goes by", "Look for a state in apt's sources",
+                                     "Hold the kernel", "Hold the kernel no longer"])
+
+    def test_nothing_restarts_the_units_of_the_build(self):
+        play, = yaml.safe_load(PLAYBOOK.read_text(encoding="utf-8"))
+        self.assertEqual(play["environment"], {"NEEDRESTART_SUSPEND": "1"})
+        for name, task in all_tasks():
+            self.assertNotIn("NEEDRESTART", str(task.get("environment")), name)
+
+    def test_the_finished_image_is_held_to_no_state(self):
+        setting = VARS["relay_agent_vm_apt_setting"]
+        self.assertIn(setting, VARS["relay_agent_vm_absent_paths"])
+        tasks = yaml.safe_load((ROLE / "tasks/checks.yml").read_text(encoding="utf-8"))
+        at = next(i for i, t in enumerate(tasks) if (t.get("ansible.builtin.file") or {}).get("path") == "{{ relay_agent_vm_apt_setting }}")
+        self.assertEqual((tasks[at]["ansible.builtin.file"]["state"], tasks[at]["tags"]), ("absent", ["always"]))
+        self.assertLess(at, next(i for i, t in enumerate(tasks) if t["name"] == "Run the image check"))
+        self.assertFalse([t["name"] for t in tasks if module_of(t)[0] == "ansible.builtin.apt"])
+
+    def test_before_the_upgrade(self):
+        kernel = "6.8.0-155-generic"
+        meta = [package(name, "6.8.0-155.155", "6.8.0-163.163", source="linux-meta") for name in ("linux-virtual", "linux-image-virtual")]
+        cache = Lists(package("bash", "5.2-1", "5.2-2"), package("linux-libc-dev", "6.8.0-155.155", "6.8.0-163.163", source="linux"),
+                      package("linux-image-generic", None, "6.8.0-163.163", source="linux-meta"),
+                      package("linux-headers-aws", "6.8.0-1", source="linux-meta-aws"), *meta, package(snapshot.MODULES + kernel, None, "6.8.0-155.155"))
+
+        def said(files, kernel_=kernel, have=cache):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                problem = snapshot.before(have, files, STATE, kernel_)
+            return problem, out.getvalue().splitlines()  # as ansible's `script` makes its stdout_lines
+        # The metapackages that are installed, and no other package that is built from the kernel's source.
+        self.assertEqual(said(self.lists()), (None, ["linux-headers-aws", "linux-image-virtual", "linux-virtual"]))
+        self.assertEqual(said(self.lists(), None)[0], None)
+        # A machine without any, a container for example: nothing, and not one empty line, which would be held as a name.
+        self.assertEqual(said(self.lists(), None, Lists(package("bash", "5.2-1", "5.2-2"))), (None, []))
+        problem, out = said(self.lists(), "6.8.0-1-generic")
+        self.assertIn(f"the state {STATE} has no linux-modules-extra-6.8.0-1-generic, the modules of the kernel of the Ubuntu image", problem)
+        self.assertEqual(out, [], "nothing to hold is said beside a problem")
+        gone = Lists(package(snapshot.MODULES + kernel, None))  # apt still knows the name, and no list has it
+        self.assertIn("has no linux-modules-extra-", said(self.lists(), have=gone)[0])
+        # No list, one of today's archives, one of another state.
+        self.assertIn("snapshot.ubuntu.com did not answer for " + STATE, said([f for f in self.lists() if f.origin != "Ubuntu"])[0])
+        live = types.SimpleNamespace(filename="/var/lib/apt/lists/security.ubuntu.com_ubuntu_dists_noble-security_main_binary-amd64_Packages",
+                                     origin="Ubuntu", archive="noble-security")
+        self.assertEqual(said(self.lists(STATE, live))[0], f"apt has lists that are not of the state {STATE} but from security.ubuntu.com_ubuntu")
+        self.assertIn("but from snapshot.ubuntu.com_ubuntu_20261225T000000Z", said(self.lists("20261225T000000Z"))[0])
+
+    def test_after_the_upgrade(self):
+        def compare(one, other):
+            return (one > other) - (one < other)
+
+        def said(*packages, files=None):
+            return snapshot.after(Lists(*packages), files or self.lists(), STATE, compare)
+        kernel = package("linux-virtual", "6.8.0-155.155", "6.8.0-163.163", source="linux-meta")
+        fine = [package("bash", "5.2-2", "5.2-2"), kernel, package("hello", None, "2.10"),
+                package("linux-image-6.8.0-155-generic", "6.8.0-155.155"),  # no list has it any more: Ubuntu takes a replaced kernel away
+                package("docker-ce", "5:28.1", ("5:28.1", "noble", "Docker"))]
+        self.assertIsNone(said(*fine))
+        self.assertIsNone(said(*fine, package("apport", "2.28-1", "2.28-2", phased=30)), "Ubuntu is still handing it out")
+        self.assertIn("left packages behind that are not the kernel's: apport", said(*fine, package("apport", "2.28-1", "2.28-2", phased=100)))
+        self.assertIn("left packages behind that are not the kernel's: openssl", said(*fine, package("openssl", "3.0-1", "3.0-2")))
+        # A phased version may lie above a security update. The package is behind while it has neither, and not once it has one of them.
+        both = ("3.45-2.3", ("3.45-2.2", "noble-security"))
+        self.assertIn("left packages behind that are not the kernel's: libsqlite3-0",
+                      said(*fine, package("libsqlite3-0", "3.45-2", *both, phased=10)))
+        for has in ("3.45-2.2", "3.45-2.3"):
+            self.assertIsNone(said(*fine, package("libsqlite3-0", has, *both, phased=10)), has)
+        # What only noble-backports has is for whoever asks for it by name.
+        self.assertIsNone(said(*fine, package("curl", "8.5-1", ("8.9-1", "noble-backports"), "8.5-1")))
+        self.assertIsNone(said(*fine, package("curl", "8.5-1", ("8.9-1", "noble-backports"), "8.5-2", phased=30)))
+        self.assertIn("these packages are newer than the state 20261224T000000Z, so they are from somewhere else: openssl",
+                      said(*fine, package("openssl", "3.0-3", "3.0-2", "3.0-1", upgradable=False)))
+        many = [package(f"p{n}", "1", "2") for n in range(10)]
+        self.assertTrue(said(*many).endswith("p0, p1, p2, p3, p4, p5, p6, p7 and 2 more"))
+        self.assertIn("20261225T000000Z", said(*fine, files=self.lists("20261225T000000Z")))
+        # Other sources go by no state of Ubuntu's. What they list is no finding by itself ...
+        docker, node = ("noble", "Docker"), ("nodistro", ". nodistro")
+        for what, other in (("a newer version of it waits there", package("docker-ce", "5:28.1", ("5:28.2", *docker), ("5:28.1", *docker))),
+                            ("Ubuntu lists it older", package("nodejs", "22.21", ("22.21", *node), "18.19")),
+                            ("both", package("nodejs", "22.21", ("22.22", *node), ("22.21", *node), "18.19")),
+                            ("Ubuntu does not list it", package("docker-ce", "5:28.3", ("5:28.2", *docker), upgradable=False))):
+            with self.subTest(what=what):
+                self.assertIsNone(said(*fine, other))
+        # ... and it hides none. apt's candidate is the other source's, newer than Ubuntu's and of the same priority. The upgrade has taken
+        # it, and then nothing is left behind; or it has not, and then the package is older than Ubuntu's version of the state.
+        taken, left = (package("containerd", has, ("1.7-9", *docker), "1.7-2") for has in ("1.7-9", "1.7-1"))
+        self.assertEqual([(one.candidate.version, one.candidate.policy_priority, one.is_upgradable) for one in (taken, left)],
+                         [("1.7-9", 500, False), ("1.7-9", 500, True)])
+        self.assertIsNone(said(*fine, taken))
+        self.assertIn("left packages behind that are not the kernel's: containerd", said(*fine, left))
+        # Nor one that is newer than the state.
+        self.assertIn("newer than the state 20261224T000000Z, so they are from somewhere else: containerd",
+                      said(*fine, package("containerd", "1.7-3", ("1.7-9", *docker), "1.7-2")))
+
+
 def settings(**over):
     c = {
         "excluded_packages": VARS["relay_agent_vm_excluded_packages"],
         "excluded_units": VARS["relay_agent_vm_excluded_units"],
+        "units_off": VARS["relay_agent_vm_units_off"],
         "excluded_commands": VARS["relay_agent_vm_excluded_commands"],
         "excluded_users": VARS["relay_agent_vm_excluded_users"],
         "excluded_home_paths": VARS["relay_agent_vm_excluded_home_paths"],
@@ -1033,6 +1418,7 @@ def settings(**over):
         "harness_programs": VARS["relay_agent_vm_harness_programs"] + [p["name"] for p in SEARCH],
         "search_programs": SEARCH,
         "harness_program_dirs": VARS["relay_agent_vm_harness_program_dirs"],
+        "browser_dirs": role_context()["relay_agent_vm_browser_dirs"],
     }
     c.update(over)
     return c
@@ -1104,6 +1490,9 @@ class FakeImage:
         self.write("home/relay/.npmrc", "prefix=/home/relay/.npm-global\n")
         self.write("usr/lib/systemd/system/docker.service", "[Unit]\n")
         self.enable("docker.service", "/usr/lib/systemd/system/")
+        for unit in VARS["relay_agent_vm_units_off"]:  # the package's file, and the mask before it
+            self.write("usr/lib/systemd/system/" + unit, "[Unit]\n")
+            self.link("etc/systemd/system/" + unit, "/dev/null")
         self.write("etc/docker/daemon.json", json.dumps({
             "data-root": "/cache/docker", "default-address-pools": [{"base": "10.251.0.0/16", "size": 24}]}))
         # Plan D13, each file as the role's own template renders it.
@@ -1129,6 +1518,7 @@ class FakeImage:
                    '  TAG+="systemd", ENV{SYSTEMD_WANTS}="qemu-guest-agent.service"\n')
         self.write("etc/sysctl.d/99-kernel-panic.conf", "# managed\nkernel.panic=10\nkernel.panic_on_oops=0\n")
         self.write("etc/apparmor.d/bwrap-userns", "profile\n")
+        self.write(BROWSER_PROFILE, render("apparmor-relay-agent-chromium.j2", **context))
         self.write("etc/machine-id", "0123456789abcdef0123456789abcdef\n")
         self.write("usr/lib/systemd/system-preset/90-systemd.preset", "enable getty@.service\ndisable *\n")
 
@@ -1267,6 +1657,31 @@ class ImageCheck(unittest.TestCase):
         self.image.remove("var/lib/dpkg/status")
         self.fails("packages")
 
+    def test_no_package_is_on_hold(self):
+        """The role holds the kernel's metapackages for its upgrade. One that it did not release would stay behind at every later upgrade in
+        an agent VM, and so would any other that the base image holds. The last word of dpkg's status says nothing of it."""
+        def also(*rows):
+            self.image.write("var/lib/dpkg/status", DPKG_OK + "".join("\nPackage: %s\nStatus: %s\nVersion: 1\n" % row for row in rows))
+        self.assertIn("ok    no package on hold", self.image.run()[2])
+        also(("linux-image-virtual", "hold ok installed"))
+        self.assertIn("every upgrade passes over it", self.fails("package linux-image-virtual not on hold"))
+        also(("bash", "hold ok installed"), ("linux-image-virtual", "install ok installed"))
+        self.fails("package bash not on hold")
+        also(("curl", "hold ok not-installed"))
+        self.fails("package curl not on hold")
+        # One that has to be there, and is: it is on hold all the same.
+        self.image.write("var/lib/dpkg/status", DPKG_OK.replace("Package: docker-ce\nStatus: install", "Package: docker-ce\nStatus: hold"))
+        self.fails("package docker-ce not on hold")
+        # Each by its name, which is all that the build program hands on. One that is installed for two architectures is one.
+        also(*[(name, "hold ok installed") for name in ("libc6", "bash", "libc6")])
+        out = io.StringIO()
+        config = check.load_config(str(self.image.root / "config.json"))
+        config["release"] = check.load_release(str(self.image.root), config)
+        self.assertEqual(check.run(str(self.image.root), config, out=out, names=True), 1)
+        self.assertEqual(out.getvalue(), "package bash not on hold\npackage libc6 not on hold\n")
+        also(("bash", "install ok installed"), ("curl", "deinstall ok config-files"))
+        self.assertEqual(self.image.run()[0], 0)
+
     def test_an_excluded_unit_fails_wherever_it_is(self):
         for where in check.UNIT_DIRS:
             for unit in ("ssh.service", "ssh.socket", "ttyd.service", "caddy.service", "cloudflared.service",
@@ -1275,6 +1690,28 @@ class ImageCheck(unittest.TestCase):
                     path = self.image.write("%s/%s" % (where, unit), "[Unit]\n")
                     self.fails("no unit " + unit)
                     path.unlink()
+
+    def test_a_unit_of_ubuntus_own_upgrades_that_is_on_fails(self):
+        """The packages and the kernel stay as the image has them until somebody in the VM changes them."""
+        units = VARS["relay_agent_vm_units_off"]
+        self.assertEqual(sorted(units), ["apt-daily-upgrade.service", "apt-daily-upgrade.timer", "apt-daily.service", "apt-daily.timer",
+                                         "unattended-upgrades.service"])
+        for unit in units:
+            with self.subTest(unit=unit):
+                mask, packaged = "etc/systemd/system/" + unit, "usr/lib/systemd/system/" + unit
+                self.image.remove(mask)
+                self.fails("unit %s is off: /%s is no link to /dev/null" % (unit, packaged))
+                self.image.link(mask, "/" + packaged)
+                self.fails("unit %s is off: /%s is no link to /dev/null" % (unit, mask))
+                self.image.remove(mask)
+                self.image.remove(packaged)
+                self.fails("unit %s is off: nothing masks it" % unit)
+                self.image.link(mask, "/dev/null")
+                self.assertEqual(self.image.run()[1], [])
+                # systemd takes the first file of a name, and this directory comes before the mask's.
+                self.image.write("etc/systemd/system.control/" + unit, "[Unit]\n")
+                self.fails("unit %s is off: /etc/systemd/system.control/%s is no link to /dev/null" % (unit, unit))
+                self.image.remove("etc/systemd/system.control/" + unit)
 
     def test_an_excluded_command_fails(self):
         for command in VARS["relay_agent_vm_excluded_commands"]:
@@ -1499,6 +1936,34 @@ class ImageCheck(unittest.TestCase):
         self.image.write("usr/lib/systemd/system/qemu-guest-agent.service", "[Unit]\n")
         self.image.write("usr/sbin/policy-rc.d", "#!/bin/sh\nexit 101\n")
         self.fails("no leftover build guard")
+
+    def test_the_browser_profile(self):
+        """The file is there, allows the namespace, is for each directory that Playwright puts a browser in, and has no line but its own."""
+        name = "relay-agent-chromium AppArmor profile"
+        text = (self.image.root / BROWSER_PROFILE).read_text(encoding="utf-8")
+        for broken, said in ((text.replace("  userns,\n", ""), "does not allow a user namespace"),
+                             (text.replace("  userns,\n", "  # userns,\n"), "does not allow a user namespace"),
+                             (text.replace("/home/relay/.cache/ms-playwright ", ""), "does not name /home/relay/.cache/ms-playwright"),
+                             (text.replace(" /run/relay/harness/", " /run/relay/"), "does not name /run/relay/harness/.cache/ms-playwright"),
+                             (text.replace("@{relay_browsers} =", "# @{relay_browsers} ="), "does not name /home/relay"), ("", "does not allow"),
+                             (text.replace(" @{relay_browsers}/chromium", " /usr/bin/chromium"), "writes: profile relay-agent-chromium /usr/bin/chromium"),
+                             (text.replace(" @{relay_browsers}/chromium", " @{relay_browsers}/firefox"), "writes: profile relay-agent-chromium @{relay_browsers}/firefox"),
+                             (text + "\nprofile other /usr/bin/unshare flags=(unconfined) {\n  userns,\n}\n", "writes: profile other /usr/bin/unshare"),
+                             (text + "\n/usr/bin/unshare flags=(unconfined) {\n  userns,\n}\n", "writes: /usr/bin/unshare"),
+                             (text + "\n/usr/bin/unshare flags=(unconfined) {userns,}\n", "writes: /usr/bin/unshare"),
+                             (text.replace("@{relay_browsers} = ", "@{relay_browsers} = /usr/bin "), "writes: @{relay_browsers} = /usr/bin "),
+                             (text.replace("\nprofile ", "\n@{relay_browsers} += /usr/bin\nprofile "), "writes: @{relay_browsers} += /usr/bin"),
+                             (text.replace("-[0-9]*/chrome*-linux*/{chrome,chrome-headless-shell,headless_shell} ", "*/** "), "_shell}*/** flags"),
+                             (text.replace("\nprofile ", "\ninclude <local/more>\nprofile "), "writes: include <local/more>"),
+                             (text.replace("\nprofile ", "\n  #include <local/more>\nprofile "), "writes: #include <local/more>"),
+                             (text + "}\n", "a line is missing, or not in its place"),
+                             (text.replace("abi <abi/4.0>,\n", ""), "a line is missing, or not in its place")):
+            with self.subTest(said=said):
+                self.assertNotEqual(broken, text)
+                self.image.write(BROWSER_PROFILE, broken)
+                self.assertIn(said, self.fails(name))
+        self.image.remove(BROWSER_PROFILE)
+        self.assertIn("no /" + BROWSER_PROFILE, self.fails(name))
 
     def test_something_starts_the_guest_agent(self):
         """No link enables it. Its package's udev rule does it, so the image needs that rule, and nothing may stand before it."""
@@ -2840,6 +3305,17 @@ class Wiring(unittest.TestCase):
         run_line = text[text.index("docker run"):]
         for flag in ("--privileged", "--cap-add", "--network host", "--pid", "docker.sock"):
             self.assertNotIn(flag, run_line)
+
+    def test_the_runbooks_commands_have_options_that_the_image_check_knows(self):
+        """Each command goes to the program's own `main`: an option that it does not know ends there, before any settings are read."""
+        runbook = (ROOT / "docs/runbooks/relay-agent-vm-image.md").read_text(encoding="utf-8")
+        commands = re.findall(r"(?m)^ *relay-agent-vm-image-check( .*)?$", runbook.replace("<mount>", "/mnt"))
+        self.assertTrue(commands)
+        for command in commands:
+            with self.subTest(command=command), mock.patch.object(check, "load_config", side_effect=check.ConfigError("no image here")) as asked:
+                with contextlib.suppress(SystemExit):
+                    quiet_main(shlex.split(command))
+                asked.assert_called_once()
 
 
 if __name__ == "__main__":

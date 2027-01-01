@@ -74,8 +74,8 @@ edge_default: tunnel
 # Emergency switch: true sends every public host back to the tunnel, whatever its own pin.
 force_tunnel: false
 # C2's edge cutover: the VIP on the Infra VLAN (MetalLB pool edge-infra, Service edge-proxy-infra). The Home one,
-# 192.168.0.51 (edge-proxy), is announced only by the control planes still in Home: it answers until S4 (the last
-# control plane leaves Home), then goes dark; its Service goes in the cleanup.
+# 192.168.0.51 (edge-proxy), is announced only by control planes in Home, and since S4 there is none; its Service goes in
+# a change of its own.
 vip: 192.168.2.51
 tunnel_id: f93d9a6a-5172-43d3-8bef-13460ea7607b
 # Source trust is the TCP peer, never a forwarded header, in tiers (standard 5.3):
@@ -162,15 +162,8 @@ cluster_sources:
 # never one agent, so nothing may ban, rate-limit or authorize by it. (Relay and the router still limit by it: an open
 # item for the first agent VM, docs/runbooks/relay-agent-vm-edge-tier.md.)
 agent_sources:
-  # The Home addresses: each host's own traffic until it moves to Infra (C2), and the SNAT address of its agent VNet
-  # until relay's host release after the last move re-points it.
-  - 192.168.0.2/32  # ai-node1
-  - 192.168.0.3/32  # ai-node2
-  - 192.168.0.4/32  # ai-node3
-  # C2 (docs/runbooks/infra-zone-move.md): the same hosts' Infra addresses (VLAN 2, same host numbers), beside the Home
-  # ones while the hosts move one bundle at a time. Each host's own traffic arrives from its 192.168.2.N once it has
-  # moved; the SNAT address of its agent VNet after relay's host release. Each is in trusted_sources.exclude. The three
-  # Home addresses go in the cleanup after that release.
+  # The hosts' addresses on Infra (VLAN 2): of each host's own traffic, and of what its agent VNet sends (SNAT,
+  # relay_agent_lan_address in inventory/hosts.yml).
   - 192.168.2.2/32  # ai-node1
   - 192.168.2.3/32  # ai-node2
   - 192.168.2.4/32  # ai-node3
@@ -255,14 +248,16 @@ hosts:
   id:
     exposure: public
     edge: default
-    auth: native # Keycloak; only the relay and llm-router realms and the static resources
+    auth: native # Keycloak; only the relay, llm-router and nibe realms and the static resources
     access_gated: false
     lan_dns: true
     backend: { url: "http://keycloak.keycloak.svc.cluster.local:80" }
     uri_guard: true
+    # The same allowlist, in the same order, as cloudflared's id.chifor.me rules (apps/edge/cloudflared.yaml).
     routes:
       - { match: { path_regexp: "^/realms/relay(/|$)" }, to: default }
       - { match: { path_regexp: "^/realms/llm-router(/|$)" }, to: default }
+      - { match: { path_regexp: "^/realms/nibe(/|$)" }, to: default }
       - { match: { path_regexp: "^/resources/" }, to: default }
     routes_default: "404"
     smoke: { status: 404 }
@@ -349,6 +344,27 @@ hosts:
     # No Host override: pi-web refuses API requests whose Host is not in PI_WEB_ALLOWED_HOSTS (pi.chifor.me).
     backend: { url: "http://pi-web.pi-web.svc.cluster.local:80" }
     smoke: { status: 302, location_contains: "sso.chifor.me" }
+  # The NIBE S1155 heat-pump web app (cchifor/nibe; clusters/ai/nibe.yaml). Owner decisions 2026-12-31: public behind
+  # Cloudflare, and its OWN login: Keycloak OIDC at id.chifor.me/realms/nibe (roles admin and viewer, Authorization Code
+  # + PKCE, HttpOnly sessions; apps/keycloak/realm-nibe.json), no Authelia. Access (access.tf `nibe`) stays in front,
+  # as for proxmox. cloudflared sends it to this proxy's TUNNEL listener, not to the Service, and the nibe pods admit
+  # the proxy alone (infrastructure/nibe-operator/ingress-edge-proxy-only.yaml), as defence in depth. Anonymous `/` is
+  # the app's SPA with its login page; /auth/login redirects to the realm.
+  nibe:
+    exposure: public
+    edge: tunnel
+    auth: native # the app's own Keycloak login (realm nibe)
+    access_gated: true
+    lan_dns: false
+    backend: { url: "http://nibe.nibe.svc.cluster.local:80" }
+    # 502 is the edge's own answer while the app's release is suspended (clusters/ai/nibe.yaml): no Service exists yet.
+    # The activation PR (the one that resumes the Kustomization nibe) sets the app's answers instead:
+    #   - { path: /, status: 200 }
+    #   - { path: /auth/login, status: 303, location_contains: "https://id.chifor.me/realms/nibe/protocol/openid-connect/auth" }
+    # scripts/tests/test_nibe_manifests.py (Edge) holds this list to the Kustomization's suspend.
+    smoke:
+      - { path: /, status: 502 }
+      - { path: /auth/login, status: 502 }
   k8s:
     exposure: public
     edge: tunnel
@@ -533,6 +549,16 @@ hosts:
     lan_dns: true # LAN smoke passed 2026-11-27 08:00Z (303 -> /login via the VIP, admin tier)
     backend: { url: "http://specpulse.specpulse.svc.cluster.local:8000" }
     smoke: { status: 303, location_contains: "/login" } # anonymous / redirects to the sign-in page
+
+  # ---- private LAN admin preview, Authelia admins only --------------------
+  tracerig:
+    exposure: private
+    auth: authelia
+    authelia_group: admins
+    access_gated: false
+    lan_dns: false
+    backend: { url: "http://tracerig.tracerig.svc.cluster.local:80" }
+    smoke: { status: 302, location_contains: "sso.chifor.me" }
 
   # ---- private, zone sandbox.chifor.me: the Workbricks cell c1's Apps (the router decides what it serves) --------
   # Every <label>.c1.sandbox.chifor.me (cell c1's APPS_DOMAIN; the router serves one label under it) goes straight to

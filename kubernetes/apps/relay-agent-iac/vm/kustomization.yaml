@@ -79,6 +79,11 @@ replacements:
       - select: { kind: Terraform, name: relay-agent-template }
         fieldPaths:
           - spec.vars.[name=image_file_name].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.apt_snapshot }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=apt_snapshot].value
   - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.source_commit }
     targets:
       - select: { kind: Terraform, name: relay-agent-template }

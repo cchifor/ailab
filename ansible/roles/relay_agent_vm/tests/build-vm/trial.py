@@ -4,7 +4,8 @@
 
 What is real here: the pinned cloud image, booted by QEMU with its own kernel; cloud-init, with the seed role's own
 user-data; the build program and the role of the commit under test; the pinned relay release on the disk where the build
-looks for it; the guest agent of Ubuntu's package. And the other side: the image-build Job's own `attend_build`
+looks for it, with the time of Ubuntu's snapshot archive as its serial when the commit's site.yaml names one, and then the packages
+from that archive; the guest agent of Ubuntu's package. And the other side: the image-build Job's own `attend_build`
 (kubernetes/apps/relay-agent-jobs/relay_agent_vm_job.py) starts the machine, reads the verdict, writes the acknowledgement
 and waits for the sealed image and the power-off. It asks `Machine` below, which speaks to the guest agent's socket and to
 QEMU, instead of the Proxmox API.
@@ -42,8 +43,13 @@ REPO = HERE / "repo"
 GIT_HOST, GIT_PORT, URL = "10.0.2.2", 9418, "https://mirror.example.invalid/ailab.git"
 CORES, MEMORY_MIB = 4, 6144
 BUILD_SECONDS, CLONE_SECONDS = 2400, 300
-MAC = "bc:24:11:00:00:01"
+MAC, CLONE_MAC = "bc:24:11:00:00:01", "bc:24:11:00:00:02"  # a clone gets a card with an address of its own
 LOGS = "/var/log/relay-agent-vm-build/"
+CHECK_SETTINGS = "/usr/local/lib/relay-agent-vm/image-check.json"  # the role's lists, as the image has them
+# The kernel's list of the AppArmor profiles that are loaded, each with its mode, and those of the role (tasks/sandbox.yml). The browser's
+# has `flags=(unconfined)`, and that is the mode the kernel lists it with.
+LOADED_PROFILES = "/sys/kernel/security/apparmor/profiles"
+PROFILES = ("bwrap-userns (enforce)", "unpriv_bwrap (enforce)", "relay-agent-chromium (unconfined)")
 SYSTEMCTL = ("/usr/bin/systemctl", "--no-pager")
 BEGAN = time.monotonic()
 
@@ -213,20 +219,21 @@ class Watch:
 
 def command(name, root, extra):
     """QEMU as Proxmox starts it for this VM, as far as the guest can see it: the disks' names, the agent's channel, a virtio NIC."""
-    def disk(number, path, form):
+    def disk(number, path, form, serial=None):
         return ("-device", f"virtio-scsi-pci,id=virtioscsi{number}",
                 "-drive", f"file={path},if=none,id=drive-scsi{number},format={form},cache=unsafe,discard=on,detect-zeroes=unmap",
                 "-device", f"scsi-hd,bus=virtioscsi{number}.0,channel=0,scsi-id=0,lun={number},drive=drive-scsi{number},"
-                           f"id=scsi{number},device_id=drive-scsi{number}" + (",bootindex=100" if number == 0 else ""))
+                           f"id=scsi{number},device_id=drive-scsi{number}" + (",bootindex=100" if number == 0 else "")
+                           + (f",serial={serial}" if serial else ""))
 
     argv = ["qemu-system-x86_64", "-name", name, "-machine", "pc,accel=kvm", "-cpu", "host", "-smp", CORES, "-m", MEMORY_MIB,
             "-display", "none", "-monitor", "none", "-serial", f"file:{HERE / name}.console.log", "-no-reboot",
             "-chardev", f"socket,path={HERE / name}.qga,server=on,wait=off,id=qga0", "-device", "virtio-serial,id=qga0",
             "-device", "virtserialport,chardev=qga0,name=org.qemu.guest_agent.0", "-device", "virtio-balloon-pci",
-            "-netdev", "user,id=net0,ipv6=off", "-device", f"virtio-net-pci,netdev=net0,mac={MAC},romfile=",
+            "-netdev", "user,id=net0,ipv6=off", "-device", f"virtio-net-pci,netdev=net0,mac={extra.get('mac', MAC)},romfile=",
             *disk(0, root, "qcow2")]
-    for number, path, form in extra.get("disks", ()):
-        argv += disk(number, path, form)
+    for one in extra.get("disks", ()):
+        argv += disk(*one)
     if "seed" in extra:
         argv += ["-drive", f"file={extra['seed']},if=none,id=drive-ide2,media=cdrom,format=raw", "-device", "ide-cd,bus=ide.1,unit=0,drive=drive-ide2"]
     return argv
@@ -321,7 +328,7 @@ def tell_why(machine, sealing=False):
     shown("the container's memory: oom_kill has to be 0", file_text("/sys/fs/cgroup/memory.events"))
     try:
         agent.ask("guest-ping")
-        for log in ("pins", "relay", "role", "image-check", "tools-parity"):
+        for log in ("apt-snapshot", "pins", "relay", "role", "image-check", "tools-parity"):
             try:
                 text = agent.read(f"{LOGS}{log}.log")[0]
             except GuestError:
@@ -352,10 +359,11 @@ def told(job, problem):
     return "".join(traceback.format_exception(problem)).rstrip()
 
 
-def build(job, settings, commit, disks, drive, root):
-    """The build, as the Job attends it. -> (whether it is sealed and off, the build machine's own id)."""
-    facts = {"step": None, "machine-id": None}
-    agent = Agent(HERE / "build.qga")
+def build(job, settings, commit, snapshot, disks, drive, root):
+    """The build, as the Job attends it: it takes no image whose packages are of another state of Ubuntu's archives than SNAPSHOT.
+    -> (whether it is sealed and off, the build machine's own id)."""
+    facts = {"step": None, "machine-id": None, "console": None}
+    agent, console = Agent(HERE / "build.qga"), HERE / "build.console.log"
 
     def seen(path, content):
         try:
@@ -364,6 +372,8 @@ def build(job, settings, commit, disks, drive, root):
             return
         if step != facts["step"]:
             facts["step"] = step
+            if step == job.SEALED:
+                facts["console"] = len(file_text(console))  # what comes after this is the machine's end
             say(f"the build is at: {step}")
         if facts["machine-id"] is None:
             facts["machine-id"] = agent.read("/etc/machine-id")[0].strip()
@@ -372,10 +382,17 @@ def build(job, settings, commit, disks, drive, root):
     section = {**settings["build"], "deadline_seconds": BUILD_SECONDS, "poll_seconds": 5}
     vm_config = machine.request("GET", "config")
     try:
-        result = job.attend_build({}, section, machine, 1, vm_config, Watch(5), commit, "", "", False, lambda: None)
+        result = job.attend_build({}, section, machine, 1, vm_config, Watch(5), commit, snapshot, "", "", False, lambda: None)
         word, rest = job.build_state(machine.request("GET", "config"))
-        if machine.runs() or word != job.SEALED or rest != f"{result['manifest_sha256']}:{result['relay_commit']}":
-            say("FAIL: the Job ended its watch, and the machine is not sealed and off")
+        # QEMU ends with 0 when the guest switched itself off, and with `-no-reboot` also when it started again or its kernel panicked. So the
+        # kernel's own line is asked for too, `reboot: Power down`. The kernel writes it at its highest level, which no log level holds back,
+        # and Ubuntu's cloud images have the serial port as a console. The build changes neither. Without that console this is red.
+        code = machine.process.poll()
+        ends = [] if facts["console"] is None else re.findall(r"(?m)\] reboot: (.+?)\s*$", file_text(console)[facts["console"]:])
+        if code != 0 or ends != ["Power down"] or word != job.SEALED or rest != f"{result['manifest_sha256']}:{result['relay_commit']}":
+            say(f"FAIL: the machine is not sealed and off by itself: QEMU {'still runs' if code is None else f'ended with {code}'}, and the "
+                f"kernel's last word on the console is: {', '.join(ends) or 'none'}")
+            tell_why(machine)
             return False, facts["machine-id"]
         say(f"PASS: sealed and off; {result['image_check_summary']}; {result['tools_parity_summary']}")
         return True, facts["machine-id"]
@@ -388,11 +405,11 @@ def build(job, settings, commit, disks, drive, root):
 
 
 def clone(job, root, built_as):
-    """The sealed disk as a clone starts: a boot without cloud-init, which nothing but this has shown."""
+    """The sealed disk as a clone starts: a boot without cloud-init and with another network card, which nothing but this has shown."""
     workspace = HERE / "workspace.qcow2"
     run("qemu-img", "create", "-q", "-f", "qcow2", workspace, "2G")
     agent, failed = Agent(HERE / "clone.qga"), []
-    machine = Machine(job, "clone", command("clone", root, {"disks": [(1, workspace, "qcow2")]}), agent)
+    machine = Machine(job, "clone", command("clone", root, {"disks": [(1, workspace, "qcow2")], "mac": CLONE_MAC}), agent)
 
     def holds(what, right, found):
         say(f"{'PASS' if right else 'FAIL'}: {what}: {found or 'nothing'}")
@@ -406,6 +423,9 @@ def clone(job, root, built_as):
         _, state = agent.output(*SYSTEMCTL, "is-system-running", "--wait", seconds=CLONE_SECONDS)
         _, units = agent.output(*SYSTEMCTL, "list-units", "--failed", "--plain", "--no-legend", "--full")
         holds("no unit failed", not units and state == "running", units or state)
+        # The guest agent answers long before the boot has ended. Where the time went, longest first: to read, and no limit.
+        for what in ("blame", "critical-chain"):
+            shown(f"systemd-analyze {what}", "\n".join(agent.output("/usr/bin/systemd-analyze", "--no-pager", what)[1].splitlines()[:25]))
         _, docker = agent.output(*SYSTEMCTL, "is-active", "docker.service")
         holds("docker.service is active", docker == "active", docker)
         for _ in range(30):  # the boot does not wait for it: the network file says `optional`
@@ -426,6 +446,16 @@ def clone(job, root, built_as):
         own = agent.read("/etc/machine-id")[0].strip()
         new = bool(re.fullmatch(r"[0-9a-f]{32}", own)) and own != built_as
         holds("a machine id of its own", new, "a new one" if new else "the build machine's" if own == built_as else own[:40])
+        off = json.loads(agent.read(CHECK_SETTINGS)[0])["units_off"]
+        said = agent.output(*SYSTEMCTL, "show", "--property=LoadState,ActiveState", *off)[1].split()
+        quiet = bool(off) and sorted(said) == ["ActiveState=inactive"] * len(off) + ["LoadState=masked"] * len(off)
+        holds("Ubuntu's own upgrades are off", quiet, f"{len(off)} units, masked and inactive" if quiet else " ".join(said))
+        # The build machine loaded them by a command. Here only the boot can have done it.
+        names = [one.split()[0] for one in PROFILES]
+        loaded = [line for line in agent.read(LOADED_PROFILES)[0].splitlines() if line.split(" (")[0] in names]
+        holds("the role's AppArmor profiles are loaded", sorted(loaded) == sorted(PROFILES), ", ".join(loaded))
+        # What a clone still does by itself, and when: to read, and no limit.
+        shown("systemctl list-timers", agent.output(*SYSTEMCTL, "list-timers")[1])
         if failed:
             for unit in [line.split()[0] for line in units.splitlines() if line.split()][:10]:
                 shown(unit, agent.output("/usr/bin/journalctl", "-b", "--no-pager", "-n", "40", "-u", unit)[1])
@@ -461,7 +491,9 @@ def main():
     site = yaml.safe_load((REPO / "kubernetes/infra/relay-agent-identity/site.yaml").read_text(encoding="utf-8"))
     pin = yaml.safe_load((REPO / "ansible/relay-agent-vm-image-inputs.yml").read_text(encoding="utf-8"))["relay_agent_vm_relay_release"]
 
-    say(f"commit {commit}, relay {pin['version']}")
+    # As the template workspace gives it to the build VM: as the serial of the disk with the release, and without one while it is `none`.
+    snapshot = site["image"].get("apt_snapshot", job.NO_SNAPSHOT)
+    say(f"commit {commit}, relay {pin['version']}, Ubuntu's archives as of {snapshot}")
     image = fetched_image(site)
     say("the pinned cloud image is here")
     root, release = HERE / "root.qcow2", HERE / "release.raw"
@@ -470,7 +502,8 @@ def main():
     os.truncate(release, 1024 ** 3)  # as the template workspace makes it: whole GiB, zeros after the tar
     server = served()
     try:
-        good, built_as = build(job, settings, commit, [(3, release, "raw")], seed(commit), root)
+        disk = (3, release, "raw", None if snapshot == job.NO_SNAPSHOT else snapshot)
+        good, built_as = build(job, settings, commit, snapshot, [disk], seed(commit), root)
         if good:
             say("the sealed disk is started once more, as a clone")
             good = clone(job, root, built_as)

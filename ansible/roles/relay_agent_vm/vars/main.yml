@@ -122,6 +122,27 @@ relay_agent_vm_rust: "{{ lookup('ansible.builtin.file', role_path ~ '/files/rust
 # Where they are during the install (tasks/toolchains.yml), and gone after it.
 relay_agent_vm_rust_files: /var/tmp/relay-agent-vm-rust
 
+# ---- what the image does not do by itself: Ubuntu's own upgrades ----
+# Ubuntu upgrades a machine every day: two timers of the package `apt`, and unattended-upgrades behind the second one. In an agent
+# VM that would change packages and the kernel under an agent's work, and needrestart then restarts the services that use a changed
+# library. It would also come early: both timers are `Persistent`, so in a clone that starts on a later day than its image was built
+# both are overdue from its first boot on.
+# An agent VM is replaced and not upgraded: a new image takes the upgrades' place (docs/runbooks/relay-agent-vm-image.md, "How old an
+# image gets"). tasks/own_upgrades.yml masks these units, so that nothing starts them, neither a timer nor a package that is
+# installed later. The packages stay: `apt` works as before for whoever calls it, and `systemctl unmask` takes the masks away.
+relay_agent_vm_units_off:
+  - apt-daily.timer
+  - apt-daily.service
+  - apt-daily-upgrade.timer
+  - apt-daily-upgrade.service
+  - unattended-upgrades.service
+
+# ---- the state of Ubuntu's archives during the build ----
+# The setting of apt that the build's seed writes before the first install (roles/relay_agent_vm_build_seed has the same path). It holds
+# apt to one state of the archives, and to that state for good: so tasks/checks.yml takes it away, and the image check fails on an
+# image that still has it. An agent that installs a package takes it from Ubuntu's archives as they are on that day.
+relay_agent_vm_apt_setting: /etc/apt/apt.conf.d/50relay-agent-vm-build
+
 # ---- operating-system packages that are not manifest tools ----
 # python3-debian: ansible's deb822_repository needs it on the target. apparmor: apparmor_parser, which checks and
 # loads the bwrap profile (the cloud image has it; a bare container does not).
@@ -286,6 +307,17 @@ relay_agent_vm_playwright_packages:
   - libx264-164
   - libavif16
 
+# Where Playwright puts the browsers it downloads for the relay user. The AppArmor profile of its Chromium names each of
+# these directories (templates/apparmor-relay-agent-chromium.j2).
+# The first is in the user's own home, on the root disk. The parity probe's browsers go there (templates/relay-toolchain-env.conf.j2),
+# and a harness's with a relay release whose guest launcher sets PLAYWRIGHT_BROWSERS_PATH to it (relay repository,
+# packages/worker-runtime/vm-guest-launch.mjs; planned for v0.31.1).
+# The second is for an older release only: there the browsers go below the home that the launcher gives a harness, in memory.
+# Take it out once the image has a release that sets the variable (relay-agent-vm-image-inputs.yml has the pin).
+relay_agent_vm_browser_dirs:
+  - "{{ relay_agent_vm_home }}/.cache/ms-playwright"
+  - /run/relay/harness/.cache/ms-playwright
+
 # ==== the image contract: a relay release, and what it needs in the image ====
 # WHAT A RELEASE HOLDS IS NOT LISTED HERE. Its guest artifact says it: every unit, program, link and mode
 # (relay repository, deploy/vm-guest/README.md, "Guest artifact"). The estate pins the artifact by one digest
@@ -447,7 +479,8 @@ relay_agent_vm_excluded_commands:
 #   * the sudo rule and the home of the user that cloud-init makes (relay_agent_vm_excluded_users below);
 #   * disk swap: the plan allows zram only. The role removes neither a swap file nor an fstab line; like a user
 #     key, one in a build machine means the base was wrong, and the image check fails;
-#   * an OpenBao agent's or server's configuration directory.
+#   * an OpenBao agent's or server's configuration directory;
+#   * the build's setting of apt (relay_agent_vm_apt_setting).
 relay_agent_vm_absent_paths:
   - /etc/netplan/50-cloud-init.yaml
   - /etc/ssh/sshd_config.d/50-cloud-init.conf
@@ -461,6 +494,7 @@ relay_agent_vm_absent_paths:
   - /etc/openbao-agent
   - /etc/openbao
   - /etc/vault.d
+  - /etc/apt/apt.conf.d/50relay-agent-vm-build
 # What tasks/exclusions.yml removes of the list above: cloud-init's leftovers only. The home goes with its user.
 relay_agent_vm_cloud_init_leftovers:
   - /etc/netplan/50-cloud-init.yaml

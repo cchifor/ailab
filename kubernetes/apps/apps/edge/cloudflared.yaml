@@ -40,6 +40,12 @@ data:
       # whose Host is not pi.chifor.me (PI_WEB_ALLOWED_HOSTS).
       - hostname: pi.chifor.me
         service: http://pi-web.pi-web.svc.cluster.local:80
+      # nibe: the heat-pump app. GATED by Cloudflare Access (access.tf `nibe`), then by the app's own Keycloak login
+      # (realm nibe on id.chifor.me, below). To the proxy's TUNNEL listener, not to the Service, as for specpulse.ai:
+      # the proxy holds the host's edge controls, and the nibe pods admit the proxy alone, as defence in depth
+      # (infrastructure/nibe-operator/ingress-edge-proxy-only.yaml). A route to nibe.nibe.svc would be refused.
+      - hostname: nibe.chifor.me
+        service: http://edge-proxy-tunnel.edge.svc.cluster.local:8080
       - hostname: api.chifor.me
         service: http://litellm.ai.svc.cluster.local:4000
       # LLM Router has its own mandatory bearer authentication on /admin/v1/* and /v1/*.
@@ -70,6 +76,12 @@ data:
         service: http://keycloak.keycloak.svc.cluster.local:80
       - hostname: id.chifor.me
         path: ^/realms/llm-router(/|$)
+        service: http://keycloak.keycloak.svc.cluster.local:80
+      # realm nibe (the heat-pump app, apps/keycloak/realm-nibe.json): browser sign-in, and the app's own back-channel
+      # (token, certs, logout), which reaches it through Cloudflare like the router's. Keycloak answers 404 here until the
+      # realm is imported.
+      - hostname: id.chifor.me
+        path: ^/realms/nibe(/|$)
         service: http://keycloak.keycloak.svc.cluster.local:80
       - hostname: id.chifor.me
         path: ^/resources/
@@ -118,7 +130,9 @@ data:
       # originRequest.caPool + originServerName instead, ADR 0007 follow-up); Prometheus + Alertmanager
       # are in-cluster with NO native auth, so Access is the ONLY gate in front of them.
       - hostname: proxmox.chifor.me
-        service: https://192.168.0.2:8006
+        # ai-node2 on the Infra VLAN, as hostnames.yaml says: any cluster member serves the whole cluster's UI,
+        # and ai-node1's Home address went away when it moved (C2 S4).
+        service: https://192.168.2.3:8006
         originRequest: { noTLSVerify: true }
       - hostname: qnap.chifor.me
         service: https://192.168.1.225
@@ -221,7 +235,7 @@ spec:
         # routes until something restarts them. A new hostname then looks deployed but 404s at the
         # edge. Bump this whenever the ingress list changes -- it is the rollout trigger. (Same trap
         # cloud-power's kustomization documents for app code.)
-        chifor.me/config-revision: "2026-12-30-c1-dw4-lab"
+        chifor.me/config-revision: "2026-12-31-nibe"
       labels:
         app.kubernetes.io/name: cloudflared
     spec:

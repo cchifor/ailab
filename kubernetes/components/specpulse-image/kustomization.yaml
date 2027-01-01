@@ -8,4 +8,4 @@ kind: Component
 images:
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:c44c86b95d16cc17c2dd23ab745b6052567c08503845d077982539df20faa310
+    digest: sha256:81900531e1cd7015aa6fad87e55895d69e262be72ab26ad166e6e0567686b78b

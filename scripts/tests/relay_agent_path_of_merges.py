@@ -21,6 +21,17 @@ the history. A file that came or went concerns a test that listed the directory,
 file which has the name in it. Where the file system keeps no access times every test runs after every step.
 `--part N/M` takes the Nth of M shares of the tests, along the whole path.
 
+THE SHORT WAY. Some files this work shares with the rest of the repository (`COMMON`), and the path changes only lines there
+that have its name, relay_agent or relay-agent. So a pull request has no part of the path in it when it changes no other file of
+this work, and touches no line of those with the name in it, in a key, a list entry or a recipe above it, or in a line under it.
+Then every merge is still made, and each part runs its share of the tests after the last one alone. On the tree as it is they run
+for the same pull request in the offline check, and those of `NEIGHBOURS` in script-tests. The log of each part says what it left out.
+It is the name that counts, and not whose line it is. The reviewers' owner-only list has entries for this work without it, and a
+change of one is tested the short way. The tests that ask whether that list is complete run on the last commit too.
+`short_way` decides by the changed files, and everything that it cannot read or does not know is tested whole. A commit of
+main always is: a push to main ends the run of the one before it, so its run is the only one that speaks for both. So is a
+run without `--part`.
+
 IT IS NOT PART OF `script-tests` NOR OF THE OFFLINE CHECK (its name does not start with test_): it takes minutes.
 .gitea/workflows/relay-agent-path-of-merges.yaml runs it when a file of this work changes.
 scripts/tests/test_relay_agent_automation_index.py compares PATH with the list of human acts.
@@ -28,6 +39,7 @@ scripts/tests/test_relay_agent_automation_index.py compares PATH with the list o
 import argparse
 import concurrent.futures
 import datetime
+import fnmatch
 import importlib
 import os
 import pathlib
@@ -233,9 +245,13 @@ class Estate:
                          "text": f"the plan of {name}", "network_change": name == review.NETWORK_WORKSPACE,
                          "earliest_apply": "2026-01-02T11:00:00Z", "guard_ready_hosts": len(HOSTS), "refusal": None})
         release = host_facts.committed(self.root)["image_release_tag"] or None
+        asked, days = yaml.safe_load(self.read(site.INPUTS))["image"], {}
+        if self.image == "template":  # built from this main, and a run has said its days
+            days = site.job.image_days({"image_url": asked["url"], "apt_snapshot": asked["apt_snapshot"]})
         return {"version": 1, "updated_at": "2026-01-02T12:00:00Z", "plans": rows, "guard_refusal": None,
                 "approvals_to_clear": [f"{review.IAC}/{name}" for name in clear],
                 "image": {"state": self.image, "release": None if self.image == "none" else release,
+                          "ubuntu": days.get(site.job.IMAGE_UBUNTU), "packages": days.get(site.job.IMAGE_PACKAGES),
                           "applied_sequence": len(self.tags) or None}}
 
     def approve(self, name):
@@ -616,6 +632,104 @@ NEIGHBOURS = {
 }
 
 
+# ---- what a change asks for ------------------------------------------------------------------------------------------
+
+WORKFLOW = ".gitea/workflows/relay-agent-path-of-merges.yaml"
+# What this work shares with the rest of the repository, each as the path filter of WORKFLOW names it.
+COMMON = ("ansible/host_vars/ai-node*.yml", "ansible/roles/pr_reviewer/defaults/main.yml", "ansible/site.yml", "inventory/hosts.yml",
+          "justfile")
+OURS = re.compile(r"relay[-_]agent", re.IGNORECASE)
+# A string or a command that ends on its line. An apostrophe in a word does not begin one. Three quotes or backticks in a row, as the
+# justfile has them, end only at three more. An escaped quote ends no string in double quotes, neither one nor three.
+CLOSED = re.compile(r"""('{3}|`{3}).*?\1|"{3}(?:\\.|[^\\])*?"{3}|(?<!\w)(?!"{3}|'{3})(?:"(?:\\.|[^"\\])*"|'[^']*')|`[^`]+`""")
+
+
+def goes_on(line):
+    """Whether LINE leaves a bracket, a quote or a backtick open, begins a block string (| or >), or ends in a backslash. The backslash
+    counts only where the line is not indented: an indented one is a line of a recipe, and so is the next one then. In doubt the
+    line goes on: an apostrophe in a word counts as an open quote, and so does a string with a " #" in it."""
+    text = CLOSED.sub("", re.split(r"\s#", line)[0]).rstrip()
+    if text.endswith("\\") and not line[:1].isspace():
+        return True
+    return bool(re.search(r"""["'`]|[|>][-+\d]*$""", text)) or sum(map(text.count, "[{(")) != sum(map(text.count, "]})"))
+
+
+def named_line(diff):
+    """The first line in DIFF, which holds one whole file, that counts. None when there is none. Three kinds count:
+      - one that changed and has our name in it or in a line that it stands under: a key, an entry of a list, a recipe;
+      - one that changed and has a line with our name under it, in the old file or in the new one;
+      - one that did not change, and by the change of another one came under the name or out of it, unless it is a comment or empty.
+    A changed line BESIDE one with the name does not count, and that is meant: the `tags` of a play whose `roles` name one of ours. The
+    path changes only the lines of this work, so that change is the same after every merge, and the tests after the last one judge it.
+    What a line stands under is told by how far in it stands. In a value that goes on over several lines that need not be so: with
+    such a one under our name the file counts as one that cannot be read."""
+    _, shown, lines = diff.partition("\n@@")
+    if not shown:
+        raise ValueError("git shows no changed line of a changed file")
+    lines, found = lines.split("\n")[1:], []
+    # In the old file and in the new one, what the next line can stand under: (how far in, whether the name is in it or above it, where).
+    above = {"-": [], "+": []}
+    for number, line in enumerate(lines):
+        sign, text = line[:1], line[1:].strip()
+        if sign not in ("=", "-", "+", "\\"):
+            raise ValueError("git shows a line without a sign")
+        key = text and not text.startswith("#")  # a comment and an empty line belong to what stands before them
+        depth = 2 * (len(line) - len(line[1:].lstrip())) + text.startswith("-")  # a list may stand as far in as its key
+        named = []
+        for keys in (above[side] for side in "-+" if sign in ("=", side)):
+            if key:
+                while keys and keys[-1][0] >= depth:
+                    keys.pop()
+                keys.append((depth, bool(OURS.search(text) or keys and keys[-1][1]), number))
+            named.append(bool(OURS.search(text) or keys and keys[-1][1]))
+            if OURS.search(text):  # a comment with the name too, but only under what stands less far in: it often opens the next part
+                found += [at for far, _, at in keys if far < depth and lines[at][0] != "="]
+        if any(named) and (sign != "=" or key and not all(named)):
+            found.append(number)
+        if key and any(named) and goes_on(line[1:]):
+            raise ValueError("a line with relay_agent in it or above it goes on in the next one")
+    return lines[min(found)] if found else None
+
+
+def short_way(root):
+    """-> (whether the tests after the last merge are enough for the commit that is checked out in ROOT, why)."""
+    try:
+        if command(root, "git", "status", "--porcelain", "--untracked-files=normal"):
+            return False, "there is a change that no commit holds"
+        base = command(root, "git", "merge-base", "refs/remotes/origin/main", "HEAD")
+        changed = [rel for rel in command(root, "git", "diff", "--name-only", "--no-renames", "-z", base, "HEAD").split("\0") if rel]
+        if not changed:
+            return False, "nothing is changed against main: this is a commit of main"
+        # The filter of main, not that of the change. `*` matches a `/` here, so it finds more than the forge does, never less. That
+        # does not hold for an entry with one of the forge's other signs: `**/` is no directory there too, and `!` takes files out.
+        filters = yaml.safe_load(command(root, "git", "show", f"{base}:{WORKFLOW}"))[True]["pull_request"]["paths"]
+        others = [path for path in filters if re.search(r"^!|\*\*/|[?+\[\]\\]", path)]
+        if others:
+            raise ValueError(f"the filter has {others[0]}, which the forge may read in another way")
+        own = [rel for rel in changed if any(fnmatch.fnmatchcase(rel, path) for path in filters if path not in COMMON)]
+        if own:
+            return False, f"{own[0]} is a file of this work" + (f", and {len(own) - 1} more are" if own[1:] else "")
+        common = [rel for rel in changed if any(fnmatch.fnmatchcase(rel, path) for path in COMMON)]
+        if not common:
+            return False, "no changed file is one that starts this check"
+        # For the forge a `*` ends at a `/`. So ansible/host_vars/ai-node3/a.yml is none of the shared files, and yet it is for a host that
+        # has one. There is no such file today, and what it would be is not decided here.
+        nested = [rel for rel in common if not any(fnmatch.fnmatchcase(rel, path) and rel.count("/") == path.count("/") for path in COMMON)]
+        if nested:
+            return False, f"{nested[0]} is in a folder below the shared files, and the forge's filter does not find it"
+        attributes = [rel for rel in changed if rel.split("/")[-1] == ".gitattributes"]
+        if attributes:
+            return False, f"{attributes[0]} says how git shows a file and checks it out"
+        for rel in common:
+            line = named_line(command(root, "git", "diff", "--text", "--unified=1000000", "--output-indicator-context==", "--no-renames",
+                                      "--no-color", "--no-ext-diff", "--no-textconv", base, "HEAD", "--", rel))
+            if line:
+                return False, f"{rel} is changed at a line with relay_agent in it, above it or under it: {line[:120]}"
+        return True, f"only {', '.join(common)} changed, at no line with relay_agent in it, above it or under it"
+    except Exception as error:  # noqa: BLE001 - whatever it was, nobody knows what changed
+        return False, f"what changed cannot be read: {type(error).__name__}: {' '.join(str(error).split())[:300]}"
+
+
 class Clone:
     """A clone of the estate in which one test runs at a time, and what that test read."""
 
@@ -778,6 +892,8 @@ def main(argv=None):
         parser.error("--part is N/M")
     part, parts = int(match[1]), int(match[2])
     begun, bad = time.monotonic(), []
+    short, why = short_way(ROOT) if parts > 1 else (False, "no --part was given")
+    print(f"path-of-merges: {'SHORT' if short else 'whole'}: {why}", flush=True)
     with tempfile.TemporaryDirectory(prefix="relay-agent-path-") as tmp:
         directory = pathlib.Path(tmp)
         estate = Estate(directory)
@@ -797,7 +913,11 @@ def main(argv=None):
         every = {name: arguments for name, arguments in suite(estate.root).items() if re.search(args.only, name)}
         mine = share(every, SECONDS, part, parts)
         tests, spent = Tests(estate, directory, args.jobs, {name: every[name] for name in every if name in mine}), {}
-        for number, futures in enumerate(tests.along([commit for _, commit in steps])):
+        first = len(steps) - 1 if short else 0
+        if short:
+            print(f"path-of-merges: SHORT: this part runs its {len(mine)} tests on the last commit alone. LEFT OUT: these tests on "
+                  f"the {first} commits before it. On the tree as it is, relay-agent-offline-check and script-tests run them", flush=True)
+        for number, futures in enumerate(tests.along([commit for _, commit in steps[first:]]), first):
             title, ran = steps[number][0], [done for done in (future.result() for future in futures.values()) if done]
             red = [(name, output) for name, status, output, _ in ran if status != 0]
             for name, _, _, seconds in ran:
@@ -809,7 +929,7 @@ def main(argv=None):
                 print(f"  RED {name}\n{end_of(output)}", flush=True)
         print("path-of-merges: seconds by test: " + ", ".join(f"{name} {spent[name]:.0f}" for name in sorted(spent, key=spent.get)[::-1]))
     print(f"path-of-merges: part {args.part}, {time.monotonic() - begun:.0f} s: "
-          + (f"{len(bad)} red" if bad else "every test green after every step")
+          + (f"{len(bad)} red" if bad else f"every test green after {'the last step, NOT TESTED after the others' if short else 'every step'}")
           + (f"; the order is NOT WHOLE, {len(MISSING)} missing" if MISSING else ""))
     for line in bad:
         print(f"  {line}")

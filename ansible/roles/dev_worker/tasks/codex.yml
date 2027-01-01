@@ -148,6 +148,8 @@
 # keeps the provider it started with: `codex app-server daemon restart` after a change.
 # The fleet's helper reads `cred`; a host with dev_worker_codex_router_key_file set (the operator VM) gets the
 # helper that reads that file instead. Same path, same contract: the key on stdout and nothing else.
+# Pi's router provider runs the same helper (tasks/pi.yml), so these two tasks carry `pi` too: `-t pi` alone gives
+# a host the key command its `pi` needs, and changes nothing else of codex's.
 - name: Install the router-key helper codex's provider auth runs
   ansible.builtin.template:
     src: "{{ 'codex-router-key-file.j2' if dev_worker_codex_router_key_file | default('', true) | length > 0 else 'codex-router-key.j2' }}"
@@ -156,12 +158,14 @@
     group: root
     mode: "0755"
   when: dev_worker_codex_router_enabled | bool
+  tags: [pi]
 
 - name: Remove the router-key helper (router provider off)
   ansible.builtin.file:
     path: /usr/local/bin/codex-router-key
     state: absent
   when: not dev_worker_codex_router_enabled | bool
+  tags: [pi]
 
 - name: Point each user's codex at the router provider (top-level key, table-aware, in place)
   community.general.ini_file:

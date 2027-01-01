@@ -23,3 +23,8 @@ python3 -B /repo/ansible/roles/relay_agent_vm/tests/render-seed.py --url https:/
 # A container lets nobody set its hostname, and cloud-init's exit code counts that. What it made is looked at instead.
 cloud-init init --local >> "$LOG" 2>&1 || echo "cloud-init init --local: exit $?" >> "$LOG"
 cloud-init init >> "$LOG" 2>&1 || echo "cloud-init init: exit $?" >> "$LOG"
+
+# cloud-init lets netplan make units for the network, below /run/systemd/system. By that directory systemctl and the packages' own
+# scripts tell whether systemd runs: on the build VM it does. Here it does not, and with the directory `systemctl enable` and
+# an upgrade of libc6 fail, because nothing answers them.
+rm -rf /run/systemd/system

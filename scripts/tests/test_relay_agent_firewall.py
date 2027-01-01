@@ -248,12 +248,12 @@ class Group(unittest.TestCase):
             ("192.168.2.51", "tcp", 443, "ACCEPT", "the edge VIP"),
             ("192.168.2.51", "tcp", 80, "DROP", "the edge VIP on another port"),
             ("192.168.2.51", "udp", 443, "DROP", "the edge VIP on udp"),
-            ("192.168.0.51", "tcp", 443, "DROP", "where the edge was"),
+            ("192.168.0.51", "tcp", 443, "DROP", "the same number in Home"),
             ("192.168.2.4", "tcp", 8006, "DROP", "a hypervisor's API"),
-            ("192.168.0.4", "tcp", 8006, "DROP", "a hypervisor's API"),
-            ("192.168.0.4", "tcp", 22, "DROP", "a hypervisor's SSH"),
-            ("192.168.0.41", "tcp", 6443, "DROP", "a control plane"),
-            ("192.168.0.47", "tcp", 30820, "DROP", "the OpenBao NodePort"),
+            ("192.168.2.4", "tcp", 22, "DROP", "a hypervisor's SSH"),
+            ("192.168.2.41", "tcp", 6443, "DROP", "a control plane"),
+            ("192.168.2.47", "tcp", 30820, "DROP", "the OpenBao NodePort"),
+            ("192.168.0.52", "tcp", 30820, "DROP", "the OpenBao NodePort of a node in Home"),
             ("192.168.1.225", "tcp", 2049, "DROP", "the NAS"),
             ("192.168.0.1", "udp", 53, "DROP", "the LAN gateway as a resolver"),
             ("10.96.0.1", "tcp", 443, "DROP", "the Kubernetes API service"),
@@ -768,14 +768,9 @@ class ModuleFiles(unittest.TestCase):
         block = re.search(r'(?ms)^variable "pve_endpoint" \{\n(.*?)^\}', self.variables).group(1)
         listed = re.search(r"(?s)condition = contains\(\[(.*?)\], var\.pve_endpoint\)\n", block)
         self.assertIsNotNone(listed, "pve_endpoint has no list of the endpoints it accepts")
-        # A host moves with its last number from one of the two networks to the other (docs/network-plan.md). Each is there with both
-        # addresses, whichever the inventory has, and with no third.
         self.assertEqual(len(hosts), 3)
-        for row in hosts.values():
-            self.assertIn(row["ansible_host"].rpartition(".")[0], ("192.168.0", "192.168.2"))
         self.assertEqual(re.findall(r'"([^"]*)"', listed.group(1)),
-                         [f"https://{network}.{hosts[name]['ansible_host'].rpartition('.')[2]}:8006/" for name in sorted(hosts)
-                          for network in ("192.168.0", "192.168.2")])
+                         [f"https://{hosts[name]['ansible_host']}:8006/" for name in sorted(hosts)])
 
     def test_resources(self):
         kinds = re.findall(r'^resource "([a-z_]+)" "([a-z_]+)"', self.main, re.M)

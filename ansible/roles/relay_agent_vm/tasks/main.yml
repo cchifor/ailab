@@ -27,6 +27,18 @@
   ansible.builtin.import_tasks: build_guard.yml
   tags: [always]
 
+# Before the first install, on every tag: an upgrade that begins by itself takes apt's lock from the installs below. The guard above
+# does not keep systemd's timers from starting one.
+- name: Ubuntu's own upgrades are off, in this build and in every clone
+  ansible.builtin.import_tasks: own_upgrades.yml
+  tags: [always]
+
+# Before the first install, so that what is installed below is of the same state as what is upgraded here, and after the guard, which
+# keeps an upgraded package from restarting its service under the build.
+- name: The packages of Ubuntu's image, at the state of Ubuntu's archives that the site names
+  ansible.builtin.import_tasks: apt_snapshot.yml
+  tags: [relay_agent_vm_packages]
+
 - name: Base packages, yq, qemu-guest-agent
   ansible.builtin.import_tasks: packages.yml
   tags: [relay_agent_vm_packages]
@@ -54,8 +66,8 @@
   ansible.builtin.import_tasks: kernel_panic.yml
   tags: [relay_agent_vm_kernel_panic]
 
-# Needs user.yml: bubblewrap is exercised as the relay user.
-- name: Codex sandbox prerequisites (bubblewrap and the bwrap-userns AppArmor profile)
+# Needs user.yml: bubblewrap and the right to a user namespace are exercised as the relay user.
+- name: Sandbox prerequisites (bubblewrap for Codex, the AppArmor profiles of bubblewrap and of Playwright's Chromium)
   ansible.builtin.import_tasks: sandbox.yml
   tags: [relay_agent_vm_sandbox]
 

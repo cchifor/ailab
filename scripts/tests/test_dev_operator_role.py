@@ -3,13 +3,19 @@ in kubernetes/apps/infrastructure/security/openbao/devworker-provision-job.yaml 
 
 dev-operator gets the dev-worker tool set, the dev workers' tmux sessions (`main` and the `sessions` dashboard, owner
 2026-12-29), the operator tools and the admin set, and NONE of the fleet features (no shared web-terminal password, no
-public dwN tunnel, no Relay connector, no dev-worker OpenBao policy). These tests hold:
+public dwN tunnel, no dev-worker OpenBao policy). Its Relay connector runs in a Linux account of its own. These tests
+hold:
 
 - the operator tool manifest's shape, and talosctl to the running cluster's version;
 - which dev_worker task files the role imports, and that every dev_worker task file is classified (a new one fails
-  here until someone decides whether the operator VM gets it);
+  here until someone decides whether the operator VM gets it); `pi` on PATH (owner, 2026-12-31) comes with the Pi
+  runtime alone, never the local-model agent;
 - the playbook targets only `operators`, applies neither dev_worker nor pr_reviewer, and reads only this host's AppRole
   pair from the SOPS file, never the whole file;
+- the one other play for this VM is relay-connectors.yml's: it makes the connector's account, with no other group, no
+  password and no login shell, checks as that account that it has no entry to c4's places and that none of its processes
+  has another group, and runs the connector there (scripts/tests/test_relay_connector_hosts.py holds the pin, as for
+  every host);
 - dev-operator is in no dev-worker group, and group_vars/operators.yml switches the fleet features off and puts codex
   on the LLM router with the VM's own key, the file the bao agent renders (owner, 2026-12-29);
 - the dev-operator policy is exactly one read, on the operator's own document (nothing under af/estate/: a grant is
@@ -25,7 +31,10 @@ The Job's script itself runs under its own image in scripts/tests/test-devworker
 Ansible in ansible/roles/dev_operator/tests/test-dev-operator.sh. Stdlib + PyYAML, like the rest.
 """
 import json
+import os
 import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -46,9 +55,9 @@ HOST = "dev-operator"
 # (git_credential_helper.yml is imported by tasks/openbao.yml, after the bao agent).
 IMPORTED = ["packages.yml", "users.yml", "workspace.yml", "rootfs.yml", "tmp_hygiene.yml", "tmux.yml", "docker.yml",
             "swap.yml", "cleanup.yml", "disk_guard.yml", "disk_report.yml", "agent_dirs.yml", "kernel_panic.yml",
-            "inotify.yml", "oom_containment.yml", "node.yml", "claude_code.yml", "codex.yml", "codex_sandbox.yml",
-            "credentials.yml", "claude_statusline.yml", "toolchains.yml", "k8s_tools.yml", "tooling_extras.yml",
-            "dashboard.yml"]
+            "inotify.yml", "oom_containment.yml", "node.yml", "claude_code.yml", "codex.yml", "pi_runtime.yml", "pi.yml",
+            "codex_sandbox.yml", "credentials.yml", "claude_statusline.yml", "toolchains.yml", "k8s_tools.yml",
+            "tooling_extras.yml", "dashboard.yml"]
 IMPORTED_BY_OPENBAO = ["git_credential_helper.yml"]
 # The ones it never gets, and why (the fleet features, or the slot's identity).
 NEVER = {
@@ -198,6 +207,29 @@ class Imports(unittest.TestCase):
         order = [f for f, _ in dev_worker_imports(ROLE / "tasks" / "main.yml")]
         self.assertLess(order.index("tooling_extras.yml"), order.index("dashboard.yml"))
 
+    def test_pi_comes_without_the_local_model_agent(self):
+        """Owner, 2026-12-31: `pi` on PATH on the operator VM too, while the VM keeps no local-model agents. The role
+        imports the Pi runtime (pi_runtime.yml) and the command with its router provider (pi.yml), both with tag `pi`,
+        never qwen_agent.yml (the recipe and local-agent); the runtime file writes neither of those; group_vars turns
+        pi on and the local models off; and the router-key helper Pi's provider runs is installed under `pi` too."""
+        imports = {f: t for f, t in dev_worker_imports(ROLE / "tasks" / "main.yml")}
+        for f in ("pi_runtime.yml", "pi.yml"):
+            self.assertEqual(imports[f].get("tags"), ["pi"], f)
+        self.assertNotIn("qwen_agent.yml", imports)
+        order = [f for f, _ in dev_worker_imports(ROLE / "tasks" / "main.yml")]
+        self.assertLess(order.index("codex.yml"), order.index("pi_runtime.yml"))
+        self.assertLess(order.index("pi_runtime.yml"), order.index("pi.yml"))
+        runtime = "\n".join(line for line in (DW_TASKS / "pi_runtime.yml").read_text(encoding="utf-8").splitlines()
+                            if not line.lstrip().startswith("#"))
+        for fleet_only in ("local-agent", "qwen-agent.env", "dev_worker_qwen_agent_recipe_dir", "scripts/qwen-subagent"):
+            self.assertNotIn(fleet_only, runtime)
+        self.assertIs(GROUP_VARS["dev_worker_pi_enabled"], True)
+        self.assertIs(GROUP_VARS["dev_worker_codex_local_models_enabled"], False)
+        helper = [t for t in task_list(DW_TASKS / "codex.yml")
+                  if t.get("name") in ("Install the router-key helper codex's provider auth runs",
+                                       "Remove the router-key helper (router provider off)")]
+        self.assertEqual([t.get("tags") for t in helper], [["pi"], ["pi"]])
+
     def test_the_runbook_says_what_each_dashboard_window_shows_here(self):
         """Every window claude-dashboard.sh creates is named in the runbook's operator section, which says what it
         shows on this VM (no agent jobs, no GitHub login, no ~/.kube/config, no cpu_priority drop-in)."""
@@ -227,6 +259,8 @@ class Playbook(unittest.TestCase):
             if path != PLAYBOOK:
                 for p in yaml.safe_load(path.read_text(encoding="utf-8")) or []:
                     hosts = p.get("hosts", "") if isinstance(p, dict) else ""
+                    if path.name == "relay-connectors.yml" and hosts == "operators":
+                        continue  # the one other play for this VM: class RelayConnector
                     self.assertNotRegex(str(hosts), r"\b(operators|dev-operator)\b", f"{path.name} targets the operator VM")
 
     def test_reads_only_this_hosts_appRole_pair(self):
@@ -249,6 +283,109 @@ class Playbook(unittest.TestCase):
         self.assertIn("lookup('community.sops.sops', dev_operator_secrets_file)", expr)
         self.assertIn(".dev_worker_openbao_credentials | default({}))[inventory_hostname]", expr)
         self.assertEqual(DEFAULTS["dev_operator_secrets_file"], "{{ playbook_dir }}/secrets/dev-worker.sops.yaml")
+
+
+class RelayConnector(unittest.TestCase):
+    """relay-connectors.yml's play for this VM. The connector shares the tmux sessions of the account on the configured
+    sockets, and the account is one of its own."""
+    ACCOUNT = "relay-connector"
+    HOME = "/var/lib/relay-connector"
+
+    def setUp(self):
+        plays = [p for p in task_list(REPO / "ansible" / "relay-connectors.yml") if p["hosts"] == "operators"]
+        self.assertEqual(len(plays), 1)
+        self.play = plays[0]
+        self.tasks = self.play["pre_tasks"]
+
+    def test_the_play_runs_the_connector_role_in_that_account_and_nothing_else(self):
+        self.assertEqual({k: v for k, v in self.play.items() if k not in ("name", "pre_tasks")},
+                         {"hosts": "operators", "become": True, "gather_facts": False,
+                          "vars": {"relay_connector_user": self.ACCOUNT}, "roles": [{"role": "relay_connector"}]})
+        self.assertNotEqual(self.ACCOUNT, GROUP_VARS["dev_worker_admin_user"])
+        host_vars = yaml.safe_load((REPO / "ansible" / "host_vars" / f"{HOST}.yml").read_text(encoding="utf-8"))
+        for values in (host_vars, GROUP_VARS):
+            self.assertNotIn("relay_connector_user", values, "the play names the account")
+
+    def test_the_play_has_these_tasks_in_this_order_and_no_other(self):
+        """The tasks run as root on the VM, the last one as the account. So the module of each one, and every key beside it,
+        is written out here: a task more, one that is gone, another order or a condition on a task is a change of this list."""
+        command, ask = "ansible.builtin.command", ["changed_when", "check_mode", "failed_when", "register"]
+        self.assertEqual([sorted(set(t) - {"name"}) for t in self.tasks],
+                         [["ansible.builtin.user"], ["ansible.builtin.file"], [command, *ask],
+                          ["ansible.posix.acl", "loop", "when"], [command],
+                          ["ansible.builtin.shell", "args", "become_user", "changed_when", "check_mode", "environment", "when"]])
+        # Linger is the one of them that no other test here reads.
+        self.assertEqual(self.tasks[4][command], {"cmd": f"loginctl enable-linger {self.ACCOUNT}",
+                                                  "creates": f"/var/lib/systemd/linger/{self.ACCOUNT}"})
+
+    def test_the_account_has_no_other_group_no_password_and_no_login_shell(self):
+        self.assertEqual([t["ansible.builtin.user"] for t in self.tasks if "ansible.builtin.user" in t],
+                         [{"name": self.ACCOUNT, "system": True, "home": self.HOME, "create_home": False,
+                           "shell": "/usr/sbin/nologin", "password_lock": True, "groups": []}])
+        self.assertEqual([t["ansible.builtin.file"] for t in self.tasks if "ansible.builtin.file" in t],
+                         [{"path": self.HOME, "state": "directory", "owner": self.ACCOUNT, "group": self.ACCOUNT, "mode": "0700"}])
+
+    def test_it_has_no_entry_to_the_interactive_users_places_and_the_play_checks_it_last(self):
+        acl = next(t for t in self.tasks if "ansible.posix.acl" in t)
+        # Without no_mask, setfacl makes the mask anew and gives other entries back what it takes from them.
+        self.assertEqual(acl["ansible.posix.acl"], {"path": "{{ item }}", "entity": self.ACCOUNT, "etype": "user",
+                                                    "permissions": "---", "recalculate_mask": "no_mask", "state": "present"})
+        self.assertEqual(acl["loop"], ["/home/{{ dev_worker_admin_user }}", "/workspace"])
+        # Both are left out in one case only: check mode on a host without the account, which `getent` says with 2.
+        when = "relay_connector_account.rc == 0 or not ansible_check_mode"
+        self.assertEqual(acl["when"], when)
+        check = self.tasks[-1]
+        # A `creates` in args would leave the check out; with another person it would look at places that do not exist.
+        self.assertEqual({k: v for k, v in check.items() if k not in ("name", "ansible.builtin.shell")},
+                         {"become_user": self.ACCOUNT, "args": {"chdir": "/"}, "check_mode": False, "changed_when": False,
+                          "environment": {"person": "{{ dev_worker_admin_user }}"}, "when": when})
+        ask = next(t for t in self.tasks if t.get("register") == "relay_connector_account")
+        self.assertEqual({k: v for k, v in ask.items() if k not in ("name", "register")},
+                         {"ansible.builtin.command": f"getent passwd {self.ACCOUNT}", "check_mode": False,
+                          "changed_when": False, "failed_when": "relay_connector_account.rc not in [0, 2]"})
+        self.assertLess(self.tasks.index(ask), self.tasks.index(acl))
+        for word in ("id -Gn", '"/home/$person"', "/workspace", '"/tmp/tmux-$(id -u "$person")"', '-r "$place"', '-w "$place"',
+                     '-x "$place"', 'exit "$bad"'):
+            self.assertIn(word, check["ansible.builtin.shell"])
+
+    def test_the_check_reads_the_groups_of_running_processes_too(self):
+        """The check up to the places, run on a made-up /proc and with a made-up `id`: the account has the numbers below, and
+        uid 1 is somebody else. Who runs this test does not matter."""
+        script = self.tasks[-1]["ansible.builtin.shell"]
+        me, own = 801, 802
+        fine = {"1": ("systemd", "0 0 0 0", "0 0 0 0", ""),
+                "10": ("systemd", f"{me} {me} {me} {me}", f"{own} {own} {own} {own}", ""),
+                "11": ("(sd-pam)", f"{me} {me} {me} {me}", f"{own} {own} {own} {own}", str(own)),
+                "12": ("somebody's", "1 1 1 1", "1 1 1 1", "4 990"),
+                "13": None}  # it has ended: its folder was listed and has no status any more
+        bad = {"20": ("systemd", f"{me} {me} {me} {me}", f"{own} {own} {own} {own}", f"990 {own}"),
+               "21": ("relay-connector", f"1 {me} 1 1", f"991 {own} {own} {own}", "")}
+
+        def check(processes, groups=self.ACCOUNT):
+            answers = f'id() {{ case "$*" in -u) echo {me} ;; -g) echo {own} ;; -Gn) echo "{groups}" ;; *) return 64 ;; esac; }}\n'
+            with tempfile.TemporaryDirectory() as proc:
+                for pid, status in processes.items():
+                    (Path(proc) / pid).mkdir()
+                    if status:
+                        name, uids, gids, others = status
+                        (Path(proc) / pid / "status").write_text(
+                            f"Name:\t{name}\nUmask:\t0077\nPid:\t{pid}\nUid:\t{uids}\nGid:\t{gids}\nFDSize:\t64\nGroups:\t{others} \n",
+                            encoding="utf-8")
+                self.assertIn("/proc/[0-9]*;", script)
+                part = script[:script.index("for place in")].replace("/proc/", f"{proc}/")
+                run = subprocess.run(["sh", "-c", f'{answers}{part}exit "$bad"'], capture_output=True, text=True,
+                                     env={"PATH": os.environ["PATH"]}, timeout=60)
+            return run.returncode, run.stdout.splitlines(), run.stderr
+        self.assertEqual(check(fine), (0, [], ""))
+        hint = f"as root, systemctl restart user@{me}.service"
+        self.assertEqual(check({**fine, **bad}), (1, [f"process 20 (systemd) still has group 990: {hint}",
+                                                      f"process 21 (relay-connector) still has group 991: {hint}"], ""))
+        # With the account's own groups changed by hand, a restart would give the connector those: no such advice then.
+        for groups in ("users", f"{self.ACCOUNT} extra", f"users {self.ACCOUNT}"):
+            self.assertEqual(check({**fine, **bad}, groups), (1, [f"groups: {groups}"], ""))
+        # Without the status of process 1 the check could say nothing of the others: it stops.
+        for processes in ({}, {**fine, "1": None}, {**bad, "1": None}):
+            self.assertEqual(check(processes), (1, ["cannot read the status of process 1"], ""))
 
 
 class Inventory(unittest.TestCase):
