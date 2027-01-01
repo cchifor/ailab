@@ -222,28 +222,34 @@ class Measure:
         """Those of the named guards whose binding says `Warn` in place of `Deny`."""
         return self.warning.intersection((guard,) if isinstance(guard, str) else guard or ())
 
+    def heard(self):
+        """Those of the guards that only warn that the last answer has a warning of."""
+        return self.warning.intersection(re.findall(r"ValidatingAdmissionPolicy '([a-z-]+)'", " ".join(getattr(self.server, "warnings", ()))))
+
     def expect(self, title, guard, answer):
-        """`guard` None: admitted. Else refused by exactly that policy, or by one of a tuple: when two refuse, the API server
-        names either. A guard that only warns refuses nothing: it is admitted when no other one of the tuple refuses, and a warning names it."""
+        """`guard` None: admitted, and no guard warns of it, because that one would refuse it with `Deny`. Else refused by exactly that
+        policy, or by one of a tuple: when two refuse, the API server names either. A guard that only warns refuses nothing: it is admitted
+        when no other one of the tuple refuses, and a warning names it."""
         status, body = answer
         message = (body or {}).get("message", "") if isinstance(body, dict) else ""
-        by, warned = (re.findall(r"ValidatingAdmissionPolicy '([a-z-]+)'", text) for text in (message, " ".join(getattr(self.server, "warnings", ()))))
-        warned, names = self.warns(guard).intersection(warned), (guard,) if isinstance(guard, str) else guard or ()
+        by, heard = re.findall(r"ValidatingAdmissionPolicy '([a-z-]+)'", message), self.heard()
         if status in (403, 422):
-            good = bool(by) and by[0] in names and by[0] not in self.warning
+            good = bool(by) and by[0] in ((guard,) if isinstance(guard, str) else guard or ()) and by[0] not in self.warning
+        elif guard is None:
+            good = status < 300 and not heard
         else:  # 409: admitted, and an object of that name is there
-            good = status < 300 and guard is None or bool(warned) and (status < 300 or status == 409)
+            good = bool(heard & self.warns(guard)) and (status < 300 or status == 409)
         self.count += 1
         self.wrong += not good
-        verdict = f"admitted, with the warning of {min(warned)}" if warned and good and status not in (403, 422) else "admitted" if status < 300 else \
-            f"refused by {by[0]}" if by else f"HTTP {status}"
+        verdict = f"refused by {by[0]}" if by else "admitted" if status < 300 or status == 409 and heard else f"HTTP {status}"
+        verdict += f", with the warning of {min(heard)}" if heard else ""
         print(f"{'PASS' if good else 'FAIL'} {title}: {verdict}" + ("" if good else f" ({message[:400]})"))
 
     def asked(self, title, answer):
         """Admitted, and the server goes no further here: whatever it says, no policy said it."""
         status, body = answer
         message = body.get("message", "") if isinstance(body, dict) else ""
-        good = status not in (401, 403, 404, 422) and "ValidatingAdmissionPolicy" not in message
+        good = status not in (401, 403, 404, 422) and "ValidatingAdmissionPolicy" not in message and not self.heard()
         self.count += 1
         self.wrong += not good
         print(f"{'PASS' if good else 'FAIL'} {title}: " + (f"admitted, then HTTP {status}" if good else f"HTTP {status} ({message[:400]})"))

@@ -4,6 +4,10 @@ The VM-per-agent provider (relay issue 1051), gate R2. **Everything here ships o
 ([The switches](#the-switches)); `python3 scripts/relay_agent_runtime.py check` says what is on. It needs a hub release that knows
 VM sites: see [Which Relay release](#which-relay-release).
 
+**The programs and the checks that this page names come with the next requests**, `scripts/relay_agent_runtime.py` and
+`scripts/relay_agent_chart_contract.py` among them. Until then, and while no VM site is on, a release of the hub goes as
+[relay.md](relay.md) says.
+
 One fleet agent runs in one Proxmox VM. For that, two programs run in the cluster:
 
 - **the hub**, which is there already. It runs from plain manifests (`kubernetes/apps/apps/relay/relay.yaml`), not from
@@ -488,6 +492,9 @@ If the hub still does not start after this change, the reason is not on this pag
 ([Going back](#going-back)).
 
 ## At each Relay release
+
+**Not yet:** the programs and the checks of this section come with the next requests. Until then, and while no VM site is on, a
+release of the hub goes as [relay.md](relay.md) says, without this step.
 
 The live hub is not the chart, so the two could drift. `scripts/relay-agent-chart-contract.json` holds a digest for each part of what the
 chart renders for this estate's values: names, variables, paths, ports, rights, limits. No line, name or value of Relay's

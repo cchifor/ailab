@@ -320,6 +320,11 @@ class TheAgent(Policies):
     def test_the_known_containers_are_the_manifests_own(self):
         self.assertEqual(guards.agent_text(read), read(guards.AGENT_GUARDS), "run `python3 scripts/relay_agent_site.py render`")
 
+    def test_the_agents_unit_is_off_while_one_of_its_rules_only_warns(self):
+        warn = sorted(spec["policyName"] for spec in self.bindings if "Deny" not in spec["validationActions"])
+        if warn:
+            self.assertIs(units()["relay-agent-runtime"]["spec"].get("suspend"), True, f"these refuse nothing yet: {', '.join(warn)}")
+
     def test_each_object_of_the_tree_has_its_writer(self):
         """Flux may write what the tree holds in this namespace and what the generator adds to it, and the installer may not."""
         first = " ".join(self.policies["agent"]["validations"][0]["expression"].split())
@@ -476,6 +481,21 @@ class Measured(unittest.TestCase):
         self.assertLess({guards.GUARDS, guards.ESTATE, measure.GOTK, f"{CLUSTER}tofu-controller.yaml"}, found)
         found |= {Path(module.__file__).relative_to(REPO).as_posix() for module in (measure, measure.guards, measure.guards.source)}
         self.assertEqual([rel for rel in sorted({*found, self.WORKFLOW}) if not self.starts(rel)], [])
+
+    def test_a_write_that_has_to_be_admitted_is_one_that_no_guard_warns_of(self):
+        """What a guard warns of it refuses with `Deny`: the case is wrong today, and not on that day."""
+        import relay_agent_guards_measure as measure
+        probe, rule = measure.Measure(self.Server()), "relay-agent-guard-agent"
+        probe.warning = {rule}
+        its, another = (f"299 - \"Validation failed for ValidatingAdmissionPolicy '{name}' with binding '{name}': no\"" for name in (rule, "of-others"))
+        for ask, answers in ((lambda: probe.expect("a write", None, (201, {})), {(): 0, (another,): 0, (its,): 1}),
+                             (lambda: probe.asked("a write", (500, {})), {(): 0, (another,): 0, (its,): 1}),
+                             (lambda: probe.expect("a write", rule, (201, {})), {(): 1, (another,): 1, (its,): 0})):
+            for warnings, wrong in answers.items():
+                probe.server.warnings, probe.wrong = warnings, 0
+                with contextlib.redirect_stdout(io.StringIO()) as said:
+                    ask()
+                self.assertEqual(probe.wrong, wrong, said.getvalue())
 
     def test_an_approval_in_the_tree_is_measured_as_an_update_of_a_workspace_that_waits(self):
         """No object is made with an approval, whichever workspace holds one. The approval comes once, as the file has it, to the

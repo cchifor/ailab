@@ -15,6 +15,9 @@
 # What is in the agent's configuration, in the CAs it trusts and in its other network policies is the installer's. Its image is
 # pinned, signed, and of the same release as the agent.
 #
+# THE THREE WARN FOR NOW, and refuse nothing: their bindings say `Warn` and `Audit`. They get `Deny` before the unit
+# relay-agent-runtime is switched on (scripts/tests/test_relay_agent_guards.py, `TheAgent`, holds that order).
+#
 # THE BLOCK between BEGIN and END is generated (scripts/relay_agent_site.py render): the pods of the two Jobs from their manifests,
 # the agent's from scripts/relay_agent_guards.py, which scripts/relay_agent_chart_contract.py compares with the Relay release, and
 # the address of Proxmox from kubernetes/infra/relay-agent-identity/relay-site-input.json.

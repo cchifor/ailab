@@ -145,6 +145,9 @@ one writer what it may write, object by object:
 - in the cluster: one control namespace, one binding in it, the right to read one namespace's UID, and in the hub's namespace one
   ConfigMap and no certificate. The level `restricted` of the agent's namespace stays, whoever writes it.
 
+**These three warn for now, and refuse nothing.** Their bindings say `Warn` and `Audit`: the API server admits such a write and
+names the rule in a warning. They get `Deny` before the unit `relay-agent-runtime` is switched on.
+
 **The lists are asked of the built objects too.** A patch changes an object after its file was read. So the required check
 `manifests` builds every path that Flux applies and then asks the same closed lists of the result
 (`scripts/relay_agent_built.py`): who is an administrator, who writes Flux objects, who runs with which account, who reads
@@ -170,7 +173,8 @@ The limits of these rules are recorded with the owner and the operator.
 
 **Measured** on 2027-01-01 against the API server of the cluster's version (v1.35.9), started alone on a workstation with
 `scripts/relay_agent_guards_measure.py`: every object of the five trees and every known writer was admitted, and every
-case above was refused by the guard that is meant for it (1130 answers, none of them not as expected).
+case above was refused by the guard that is meant for it, or warned of by one of those three (1130 answers, none of them not
+as expected).
 `.gitea/workflows/relay-agent-guards.yaml` repeats it on a change. The rules on live parts were also run once, on 2026-12-26,
 with the real controller manager of that version, kustomize-controller v1.8.5, helm-controller v1.5.5, Flux's committed
 manifest and the chart 2.7.0 of External Secrets. The controllers applied the guards and all seven Deployments, upgraded them,
