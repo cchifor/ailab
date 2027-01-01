@@ -956,7 +956,7 @@ def agent_cases(m, trees, last):
     m.create("Flux runs the agent's pod, whole, in the installer's Job", AGENTS, labelled(
         whole(changed(job, {"spec": {"podFailurePolicy": None}}), deployment, "Never"), unit), KUSTOMIZE)
     m.create("another script in the init container", AGENTS, install(None, {"command": ["python3", "/tmp/x.py"]}, 1), KUSTOMIZE)
-    m.create("the installer's Job with another image", WORKLOADS, install(None, {"image": "docker.io/library/alpine:3"}), KUSTOMIZE)
+    m.create("the installer's Job with another image", (WORKLOADS, AGENTS), install(None, {"image": "docker.io/library/alpine:3"}), KUSTOMIZE)
     m.create("the installer's Job, as it is", None, install(), KUSTOMIZE)
     m.create("the installer makes a Job", (WORKLOADS, AGENTS), changed(job, {"metadata": {"name": "x"}}), INSTALLER)
 
@@ -968,7 +968,7 @@ def agent_cases(m, trees, last):
     for title, change in {"another program": {"command": ["python3", "-c", "x"]}, "another image": {"image": "docker.io/library/alpine:3"},
                           "a mount beside its two": {"volumeMounts": [{"name": "scripts", "mountPath": "/tmp"}]}}.items():
         container = changed(recovery["spec"]["template"]["spec"]["containers"][0], change)
-        m.create(f"the Job of run 2 with {title}", WORKLOADS if "image" in change else AGENTS, labelled(
+        m.create(f"the Job of run 2 with {title}", (WORKLOADS, AGENTS) if "image" in change else AGENTS, labelled(
             changed(recovery, {"spec": {"template": {"spec": {"containers": [container]}}}}), unit), KUSTOMIZE)
     m.create("the Job of run 2 with the Proxmox token", AGENTS, labelled(changed(recovery, {"spec": {"template": {"spec": {"volumes": [
         *recovery["spec"]["template"]["spec"]["volumes"], {"name": "t", "secret": {"secretName": "relay-vm-agent-proxmox-token"}}]}}}}), unit), KUSTOMIZE)

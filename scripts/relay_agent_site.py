@@ -90,7 +90,6 @@ exits 1 and `render` writes nothing.
 """
 import argparse
 import datetime
-import gzip
 import hashlib
 import ipaddress
 import json
@@ -1272,26 +1271,57 @@ def behind(root, git):
 
 
 # What relay-agent-site-render.yaml prints above its packed patch: the number of rows, and the sum of the patch itself.
-PATCH = re.compile(r"----- BEGIN PATCH: ([0-9]+) rows, sha256 ([0-9a-f]{64}) -----")
+PATCH = re.compile(r"----- BEGIN PATCH: ([1-9][0-9]{0,5}) rows, sha256 ([0-9a-f]{64}) -----")
+LARGEST = 16 << 20  # bytes of a patch. The longest file that it can hold, what a Relay release says of a VM site, has about 130,000
+ROW = 160  # digits of one packed row, as `od -w80` makes them in the job
+ROWS = (4 << 20) // (ROW // 2)  # 4 MiB packed
+LONGEST_LOG = 16 << 20  # bytes. ROWS of them, each with the time in front of it, have about 10 MiB
+
+
+def log_at(path):
+    """The saved log at PATH. A longer one is refused and not cut: what would be cut off can be a second attempt."""
+    with pathlib.Path(path).open("rb") as file:
+        log = file.read(LONGEST_LOG + 1)
+    if len(log) > LONGEST_LOG:
+        raise Problem(f"this log is larger than {LONGEST_LOG >> 20} MiB, and none of this job is. Nothing comes out of it: save the log of one run of "
+                      "relay-agent-site-render that ended red for a stale file")
+    return log.decode("utf-8", errors="replace")
 
 
 def patch_of(log):
     """The patch that CI's job printed into its LOG, as gzip in rows of hexadecimal digits. A log can lose its end, and a line of the runner can
-    stand between two rows. So the sum of the patch decides, and one that is not whole is refused."""
+    stand between two rows. So the sum of the patch decides, and one that is not whole is refused. Some packed rows can become any size, so no more
+    than LARGEST is unpacked, and no more than ROWS of ROW digits are put together."""
     lines = [re.sub(r"^[0-9-]+T[0-9:.]+Z ", "", line) for line in log.splitlines()]
-    begins = [number for number, line in enumerate(lines) if PATCH.fullmatch(line)]
+    # Each line that begins as that one does, also one that is cut or damaged: of two attempts in one log nobody knows which one is meant. The
+    # runner prints the text of the step too, and there `echo` stands before it.
+    begins = [number for number, line in enumerate(lines) if line.startswith("----- BEGIN")]
     if len(begins) != 1:
-        raise Problem(f"this log has {len(begins)} lines that begin a patch, and not one: save the log of a run of "
+        raise Problem(f"this log has {len(begins)} lines that begin a patch, and not one: save the log of one run of "
                       "relay-agent-site-render that ended red for a stale file")
-    rows, wanted = PATCH.fullmatch(lines[begins[0]]).groups()
-    packed = [line for line in lines[begins[0] + 1:] if re.fullmatch("[0-9a-f]+", line)][:int(rows)]
+    begin = PATCH.fullmatch(lines[begins[0]])
+    if begin is None:
+        raise Problem("the line that begins the patch in this log is NOT WHOLE. Nothing comes out of it. Run the job again, and save the log of "
+                      "that run")
+    rows, wanted = int(begin[1]), begin[2]
+    if rows > ROWS:
+        raise Problem(f"the patch in this log has {rows} rows, and none of this job has more than {ROWS}. Nothing comes out of it")
+    packed = [line for line in lines[begins[0] + 1:] if re.fullmatch("[0-9a-f]+", line)][:rows]
+    if any(len(line) > ROW for line in packed):
+        raise Problem(f"the patch in this log is NOT WHOLE: one of its rows is longer than the {ROW} digits that the job prints. "
+                      "Nothing comes out of it. Run the job again, and save the log of that run")
+    unpack = zlib.decompressobj(wbits=31)  # gzip
     try:
-        patch = gzip.decompress(bytes.fromhex("".join(packed)))
-    except (ValueError, OSError, EOFError, zlib.error):
+        patch = unpack.decompress(bytes.fromhex("".join(packed)), LARGEST + 1)
+    except (ValueError, zlib.error):
         patch = b""
-    if hashlib.sha256(patch).hexdigest() != wanted:
+    if len(patch) > LARGEST:
+        raise Problem(f"the patch in this log is larger than {LARGEST >> 20} MiB, and none of this job is. Nothing comes out of it")
+    if not unpack.eof or hashlib.sha256(patch).hexdigest() != wanted:
         raise Problem(f"the patch in this log is NOT WHOLE: it has {len(packed)} of {rows} rows, and not the sum that the job named. "
                       "Nothing comes out of it. Run the job again, and save the log of that run")
+    if not patch:
+        raise Problem("the patch in this log is empty, and the job prints none when no file is stale. There is nothing to apply")
     return patch
 
 
@@ -1311,7 +1341,7 @@ def main(argv=None, root=ROOT):
     git = None if args.command == "patch" or args.no_git else Git(root)
     try:
         if args.command == "patch":
-            sys.stdout.buffer.write(patch_of(pathlib.Path(args.log).read_text(encoding="utf-8", errors="replace")))
+            sys.stdout.buffer.write(patch_of(log_at(args.log)))
             return 0
         if args.command == "show":
             site, jobs_site, jobs_json, apply_nodes, release, problems = values(root, git)

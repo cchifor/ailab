@@ -1,0 +1,501 @@
+---
+# The light runner pool on a VM given over to it. Idempotent. Gated by gitea-runners.yml (when:
+# gitea_light_runner_enabled). A VM that is not converted yet is converted only when the run asks for it
+# (gitea_light_runner_convert, passed by `just gitea-light-runners`) and its heavy act_runner has no job.
+# Order matters: the conversion stops the heavy instance and docker before any slot exists, retired slots
+# stop before the egress table narrows, the table and the probes come before the slots, and the probes must
+# pass first. docs/runbooks/ci-runners.md, "Light pool".
+
+# ── 0. preflight ─────────────────────────────────────────────────────────────
+- name: Read whether this VM is converted to the light pool already
+  ansible.builtin.stat:
+    path: "{{ gitea_light_converted_marker }}"
+  register: gitea_light_marker
+
+- name: Say why an unconverted VM is left alone
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }} is not converted to the light pool yet, and this run did not ask for the
+      conversion, so nothing changes here. Drain it in Gitea, then run `just gitea-light-runners`
+      (docs/runbooks/ci-runners.md, "Light pool", Apply).
+  when: not gitea_light_marker.stat.exists and not (gitea_light_runner_convert | bool)
+
+- name: Leave an unconverted VM alone unless the conversion was asked for
+  ansible.builtin.meta: end_host
+  when: not gitea_light_marker.stat.exists and not (gitea_light_runner_convert | bool)
+
+- name: Assert the org runner-registration token is configured
+  ansible.builtin.assert:
+    that:
+      - gitea_light_registration_token | length > 0
+    fail_msg: >-
+      gitea_light_registration_token is empty. It defaults to gitea_runner_registration_token from
+      ansible/secrets/gitea-runner.sops.yaml (loaded by gitea-runners.yml). docs/runbooks/ci-runners.md, "Light pool".
+  no_log: true
+
+- name: Assert the heavy pool is off on this host and the light settings are sane
+  ansible.builtin.assert:
+    that:
+      - not (gitea_runner_enabled | default(false) | bool)
+      - (gitea_light_slots | string) is match('^[0-9]+$')
+      - gitea_light_slots | int >= 1
+      - gitea_light_slots | int <= 8
+      - gitea_light_label | length > 0
+      - "':' not in gitea_light_label"
+      - gitea_light_label != gitea_light_heavy_label
+      - gitea_light_uid_base | int >= 1000
+      - (gitea_light_uid_base | int) + 8 < 60000
+      - 22 in gitea_light_host_ports
+      - 53 in gitea_light_host_ports
+      - gitea_light_cache_port | int not in gitea_light_host_ports
+    fail_msg: >-
+      The light pool needs a VM to itself (gitea_runner_enabled must be false here: a heavy instance would run
+      trusted push jobs on the same kernel), 1 to 8 slots (a whole number), a label of its own that is not the heavy pool's,
+      and uids in 1000-59999.
+
+- name: Read the act_runner version
+  ansible.builtin.command: "{{ gitea_light_bin }} --version"
+  register: gitea_light_bin_version
+  changed_when: false
+
+- name: Assert act_runner is the pinned version (it must support register --ephemeral and daemon --once)
+  ansible.builtin.assert:
+    that:
+      - gitea_light_version in gitea_light_bin_version.stdout
+    fail_msg: "{{ gitea_light_bin }} reports '{{ gitea_light_bin_version.stdout }}', not {{ gitea_light_version }}."
+
+- name: Read the state of nftables.service
+  ansible.builtin.command: systemctl is-enabled nftables.service
+  register: gitea_light_nftables_enabled
+  changed_when: false
+  failed_when: false
+
+- name: Assert nftables.service is not enabled (its start and reload flush the whole ruleset, the egress table too)
+  ansible.builtin.assert:
+    that:
+      - gitea_light_nftables_enabled.stdout | trim not in ['enabled', 'enabled-runtime', 'static', 'alias']
+    fail_msg: "nftables.service is {{ gitea_light_nftables_enabled.stdout | trim }}; disable it first."
+
+# The probe's cache target, chosen here so that a missing one stops the play before the conversion. Root's
+# connection is not filtered by the egress table.
+- name: Try the heavy runners' cache servers from the host
+  ansible.builtin.command:
+    argv: [timeout, "3", bash, -c, 'exec 3<>"/dev/tcp/$0/$1"', "{{ item }}", "{{ gitea_light_cache_port }}"]
+  loop: "{{ [gitea_light_probe_cache_peer] if gitea_light_probe_cache_peer | length > 0 else gitea_light_probe_cache_peers }}"
+  register: gitea_light_peer_try
+  changed_when: false
+  failed_when: false
+
+- name: Use the first that answers
+  ansible.builtin.set_fact:
+    gitea_light_probe_peer: "{{ gitea_light_peer_try.results | selectattr('rc', 'equalto', 0) | map(attribute='item') | first | default('') }}"
+
+- name: Assert a heavy runner's cache server answers (the probe needs a real listener to prove the refusal)
+  ansible.builtin.assert:
+    that: gitea_light_probe_peer | length > 0
+    fail_msg: >-
+      No cache server answered on port {{ gitea_light_cache_port }} at
+      {{ gitea_light_peer_try.results | map(attribute='item') | join(', ') }}. Start one, or name a heavy runner
+      whose cache server listens with -e gitea_light_probe_cache_peer=ADDRESS. Nothing was converted.
+
+# ── 1. conversion: the heavy instance and docker leave the VM ───────────────
+- name: Read the units on the VM
+  ansible.builtin.service_facts:
+
+- name: Read the heavy act_runner's main process
+  ansible.builtin.command: "systemctl show -p MainPID --value {{ gitea_light_heavy_service }}"
+  register: gitea_light_heavy_pid
+  changed_when: false
+
+- name: Read the heavy act_runner's running job, if any
+  ansible.builtin.command: "pgrep -P {{ gitea_light_heavy_pid.stdout | trim }}"
+  register: gitea_light_heavy_job
+  changed_when: false
+  failed_when: false
+  when: gitea_light_heavy_pid.stdout | trim not in ['', '0']
+
+- name: Assert the heavy act_runner is drained (no job of its own running)
+  ansible.builtin.assert:
+    that:
+      - gitea_light_heavy_job is skipped or (gitea_light_heavy_job.stdout | trim | length == 0)
+    fail_msg: >-
+      The heavy act_runner on {{ inventory_hostname }} is running a job (pids
+      {{ gitea_light_heavy_job.stdout_lines | default([]) | join(', ') }}). Pause the runner in Gitea, wait
+      until the job ends, then run this again. Nothing was changed.
+
+- name: Read the heavy act_runner's unit file
+  ansible.builtin.stat:
+    path: "/etc/systemd/system/{{ gitea_light_heavy_service }}"
+  register: gitea_light_heavy_unit
+
+- name: Stop and disable the heavy act_runner
+  ansible.builtin.systemd:
+    name: "{{ gitea_light_heavy_service }}"
+    state: stopped
+    enabled: false
+  when: gitea_light_heavy_unit.stat.exists and gitea_light_heavy_unit.stat.isreg
+
+# The heavy role installs its unit in /etc/systemd/system, the path a mask takes (a symlink to /dev/null), and
+# systemctl refuses to mask over a regular file. So the file goes first; the heavy role writes it again on a
+# rollback (after `systemctl unmask`). Once masked, the path is a symlink and this is skipped.
+- name: Delete the heavy act_runner's unit file (a mask cannot be put over it)
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ gitea_light_heavy_service }}"
+    state: absent
+  when: gitea_light_heavy_unit.stat.exists and gitea_light_heavy_unit.stat.isreg
+
+- name: Mask the heavy act_runner
+  ansible.builtin.systemd:
+    name: "{{ gitea_light_heavy_service }}"
+    masked: true
+    daemon_reload: true
+
+- name: Stop and disable the heavy instance's cleanup, reclaim and cache-verify timers
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: stopped
+    enabled: false
+  loop: "{{ gitea_light_heavy_timers }}"
+  when: item in ansible_facts.services or (item | regex_replace('\\.timer$', '.service')) in ansible_facts.services
+
+- name: Stop and mask docker and containerd (no daemon, no socket, no bridge, no published port)
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: stopped
+    enabled: false
+    masked: true
+  loop: "{{ gitea_light_docker_units }}"
+
+- name: Delete what the heavy instance kept (its registration, work trees, caches, docker client config)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ gitea_light_heavy_leftovers }}"
+
+- name: Delete what the heavy instance's jobs left in /tmp, /var/tmp and /dev/shm
+  ansible.builtin.command:
+    argv: [find, /tmp, /var/tmp, /dev/shm, -mindepth, 1, -maxdepth, 1, -user, "{{ gitea_light_heavy_user }}",
+           -print, -exec, rm, -rf, --, "{}", +]
+  register: gitea_light_tmp_leftovers
+  changed_when: gitea_light_tmp_leftovers.stdout | length > 0
+
+- name: Create the config directory (root)
+  ansible.builtin.file:
+    path: /etc/gitea-light
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Record that this VM is converted (later runs keep the pool current without the convert flag)
+  ansible.builtin.copy:
+    dest: "{{ gitea_light_converted_marker }}"
+    content: |
+      Converted to the light runner pool by the gitea_light_runner role. Its heavy act_runner, docker and
+      containerd are masked. docs/runbooks/ci-runners.md, "Light pool" (rollback: delete /etc/gitea-light).
+    owner: root
+    group: root
+    mode: "0644"
+
+# ── 2. kernel: ptrace stays restricted to descendants ───────────────────────
+- name: Pin kernel.yama.ptrace_scope (a job must not read act_runner's memory, where the task's secrets are)
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/60-gitea-light.conf
+    content: |
+      # {{ ansible_managed }}
+      # Light runner pool: a job may trace only its own descendants, never its act_runner.
+      kernel.yama.ptrace_scope = 1
+    mode: "0644"
+  register: gitea_light_sysctl
+
+- name: Apply it
+  ansible.builtin.command: sysctl -p /etc/sysctl.d/60-gitea-light.conf
+  when: gitea_light_sysctl.changed
+
+- name: Read the running ptrace_scope
+  ansible.builtin.slurp:
+    src: /proc/sys/kernel/yama/ptrace_scope
+  register: gitea_light_ptrace_scope
+
+- name: Assert ptrace_scope is 1 or stricter
+  ansible.builtin.assert:
+    that:
+      - (gitea_light_ptrace_scope.content | b64decode | trim | int) >= 1
+
+# ── 3. slots retired by a smaller pool, then slot users and directories ─────
+# They stop before the egress table is narrowed to the new uid set, and their units go, so none starts again
+# outside the table (prepare also refuses a uid that is not in it). Their users and groups stay, with nothing
+# to run.
+- name: Find the slot units on the VM
+  ansible.builtin.find:
+    paths: /etc/systemd/system
+    patterns: "gitea-light-[0-9]*.service"
+    file_type: any
+  register: gitea_light_slot_units
+
+- name: Work out the slots beyond gitea_light_slots
+  ansible.builtin.set_fact:
+    gitea_light_retired: >-
+      {{ gitea_light_slot_units.files | map(attribute='path') | map('basename')
+         | select('match', '^gitea-light-[0-9]+\.service$')
+         | map('regex_replace', '^gitea-light-([0-9]+)\.service$', '\1') | map('int')
+         | select('gt', gitea_light_slots | int) | list }}
+
+- name: Stop and disable the retired slots
+  ansible.builtin.systemd:
+    name: "gitea-light-{{ item }}.service"
+    state: stopped
+    enabled: false
+  loop: "{{ gitea_light_retired }}"
+
+- name: Delete the retired slots' units, probe units, configs and directories
+  ansible.builtin.file:
+    path: "{{ item.1 | format(item.0) }}"
+    state: absent
+  loop: "{{ gitea_light_retired | product(['/etc/systemd/system/gitea-light-%s.service',
+          '/etc/systemd/system/gitea-light-probe-%s.service', '/etc/gitea-light/slot-%s.yaml',
+          '/var/lib/gitea-light/%s']) | list }}"
+
+- name: Create a group per slot (pinned gid)
+  ansible.builtin.group:
+    name: "gitea-light-{{ item }}"
+    gid: "{{ gitea_light_uid_base + item }}"
+    system: true
+  loop: "{{ range(1, (gitea_light_slots | int) + 1) | list }}"
+
+- name: Create a user per slot (pinned uid, no other group, no login, no home on disk)
+  ansible.builtin.user:
+    name: "gitea-light-{{ item }}"
+    uid: "{{ gitea_light_uid_base + item }}"
+    group: "gitea-light-{{ item }}"
+    groups: []
+    append: false
+    shell: /usr/sbin/nologin
+    home: "/var/lib/gitea-light/{{ item }}/run/home"
+    create_home: false
+    system: true
+  loop: "{{ range(1, (gitea_light_slots | int) + 1) | list }}"
+
+- name: Read each slot user's groups
+  ansible.builtin.command: "id -Gn gitea-light-{{ item }}"
+  register: gitea_light_user_groups
+  changed_when: false
+  loop: "{{ range(1, (gitea_light_slots | int) + 1) | list }}"
+
+- name: Assert each slot user is in its own group only (not docker, runner, sudo or adm)
+  ansible.builtin.assert:
+    that:
+      - item.stdout | trim == 'gitea-light-' ~ item.item
+    fail_msg: "gitea-light-{{ item.item }} is in: {{ item.stdout }}"
+  loop: "{{ gitea_light_user_groups.results }}"
+  loop_control:
+    label: "gitea-light-{{ item.item }}"
+
+- name: Write the org registration token (root 0600; every slot start registers with it)
+  ansible.builtin.copy:
+    dest: /etc/gitea-light/registration
+    content: "{{ gitea_light_registration_token }}"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Create the pool directory
+  ansible.builtin.file:
+    path: /var/lib/gitea-light
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Create each slot's directory (root:slot 0750; only its .runner belongs to the slot, read-only)
+  ansible.builtin.file:
+    path: "/var/lib/gitea-light/{{ item }}"
+    state: directory
+    owner: root
+    group: "gitea-light-{{ item }}"
+    mode: "0750"
+  loop: "{{ range(1, (gitea_light_slots | int) + 1) | list }}"
+
+- name: Create each slot's tmpfs mount point
+  ansible.builtin.file:
+    path: "/var/lib/gitea-light/{{ item }}/run"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ range(1, (gitea_light_slots | int) + 1) | list }}"
+
+- name: Write each slot's act_runner config (root 0644, read-only in the slot)
+  ansible.builtin.template:
+    src: slot-config.yaml.j2
+    dest: "/etc/gitea-light/slot-{{ n }}.yaml"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ range(1, (gitea_light_slots | int) + 1) | list }}"
+  loop_control:
+    loop_var: n
+  notify: Restart the light slots
+
+# ── 4. scripts ───────────────────────────────────────────────────────────────
+- name: Install the root-side scripts (prepare before each start, release after each stop)
+  ansible.builtin.template:
+    src: "{{ item }}.sh.j2"
+    dest: "/usr/local/sbin/{{ item }}"
+    owner: root
+    group: root
+    mode: "0755"
+    validate: bash -n %s
+  loop: [gitea-light-prepare, gitea-light-release]
+  notify: Restart the light slots
+
+- name: Create /usr/local/libexec
+  ansible.builtin.file:
+    path: /usr/local/libexec
+    state: directory
+    mode: "0755"
+
+- name: Install the slot-side script (HOME and work tree in the tmpfs, then act_runner daemon --once)
+  ansible.builtin.template:
+    src: gitea-light-run.sh.j2
+    dest: /usr/local/libexec/gitea-light-run
+    owner: root
+    group: root
+    mode: "0755"
+    validate: bash -n %s
+  notify: Restart the light slots
+
+- name: Install the acceptance probe
+  ansible.builtin.template:
+    src: gitea-light-probe.py.j2
+    dest: /usr/local/libexec/gitea-light-probe
+    owner: root
+    group: root
+    mode: "0755"
+    validate: python3 -m py_compile %s
+
+# ── 5. egress table ──────────────────────────────────────────────────────────
+- name: Write the egress table (checked by nft before it is installed)
+  ansible.builtin.template:
+    src: gitea-light-nft.conf.j2
+    dest: /etc/gitea-light/nft.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: nft -c -f %s
+  register: gitea_light_nft_conf
+
+- name: Install the unit that loads it
+  ansible.builtin.template:
+    src: gitea-light-nft.service.j2
+    dest: /etc/systemd/system/gitea-light-nft.service
+    mode: "0644"
+  register: gitea_light_nft_unit
+
+- name: Enable and (re)load the egress table
+  ansible.builtin.systemd:
+    name: gitea-light-nft.service
+    enabled: true
+    state: "{{ 'restarted' if (gitea_light_nft_conf.changed or gitea_light_nft_unit.changed) else 'started' }}"
+    daemon_reload: true
+
+- name: Read the table as loaded
+  ansible.builtin.command: nft list table inet gitea_light
+  register: gitea_light_nft_live
+  changed_when: false
+
+- name: Assert every slot uid is in the table's set
+  ansible.builtin.assert:
+    that:
+      - (gitea_light_uid_base + item) | string in gitea_light_nft_live.stdout
+  loop: "{{ range(1, (gitea_light_slots | int) + 1) | list }}"
+
+# ── 6. units ─────────────────────────────────────────────────────────────────
+- name: Install the slice
+  ansible.builtin.template:
+    src: gitea-light.slice.j2
+    dest: /etc/systemd/system/gitea-light.slice
+    mode: "0644"
+  notify: Restart the light slots
+
+- name: Install the slot units
+  ansible.builtin.template:
+    src: gitea-light-slot.service.j2
+    dest: "/etc/systemd/system/gitea-light-{{ n }}.service"
+    mode: "0644"
+  loop: "{{ range(1, (gitea_light_slots | int) + 1) | list }}"
+  loop_control:
+    loop_var: n
+  notify: Restart the light slots
+
+- name: Install the probe units
+  ansible.builtin.template:
+    src: gitea-light-probe.service.j2
+    dest: "/etc/systemd/system/gitea-light-probe-{{ n }}.service"
+    mode: "0644"
+  loop: "{{ range(1, (gitea_light_slots | int) + 1) | list }}"
+  loop_control:
+    loop_var: n
+
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+# ── 7. acceptance: the host's listeners, then every slot's probe ─────────────
+# The same check prepare makes before every start (one copy of it): every host listener a slot could reach
+# through loopback is on a port the table refuses. If not, it prints which; stop the service, or add its port
+# to gitea_light_host_ports (the slots are then refused it on loopback).
+- name: Check that every host listener a slot could reach is on a port the table refuses
+  ansible.builtin.command: /usr/local/sbin/gitea-light-prepare listeners
+  changed_when: false
+
+# A refusal proves the rule only if the target is there: checked as root, which the table does not filter.
+- name: Check from the host that every target the probes must be refused really listens
+  ansible.builtin.wait_for:
+    host: "{{ item.0 }}"
+    port: "{{ item.1 }}"
+    timeout: 5
+  loop:
+    - ["127.0.0.1", 9100]
+    - ["{{ ansible_default_ipv4.address }}", 9100]
+    - ["127.0.0.1", 22]
+    - ["{{ ansible_default_ipv4.address }}", 22]
+    - ["{{ gitea_light_probe_peer }}", "{{ gitea_light_cache_port }}"]
+
+- name: Run each slot's acceptance probe (its own uid and sandbox; any unexpected reach fails the play)
+  ansible.builtin.command: "systemctl start gitea-light-probe-{{ item }}.service"
+  register: gitea_light_probe
+  changed_when: false
+  failed_when: false
+  loop: "{{ range(1, (gitea_light_slots | int) + 1) | list }}"
+
+- name: Read the probes' output
+  ansible.builtin.command: "journalctl -u gitea-light-probe-{{ item.item }}.service -n 60 --no-pager -o cat"
+  register: gitea_light_probe_log
+  changed_when: false
+  loop: "{{ gitea_light_probe.results }}"
+  loop_control:
+    label: "probe {{ item.item }}"
+
+- name: Assert every probe passed
+  ansible.builtin.assert:
+    that:
+      - item.item.rc == 0
+    fail_msg: "Probe of slot {{ item.item.item }} failed:\n{{ item.stdout }}"
+  loop: "{{ gitea_light_probe_log.results }}"
+  loop_control:
+    label: "probe {{ item.item.item }}"
+
+# ── 8. start ─────────────────────────────────────────────────────────────────
+# Changed files restart the slots that were running before this run, now, while no new slot has started: a
+# handler left for the end of the play would restart the slots started below, and cancel the jobs they took.
+- name: Restart the slots that were running, if their files changed
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start the slots
+  ansible.builtin.systemd:
+    name: "gitea-light-{{ item }}.service"
+    enabled: true
+    state: started
+  loop: "{{ range(1, (gitea_light_slots | int) + 1) | list }}"

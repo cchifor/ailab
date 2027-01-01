@@ -3,6 +3,8 @@
   ansible.builtin.systemd:
     name: docker
     state: restarted
+  # Not on a light-pool VM, where docker is masked (a skipped handler notifies nothing, so no GC check either).
+  when: not (gitea_light_runner_enabled | default(false) | bool)
   notify: verify buildkit gc
 
 # dockerd silently DROPS unknown builder.gc keys and `dockerd --validate` still says OK, which is

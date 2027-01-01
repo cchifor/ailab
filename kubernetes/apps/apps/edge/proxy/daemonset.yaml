@@ -11,12 +11,14 @@
 #     (site-specpulse-ai.caddy) only once it is staged. A missing, stuck or broken specpulse.ai pair therefore
 #     never stops the pod starting, nor *.chifor.me loading or renewing (cert-reloader.sh has the details).
 #   - sandbox-c1-tls (*.c1.sandbox.chifor.me, the Workbricks cell c1's Apps; ../certificates) at /certs-sandbox-c1, the
-#     same way: cert-reloader only, optional, its site (site-sandbox-c1.caddy) served only once staged. The probe
-#     names it as edge-smoke.c1.sandbox.chifor.me (a wildcard cannot be sent as SNI).
+#     same way: cert-reloader only, optional, its site (site-sandbox-c1.caddy, on the apps listener) served only once
+#     staged. The probe names it as edge-smoke.c1.sandbox.chifor.me:8444 (a wildcard cannot be sent as SNI).
 # scripts/tests/test_edge_render.py holds these to the registry; scripts/tests/edge_runtime.py runs them.
 #
 # Listeners (the generated Caddyfile, scripts/edge/render.py):
 #   8443 direct   TLS, the VIP's :443 (LAN + the gateway's WAN forward); client = the TCP peer
+#   8444 apps     TLS, the Apps VIP's :443 (Service edge-proxy-apps; the LAN tier only, NetworkPolicy; no forward):
+#                 the App zones' sites, 1 MiB request heads; client = the TCP peer
 #   8080 tunnel   plain HTTP, Service edge-proxy-tunnel, only cloudflared may connect (NetworkPolicy);
 #                 client = CF-Connecting-IP
 #   8081 redirect the VIP's :80, trusted sources only
@@ -86,6 +88,7 @@ spec:
             - { name: XDG_CONFIG_HOME, value: /config }
           ports:
             - { name: direct, containerPort: 8443, protocol: TCP }
+            - { name: apps, containerPort: 8444, protocol: TCP }
             - { name: tunnel, containerPort: 8080, protocol: TCP }
             - { name: redirect, containerPort: 8081, protocol: TCP }
             - { name: health, containerPort: 8082, protocol: TCP }
@@ -163,7 +166,7 @@ spec:
           command: [sh, /etc/caddy/cert-probe.sh]
           env:
             - { name: PROBE_INTERVAL, value: "60" }
-            - { name: PROBE_SNIS, value: "edge-canary.chifor.me specpulse.ai auth.specpulse.ai edge-smoke.c1.sandbox.chifor.me" }
+            - { name: PROBE_SNIS, value: "edge-canary.chifor.me specpulse.ai auth.specpulse.ai edge-smoke.c1.sandbox.chifor.me:8444" }
           resources:
             requests: { cpu: 5m, memory: 16Mi }
             limits: { cpu: 100m, memory: 64Mi }

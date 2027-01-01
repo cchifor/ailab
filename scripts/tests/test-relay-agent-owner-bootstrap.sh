@@ -236,8 +236,8 @@ printf '%s\n' "$*" >>"$STUB_LOG/curl"
 } >>"$STUB_LOG/env"
 if [ -e "$STUB_LOG/edge-is-silent" ]; then echo "curl: (7) stand-in: nobody answers" >&2; exit 7; fi
 for _ in $(seq 600); do [ -e "$STUB_LOG/hold-edge" ] || break; sleep 0.1; done
-while IFS='|' read -r name path status location; do
-  if [ "${!#}" = "https://$name$path" ]; then
+while IFS='|' read -r tls path status location name; do
+  if [ "${!#}" = "https://$tls$path" ] && [[ " $* " == *" -H Host: $name "* ]]; then
     if [ -e "$STUB_LOG/edge-lets-everybody-in" ]; then status=200; fi
     printf '%s https://%s' "$status" "$location"
     exit 0
@@ -275,8 +275,9 @@ export STUB_EDGE="$work/edge"
 "$PY" - "$work/edge.sh" >"$STUB_EDGE" <<'PYEOF' || abort "the checks of the edge could not be read"
 import shlex, sys
 rows = [shlex.split(line)[1:] for line in open(sys.argv[1], encoding="utf-8") if line.startswith("chk ")]
-assert rows and all(len(row) == 4 for row in rows)
-print(*("|".join((name, path, status.split()[0], location)) for name, path, status, location in rows), sep="\n")
+assert rows and all(4 <= len(row) <= 6 for row in rows)
+rows = [row + [""] * (6 - len(row)) for row in rows]
+print(*("|".join((tls or name, path, status.split()[0], location, name)) for name, path, status, location, _, tls in rows), sep="\n")
 PYEOF
 
 pki="$work/pki"

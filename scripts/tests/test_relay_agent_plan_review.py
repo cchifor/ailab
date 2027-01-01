@@ -1217,7 +1217,14 @@ class Image(Case):
         super().setUp()
         self.signed = {}
         self.pin("a")
-        self.protection_on()
+        # Whatever this repository has now: the protection is on, because the teardown takes it off for good, and no state of Ubuntu's
+        # archives is asked for, because one that is not later than the Ubuntu image that a test names is refused.
+        inputs = self.root / site.INPUTS
+        text = inputs.read_text(encoding="utf-8")
+        for place, now in ((review.PROTECTION, r"\1true"), (re.compile(r"(?m)^(  apt_snapshot: ).*$"), r"\g<1>none")):
+            text, count = place.subn(now, text)
+            self.assertEqual(count, 1)
+        inputs.write_bytes(text.encode())
         self.set_facts(**FACTS, image_release_tag="")
         self.pull("main holds the facts")
 

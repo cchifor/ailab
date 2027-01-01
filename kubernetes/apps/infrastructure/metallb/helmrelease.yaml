@@ -1,5 +1,5 @@
-# MetalLB in L2 mode, for the edge proxy only (ADR 0040): its VIP, `vip` in kubernetes/edge/hostnames.yaml, and the
-# former one until its pool is removed (pool.yaml in metallb-config).
+# MetalLB in L2 mode, for the edge proxy only (ADR 0040): its VIP and its Apps VIP, `vip` and `apps_vip` in
+# kubernetes/edge/hostnames.yaml, and the former VIP until its pool is removed (pool.yaml in metallb-config).
 #
 # Why MetalLB and not Cilium's L2 announcements: the edge Service needs externalTrafficPolicy: Local
 # to keep client addresses, and Cilium documents its L2 announcements as incompatible with Local

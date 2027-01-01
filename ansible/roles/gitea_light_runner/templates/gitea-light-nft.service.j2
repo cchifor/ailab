@@ -1,0 +1,17 @@
+# {{ ansible_managed }}
+# Loads the light slots' egress table (inet gitea_light). Every slot BindsTo= this unit; stopping it deletes the
+# table and stops the slots with it.
+[Unit]
+Description=Egress table of the Gitea light runner slots
+After=network-pre.target
+Wants=network-pre.target
+Before=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/gitea-light/nft.conf
+ExecStop=/usr/sbin/nft delete table inet gitea_light
+
+[Install]
+WantedBy=multi-user.target
