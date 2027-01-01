@@ -525,6 +525,8 @@ https://192.168.2.40:6443`; talosctl endpoints are the CPs' own addresses).
 
 ## The nodes' flows to Home and to the hypervisors (for the final zone rules)
 
+This section was read on 2026-12-30, before the registry, the hypervisors, the nodes and the edge moved. The `.0.x` side of F1, F8 to F11, R5 and R7 is history: write no zone rule from it, and read the live address from `docs/network-plan.md`.
+
 A pod leaves the cluster with its node's address, so every flow below comes from a Talos node's address. The
 networking change opened two temporary rules during S2 (2026-12-30): T1, `Infra` cluster nodes -> Home
 `192.168.0.0/23`, all; and T2, Home cluster nodes -> the `Infra` hypervisors `.2.2-.4`, all. Both are deleted after
@@ -549,7 +551,7 @@ DaemonSets).
 | F8 | CP | Proxmox hosts `.0.2` / `.0.4` (`.2.2`-`.2.4` after S4) | tcp/9100 | Prometheus, `infrastructure/monitoring/proxmox-node.yaml` |
 | F9 | CP | Proxmox host `.0.2` | tcp/8006 | `infrastructure/monitoring/pve-exporter.yaml:77`; the Proxmox UI behind `apps/edge/cloudflared.yaml:121` and the Caddyfile; gatus `configmap.yaml:467` |
 | F10 | CP | Proxmox host `.0.4` (ai-node3) | tcp/8006 | relay-agent-iac's tofu runners, `relay-agent-iac/site/site-values.yaml:57,61`, `relay-agent-iac/networkpolicy.yaml:40,93` |
-| F11 | CP | ai-node3 and its relay agent VMs | relay names the ports | relay-agent-vm jobs (parity probe, image build); `relay-agent-jobs/probe-config.yaml` lists `.0.4`, `.0.36` and `.0.51:443` ports, and relay says which of them are meant to answer |
+| F11 | CP | ai-node3 `.2.4` | tcp/8006 | the relay-agent-vm and gate Jobs, `relay-agent-jobs/networkpolicy.yaml`; the same flow as F10. The addresses in `probe-config.yaml` are tried from the agent VM, not from a node, and need no rule here |
 | F12 | CP | cloudlab hosts `.0.20`-`.0.22` | tcp/8006 | cloud-power, `apps/cloud-power/app.py:63-65,198,226` |
 | F13 | CP | cloudlab hosts, Wake-on-LAN | udp broadcast to `255.255.255.255`, `.0.255`, `.1.255` | cloud-power-wol, `apps/cloud-power/app.py:144,171`. A broadcast does not leave its VLAN, so no zone rule carries it: the pod must stay on a node with an interface on Home, or WoL needs a relay on Home (before S4) |
 | F14 | CP | dev-workers `.0.8`-`.0.11` (Lab after C1) | tcp/443 | `apps/edge/cloudflared.yaml:99-109`, the Caddyfile, gatus `configmap.yaml:484-505` |
