@@ -555,8 +555,16 @@ next run without it takes away. A process keeps the groups it was started with, 
 that the play has taken from the account. The play then fails and names the process. Run `systemctl restart user@<uid of
 relay-connector>.service` as root, which restarts the connector too, and then the play again. This advice comes only when
 the account's own groups are right. If the line `groups:` comes instead, compare the groups it prints with
-`id relay-connector` as root. Only when those are wrong too has somebody changed the account by hand, and a person looks
-why. Restart nothing before that: a restart would give the connector those groups.
+`id relay-connector` as root.
+
+- **`id` shows other groups too:** somebody has changed the account by hand, and a person looks why. Restart nothing before
+  that: a restart would give the connector those groups.
+- **`id` shows `relay-connector` alone:** the account is right, and the groups are those of the play's own process, which
+  sudo started. Run the play again. If the line comes again, look for `preserve_groups` in the sudoers files. No service
+  needs a restart for it.
+
+With the line `cannot read the status of process 1` the play could not look at the processes: see how `/proc` is mounted
+(`findmnt /proc`), and run the play again when the account can read `/proc/1/status`.
 
 In this order: the play, the enrolment, the approval, what the host says is read back, and then the pin.
 
@@ -578,7 +586,9 @@ In this order: the play, the enrolment, the approval, what the host says is read
    for the first one has been taken out.
 4. **The pin** goes into `ansible/host_vars/dev-operator.yml` without `relay_connector_user`: the play names the account.
 
-**Back out:** as above, which keeps the identity. To take the account away too, in this order:
+**Back out:** as above, which keeps the identity. **Never by a revert of the request that brought the pin**, ailab#3065: it
+took the approval's entry out of `APPROVE_DECISIONS` as well, and a revert would bring that back. Take the block and the
+row out in a new request and leave the list empty. To take the account away too, in this order:
 
 1. If the host was approved, revoke it in Fleet ("Revoke…"). A request that still waits is refused there with "Block…".
 2. Take the play out of `relay-connectors.yml` and the pin out of `ansible/host_vars/dev-operator.yml` and of the table, in

@@ -58,10 +58,10 @@ def play_hosts(play, inventory):
     return known[name]
 
 
-def made_home(play, user):
-    """The home of an account that the play itself makes for its connector, or None: then it is a person's account."""
+def made_account(play, user):
+    """What the play says of an account that it makes itself for its connector, or None: then it is a person's account."""
     made = [task["ansible.builtin.user"] for task in play.get("pre_tasks") or [] if "ansible.builtin.user" in task]
-    return next((account["home"] for account in made if account["name"] == user), None)
+    return next((account for account in made if user and account.get("name") == user), None)
 
 
 def blocks():
@@ -73,9 +73,10 @@ def blocks():
             values = yaml.safe_load((REPO / f"ansible/host_vars/{host}.yml").read_text(encoding="utf-8")) or {}
             values = {**values, **(play.get("vars") or {})}
             if values.get("relay_connector_enabled"):
-                user = values["relay_connector_user"]
-                made = made_home(play, user)
-                out[host] = {**values, "home": made or f"/home/{user}", "own_account": bool(made)}
+                user = values.get("relay_connector_user", "")  # a missing one is named with its host, in the tests below
+                made = made_account(play, user)
+                home = made.get("home", "(the play names no home)") if made else f"/home/{user}"
+                out[host] = {**values, "relay_connector_user": user, "home": home, "own_account": made is not None}
     return out
 
 
