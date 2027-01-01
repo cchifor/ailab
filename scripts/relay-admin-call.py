@@ -1449,13 +1449,15 @@ def pause_trouble(out: dict) -> str:
             code = out["body"].get("code") if isinstance(out.get("body"), dict) else None
             return f"{op}: the hub REFUSED it (HTTP {st}, {code}): the site is what it was"
         return f"{op}: no usable answer ({st or out.get('error')}): it may have been carried out. {again}"
+    left = f"{len(out['body']['removeFailed'])} agent(s) could not be removed"
     if op == "resume-vm-site":
+        if not out["paused"]:
+            return f"{op}: the site is NOT paused any more, but the hub answered that {left}. A resume removes none. Stop and look"
         return (f"{op}: the site is still PAUSED: this operation id ended a pause before, and another pause came later. Find out "
                 "who set it and why; to end that one too is another act, with a new operation id")
     if not out["paused"]:
         return f"{op}: the hub answered that the site is NOT paused. Stop and look"
-    return (f"{op}: the site is paused, and {len(out['body']['removeFailed'])} agent(s) could not be removed and may work on. "
-            f"{again}, until none is left")
+    return f"{op}: the site is paused, and {left} and may work on. {again}, until none is left"
 
 
 def main() -> int:

@@ -5,22 +5,27 @@
 # Relay's installer makes the agent, so its account may create a Deployment there. It may also create roles, bindings and
 # namespaces, which Kubernetes cannot tie to a name. So each object that it may write is named here:
 #
-#   agent       in relay-vm-agent: one writer for each object, by name; the agent's pod, the installer's and that of run 2 exactly
-#               as they are known; the Secrets in the agent's pod alone; the label that the network policies select by on nothing
-#               else; the way to Proxmox for the agent's pod, to one address and one port.
-#   installer   in the cluster: the namespace keeps its level `restricted`, whoever writes it, and the installer makes one
-#               control namespace, one binding in it, and the agent's right to read the cluster's id.
-#   hub         in the hub's namespace: the installer writes the ConfigMap of the site and nothing else.
+#   agent       in relay-vm-agent: one writer for each object, by name; the agent's pod, the installer's and that of run 2, each
+#               with the account of its own name and with the containers, commands and mounts that are known; the Secrets in the
+#               agent's pod alone, and the token of an account in the one volume that is known for it; the label that the network
+#               policies select by on nothing else; the agent's ways out, each to the addresses and the port that are known, and
+#               its one way in, from the hub's namespace.
+#   installer   in the cluster: the namespace keeps its level `restricted`, whoever writes it. The installer makes no namespace
+#               but one that is named and labelled as a control namespace, in it no binding but the agent's, and no right but the
+#               agent's to read the cluster's id.
+#   hub         in the hub's namespace: the installer writes the ConfigMap of the site, and neither another one nor a certificate.
 #
-# What is in the agent's configuration, in the CAs it trusts and in its other network policies is the installer's. Its image is
-# pinned, signed, and of the same release as the agent.
+# What is in the agent's configuration and in the CAs it trusts is the installer's. Its image is pinned, signed, and of the same
+# release as the agent.
 #
-# THE THREE WARN FOR NOW, and refuse nothing: their bindings say `Warn` and `Audit`. They get `Deny` before the unit
-# relay-agent-runtime is switched on (scripts/tests/test_relay_agent_guards.py, `TheAgent`, holds that order).
+# THE THREE WARN FOR NOW, and refuse nothing: their bindings say `Warn` and `Audit`. They get `Deny` after the objects that the
+# measurement asks about were compared with those that the installer of the release renders by itself, and before the unit
+# relay-agent-runtime is switched on (scripts/tests/test_relay_agent_guards.py, `TheAgent`, holds both).
 #
 # THE BLOCK between BEGIN and END is generated (scripts/relay_agent_site.py render): the pods of the two Jobs from their manifests,
 # the agent's from scripts/relay_agent_guards.py, which scripts/relay_agent_chart_contract.py compares with the Relay release, and
-# the address of Proxmox from kubernetes/infra/relay-agent-identity/relay-site-input.json.
+# the agent's ways out from kubernetes/infra/relay-agent-identity/relay-site-input.json. The control planes, which it does not
+# name, are those of scripts/relay_agent_firewall.py.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -123,9 +128,17 @@ spec:
             ]
           }
         }
-    # Where the site input says that Proxmox is.
-    - name: proxmox
-      expression: "{'cidr': '192.168.2.4/32', 'port': '8006'}"
+    # `egress` of each network policy that the installer applies, as its bundle fills it from the site input.
+    - name: ways
+      expression: >-
+        {
+          'relay-vm-agent-default-deny': [],
+          'relay-vm-agent-ingress-hub': [],
+          'relay-vm-agent-egress-dns': [{'to': dyn([{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'kube-system'}}, 'podSelector': {'matchLabels': {'k8s-app': 'kube-dns'}}}]), 'ports': dyn([{'protocol': dyn('UDP'), 'port': dyn(53)}, {'protocol': dyn('TCP'), 'port': dyn(53)}])}],
+          'relay-vm-agent-egress-kubernetes-api': [{'to': dyn([{'ipBlock': {'cidr': '192.168.0.41/32'}}, {'ipBlock': {'cidr': '192.168.0.42/32'}}, {'ipBlock': {'cidr': '192.168.0.43/32'}}]), 'ports': dyn([{'protocol': dyn('TCP'), 'port': dyn(6443)}])}],
+          'relay-vm-agent-egress-hub': [{'to': dyn([{'ipBlock': {'cidr': '192.168.2.51/32'}}]), 'ports': dyn([{'protocol': dyn('TCP'), 'port': dyn(443)}])}],
+          'relay-vm-agent-egress-proxmox': [{'to': dyn([{'ipBlock': {'cidr': '192.168.2.4/32'}}]), 'ports': dyn([{'protocol': dyn('TCP'), 'port': dyn(8006)}])}]
+        }
     # END GENERATED
     - name: user
       expression: "request.userInfo.username"
@@ -202,6 +215,9 @@ spec:
         'app.kubernetes.io/name' in variables.template.metadata.labels &&
         variables.template.metadata.labels['app.kubernetes.io/name'] == variables.account)
       message: "The label app.kubernetes.io/name of a pod here is the name of its service account."
+    # What is known below is looked up by the account. So the account is that of the workload's name.
+    - expression: "!(variables.what in ['deployments', 'jobs']) || variables.name == variables.account"
+      message: "A Deployment or a Job here runs with the service account of its own name."
     - expression: >-
         !variables.runs || variables.same || (variables.account in variables.order &&
         variables.containers.map(c, c.name) == variables.order[variables.account] &&
@@ -222,19 +238,33 @@ spec:
           (n.matches('^relay-vm-agent-installation-key-[0-9a-f]{12}$') || n in ['relay-vm-agent-proxmox-token',
             'relay-vm-agent-liveness-key', 'relay-vm-agent-enrollment-token', 'relay-vm-agent-fleet-tls']))))
       message: "Only the agent's own pod mounts a Secret here, and no container gets a token that it does not name."
+    # A volume has one source, and so has each part of a projected one. What is not here is a driver, a claim or a file of the node.
+    - expression: >-
+        !variables.runs || variables.same || !has(variables.pod.volumes) || variables.pod.volumes.all(v,
+          has(v.secret) || has(v.configMap) || has(v.emptyDir) || (has(v.projected) && has(v.projected.sources) &&
+            v.projected.sources.all(s, has(s.secret) || has(s.configMap) || has(s.downwardAPI) ||
+              (has(s.serviceAccountToken) && v.name == 'kubernetes'))))
+      message: "A volume here is a Secret, a ConfigMap or an empty directory, and a token is in the volume `kubernetes` alone."
     # A policy of the installer opens nothing for the installer itself, which has no way to Proxmox.
     - expression: >-
         variables.what != 'networkpolicies' || !variables.installer || (has(object.spec.podSelector.matchLabels) &&
         object.spec.podSelector.matchLabels == {'app.kubernetes.io/name': 'relay-vm-agent'} &&
         !has(object.spec.podSelector.matchExpressions))
       message: "The installer's network policies are for the agent's pod."
+    # What one policy opens stays open whatever the others say. So each of them is held, and not only the one for Proxmox.
     - expression: >-
-        variables.what != 'networkpolicies' || !variables.installer || variables.name != 'relay-vm-agent-egress-proxmox' ||
-        (has(object.spec.egress) && object.spec.egress.size() == 1 && object.spec.egress.all(rule,
-          has(rule.to) && rule.to == [{'ipBlock': {'cidr': variables.proxmox.cidr}}] &&
-          has(rule.ports) && rule.ports.size() == 1 && rule.ports.all(p, p.protocol == 'TCP' && has(p.port) &&
-            string(p.port) == variables.proxmox.port && !has(p.endPort))))
-      message: "The way to Proxmox is the one address and the one port of the site input."
+        variables.what != 'networkpolicies' || !variables.installer || (variables.name in variables.ways &&
+        (has(object.spec.egress) ? dyn(object.spec.egress) : dyn([])) == dyn(variables.ways[variables.name]))
+      message: "Not the way out that this network policy has by the site input: to whom, and on which ports."
+    - expression: >-
+        variables.what != 'networkpolicies' || !variables.installer || !has(object.spec.ingress) || object.spec.ingress.size() == 0 ||
+        (variables.name == 'relay-vm-agent-ingress-hub' && object.spec.ingress.size() == 1 && object.spec.ingress.all(rule,
+          has(rule.from) && rule.from.size() == 1 && rule.from.all(peer, !has(peer.ipBlock) && has(peer.namespaceSelector) &&
+            dyn(peer.namespaceSelector) == dyn({'matchLabels': {'kubernetes.io/metadata.name': 'relay'}}) &&
+            has(peer.podSelector) && has(peer.podSelector.matchLabels) && peer.podSelector.matchLabels.size() > 0) &&
+          has(rule.ports) && rule.ports.map(p, string(p.port)) == ['8443', '8444'] &&
+          rule.ports.all(p, p.protocol == 'TCP' && !has(p.endPort))))
+      message: "One network policy lets somebody in: pods of the hub's namespace, by their label, to the agent's two listeners."
     - expression: >-
         variables.what != 'services' || variables.same || ((!has(object.spec.type) || object.spec.type == 'ClusterIP') &&
         !has(object.spec.externalIPs))
@@ -243,6 +273,7 @@ spec:
         variables.what != 'certificates' || variables.same || (
         object.spec.secretName == 'relay-vm-agent-fleet-tls' && object.spec.usages == ['server auth'] &&
         object.spec.dnsNames == ['relay-vm-agent.relay-vm-agent.svc.cluster.local'] &&
+        object.spec.issuerRef == {'group': 'cert-manager.io', 'kind': 'ClusterIssuer', 'name': 'ailab-ca'} &&
         (!has(object.spec.isCA) || !object.spec.isCA) && (!has(object.spec.ipAddresses) || object.spec.ipAddresses == []) &&
         ['commonName', 'uris', 'emailAddresses', 'otherNames', 'subject', 'literalSubject'].all(k, !(k in object.spec)))
       message: "The one certificate here is that of the agent's two listeners, for their one name."
@@ -282,22 +313,24 @@ spec:
       expression: "request.userInfo.username == 'system:serviceaccount:relay-vm-agent:relay-vm-agent-install'"
     - name: labels
       expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    # The level as the cluster's own version knows it: an earlier one asks for less.
+    - name: restricted
+      expression: >-
+        'pod-security.kubernetes.io/enforce' in variables.labels &&
+        variables.labels['pod-security.kubernetes.io/enforce'] == 'restricted' &&
+        (!('pod-security.kubernetes.io/enforce-version' in variables.labels) ||
+         variables.labels['pod-security.kubernetes.io/enforce-version'] == 'latest')
     - name: agent
       expression: >-
         has(object.subjects) && object.subjects.size() == 1 && object.subjects[0].kind == 'ServiceAccount' &&
         object.subjects[0].name == 'relay-vm-agent' && object.subjects[0].namespace == 'relay-vm-agent'
   validations:
-    - expression: >-
-        request.kind.kind != 'Namespace' || object.metadata.name != 'relay-vm-agent' ||
-        ('pod-security.kubernetes.io/enforce' in variables.labels &&
-         variables.labels['pod-security.kubernetes.io/enforce'] == 'restricted')
-      message: "The namespace relay-vm-agent keeps the Pod Security level `restricted`."
+    - expression: "request.kind.kind != 'Namespace' || object.metadata.name != 'relay-vm-agent' || variables.restricted"
+      message: "The namespace relay-vm-agent keeps the Pod Security level `restricted`, of no earlier version."
     - expression: >-
         !variables.installer || request.kind.kind != 'Namespace' ||
-        (object.metadata.name.matches('^relay-[0-9a-f]{8}-control$') &&
-         'pod-security.kubernetes.io/enforce' in variables.labels &&
-         variables.labels['pod-security.kubernetes.io/enforce'] == 'restricted')
-      message: "The installer makes one namespace, the control namespace of its installation, with the level `restricted`."
+        (object.metadata.name.matches('^relay-[0-9a-f]{8}-control$') && variables.restricted)
+      message: "The installer makes no namespace but a control namespace, relay-<8 hex digits>-control, with the level `restricted`."
     - expression: >-
         !variables.installer || request.kind.kind != 'ClusterRole' ||
         (object.metadata.name == 'relay-vm-agent-relay-vm-agent-cluster-uid' && !has(object.aggregationRule) &&

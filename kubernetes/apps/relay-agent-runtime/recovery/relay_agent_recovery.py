@@ -11,7 +11,8 @@ deletion, by name AND uid, with a grace of one second, and never for another one
 
 ONE RECORD at the end, as a JSON line `recovery` with a `result`:
     hit          the pod went before its evidence was there
-    missed       the evidence came first, or the pod had gone without this Job. `deleted` says whether the Job's deletion was taken
+    missed       the evidence came first, the pod had gone without this Job, or the time was over between the line and the deletion.
+                 `deleted` says whether the Job's deletion was taken
     no line      the time was over and the line did not come. No pod was deleted
 THE LINE CAN BE MISSING ALTHOUGH A DELETE WAS SENT: when an agent ends between its declaration of a delete and the delete, the next one
 sends it and writes no line. So `no line` says nothing about the VM, which is the agent's alone.
@@ -112,9 +113,9 @@ def too_late(api, log, operation, sleep):
     raise Refusal(f"the agent's log could not be read after destroy_sent, {TRIES} times, at last: {why}. No pod was deleted")
 
 
-def replace(api, name, uid, log, lines, operation, sleep):
-    """The one deletion. -> what the record says of it."""
-    if too_late(api, log, operation, sleep):
+def replace(api, name, uid, log, lines, operation, sleep, over):
+    """The one deletion, unless the time is OVER by now: the log is read again before it. -> what the record says of it."""
+    if too_late(api, log, operation, sleep) or over():
         return {"result": "missed", "deleted": False}
     emit("deleting", pod=name, uid=uid, operation=operation)
     try:
@@ -137,7 +138,11 @@ def replace(api, name, uid, log, lines, operation, sleep):
 def watch(api, limit=LIMIT, clock=time.monotonic, sleep=time.sleep, now=None):
     since = (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
     end, followed = clock() + limit, None
-    while clock() < end:
+
+    def over():
+        return clock() >= end
+
+    while not over():
         try:
             pod = running(api)
             if pod:
@@ -150,16 +155,17 @@ def watch(api, limit=LIMIT, clock=time.monotonic, sleep=time.sleep, now=None):
                         followed = uid
                     lines = said(response)
                     for event, operation in lines:
-                        if event == "destroy_sent":
-                            return {"pod": name, "uid": uid, "operation": operation, **replace(api, name, uid, log, lines, operation, sleep)}
-                        if clock() >= end:
+                        if over():
                             break
+                        if event == "destroy_sent":
+                            return {"pod": name, "uid": uid, "operation": operation,
+                                    **replace(api, name, uid, log, lines, operation, sleep, over)}
         except TimeoutError:
             continue  # a quiet agent: open its log again at once, from the same second on
         except BROKEN:
             pass
         sleep(1)
-    return {"result": "no line", "deleted": False, "reason": "the line destroy_sent did not come"}
+    return {"result": "no line", "deleted": False, "reason": "the line destroy_sent did not come in time"}
 
 
 def main(environ=None, api=None, **times):

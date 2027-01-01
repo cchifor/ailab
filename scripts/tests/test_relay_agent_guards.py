@@ -3,6 +3,7 @@
 Offline, in eight parts:
   Guards      the policies fail closed, deny, and see every namespace, Flux unit, workload and account of the five trees;
   TheAgent    what vm-agent.yaml says of the VM agent is what its manifests and its site input say;
+  TheEndOfRunTwo  the Job of run 2 deletes no pod once its time is over;
   Order       no namespace, credential store or token role of this work comes before the guards;
   Measured    a change of a file that the measurement reads starts it;
   Source      everything of this work but its source is read from a commit with the forge's signature (ADR 0052, condition 8);
@@ -23,6 +24,7 @@ import contextlib
 import copy
 import functools
 import io
+import json
 import os
 import posixpath
 import re
@@ -39,12 +41,14 @@ import yaml
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts"))
 sys.path.insert(0, str(REPO / "scripts/tests"))
+sys.path.insert(0, str(REPO / "kubernetes/apps/relay-agent-runtime/recovery"))
 import relay_agent_approval as approval  # noqa: E402
 import relay_agent_built as build  # noqa: E402
 import relay_agent_final_cut as final_cut  # noqa: E402
 import relay_agent_forge_key as sample  # noqa: E402
 import relay_agent_guards as guards  # noqa: E402
 import relay_agent_merge_rule as gate  # noqa: E402
+import relay_agent_recovery as recovery  # noqa: E402
 import relay_agent_source as source  # noqa: E402
 
 CLUSTER = "kubernetes/apps/clusters/ai/"
@@ -325,6 +329,35 @@ class TheAgent(Policies):
         if warn:
             self.assertIs(units()["relay-agent-runtime"]["spec"].get("suspend"), True, f"these refuse nothing yet: {', '.join(warn)}")
 
+    def test_none_of_them_refuses_before_it_was_asked_about_the_installers_own_objects(self):
+        """The measurement asks about objects that are typed from Relay's source. Before a rule here says `Deny`, they are compared with those
+        that the installer of the release renders by itself."""
+        if "installer" not in json.loads(read(guards.CONTRACT)):
+            mine = {f"relay-agent-guard-{name}" for name in THE_AGENTS}
+            self.assertEqual([spec["policyName"] for spec in self.bindings if spec["policyName"] in mine and "Deny" in spec["validationActions"]],
+                             [], f"{guards.CONTRACT} has no member `installer`")
+
+    def test_the_agents_ways_out_are_the_sites(self):
+        """Each of the six policies of Relay's bundle has its own, and two of them have none."""
+        def ways(given):
+            found = guards.ways_out(lambda rel: {guards.SITE_INPUT: json.dumps(given)}[rel])
+            return {name.removeprefix("relay-vm-agent-"): [(peer.get("ipBlock", {}).get("cidr"), port["protocol"], port["port"]) for rule in egress
+                                                          for peer in rule["to"] for port in rule["ports"]] for name, egress in found.items()}
+
+        found = ways({"proxmox": {"origin": "https://192.0.2.9:8006"}, "hub": {"origin": "https://hub.example.invalid:444"}, "site": {
+            "egress": {"pins": [{"address": address, "port": 443} for address in ("192.0.2.8", "192.0.2.7", "192.0.2.8")]}}})
+        planes = [(f"{address}/32", "TCP", 6443) for address, name in guards.firewall.KUBERNETES_NODES.items() if name.startswith("talos-cp")]
+        self.assertEqual(len(planes), 3)
+        self.assertEqual(found, {
+            "default-deny": [], "ingress-hub": [], "egress-dns": [(None, "UDP", 53), (None, "TCP", 53)], "egress-kubernetes-api": planes,
+            "egress-hub": [("192.0.2.7/32", "TCP", 444), ("192.0.2.8/32", "TCP", 444)], "egress-proxmox": [("192.0.2.9/32", "TCP", 8006)]})
+        unset = ways(None)
+        self.assertEqual((unset["egress-hub"], unset["egress-proxmox"]), ([("192.0.2.2/32", "TCP", 443)], [("192.0.2.1/32", "TCP", 443)]))
+        named = self.words(self.policies["agent"]["validations"][0]["expression"])
+        self.assertLessEqual({f"relay-vm-agent-{name}" for name in found}, named, "the installer may write each of them")
+        with self.assertRaises(ValueError):
+            guards.cel(["a'b"])
+
     def test_each_object_of_the_tree_has_its_writer(self):
         """Flux may write what the tree holds in this namespace and what the generator adds to it, and the installer may not."""
         first = " ".join(self.policies["agent"]["validations"][0]["expression"].split())
@@ -355,6 +388,45 @@ class TheAgent(Policies):
         self.assertEqual(rule.count("'kube-root-ca.crt'"), 1)
         self.assertIn("(variables.user == 'system:serviceaccount:kube-system:root-ca-cert-publisher' && "
                       "variables.name == 'kube-root-ca.crt')", rule)
+
+
+class TheEndOfRunTwo(unittest.TestCase):
+    """recovery/relay_agent_recovery.py: when its time is over it deletes no pod any more."""
+
+    LIMIT = 10
+
+    def run_it(self, line, read_again):
+        """The line comes at second LINE, and the whole log has been read once more at second READ_AGAIN. -> (the record, the deletions)"""
+        now, deletions = [0], []
+
+        class Answer:
+            def __init__(self, at=0, body=b""):
+                self.at, self.lines = at, [body, b""]
+
+            def read(self):
+                return self.lines[0]
+
+            def readline(self, _):
+                now[0] = max(now[0], self.at)
+                return self.lines.pop(0) if self.lines else b""
+
+        def api(method, path, body=None):
+            if method == "DELETE":
+                deletions.append(now[0])
+                return 202, Answer()
+            if "/log?" not in path:
+                return 200, Answer(body=json.dumps({"items": [{"metadata": {"name": "a", "uid": "u"}, "status": {"phase": "Running"}}]}).encode())
+            return 200, Answer(line if path.endswith("&follow=true") else read_again, json.dumps({
+                "event": "destroy_sent", "operationId": "op-1"}).encode() + b"\n")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            record = recovery.watch(api, self.LIMIT, lambda: now[0], lambda seconds: now.__setitem__(0, now[0] + seconds))
+        return record["result"], record["deleted"], deletions
+
+    def test_nothing_is_deleted_after_the_end(self):
+        self.assertEqual(self.run_it(5, 6), ("hit", True, [6]))
+        self.assertEqual(self.run_it(self.LIMIT, self.LIMIT), ("no line", False, []), "the line came at the end, in a log that was opened before it")
+        self.assertEqual(self.run_it(self.LIMIT - 1, self.LIMIT), ("missed", False, []), "the time was over while the log was read again")
 
 
 class Admission(unittest.TestCase):
@@ -479,7 +551,8 @@ class Measured(unittest.TestCase):
             measure.main()
         self.assertIn("RESULT ", said.getvalue(), "it went through to its end")
         self.assertLess({guards.GUARDS, guards.ESTATE, measure.GOTK, f"{CLUSTER}tofu-controller.yaml"}, found)
-        found |= {Path(module.__file__).relative_to(REPO).as_posix() for module in (measure, measure.guards, measure.guards.source)}
+        found |= {Path(module.__file__).relative_to(REPO).as_posix()
+                  for module in (measure, measure.guards, measure.guards.source, measure.guards.firewall)}
         self.assertEqual([rel for rel in sorted({*found, self.WORKFLOW}) if not self.starts(rel)], [])
 
     def test_a_write_that_has_to_be_admitted_is_one_that_no_guard_warns_of(self):
@@ -496,6 +569,44 @@ class Measured(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()) as said:
                     ask()
                 self.assertEqual(probe.wrong, wrong, said.getvalue())
+
+    def test_beside_a_rule_that_refuses_a_warning_is_not_enough(self):
+        """A case can name a rule that refuses and one that warns. Then the first has to refuse today, and the second to warn: with the warning
+        alone the write is admitted."""
+        import relay_agent_guards_measure as measure
+        warns, refuses = "relay-agent-guard-agent", "relay-agent-guard-workloads"
+        warning = [f"299 - \"Validation failed for ValidatingAdmissionPolicy '{warns}' with binding '{warns}': no\""]
+        refused = (422, {"message": f"ValidatingAdmissionPolicy '{refuses}' with binding '{refuses}' denied request: no"})
+        for answer, warnings, wrong in ((refused, warning, 0), ((201, {}), warning, 1), ((409, {}), warning, 1), (refused, [], 1)):
+            probe = measure.Measure(self.Server())
+            probe.warning, probe.server.warnings = {warns}, warnings
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                probe.expect("a write", (refuses, warns), answer)
+            self.assertEqual(probe.wrong, wrong, said.getvalue())
+
+    def test_a_warning_counts_from_each_answer_of_a_case(self):
+        """Two cases ask twice before they judge, and the server keeps the warnings of its last answer only."""
+        import relay_agent_guards_measure as measure
+        warns = "relay-agent-guard-agent"
+
+        class Server(self.Server):
+            at = calls = 0
+
+            def call(self, method, *_, **__):
+                self.calls += 1
+                self.warnings = [f"299 - \"Validation failed for ValidatingAdmissionPolicy '{warns}'\""] if self.calls == self.at else []
+                return 404 if method == "GET" else 200, {"spec": {}}
+
+        def wrong(cases, at):
+            probe = measure.Measure(Server())
+            probe.warning, probe.server.at = {warns}, at
+            with contextlib.redirect_stdout(io.StringIO()):
+                cases(probe)
+            return probe.wrong
+
+        doc = {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "x", "namespace": "x"}, "spec": {}}
+        for name, cases, first in (("goes_on", lambda m: measure.goes_on(m, "a write", doc, "x"), 1), ("units_before", measure.units_before, 5)):
+            self.assertEqual(wrong(cases, first) - wrong(cases, None), 1, f"{name}: the warning of the first answer is lost")
 
     def test_an_approval_in_the_tree_is_measured_as_an_update_of_a_workspace_that_waits(self):
         """No object is made with an approval, whichever workspace holds one. The approval comes once, as the file has it, to the

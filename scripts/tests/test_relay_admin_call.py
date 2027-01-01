@@ -1743,6 +1743,11 @@ class PauseOfAVmSite(unittest.TestCase):
         self.assertEqual((rc, json.loads(out)["paused"], hub.paused), (2, True, True))
         self.assertIn("still PAUSED", err)
 
+    def test_a_resume_that_names_agents_says_that_the_site_is_not_paused(self):
+        rc, out, err = self.run_it(FakeSiteHub(answer=(200, {"paused": False, "removeFailed": [RM_WORKER]})), "resume-vm-site")
+        self.assertEqual((rc, json.loads(out)["paused"], json.loads(out)["done"]), (2, False, False))
+        self.assertIn("NOT paused any more, but the hub answered that 1 agent(s) could not be removed", err)
+
     def test_what_is_not_this_vm_site_is_refused_before_anything_is_sent(self):
         view = FakeSiteHub().view
         for label, hub, name, word in (

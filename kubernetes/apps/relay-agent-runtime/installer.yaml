@@ -9,7 +9,7 @@
 # WHO GETS THE TOKEN. The account may make the agent's Deployment, and with it reach the Proxmox token. So no container gets
 # its token by itself: the two of Relay's installer image mount it, and the estate's script runs without any credential. Which
 # objects the account may write is held by the admission guards (kubernetes/apps/relay-agent-guards/vm-agent.yaml), and so are the
-# pods, the rights and the way to Proxmox. What is in the agent's configuration and in its other network policies is the installer's.
+# pods, the rights and the agent's network policies. What is in the agent's configuration is the installer's.
 #
 # What the installer may do in the hub's namespace is in kubernetes/components/relay-vm-sites/installer-role.yaml.
 #

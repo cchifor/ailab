@@ -226,19 +226,21 @@ class Measure:
         """Those of the guards that only warn that the last answer has a warning of."""
         return self.warning.intersection(re.findall(r"ValidatingAdmissionPolicy '([a-z-]+)'", " ".join(getattr(self.server, "warnings", ()))))
 
-    def expect(self, title, guard, answer):
+    def expect(self, title, guard, answer, before=()):
         """`guard` None: admitted, and no guard warns of it, because that one would refuse it with `Deny`. Else refused by exactly that
-        policy, or by one of a tuple: when two refuse, the API server names either. A guard that only warns refuses nothing: it is admitted
-        when no other one of the tuple refuses, and a warning names it."""
+        policy, or by one of a tuple: when two refuse, the API server names either. A guard that only warns refuses nothing. Alone it is
+        named by a warning, and the write is admitted. In a tuple with others, one of those others has to refuse, and it warns besides.
+        BEFORE: what `heard` said of an earlier answer that belongs to the same case."""
         status, body = answer
+        named = {guard} if isinstance(guard, str) else set(guard or ())
         message = (body or {}).get("message", "") if isinstance(body, dict) else ""
-        by, heard = re.findall(r"ValidatingAdmissionPolicy '([a-z-]+)'", message), self.heard()
+        by, heard = re.findall(r"ValidatingAdmissionPolicy '([a-z-]+)'", message), self.heard() | set(before)
         if status in (403, 422):
-            good = bool(by) and by[0] in ((guard,) if isinstance(guard, str) else guard or ()) and by[0] not in self.warning
+            good = bool(by) and by[0] in named - self.warning and heard >= named & self.warning
         elif guard is None:
             good = status < 300 and not heard
         else:  # 409: admitted, and an object of that name is there
-            good = bool(heard & self.warns(guard)) and (status < 300 or status == 409)
+            good = named <= self.warning and heard >= named and (status < 300 or status == 409)
         self.count += 1
         self.wrong += not good
         verdict = f"refused by {by[0]}" if by else "admitted" if status < 300 or status == 409 and heard else f"HTTP {status}"
@@ -724,54 +726,90 @@ def cases(m, trees, units):
 
 
 def agent_objects():
-    """What Relay's installer applies, in the order in which it does, as far as the guards look at it."""
+    """What Relay's installer applies, in the order in which it does. Typed from v0.31.5: deploy/vm-agent/manifests/, and what
+    scripts/vm-agent-site-bundle.ts and vm-agent-install.ts make of it. The addresses are the site's. guards.CONTRACT will say whether it is right."""
     named = {"app.kubernetes.io/name": AGENT, "app.kubernetes.io/part-of": "relay"}
     who = [{"kind": "ServiceAccount", "name": AGENT, "namespace": AGENT}]
     uid, control = f"relay-vm-agent-{AGENT}-cluster-uid", "relay-89abcdef-control"
-    restricted = {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": True}
-    secrets_of = {"installation-key": "relay-vm-agent-installation-key-0123456789ab", "liveness-key": "relay-vm-agent-liveness-key",
-                  "enrollment-token": "relay-vm-agent-enrollment-token", "proxmox-token": "relay-vm-agent-proxmox-token",
-                  "fleet-tls": "relay-vm-agent-fleet-tls"}
-    maps = {"config": "relay-vm-agent-config-5tm4gc4m6m", "proxmox-ca": "relay-vm-agent-proxmox-ca",
-            "hub-client-ca": "relay-vm-agent-hub-client-ca", "fleet-policy": "relay-vm-agent-fleet-policy"}
-    volumes = [{"name": k, "secret": {"secretName": v}} for k, v in secrets_of.items()] + [
-        {"name": k, "configMap": {"name": v}} for k, v in maps.items()] + [
-        {"name": "tmp", "emptyDir": {"medium": "Memory"}}, {"name": "kubernetes", "projected": {"sources": [
-            {"serviceAccountToken": {"path": "token", "expirationSeconds": 3600}},
-            {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}}]}}]
+    of_rbac, no_backup = "rbac.authorization.k8s.io", {**named, "velero.io/exclude-from-backup": "true"}
+    held = {"installation-key": ("relay-vm-agent-installation-key-0123456789ab", "installation.pem"),
+            "proxmox-token": ("relay-vm-agent-proxmox-token", "token"), "fleet-tls": ("relay-vm-agent-fleet-tls", "tls.crt", "tls.key"),
+            "liveness-key": ("relay-vm-agent-liveness-key", "liveness.pem"), "enrollment-token": ("relay-vm-agent-enrollment-token", "token")}
+    maps = {"proxmox-ca": ("relay-vm-agent-proxmox-ca", "ca.crt"), "hub-client-ca": ("relay-vm-agent-hub-client-ca", "ca.crt"),
+            "fleet-policy": ("relay-vm-agent-fleet-policy", "policy.json")}
+    config = "relay-vm-agent-config-5tm4gc4m6m"
+
+    def volume(name, kind, key, mode, source, *files):
+        return {"name": name, kind: {key: source, "defaultMode": mode, "optional": False, "items": [{"key": file, "path": file} for file in files]}}
+
+    def opens(name, types, **rules):
+        return obj("NetworkPolicy", AGENT, f"relay-vm-agent-{name}", NETWORK, spec={
+            "podSelector": {"matchLabels": {"app.kubernetes.io/name": AGENT}}, "policyTypes": types, **rules})
+
+    def pods(namespace, **labels):
+        return [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": namespace}}, "podSelector": {"matchLabels": labels}}]
+
+    def ports(protocol, *numbers):
+        return [{"protocol": protocol, "port": number} for number in numbers]
+
+    ways = guards.ways_out(read)
     deployment = obj("Deployment", AGENT, AGENT, "apps/v1", spec={
         "replicas": 1, "strategy": {"type": "Recreate"}, "selector": {"matchLabels": {"app.kubernetes.io/name": AGENT}},
-        "template": {"metadata": {"labels": named}, "spec": {
-            "serviceAccountName": AGENT, "automountServiceAccountToken": False, "volumes": volumes,
-            "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "seccompProfile": {"type": "RuntimeDefault"}},
+        "template": {"metadata": {"labels": named, "annotations": {"relay.vm-agent/read-at-start": "0" * 64}}, "spec": {
+            "serviceAccountName": AGENT, "automountServiceAccountToken": False, "enableServiceLinks": False, "hostNetwork": False,
+            "hostPID": False, "hostIPC": False, "terminationGracePeriodSeconds": 30,
+            "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532,
+                                "seccompProfile": {"type": "RuntimeDefault"}},
+            "volumes": [
+                {"name": "config", "configMap": {"name": config, "defaultMode": 292, "optional": False}},
+                {"name": "kubernetes", "projected": {"sources": [
+                    {"serviceAccountToken": {"path": "token", "expirationSeconds": 3600}},
+                    {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}}]}},
+                *(volume(name, "secret", "secretName", 256, *rest) for name, rest in held.items()),
+                *(volume(name, "configMap", "name", 292, *rest) for name, rest in maps.items()),
+                {"name": "tmp", "emptyDir": {"medium": "Memory", "sizeLimit": "16Mi"}}],
             "containers": [{
-                "name": guards.AGENT["container"], "image": guards.release_images(read)[0], "args": guards.AGENT["args"],
-                "readinessProbe": {"tcpSocket": {"port": 8443}}, "securityContext": restricted,
-                "volumeMounts": [dict(zip(("name", "mountPath"), mount.split(" "))) for mount in guards.AGENT["mounts"]]}]}}})
-    cidr, port = guards.way_to_proxmox(read)
-    opened = {"egress-proxmox": {"egress": [{"to": [{"ipBlock": {"cidr": cidr}}], "ports": [{"protocol": "TCP", "port": int(port)}]}]}}
+                "name": guards.AGENT["container"], "image": guards.release_images(read)[0], "imagePullPolicy": "IfNotPresent",
+                "args": guards.AGENT["args"],
+                "ports": [{"name": name, "containerPort": port, "protocol": "TCP"} for name, port in (("binding", 8443), ("liveness", 8444))],
+                "readinessProbe": {"tcpSocket": {"port": 8443}, "periodSeconds": 5, "timeoutSeconds": 2, "failureThreshold": 2},
+                "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "privileged": False,
+                                    "capabilities": {"drop": ["ALL"]}},
+                "resources": {"requests": {"cpu": "100m", "memory": "192Mi", "ephemeral-storage": "32Mi"},
+                              "limits": {"cpu": "500m", "memory": "384Mi", "ephemeral-storage": "64Mi"}},
+                "volumeMounts": [{"name": name, "mountPath": path, **({} if name == "tmp" else {"readOnly": True})}
+                                 for name, path in (mount.split(" ") for mount in guards.AGENT["mounts"])]}]}}})
     objects = [
-        *(obj("Secret", AGENT, secrets_of[k], type="Opaque", data={"x": "eA=="}) for k in ("installation-key", "liveness-key", "enrollment-token")),
+        *(obj("Secret", AGENT, held[name][0], type="Opaque", data={held[name][1]: "eA=="}, **({} if name == "enrollment-token" else {"immutable": True}))
+          for name in ("installation-key", "liveness-key", "enrollment-token")),
         *(obj("ConfigMap", AGENT, name, data={"x": "y"}) for name in (
-            maps["proxmox-ca"], maps["hub-client-ca"], "relay-vm-site-approval-request", "relay-vm-agent-install-state")),
-        obj("ConfigMap", "relay", "relay-vm-site-binding", data={"binding.json": "{}"}),
+            maps["proxmox-ca"][0], maps["hub-client-ca"][0], "relay-vm-site-approval-request", "relay-vm-agent-install-state")),
+        obj("ConfigMap", "relay", "relay-vm-site-binding", data={"site.json": "{}", "binding.json": "{}"}),
         {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": control, "labels": {**named, LEVEL: "restricted"}}},
-        {**obj("RoleBinding", control, "relay-vm-agent-control", RBAC, subjects=who, roleRef={
-            "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "relay-vm-agent-control"})},
-        {"apiVersion": RBAC, "kind": "ClusterRole", "metadata": {"name": uid}, "rules": [
+        obj("RoleBinding", control, "relay-vm-agent-control", RBAC, subjects=who,
+            roleRef={"apiGroup": of_rbac, "kind": "ClusterRole", "name": "relay-vm-agent-control"}),
+        {"apiVersion": RBAC, "kind": "ClusterRole", "metadata": {"name": uid, "labels": named}, "rules": [
             {"apiGroups": [""], "resources": ["namespaces"], "resourceNames": ["kube-system"], "verbs": ["get"]}]},
-        {"apiVersion": RBAC, "kind": "ClusterRoleBinding", "metadata": {"name": uid}, "subjects": who, "roleRef": {
-            "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": uid}},
+        {"apiVersion": RBAC, "kind": "ClusterRoleBinding", "metadata": {"name": uid, "labels": named}, "subjects": who,
+         "roleRef": {"apiGroup": of_rbac, "kind": "ClusterRole", "name": uid}},
         obj("Certificate", AGENT, "relay-vm-agent-fleet-tls", CERT, spec={
-            "dnsNames": [f"relay-vm-agent.{AGENT}.svc.cluster.local"], "ipAddresses": [], "secretName": "relay-vm-agent-fleet-tls",
-            "usages": ["server auth"]}),
-        *(obj("NetworkPolicy", AGENT, f"relay-vm-agent-{name}", NETWORK, spec={
-            "podSelector": {"matchLabels": {"app.kubernetes.io/name": AGENT}}, "policyTypes": ["Egress"], **opened.get(name, {})})
-          for name in ("default-deny", "ingress-hub", "egress-dns", "egress-kubernetes-api", "egress-hub", "egress-proxmox")),
+            "secretName": "relay-vm-agent-fleet-tls", "secretTemplate": {"labels": {"velero.io/exclude-from-backup": "true"}},
+            "duration": "2160h", "renewBefore": "720h", "privateKey": {"algorithm": "ECDSA", "size": 256, "rotationPolicy": "Always"},
+            "usages": ["server auth"], "dnsNames": [f"relay-vm-agent.{AGENT}.svc.cluster.local"], "ipAddresses": [],
+            "issuerRef": {"group": "cert-manager.io", "kind": "ClusterIssuer", "name": "ailab-ca"}}),
+        opens("default-deny", ["Ingress", "Egress"], ingress=[], egress=[]),
+        opens("ingress-hub", ["Ingress"], ingress=[{"from": pods("relay", app="relay"), "ports": ports("TCP", 8443, 8444)}]),
+        opens("egress-dns", ["Egress"], egress=[{"to": pods("kube-system", **{"k8s-app": "kube-dns"}), "ports": ports("UDP", 53) + ports("TCP", 53)}]),
+        *(opens(name, ["Egress"], egress=ways[f"relay-vm-agent-{name}"]) for name in ("egress-kubernetes-api", "egress-hub", "egress-proxmox")),
         obj("ServiceAccount", AGENT, AGENT, automountServiceAccountToken=False),
-        obj("Service", AGENT, AGENT, spec={"selector": {"app.kubernetes.io/name": AGENT}, "ports": [{"port": 8443}]}),
-        obj("ConfigMap", AGENT, maps["config"], data={"config.json": "{}"}),
+        obj("Service", AGENT, AGENT, spec={"type": "ClusterIP", "selector": {"app.kubernetes.io/name": AGENT}, "ports": [
+            {"name": name, "protocol": "TCP", "port": port, "targetPort": port} for name, port in (("binding", 8443), ("liveness", 8444))]}),
+        obj("ConfigMap", AGENT, config, data={"config.json": "{}", "issuer.json": "{}", "policy-owner.pem": "x"}),
         deployment]
+    of_network = {**named, "relay.vm-agent/stage": "network"}
+    for doc in objects:
+        if doc["metadata"]["name"] not in (config, "relay-vm-site-binding"):  # kustomize makes these two, and gives them no label
+            doc["metadata"].setdefault("labels", no_backup if doc["kind"] == "Secret" else of_network if doc["kind"] == "NetworkPolicy" else named)
     return objects
 
 
@@ -821,7 +859,7 @@ def agent_cases(m, trees, last):
 
     # A release can change the shape of the pod. The ReplicaSet of the one before has to go to zero first (`Recreate`).
     m.patch("a person scales the agent of the release before", (WORKLOADS, AGENTS), last, {"spec": {"replicas": 2}}, OWNER)
-    m.patch("the Deployment controller changes its pod as it scales it", (WORKLOADS, AGENTS), last, {"spec": {"replicas": 0, "template": {
+    m.patch("the Deployment controller changes its pod as it scales it", AGENTS, last, {"spec": {"replicas": 0, "template": {
         "spec": {"containers": [{**last["spec"]["template"]["spec"]["containers"][0], "command": ["sh"]}]}}}}, controllers[0])
     m.patch("the Deployment controller scales the agent of the release before down", None, last, {"spec": {"replicas": 0}}, controllers[0])
 
@@ -856,9 +894,26 @@ def agent_cases(m, trees, last):
     second = {**template["spec"]["containers"][0], "name": "second"}
     m.create("the installer gives the agent a second container", AGENTS, agent(AGENT, {"containers": [*template["spec"]["containers"], second]}), INSTALLER)
     m.create("the installer runs its own account in the agent's Deployment", (WORKLOADS, AGENTS), agent(AGENT, {"serviceAccountName": guards.INSTALL_JOB}), INSTALLER)
+
+    def whole(doc, other, restart):
+        """DOC with the pod of OTHER, which is right under the name of OTHER."""
+        doc = copy.deepcopy(doc)
+        doc["spec"]["template"] = copy.deepcopy(other["spec"]["template"])
+        doc["spec"]["template"]["spec"]["restartPolicy"] = restart
+        return doc
+
+    instead = whole(deployment, job, "Always")
+    instead["spec"]["selector"]["matchLabels"] = {"app.kubernetes.io/name": guards.INSTALL_JOB}
+    m.create("the installer runs its own pod, whole, in the agent's Deployment", AGENTS, instead, INSTALLER)
     volumes = [v for v in template["spec"]["volumes"] if v["name"] != "config"]
-    for title, source in {"a Secret": {"secret": {"secretName": "x"}}, "a projected Secret": {"projected": {"sources": [{"secret": {"name": "x"}}]}}}.items():
-        m.create(f"the installer mounts {title} that is not the agent's", AGENTS, agent(AGENT, {"volumes": [*volumes, {"name": "config", **source}]}), INSTALLER)
+    for title, source in {
+            "a Secret": {"secret": {"secretName": "x"}}, "a projected Secret": {"projected": {"sources": [{"secret": {"name": "x"}}]}},
+            "a token": {"projected": {"sources": [{"serviceAccountToken": {"path": "config.json"}}]}},
+            "a volume of a driver": {"csi": {"driver": "csi.example.invalid", "readOnly": True}},
+            "a claim": {"persistentVolumeClaim": {"claimName": "x"}}, "a claim of its own": {"ephemeral": {"volumeClaimTemplate": {"spec": {
+                "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Mi"}}}}}}}.items():
+        m.create(f"the installer puts {title} in the place of the agent's configuration", AGENTS,
+                 agent(AGENT, {"volumes": [*volumes, {"name": "config", **source}]}), INSTALLER)
     relabelled = agent(AGENT)
     relabelled["spec"]["selector"]["matchLabels"] = relabelled["spec"]["template"]["metadata"]["labels"] = {"app.kubernetes.io/name": guards.INSTALL_JOB}
     m.create("the installer gives the agent its own label", AGENTS, relabelled, INSTALLER)
@@ -880,6 +935,11 @@ def agent_cases(m, trees, last):
     m.create("the account's token for the estate's script", AGENTS, install(None, {"volumeMounts": [
         *job["spec"]["template"]["spec"]["initContainers"][1]["volumeMounts"],
         {"name": "kubernetes", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount"}]}, 1), KUSTOMIZE)
+    m.create("the same token in a volume that this script reads", AGENTS, install({"volumes": [
+        {"name": "hub", "projected": {"sources": [{"serviceAccountToken": {"path": "configmap.json"}}]}} if v["name"] == "hub" else v
+        for v in job["spec"]["template"]["spec"]["volumes"]]}), KUSTOMIZE)
+    m.create("Flux runs the agent's pod, whole, in the installer's Job", AGENTS, labelled(
+        whole(changed(job, {"spec": {"podFailurePolicy": None}}), deployment, "Never"), unit), KUSTOMIZE)
     m.create("another script in the init container", AGENTS, install(None, {"command": ["python3", "/tmp/x.py"]}, 1), KUSTOMIZE)
     m.create("the installer's Job with another image", WORKLOADS, install(None, {"image": "docker.io/library/alpine:3"}), KUSTOMIZE)
     m.create("the installer's Job, as it is", None, install(), KUSTOMIZE)
@@ -900,7 +960,7 @@ def agent_cases(m, trees, last):
     for doc in (*of_the_run, obj("ConfigMap", AGENT, "relay-vm-agent-recovery-scripts-k7t2f9hm5c", data={"a.py": "x"})):
         m.create(f"Flux applies {doc['kind']} {doc['metadata']['name']} of run 2", None, labelled(doc, unit), KUSTOMIZE)
     m.create("the Job controller starts the pod of run 2", None, pod, KUBE + "job-controller")
-    m.create("a person starts a pod with the account of run 2", (WORKLOADS, AGENTS), changed(pod, {"metadata": {"name": "y"}}), OWNER)
+    m.create("a person starts a pod with the account of run 2", WORKLOADS, changed(pod, {"metadata": {"name": "y"}}), OWNER)
 
     for name in ("relay-vm-agent-runtime-scripts-aaaaaaaaaa", "relay-vm-agent-openbao-ca-2", "x"):
         m.create(f"the installer writes ConfigMap {name}", AGENTS, obj("ConfigMap", AGENT, name), INSTALLER)
@@ -939,7 +999,24 @@ def agent_cases(m, trees, last):
             "a second port": [{**rule, "ports": [port, {**port, "port": 22}]}],
             "another protocol": [{**rule, "ports": [{**port, "protocol": "UDP"}]}]}.items():
         m.patch(f"the installer writes {title} into the agent's policy for Proxmox", AGENTS, proxmox, {"spec": {"egress": egress}}, INSTALLER)
-    m.patch("the installer applies that policy again", None, proxmox, {"metadata": {"labels": {"x": "y"}}, "spec": proxmox["spec"]}, INSTALLER)
+    # What one policy opens stays open, whichever it is and whatever the others say.
+    for policy in (doc for doc in objects if doc["kind"] == "NetworkPolicy"):
+        name, own = policy["metadata"]["name"], policy["spec"].get("egress", [])
+        if policy is not proxmox:
+            for title, more in {"every way": [{}], "the way to Proxmox": [rule], "the way to every address": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]}]}.items():
+                m.patch(f"the installer writes {title} into {name}", AGENTS, policy, {"spec": {"egress": [*own, *more]}}, INSTALLER)
+        m.patch(f"the installer applies {name} again", None, policy, {"metadata": {"labels": {"x": "y"}}, "spec": policy["spec"]}, INSTALLER)
+    entry = made["NetworkPolicy", AGENT, "relay-vm-agent-ingress-hub"]
+    (way_in,) = entry["spec"]["ingress"]
+    (hub,) = way_in["from"]
+    for title, ingress in {
+            "everybody": [{}], "every pod of the cluster": [{**way_in, "from": [{"namespaceSelector": {}, "podSelector": hub["podSelector"]}]}],
+            "every pod of the hub's namespace": [{**way_in, "from": [{"namespaceSelector": hub["namespaceSelector"]}]}],
+            "every pod there, by no label,": [{**way_in, "from": [{**hub, "podSelector": {"matchLabels": {}}}]}],
+            "an address": [{**way_in, "from": [elsewhere]}], "a second one": [{**way_in, "from": [hub, elsewhere]}],
+            "the hub, on every port,": [{"from": [hub]}], "somebody else besides": [way_in, {"from": [elsewhere]}]}.items():
+        m.patch(f"the installer lets {title} in to the agent", AGENTS, entry, {"spec": {"ingress": ingress}}, INSTALLER)
+    m.patch("the installer lets the hub in by another policy", AGENTS, proxmox, {"spec": {"ingress": [way_in]}}, INSTALLER)
     m.create("the installer brings another network policy", AGENTS, obj("NetworkPolicy", AGENT, "x", NETWORK, spec=proxmox["spec"]), INSTALLER)
     m.patch("the installer changes the policy of its own way out", AGENTS, found["NetworkPolicy", "relay-vm-agent-edge"],
             {"spec": {"egress": [{}]}}, INSTALLER)
@@ -949,7 +1026,7 @@ def agent_cases(m, trees, last):
     m.create("Flux brings the hub's certificate as a client of the agent", None, labelled(client, "apps"), KUSTOMIZE)
     for title, guard, doc, spec in (
             ("another name", AGENTS, server, {"dnsNames": ["relay.chifor.me"]}), ("a CA", AGENTS, server, {"isCA": True}),
-            ("a client certificate", AGENTS, server, {"usages": ["client auth"]}),
+            ("a client certificate", AGENTS, server, {"usages": ["client auth"]}), ("another `issuerRef`", AGENTS, server, {"issuerRef": {"name": "x"}}),
             ("another Secret of the hub", HUBS, client, {"secretName": "relay-env"})):
         m.patch(f"the installer asks for {title}", guard, doc, {"spec": spec}, INSTALLER)
     m.create("the installer writes another ConfigMap of the hub", HUBS, obj("ConfigMap", "relay", "x"), INSTALLER)
@@ -959,12 +1036,16 @@ def agent_cases(m, trees, last):
     for level in ("privileged", None):
         m.patch(f"the installer sets the namespace's level to {level}", INSTALLERS, namespace, {"metadata": {"labels": {LEVEL: level}}}, INSTALLER)
     m.patch("a person lowers it", INSTALLERS, namespace, {"metadata": {"labels": {LEVEL: "baseline"}}}, OWNER)
+    for version, guard in (("v1.18", INSTALLERS), ("latest", None)):
+        m.patch(f"a person asks for the level as of {version}", guard, namespace, {"metadata": {"labels": {LEVEL + "-version": version}}}, OWNER)
 
-    def space(name, level="restricted"):
-        return {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name, "labels": {LEVEL: level}}}
+    def space(name, level="restricted", **more):
+        return {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name, "labels": {LEVEL: level, **more}}}
 
     for name, level in (("x", "restricted"), ("relay-01234567-control-x", "restricted"), ("relay-01234567-control", "privileged")):
         m.create(f"the installer makes namespace {name}, {level}", INSTALLERS, space(name, level), INSTALLER)
+    m.create("the installer makes its control namespace with the level as of v1.18", INSTALLERS,
+             space("relay-01234567-control", **{LEVEL + "-version": "v1.18"}), INSTALLER)
     m.create("others make namespaces as before", None, space("somebody-elses", "privileged"), OWNER)
     binding = made["RoleBinding", "relay-89abcdef-control", "relay-vm-agent-control"]
     for title, change in {
@@ -1414,12 +1495,13 @@ def goes_on(m, title, doc, unit):
     """A person stops it as a manager whose fields Flux does not take away, and Flux applies the file as it is. Then the object has to
     say what the file says, and it can only do that if the file says `suspend` itself."""
     status, body = m.server.call("PATCH", path_of(doc) + "?fieldManager=a-person", {"spec": {"suspend": True}}, OWNER, kind="application/merge-patch+json")
+    before = m.heard()
     if status < 300:
         status, body = m.server.call("PATCH", path_of(doc) + "?force=true&fieldManager=kustomize-controller", labelled(doc, unit), KUSTOMIZE,
                                      kind="application/apply-patch+yaml")
     if status < 300 and body.get("spec", {}).get("suspend", False) != doc["spec"].get("suspend", False):
         status, body = 500, {"message": "its `suspend` is not what the file says"}
-    m.expect(title, None, (status, body))
+    m.expect(title, None, (status, body), before)
 
 
 def units_before(m):
@@ -1435,9 +1517,10 @@ def units_before(m):
             "PATCH", path_of(doc) + "?dryRun=All", let_go, controller, kind="application/merge-patch+json"))
         m.patch(f"a person takes the mark off {what}", None, doc, {"metadata": {place: {key: None}}}, OWNER)
         answer = m.server.call("PATCH", path_of(doc), let_go, controller, kind="application/merge-patch+json")
+        before = m.heard()
         if answer[0] < 300 and m.server.call("GET", path_of(doc))[0] != 404:
             answer = 500, {"message": "it is still there"}
-        m.expect(f"then its controller lets go of {what}, and it is gone", None, answer)
+        m.expect(f"then its controller lets go of {what}, and it is gone", None, answer, before)
 
 
 def unit_marks(m, units):

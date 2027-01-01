@@ -299,7 +299,7 @@ with one line:
 | `result` | What happened |
 | --- | --- |
 | `hit` | The pod went before it had reported its evidence |
-| `missed` | The evidence came first, or the pod had gone without the Job. `deleted` says whether the Job's deletion was taken all the same. The run is not wrong: Relay accepts a replacement at any moment, and its own tests hold the exact ones |
+| `missed` | The evidence came first, the pod had gone without the Job, or the six hours were over before the deletion. `deleted` says whether the Job's deletion was taken all the same. The run is not wrong: Relay accepts a replacement at any moment, and its own tests hold the exact ones |
 | `no line` | `destroy_sent` did not come within six hours. The Job deleted no pod |
 
 **The record's `operation` has to be the remove of the run's own VM**, as the hub's record of the run names it. With any other one the
@@ -583,6 +583,8 @@ Needed there, and not worked around in silence:
 - That the live hub starts with these components. It is of a release that knows them.
 - That the installer image runs with the filled input. Relay's `release`, `plan`, `vm seed` and `vm core`, run from its source,
   take what is generated here.
+- That its init container `recovery-generation` reads the hub's ConfigMap in this cluster. Relay's Dockerfile puts `kubectl` v1.35.0
+  into that image, whose base has `sh`, and the installer calls the same `kubectl`.
 - That a runner can pull and run the two signed images that make the release part.
 - That Cilium lets the four paths through and nothing else. The rules have the form of those that work today.
 - That the ESO login reads the token, with its own audience: the provision Job has not run with the role of the VM agent.

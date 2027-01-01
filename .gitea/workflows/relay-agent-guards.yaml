@@ -59,6 +59,7 @@ on:
       - "kubernetes/apps/tofu-controller-proof/state-encryption.yaml"
       - "scripts/relay_agent_guards.py"
       - "scripts/relay_agent_source.py"
+      - "scripts/relay_agent_firewall.py"
       - "scripts/relay_agent_guards_measure.py"
       - ".gitea/workflows/relay-agent-guards.yaml"
   push:
@@ -102,6 +103,7 @@ on:
       - "kubernetes/apps/tofu-controller-proof/state-encryption.yaml"
       - "scripts/relay_agent_guards.py"
       - "scripts/relay_agent_source.py"
+      - "scripts/relay_agent_firewall.py"
       - "scripts/relay_agent_guards_measure.py"
       - ".gitea/workflows/relay-agent-guards.yaml"
 
