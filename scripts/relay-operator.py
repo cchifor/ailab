@@ -244,6 +244,10 @@ class _Interrupted(BaseException):
     pass
 
 
+class _NothingToDo(Exception):
+    """What `ready` of `call` raises when there is no need to grant anything."""
+
+
 class _SafeStream:
     """Wraps stderr/stdout during a call: a write or flush failure (a closed pipe) is swallowed, so reporting can
     never abort the cleanup that revokes the temporary admin."""
@@ -271,14 +275,15 @@ class _SafeStream:
         return getattr(self.inner, name)
 
 
-def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=False, behind=None, on_standing=None) -> int:
+def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=False, ready=None, behind=None, on_standing=None) -> int:
     """One allowlisted call. Its stdout goes to `sink` (a binary stream) when given, else to stdout. `pending` (a
     batch's held-signal check) is asked once this call's own handlers are in place: a signal held before that
     point stops the call before the Lease, the grant or the admin call (rc 130). A signal deferred during the
     cleanup does not change the call's rc (the work finished); `on_deferred(n)` tells a batch, which then stops.
     `report` is for `read_report` alone: relay-admin-call.py reads no message text without the variable that it sets in
-    the container. What a person typed stands behind the image, as arguments of that program, and sets none. `behind` is for
-    `send_task` alone: asked once, at the moment the container starts, for what follows the password on its stdin.
+    the container. What a person typed stands behind the image, as arguments of that program, and sets none. The last three are
+    for `send_task` alone. `ready` is asked once the Lease is taken and before anything is granted: whatever it raises ends the
+    call there. `behind` is asked once, at the moment the container starts, for what follows the password on its stdin.
     `on_standing()` tells it that this call did not revoke, because its Lease was not confirmed: the rc is 7 then, as it is
     for a Lease that was not free at the start and for one whose release failed."""
     ros, o = ops()
@@ -309,6 +314,8 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
             return 7
         subject = uid = None
         try:  # credentials, the grant and the call are all INSIDE the cleanup + Lease-release scope
+            if ready is not None:
+                ready()
             c = creds()
             subject, username, pw, uid = c["subject"], c["username"], c["password"], c["keycloak_user_id"]
             c = None
@@ -336,6 +343,8 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
                 sys.stdout.buffer.write(p.stdout)
                 sys.stdout.flush()
             rc = p.returncode
+        except _NothingToDo:
+            rc = 0
         except BaseException as e:  # noqa: BLE001 - grant/count/docker/signal: report it; cleanup's verdict decides
             print(f"relay-operator: {type(e).__name__}: {e}", file=sys.stderr)
             rc = 1
@@ -381,7 +390,7 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
         # read after both handlers are back: a signal deferred at any point of the cleanup or the restore reaches the
         # batch (a later one goes to the restored handler), so it does not go on
         if state["deferred"]:
-            print(f"relay-operator: {state['deferred']} signal(s) deferred until cleanup finished", file=sys.stderr)
+            print(f"relay-operator: {state['deferred']} signal(s) deferred until cleanup finished", file=_SafeStream(sys.stderr))
             if on_deferred is not None:
                 on_deferred(state["deferred"])
     return rc
@@ -694,8 +703,6 @@ def _task(a) -> tuple[dict, dict]:
     wrong = [f"{option} must be a lowercase UUID" for option, v in (
         ("AGENT_ID", a.agent), ("--operation-id", a.operation_id), ("--answer-to", a.answer_to))
         if v is not None and not re.fullmatch(UUID, v)]
-    if os.path.exists(a.record) and os.path.samefile(a.record, a.brief_file):
-        wrong.append("--record is the file of the task itself")
     if not brief.strip() or "\0" in brief or len(raw) > BRIEF_BYTES:
         wrong.append(f"the file must have text without a NUL, and at most {BRIEF_BYTES} bytes: it has {len(raw)}")
     if not (a.scope.strip() == a.scope != "" and a.scope.isprintable() and len(a.scope.encode("utf-16-le")) <= 2 * SCOPE_CHARS):
@@ -711,8 +718,8 @@ def _task(a) -> tuple[dict, dict]:
             {"brief": brief, "scope": a.scope, "message": message})
 
 
-def _tries(path: str, task: dict) -> list[dict]:
-    """What the record has of this operation id. It stands for one task for good: ValueError when that was another one."""
+def _tries(path: str, operation: str) -> list[dict]:
+    """What the record has of this operation id."""
     with open(path, "a+b") as file:  # so nothing is granted where no line can be written
         file.seek(0)
         lines = file.read().decode("utf-8", "replace").splitlines()
@@ -721,14 +728,20 @@ def _tries(path: str, task: dict) -> list[dict]:
         try:
             row = json.loads(line)
         except ValueError:  # such as the rest of a line after a crash. Relay holds the operation id to one task as well
-            print(f"relay-operator: send-task: line {n} of {path} cannot be read, and is left out", file=sys.stderr)
+            print(f"relay-operator: send-task: line {n} of {path} cannot be read, and is left out", file=_SafeStream(sys.stderr))
             continue
-        if isinstance(row, dict) and row.get("operationId") == task["operationId"]:
+        if isinstance(row, dict) and row.get("operationId") == operation:
             tries.append(row)
+    return tries
+
+
+def _receipt(tries: list[dict], task: dict) -> dict | None:
+    """The line of the try that sent this task, if there is one. An operation id stands for one task for good: ValueError when
+    the record has it for another one."""
     other = sorted({k for row in tries for k in task if row.get(k) != task[k]})
     if other:
         raise ValueError(f"this operation id belongs to a task with another {', '.join(other)}, since {tries[0].get('at')}")
-    return tries
+    return next((row for row in tries if row.get("what") == "sent"), None)
 
 
 def _noted(path: str, line: dict) -> None:
@@ -739,6 +752,10 @@ def _noted(path: str, line: dict) -> None:
         file.write(b"\n" * torn + json.dumps(line).encode("ascii") + b"\n")
         file.flush()
         os.fsync(file.fileno())
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 def _told(raw: bytes) -> dict:
@@ -754,66 +771,111 @@ def _told(raw: bytes) -> dict:
     return told
 
 
+def _last(line: dict | None, *said: str) -> None:
+    """The last words: what is said on stderr, and the line on stdout. Either may be closed by now, and the exit code stands all
+    the same. A stream that takes nothing goes to the null device, or Python's own flush at the end makes the exit code 120."""
+    for stream, words in ((sys.stderr, "".join(f"relay-operator: send-task: {one}\n" for one in said)),
+                          (sys.stdout, "" if line is None else json.dumps(line) + "\n")):
+        try:
+            stream.write(words)
+            stream.flush()
+        except (OSError, ValueError):
+            with contextlib.suppress(OSError, ValueError):
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+
+
 def send_task(a) -> int:
     """One task from a file to the only agent of the VM site that the owner approved, as one `call`. The record gets a line
-    `asked` before the container starts and the outcome after it: ids, sums and times, no text. The outcome's line is what
-    stdout has as well. Exit codes: 0 sent, now or by an earlier try; 2 refused, and nothing was sent; 6 it is not known
-    whether it was sent; 8 the message text was not confirmed closed; 3, before every other, the membership is not confirmed
-    gone. Any other is that of `call`: with 7 the Lease could not be taken at the start and this try sent nothing, or only its
-    release failed. With 3, 7 and 8 the line has the outcome."""
+    `begun` before anything is granted, `asked` before the container starts, and the outcome: ids, sums and times, no text.
+    stdout has the last line that is known. Exit codes: 0 sent, now or by an earlier try; 2 refused, nothing was sent by this
+    try, and the record has no other one without a known end; 6 it is not known whether the task was sent, or it was sent and the
+    record could not take that line; 8 the message text was not confirmed closed; 3, before every other, the membership is not
+    confirmed gone. Any other is that of `call`: with 7 the Lease could not be taken at the start and this try sent nothing, or
+    only its release failed. With 3, 7 and 8 the line has the outcome."""
+    open_try = receipt = None  # what the record has of this operation id: a try without a known end, and the one that sent it
+    begun = asked = False
+
+    def look() -> list[dict]:
+        nonlocal open_try
+        tries = _tries(a.record, a.operation_id)
+        went = [row for row in tries if row.get("what") != "begun"]  # that one asked Relay for nothing
+        open_try = went[-1] if went and went[-1].get("what") not in ("sent", "not sent") else None
+        return tries
+
+    def sent_already(rc: int) -> int:
+        _last(receipt, f"sent already, by a try that ended with exit code {receipt.get('exit')}; this is its receipt, and nothing is sent now")
+        return rc
+
     try:
+        if os.path.exists(a.record) and os.path.exists(a.brief_file) and os.path.samefile(a.record, a.brief_file):
+            raise ValueError("--record is the file of the task itself")
+        tries = look()  # first of all: whatever fails below, an earlier try may have sent the task
         task, texts = _task(a)
         print(f"relay-operator: send-task: to {a.name} ({a.agent}), {a.minutes} minutes, operation id {a.operation_id}\n"
               f"relay-operator: send-task: file {a.brief_file}: {task['briefBytes']} bytes, sha256 {task['briefSha256']}\n"
               f"relay-operator: send-task: scope: {a.scope}", file=sys.stderr)
-        tries = _tries(a.record, task)
-        sent = next((row for row in tries if row.get("what") == "sent"), None)
-        if sent is not None:
-            print(f"relay-operator: send-task: sent already, by a try that ended with exit code {sent.get('exit')}; this is its receipt, "
-                  "and nothing is sent now", file=sys.stderr)
-            print(json.dumps(sent), flush=True)
-            return 0
+        receipt = _receipt(tries, task)
+        if receipt is not None:
+            return sent_already(0)
         site = approved_site()
     except (SystemExit, OSError, ValueError) as e:
-        print(f"relay-operator: send-task: refused, nothing sent: {e}", file=sys.stderr)
-        return 2
-    # A try without a known end: Relay may have the task, under this operation id and with this deadline.
-    again = bool(tries) and tries[-1].get("what") != "not sent"
-    task["deadline"] = tries[-1].get("deadline") if again else None
-    asked = False
+        refused = f"refused, this try sent nothing: {e}"
+        if open_try is None:
+            _last(None, refused)
+            return 2
+        _last({**open_try, "at": _now(), "what": "unknown", "thisTry": "not sent", "exit": 6}, refused,
+              "NOT KNOWN whether an earlier try sent the task. Once the above is put right: the command of that try again, unchanged, with "
+              f"the SAME --operation-id {a.operation_id}. It cannot send the task twice")
+        return 6
 
     def line(what, **more):
-        return {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "what": what, **task, **more}
+        return {"at": _now(), "what": what, **task, "deadline": deadline or (open_try or {}).get("deadline"), **more}
+
+    def ready() -> None:  # the Lease is taken, so no other try is on its way, and nothing is granted yet
+        nonlocal receipt, begun
+        receipt = _receipt(look(), task)
+        if receipt is not None:
+            raise _NothingToDo
+        try:
+            _noted(a.record, line("begun"))
+        except OSError as e:
+            raise SystemExit(f"{a.record} takes no line ({type(e).__name__}), so nothing is granted") from None
+        begun = True
 
     def behind() -> bytes:  # the container starts next
-        nonlocal asked
-        task["deadline"] = task["deadline"] or int(time.time() * 1000) + a.minutes * 60_000
+        nonlocal asked, deadline
+        # What an open try told Relay, if there is one: Relay compares it.
+        deadline = (open_try or {}).get("deadline") or int(time.time() * 1000) + a.minutes * 60_000
         _noted(a.record, line("asked"))
         asked = True
-        return json.dumps({**task, **texts, "site": site, "again": again}).encode("ascii") + b"\n"
+        return json.dumps({**task, "deadline": deadline, **texts, "site": site, "again": open_try is not None}).encode("ascii") + b"\n"
 
-    buf, standing = io.BytesIO(), []
-    rc = call(["send-task"], sink=buf, behind=behind, on_standing=lambda: standing.append(True))
+    deadline, buf, standing = None, io.BytesIO(), []
+    rc = call(["send-task"], sink=buf, ready=ready, behind=behind, on_standing=lambda: standing.append(True))
+    if receipt is not None:  # of a try that ended while this one waited for the Lease
+        return sent_already(rc)
     if standing:
         rc = 3  # not the 7 of `call`, which also stands for a try without any membership
     told = _told(buf.getvalue()) if asked else {"outcome": "not sent"}
-    what = told.pop("outcome", "unknown")
+    what = this_try = told.pop("outcome", "unknown")
     unused = told.pop("unused", False)
-    if what == "not sent" and again and unused is not True:
+    if what == "not sent" and open_try is not None and unused is not True:
         what = "unknown"  # this try sent nothing, which says nothing of the earlier one
+    if what == "unknown":
+        told["thisTry"] = this_try
     if what != "sent" and rc not in (3, 7, 8):
         rc = 2 if what == "not sent" else 6
-    done = line(what, **told, exit=rc)
+    done, said = line(what, **told, exit=rc), []
     try:
-        if asked:
+        if begun:
             _noted(a.record, done)
     except OSError as e:
-        print(f"relay-operator: send-task: {a.record} has no line of the outcome ({type(e).__name__}): run the same command again", file=sys.stderr)
+        said.append(f"{a.record} has no line of the outcome ({type(e).__name__}): run the same command again")
         rc = done["exit"] = rc or 6
     if what == "unknown":
-        print(f"relay-operator: send-task: NOT KNOWN whether the task was sent. Next: the same command again, with the SAME "
-              f"--operation-id {a.operation_id}. It cannot send the task twice", file=sys.stderr)
-    print(json.dumps(done), flush=True)
+        said.append("NOT KNOWN whether the task was sent. Next: the same command again, with the SAME "
+                    f"--operation-id {a.operation_id}. It cannot send the task twice")
+    _last(done, *said)
     return rc
 
 
@@ -835,6 +897,11 @@ def observer_probe() -> int:
 
 
 def main() -> int:
+    # Started with a closed stdout or stderr, Python has None there. A write to it is an error that would hide the exit code, and
+    # `print` takes stdout when stderr is None.
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is None:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8", errors="backslashreplace"))
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     pr = sub.add_parser("provision"); pr.add_argument("--rotate", action="store_true")
