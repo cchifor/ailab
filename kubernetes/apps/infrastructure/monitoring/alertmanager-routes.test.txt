@@ -84,6 +84,9 @@ ntfy-low       alertname=RelayAgentHostPullNotCurrent severity=warning job=proxm
 ntfy-low       alertname=RelayAgentVmImageOld severity=warning namespace=relay-agent-vm configmap=relay-agent-vm-image
 ntfy-low       alertname=RelayAgentVmImagePackagesOld severity=warning namespace=relay-agent-vm configmap=relay-agent-vm-image
 ntfy-low       alertname=RelayAgentVmImageAgeUnknown severity=warning namespace=relay-agent-vm cronjob=relay-agent-vm-image-build
+# For one image only: the template whose protection goes off for it is still not replaced after 24 hours. The same stream; it is for the day.
+# No route names this alert or the three before it: all four take the root's default receiver, `ntfy-low`. A warning rings the phone only by name.
+ntfy-low       alertname=RelayAgentVmTemplateNotReplaced severity=warning namespace=relay-agent-vm configmap=relay-agent-vm-image
 
 # A paging name is not enough: the named routes also require severity=warning.
 ntfy-low  alertname=KubeNodeNotReady

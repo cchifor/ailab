@@ -90,8 +90,12 @@ def _review_page(path, reviews, size=50):
     return visible, {"X-Total-Count": str(len(reviews))}
 
 
-def load(tmp, **overrides):
-    """Import reviewbot.py as a fresh module bound to a throwaway config."""
+def load(tmp, required_checks=False, **overrides):
+    """Import reviewbot.py as a fresh module bound to a throwaway config.
+
+    After a green combined state the merge gate reads the base branch's rule and every status page
+    (unmet_required_checks). The other merge tests' fakes model neither, so they run with that gate
+    off; RequiredChecksTest loads it with required_checks=True."""
     d = pathlib.Path(tmp)
     (d / "pat").write_text("token\n", encoding="utf-8")
     (d / "hook").write_text("secret\n", encoding="utf-8")
@@ -114,6 +118,8 @@ def load(tmp, **overrides):
         spec.loader.exec_module(mod)
     finally:
         sys.argv = saved
+    if not required_checks:
+        mod.unmet_required_checks = lambda repo, head, base: []
     return mod
 
 
@@ -5480,10 +5486,10 @@ class ReviewerModeTest(unittest.TestCase):
         for host in ("reviewer-1", "reviewer-2"):
             values = reviewer_vars(host)
             self.assertIs(CHECKED_IN_OPENBAO[host], values["pr_reviewer_packaged_secrets_from_openbao"])
-            self.assertEqual("3a6ffa56ae6240de9c444c5b7fc11cb6c6d3dc85602018657d301fea54434d57",
+            self.assertEqual("0ddd6803b53a42753420b168057b355579b549b2d5904f73bee7db891b72ce83",
                              values["pr_reviewer_wheel_sha256"])
-            self.assertEqual("https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.5/"
-                             "reviewer-0.3.5-py3-none-any.whl", values["pr_reviewer_wheel_url"])
+            self.assertEqual("https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.7/"
+                             "reviewer-0.3.7-py3-none-any.whl", values["pr_reviewer_wheel_url"])
             self.values.update(values, inventory_hostname=host, pr_reviewer_mode="staged")
             # Staged checks no credential file up front; only a cache miss makes the helper read the PAT.
             self.assertFalse(self.matches(stat["when"]))
@@ -6574,9 +6580,9 @@ class ReviewerModeTest(unittest.TestCase):
             self.values.update(reviewer_vars(host))
             self.values["pr_reviewer_venv"] = self.render(self.values["pr_reviewer_venv"])
             self.values["pr_reviewer_credential_files"]["gitea_pat"] = "/run/test/pat"
-            name = "reviewer-0.3.5-py3-none-any.whl"
-            url = "https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.5/" + name
-            digest = "3a6ffa56ae6240de9c444c5b7fc11cb6c6d3dc85602018657d301fea54434d57"
+            name = "reviewer-0.3.7-py3-none-any.whl"
+            url = "https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.7/" + name
+            digest = "0ddd6803b53a42753420b168057b355579b549b2d5904f73bee7db891b72ce83"
             argv = [self.render(a) for a in fetch["ansible.builtin.command"]["argv"]]
             self.assertEqual(["/usr/bin/python3", "-I", install["ansible.builtin.copy"]["dest"],
                               "/run/test/pat", url, digest, f"/opt/reviewer/{digest}/{name}"], argv)
@@ -11129,6 +11135,317 @@ class CarryAndQueueRoleTest(unittest.TestCase):
         m = load(tmp.name)
         self.assertNotIn("carry_clean_verdicts", m.CFG)
         self.assertEqual("fifo", m.queue_policy())
+
+
+class RequiredChecksTest(unittest.TestCase):
+    """A green combined state merges only when each glob the base requires has one real success.
+
+    THE INCIDENT SHAPE (2027-01-01): a platform PR head was pushed while the PR targeted another branch,
+    its base became main a second later, and the required workflows (pull_request into main only) never
+    ran. Gitea wrote `skipped` for their contexts, counted skipped as a pass, and the combined state read
+    `success`; the packaged reviewer merged it. A commit that says [skip ci] gives the same head. The
+    same rule as cchifor/reviewer 0.3.7 (ADR 0022): skipped still passes for contexts no glob requires,
+    and beside a success under the same glob (path-scoped jobs)."""
+
+    REQUIRED = ["CI / ci-gate*", "E2E Preflight / preflight*", "E2E Tests / smoke*",
+                "Contract Tests / contract-gate*", "S2S Authority Guard / guard*"]
+    NO_RUN = [(f"{n} ({e})", "skipped") for e in ("push", "pull_request")
+              for n in ("CI / ci-gate", "E2E Preflight / preflight", "E2E Tests / smoke",
+                        "Contract Tests / contract-gate")] + [
+        ("S2S Authority Guard / guard (push)", "skipped"), ("Orphaned push guard / orphaned-push (push)", "success"),
+        ("S2S Authority Guard / guard (pull_request)", "success"), ("Load Smoke / k6-smoke (pull_request)", "success")]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.head = "d" * 40
+        self.m = load(self.tmp.name, required_checks=True, automerge=True, merge_authors=["renovate-bot"],
+                      merge_personas=["test"], persona="test")
+        self.calls, self.merged, self.logged = [], [], []
+        self.base = "main"
+        self.branch = self.rule(["*"])
+        self.rows = [("ci (pull_request)", "success")]
+        self.combined, self.page_size, self.pages, self.labels = "success", 50, None, []
+        self.m.api = self.api
+        self.m.log = lambda *a: self.logged.append(" ".join(map(str, a)))
+
+    @staticmethod
+    def page_state(batch):
+        """Gitea's state of ONE page: the worst of its rows, skipped counting as success, pending when empty."""
+        seen = {r["status"] for r in batch}
+        for state in ("error", "failure", "warning", "pending"):
+            if state in seen:
+                return state
+        return "success" if batch else "pending"
+
+    def page(self, batch, total):
+        """One status page as Gitea 28.4 answers it: the page's own count and state, the whole in the header."""
+        return ({"sha": self.head, "state": self.page_state(batch), "total_count": len(batch), "statuses": batch},
+                {"X-Total-Count": str(total)})
+
+    def rule(self, contexts, *, name="main", protected=True, enabled=True):
+        return {"name": name, "protected": protected, "enable_status_check": enabled and protected,
+                "status_check_contexts": list(contexts) if protected else [], "commit": {"id": "0" * 40}}
+
+    def api(self, path, method="GET", body=None, raw=False, *, with_headers=False):
+        self.calls.append((method, path))
+        if path == "/settings/api":
+            return {"max_response_items": self.page_size}
+        if method == "POST" and path == "/repos/o/r/pulls/7/merge":
+            self.merged.append(body)
+            return {}
+        if path == "/repos/o/r/pulls/7":
+            return {"state": "open", "draft": False, "mergeable": True, "user": {"login": "renovate-bot"},
+                    "labels": self.labels, "head": {"sha": self.head}, "base": {"ref": self.base}}
+        if path.startswith("/repos/o/r/pulls/7/reviews?"):
+            mark = "ok\n\n<!-- review-bot:v1 persona=test head=%s verdict=clean -->" % self.head
+            return _review_page(path, [{"id": 1, "body": mark, "user": {"login": "reviewer-test"}}])
+        if path == f"/repos/o/r/commits/{self.head}/status":
+            return {"state": self.combined}
+        if path.startswith(f"/repos/o/r/commits/{self.head}/status?"):
+            query = dict(p.split("=") for p in path.split("?", 1)[1].split("&"))
+            page, size = int(query["page"]), int(query["limit"])
+            self.assertTrue(with_headers, "the total is in X-Total-Count")
+            if self.pages is not None:
+                reply = self.pages[page - 1]
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+            rows = [{"context": c, "status": s} for c, s in self.rows]
+            return self.page(rows[(page - 1) * size:page * size], len(rows))
+        if path.startswith("/repos/o/r/branches/"):
+            if isinstance(self.branch, Exception):
+                raise self.branch
+            return self.branch
+        self.fail(f"unexpected call: {method} {path}")
+
+    def merge(self):
+        self.calls.clear()
+        self.merged.clear()
+        self.logged.clear()
+        result = self.m.maybe_merge("o/r", 7)
+        self.assertIsNone(result, "a CI hold is not a verdict hold (merge_blocked gauges)")
+        # maybe_merge logs and swallows any exception, the fake's own failures included.
+        self.assertFalse([line for line in self.logged if line.startswith("merge check")], self.logged)
+        return bool(self.merged)
+
+    def held_line(self):
+        lines = [line for line in self.logged if line.startswith(f"merge o/r#7 held at {self.head[:9]}: ")]
+        self.assertEqual(len(lines), 1, self.logged)
+        self.assertNotIn("\n", lines[0])
+        self.assertLess(len(lines[0]), 1400)
+        return lines[0]
+
+    def test_the_2027_01_01_head_holds_and_its_real_run_merges(self):
+        self.branch, self.rows = self.rule(self.REQUIRED), self.NO_RUN
+        self.assertFalse(self.merge())
+        line = self.held_line()
+        self.assertIn(f"merge o/r#7 held at {self.head[:9]}: required check", line)
+        for glob in self.REQUIRED[:4]:
+            self.assertIn(repr(glob), line)
+        self.assertNotIn("S2S", line)
+        self.rows = [(c, "success" if c.endswith("(pull_request)") else s) for c, s in self.NO_RUN]
+        self.assertTrue(self.merge())
+
+    def test_a_skip_ci_head_holds(self):
+        self.rows = [(c, "skipped") for c, _ in self.NO_RUN]
+        for contexts in (["*"], ["CI / ci-gate (pull_request)"]):
+            with self.subTest(contexts=contexts):
+                self.branch = self.rule(contexts)
+                self.assertFalse(self.merge())
+
+    def test_path_skips_beside_successes_pass_a_glob_over_two_pages(self):
+        self.page_size = 20
+        self.branch = self.rule(["* (pull_request)"])
+        self.rows = [(f"job-{i} (pull_request)", "skipped") for i in range(18)]
+        self.rows += [(f"check-{i} (pull_request)", "success") for i in range(13)]
+        self.assertTrue(self.merge())
+        self.assertIn(("GET", f"/repos/o/r/commits/{self.head}/status?limit=20&page=2"), self.calls)
+
+    def test_one_skipped_exact_context_holds_and_only_it_is_named(self):
+        required = ["CI / ci-gate (pull_request)", "E2E Tests / smoke (pull_request)", "Contract Tests / contract-gate (pull_request)"]
+        self.branch = self.rule(required)
+        self.rows = [(n, "skipped" if n.startswith("Contract") else "success") for n in required]
+        self.assertFalse(self.merge())
+        line = self.held_line()
+        self.assertIn("'Contract Tests / contract-gate (pull_request)'", line)
+        self.assertNotIn("E2E", line)
+        self.rows = [(n, "success") for n in required]
+        self.assertTrue(self.merge())
+
+    def test_a_required_context_no_job_reported_holds(self):
+        self.branch = self.rule(["ci*", "lint*"])
+        self.assertFalse(self.merge())
+
+    def test_without_required_contexts_every_status_page_still_decides(self):
+        # No glob applies, so all-skipped merges; but the first read is one page of 30 and its state is that
+        # page's, so every page is still read and a red or pending status on any of them holds.
+        self.page_size = 20
+        for row in (self.rule([], protected=False), self.rule(["*"], enabled=False), self.rule([]),
+                    self.rule(["*"]) | {"status_check_contexts": None},
+                    {"name": "main", "protected": False}):
+            with self.subTest(row=row):
+                self.branch = row
+                self.rows = [(c, "skipped") for c, _ in self.NO_RUN]
+                self.assertTrue(self.merge())
+                self.assertIn(("GET", f"/repos/o/r/commits/{self.head}/status?limit=20&page=1"), self.calls)
+                self.rows = [(f"job-{i} (pull_request)", "success") for i in range(34)] + [("late (push)", "failure")]
+                self.assertFalse(self.merge())
+                self.assertIn(": CI is not green on every status page ('late (push)' is failure)", self.held_line())
+                self.assertIn(("GET", f"/repos/o/r/commits/{self.head}/status?limit=20&page=2"), self.calls)
+
+    def test_a_failed_or_malformed_branch_read_holds(self):
+        row = self.rule(["*"])
+        for branch in (urllib.error.HTTPError("u", 403, "forbidden", {}, None),
+                       urllib.error.HTTPError("u", 404, "not found", {}, None),
+                       urllib.error.HTTPError("u", 503, "unavailable", {}, None), OSError("offline"),
+                       ValueError("bad json"), [], row | {"name": "other"}, {k: v for k, v in row.items() if k != "name"},
+                       row | {"protected": "true"}, {k: v for k, v in row.items() if k != "enable_status_check"},
+                       row | {"enable_status_check": 1}, {k: v for k, v in row.items() if k != "status_check_contexts"},
+                       row | {"status_check_contexts": "*"}, row | {"status_check_contexts": ["*", 1]},
+                       row | {"status_check_contexts": [""]},
+                       # unprotected, yet naming a check: Gitea never answers that
+                       self.rule([], protected=False) | {"enable_status_check": True},
+                       self.rule([], protected=False) | {"status_check_contexts": ["*"]},
+                       self.rule([], protected=False) | {"enable_status_check": "false"},
+                       self.rule([], protected=False) | {"enable_status_check": 0},
+                       self.rule([], protected=False) | {"status_check_contexts": {}},
+                       # the check off still needs a readable context list
+                       self.rule(["*"], enabled=False) | {"status_check_contexts": [1]}):
+            with self.subTest(branch=branch):
+                self.branch = branch
+                self.assertFalse(self.merge())
+                self.assertIn(": the checks are unreadable (", self.held_line())
+
+    def test_status_pages_that_do_not_add_up_hold(self):
+        self.branch = self.rule(["*"])
+        a = {"context": "a", "status": "success"}
+        ok, hdr = self.page([a], 1)
+        empty = self.page([], 2)[0]
+        twice = type("Headers", (), {"items": lambda _: [("X-Total-Count", "1"), ("x-total-count", "1")]})()
+        for pages in ([(ok | {"sha": "e" * 40}, hdr)],
+                      # pages that do not reach X-Total-Count, or pass it
+                      [(ok, {"X-Total-Count": "2"}), (empty, {"X-Total-Count": "2"})],
+                      [(ok, {"X-Total-Count": "2"}), (ok, {"X-Total-Count": "2"})],   # a repeated context
+                      [(ok, {"X-Total-Count": "0"})],
+                      [(ok, {"X-Total-Count": "2"}), (self.page([{"context": "b", "status": "success"}], 3))],
+                      # X-Total-Count missing, malformed or twice
+                      [(ok, {})], [(ok, {"X-Total-Count": "one"})], [(ok, {"X-Total-Count": "-1"})],
+                      [(ok, {"X-Total-Count": ""})], [(ok, twice)],
+                      # a page that does not count its own rows (total_count is the page's length)
+                      [(ok | {"total_count": 2}, hdr)], [(ok | {"total_count": "1"}, hdr)],
+                      [({k: v for k, v in ok.items() if k != "total_count"}, hdr)],
+                      [(ok | {"statuses": None}, hdr)], [(ok | {"total_count": 51, "statuses": [
+                          {"context": f"c{i}", "status": "success"} for i in range(51)]}, {"X-Total-Count": "51"})],
+                      # a page without a known state
+                      [({k: v for k, v in ok.items() if k != "state"}, hdr)], [(ok | {"state": None}, hdr)],
+                      [(ok | {"state": "green"}, hdr)], [(ok | {"state": ["success"]}, hdr)],
+                      [urllib.error.HTTPError("u", 502, "bad gateway", {}, None)], [([], hdr)]):
+            with self.subTest(pages=pages):
+                self.pages = pages
+                self.assertFalse(self.merge())
+                self.assertIn(": the checks are unreadable (", self.held_line())
+        self.pages = [(ok, hdr)]
+        self.assertTrue(self.merge())
+
+    def test_a_malformed_status_row_holds(self):
+        # An empty context would meet `*`; a status that is not one of Gitea's six is no evidence.
+        self.branch = self.rule(["*"])
+        good = {"context": "ci (pull_request)", "status": "success"}
+        for row in ({"context": "", "status": "success"}, {"status": "success"}, {"context": None, "status": "success"},
+                    {"context": "lint", "status": "great"}, {"context": "lint"}, {"context": "lint", "status": None},
+                    {"context": "lint", "status": ["success"]}, {"context": "lint", "status": "SUCCESS"},
+                    ["lint", "success"]):
+            with self.subTest(row=row):
+                data, hdr = self.page([good], 2)
+                self.pages = [(data | {"total_count": 2, "statuses": [good, row]}, hdr)]
+                self.assertFalse(self.merge())
+                self.assertIn(": the checks are unreadable (", self.held_line())
+
+    def test_gitea_counts_the_page_and_the_header_counts_the_head(self):
+        # Gitea 28.4.0 (checked live 2027-01-01): total_count is the page's length. Trusting it as the whole
+        # count stopped after page 1, so a required context on page 2 was never seen and the PR held.
+        self.branch = self.rule(["deploy / gate (pull_request)"])
+        self.rows = [(f"job-{i} (pull_request)", "skipped") for i in range(55)] + [("deploy / gate (pull_request)", "success")]
+        self.assertTrue(self.merge())
+        self.assertIn(("GET", f"/repos/o/r/commits/{self.head}/status?limit=50&page=2"), self.calls)
+        self.assertNotIn(("GET", f"/repos/o/r/commits/{self.head}/status?limit=50&page=3"), self.calls)
+
+    def test_a_status_that_is_not_green_on_any_page_holds(self):
+        # The first read is one page (30 rows by default) and its state is that page's only: a red or pending
+        # row further on, or a page state that is not success, holds even where each glob has a success.
+        self.page_size = 20
+        self.branch = self.rule(["* (pull_request)"])
+        for bad in ("failure", "error", "pending", "warning"):
+            with self.subTest(status=bad):
+                self.rows = [(f"job-{i} (pull_request)", "success") for i in range(34)] + [("late (pull_request)", bad)]
+                self.assertFalse(self.merge())
+                line = self.held_line()
+                self.assertIn(f": CI is not green on every status page ('late (pull_request)' is {bad})", line)
+        self.rows = [(f"job-{i} (pull_request)", "success") for i in range(34)]
+        p1, h = self.page([{"context": c, "status": s} for c, s in self.rows[:20]], 34)
+        p2 = self.page([{"context": c, "status": s} for c, s in self.rows[20:]], 34)[0]
+        self.pages = [(p1, h), (p2 | {"state": "pending"}, h)]
+        self.assertFalse(self.merge())
+        self.assertIn(": CI is not green on every status page (a page state is not success)", self.held_line())
+        self.pages = None
+        self.rows += [(f"red-{i} (pull_request)", "failure") for i in range(5)]
+        self.assertFalse(self.merge())
+        self.assertIn(" and 2 more)", self.held_line())
+        self.rows = [(c, s) for c, s in self.rows if not c.startswith("red-")]
+        self.assertTrue(self.merge())
+
+    def test_the_gate_runs_before_the_owner_approval_path(self):
+        # The label sends a PR to the owner check, which reads the diff; a skipped required context holds first.
+        self.labels = [{"name": "owner-approval"}]
+        self.branch, self.rows = self.rule(self.REQUIRED), self.NO_RUN
+        self.assertFalse(self.merge())
+        self.assertIn("has no success (skipped or missing)", self.held_line())
+        self.assertFalse([p for _, p in self.calls if "/files" in p or p.endswith(".diff")], self.calls)
+
+    def test_only_star_and_question_mark_are_read_as_gitea_reads_them(self):
+        self.rows = [("CI / lint (pull_request)", "success"), ("CI / {lint,test} (pull_request)", "success"),
+                     ("CI / [x] (pull_request)", "success"), ("CI / a*b (pull_request)", "success")]
+        for glob, merges in (("CI / ?int*", True), ("CI / * (pull_request)", True), ("ci / lint*", False),
+                             ("CI / {lint,test}*", False), ("CI / [x]*", False), ("CI / [!x]*", False),
+                             ("CI / a\\*b*", False)):
+            with self.subTest(glob=glob):
+                self.branch = self.rule([glob])
+                self.assertEqual(self.merge(), merges)
+                if not merges:
+                    self.assertIn("uses glob syntax this gate cannot read (only * and ?)" if "[" in glob or "{" in glob
+                                  or "\\" in glob else "has no success (skipped or missing)", self.held_line())
+
+    def test_the_base_is_read_by_its_quoted_name_and_a_missing_base_holds(self):
+        self.base, self.branch = "feat/a+b#c%", self.rule([], name="feat/a+b#c%", protected=False)
+        self.rows = [("a", "skipped")]
+        self.assertTrue(self.merge())   # a stacked PR's unprotected base: the combined state decides
+        self.assertIn(("GET", "/repos/o/r/branches/feat/a%2Bb%23c%25"), self.calls)
+        self.base = None
+        self.assertFalse(self.merge())
+        self.assertIn(": the base branch is unknown", self.held_line())
+
+    def test_only_a_green_combined_state_reads_the_rule(self):
+        for state in ("pending", "failure", "error"):
+            with self.subTest(state=state):
+                self.combined = state
+                self.assertFalse(self.merge())
+                self.assertFalse(any("/branches/" in p for _, p in self.calls))
+
+    def test_the_rule_is_read_at_every_green_check(self):
+        self.rows = [("a", "skipped")]
+        self.branch = self.rule([], protected=False)
+        self.assertTrue(self.merge())
+        self.branch = self.rule(["a"])   # protection added: the next check sees it
+        self.assertFalse(self.merge())
+
+    def test_the_log_line_stays_one_bounded_line(self):
+        self.rows = [("a", "skipped")]
+        self.branch = self.rule([f"{i}-evil\n" + "y" * 500 for i in range(50)])
+        self.assertFalse(self.merge())
+        line = self.held_line()
+        self.assertLess(len(line), 1000)
+        self.assertIn("and 45 more", line)
 
 
 def tearDownModule() -> None:  # noqa: N802 - unittest's hook name

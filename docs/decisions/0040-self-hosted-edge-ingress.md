@@ -298,15 +298,67 @@ fails with, the 404 fallbacks, and the redirect listener's 403 and 308.
 **Unchanged.** No host, listener, port, Service, DNS record or tunnel route changes, and neither does who reaches
 what.
 
-**Known gap: the head limit.** The direct listener keeps `max_header_size 64KB`. Go answers a head over it with its
-own 431, written before any handler runs, so on an App host that 431 has no policy. An App can reach it with a
-Path-scoped cookie flood, so rule 12 is not met there yet. Workbricks decision 0012 also wants the listener in front
-of the Apps to read 1 MiB. The cap is a server option, read before the Host, so every `:8443` site shares it.
-Authelia's buffers are sized to it, so that Authelia never refuses a head the edge passed
-(`scripts/tests/test_authelia_server_buffers.py`). A follow-up closes the gap. It either gives the App hosts, which
-never call Authelia, a listener of their own at 1 MiB, or sizes Authelia's buffers and memory for 1 MiB. Beyond any
-cap, Go's own 431, and its 400 for a malformed request, have no policy. The tunnel listener's 404 for an App's name
-has none either. Only cloudflared reaches that listener, and it has no route for an unpublished name.
+**Open exception: Go's own 431.** Go answers a request head over a listener's `max_header_size` (plus its 4 KiB of
+slack) with its own 431, text/plain, written before any handler runs. So on an App host that 431 has no policy, at
+any limit, and no limit removes it: a limit only moves the bar. The limit counts the request line, so one navigation
+to a long URL reaches it (about 64 KB on `:8443`), as a Path-scoped cookie flood does. It is an OPEN exception to rule
+12 until the edge's over-limit answer carries the policy or makes no document. Workbricks decision 0012 also wants
+the listener in front of the Apps to read 1 MiB. The cap is a server option, read before the Host, so every `:8443`
+site shares it. Authelia's buffers are sized to it, so that Authelia never refuses a head the edge passed
+(`scripts/tests/test_authelia_server_buffers.py`). The next amendment gives the App hosts, which never call
+Authelia, a listener of their own at 1 MiB. That raises the bar from 64 KB to 1 MiB and leaves the exception open.
+Go's 400 for a malformed request has no policy either. `OPTIONS *` gets Go's own answer too: 200, empty, no policy;
+a browser cannot send it. The tunnel listener's 404 for an App's name has none either. Only cloudflared reaches that
+listener, and it has no route for an unpublished name.
+
+## Amendment 2026-12-26: the Apps VIP, and a listener of their own at 1 MiB
+
+**Why.** Workbricks decision 0012 wants the listener in front of the Apps to read request heads up to 1 MiB, so that
+one App's ~700 KiB of domain cookies cannot make another fail with 431. It also raises the bar for Go's policy-less
+431 (the open exception above) from 64 KB to 1 MiB on the App hosts. It does not close that exception. The direct
+listener's cap is a server option shared by every `:8443` site, and Authelia's buffers are sized to it. The App hosts
+never call Authelia (`auth: native`, the router decides), so they move to a listener of their own and `:8443` stays
+as it is.
+
+**Address, not port.** An App's origin is `https://<label>.c1.sandbox.chifor.me`, port 443, and another port would
+change every App's origin. So the Apps get a second VIP on 443: **192.168.2.53**, the registry's `apps_vip`, on Infra
+beside the VIP (the amendment of 2026-12-30). It is an Infra static: Infra serves no DHCP, and `.53` is outside the
+range its network stores (`.101`–`.254`), where no static goes. `.53` is reserved on Home and Lab, the same host
+number (`docs/network-plan.md`). It was first planned as 192.168.0.53 on Home; the owner chose the Infra address on
+2027-01-01, because no node announces a Home address once the control planes are on Infra.
+
+**What.**
+- **Cluster.** MetalLB's pool `edge-infra` gains `192.168.2.53/32` (`autoAssign` stays off, the same L2Advertisement). A
+  Service `edge-proxy-apps` (LoadBalancer, `externalTrafficPolicy: Local`) maps 443 to container port 8444 `apps`
+  and 80 to the redirect listener. The NetworkPolicy admits 8444 from the LAN tier's ipBlocks only: the registry's
+  `trusted_sources`, each `allow` range without the excluded sources inside it. No pod CIDR; the cert-probe reaches
+  8444 over the pod's loopback.
+- **Caddy.** `servers :8444 { name apps; protocols h1 h2; read_header 10s; idle 5m; max_header_size 1MiB }`. Every
+  App zone's site is on `:8444`, and no other site; the renderer refuses an App host on `:8443` and any other host on
+  `:8444`. A catch-all `https://:8444`, on the base pair, answers every other name, and the Apps' own until their pair
+  is active, with a 404 and both policy fields, so the listener exists whatever is staged. The same source tiers: the
+  App hosts stay `respond @not_admin 403`.
+- **LAN DNS.** The gateway's records for an App host are CNAMEs to `edge-apps-vip.lan` (A `192.168.2.53`) instead of
+  `edge-vip.lan`. There is none yet: the UniFi controller refuses a wildcard static-DNS CNAME (2026-12-30), so the
+  App host keeps `lan_dns: false` until the form it accepts is known. No public record, as before; `lan-hosts.json`
+  never lists an App host. `smoke.py` sends App hosts to the Apps VIP from the LAN tier, and the cert-probe probes
+  `edge-smoke.c1.sandbox.chifor.me` on 8444.
+- **Never from the WAN.** The gateway forwards WAN 443 to the VIP only (9443 and 80 go to Nextcloud). Nothing here
+  adds a forward. `gateway.py` stops every plan while any forward on the controller targets the Apps VIP, ours or
+  not, enabled or not, and a unit test fails if the forward's desired state or its state file names it. MetalLB
+  answers ARP on the Infra segment only, and the NetworkPolicy refuses every source outside the LAN tier.
+
+**Unchanged on the VIP.** `:8443` keeps `max_header_size 64KB` and every host but the Apps. The Authelia invariant
+holds: `test_authelia_server_buffers.py` now bounds the buffers by the listeners whose sites ask Authelia or proxy to
+it, and asserts that `:8444` has none. An App name sent to the VIP gets the catch-all's 404 with the policy, and a
+~700 KB head there still gets Go's 431.
+
+**Still open: Go's own 431.** It carries no policy at any limit, and no limit removes it. On `:8444` a head past 1 MiB
+plus Go's 4 KiB of slack still gets it, text/plain, with no policy. The limit counts the request line, so a URL that
+long reaches it as well as a Path-scoped cookie flood (runtime cases `apps-head-bound` and `apps-long-url`). It
+stays an OPEN exception to rule 12 until the edge's over-limit answer carries the policy or makes no document. Go's
+400 for a malformed request, and its 200 to `OPTIONS *` (`apps-options-star`), have no policy either. The tunnel
+listener's 404 for an App's name has none (only cloudflared reaches it, with no route for an unpublished name).
 
 ## Amendment 2026-12-30: the VIP on the Infra VLAN
 
