@@ -137,12 +137,11 @@ spec:
           - { name: XDG_CONFIG_HOME, value: /gitea-tls-run/config }
         ports:
           - { name: https-internal, containerPort: 3443, protocol: TCP }
-        readinessProbe:
-          tcpSocket: { port: 3443 }
-          periodSeconds: 10
-        # The readiness of any container is the pod's: a listener that stops accepting connections while its process
-        # lives would keep the whole forge, gitea-http too, out of its Services. After a minute of that, the kubelet
-        # restarts this container alone. TCP, because the kubelet's HTTPS probe sends no SNI, and strict SNI refuses it.
+        # No readinessProbe: the readiness of every container is the pod's, so one here would take the whole forge,
+        # gitea-http too, out of its Services whenever this listener failed it. A listener that stops accepting
+        # connections while its process lives is restarted alone, after about a minute. That the listener answers is
+        # checked through the door itself, after a merge and by its reader. TCP, because the kubelet's HTTPS probe sends
+        # no SNI, and strict SNI refuses it.
         livenessProbe:
           tcpSocket: { port: 3443 }
           initialDelaySeconds: 10

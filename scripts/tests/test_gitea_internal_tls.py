@@ -4,8 +4,8 @@ docs/runbooks/workbricks-cell.md). The signer moves there in its own, later chan
 
 Pins that the name, the port and the CA agree across the Service, the sidecar, the Caddyfile and the Certificate; that
 the plain hop is the pod's loopback; that a Caddyfile or reloader change restarts the forge (the annotation); that
-nothing the sidecar logs carries a credential; that a stalled listener is restarted; and that the upgrade waits for the
-listener's certificate. What the listener and the reloader DO is test_gitea_internal_tls_runtime.py.
+nothing the sidecar logs carries a credential; that the forge's readiness does not wait on the listener's, and a
+stalled listener is restarted; and that the upgrade waits for the listener's certificate. What the listener and the reloader DO is test_gitea_internal_tls_runtime.py.
 """
 import hashlib
 import pathlib
@@ -44,10 +44,12 @@ class InternalTls(unittest.TestCase):
         self.assertEqual(self.sidecars["gitea-tls"]["ports"],
                          [{"name": "https-internal", "containerPort": 3443, "protocol": "TCP"}])
 
-    def test_a_listener_that_stops_accepting_is_restarted(self):
-        """Its readiness is the pod's, so gitea-http's too: a stalled listener must not keep the forge out for good."""
+    def test_the_forge_is_not_held_to_the_listeners_readiness_and_a_stalled_listener_is_restarted(self):
+        """Every container's readiness is the pod's, so gitea-http's too: no sidecar may have a readiness probe."""
+        for name in ("gitea-tls", "gitea-tls-reloader"):
+            self.assertNotIn("readinessProbe", self.sidecars[name], f"{name}: the forge would be out of its Services")
+            self.assertNotIn("startupProbe", self.sidecars[name], f"{name}: the pod is not ready until it passes")
         tls = self.sidecars["gitea-tls"]
-        self.assertEqual(tls["readinessProbe"]["tcpSocket"], {"port": 3443})
         live = tls["livenessProbe"]
         self.assertEqual(live["tcpSocket"], {"port": 3443}, "TCP: the kubelet's HTTPS probe sends no SNI")
         self.assertLessEqual(live["initialDelaySeconds"] + live["periodSeconds"] * live["failureThreshold"], 120)
