@@ -38,7 +38,7 @@ class CallCleanup(unittest.TestCase):
     def test_grant_failure_still_revokes(self):
         # member.js may commit the membership and still report a transport error
         mock.patch.object(ro, "grant", side_effect=SystemExit("kubectl exec failed")).start()
-        self.assertEqual(ro.call(["me"]), 1)
+        self.assertEqual(ro.call(["me"]), 3)  # and it may do so after the revoke
         # the orphan clear before the grant, then the cleanup's revoke (relay-operator.py `call`)
         self.assertEqual(self.revoke.call_args_list, [mock.call(SUBJECT), mock.call(SUBJECT)])
         self.end_sso.assert_called_once_with(UID)
@@ -1119,38 +1119,6 @@ class SendTask(ThroughCall):
         self.assertEqual((rc, line["what"], line["deadline"]), (0, "sent", first["deadline"]), err)
         self.assertEqual(self.asked[1], {**self.asked[0], "again": True})
 
-    def test_the_record_is_read_again_once_the_lease_is_taken(self):
-        """Two calls with one record at the same time: the second one read it before the first one wrote."""
-        ros = ro._session_module()
-        sent = self.send()[1]
-        lines, calls = self.record.read_bytes().splitlines(True), (self.docker.call_count, self.revoke.call_count, ro.grant.call_count)
-
-        def meanwhile(*written):
-            self.record.unlink(missing_ok=True)
-            ros.lease_acquire.side_effect = lambda *_: self.record.write_bytes(b"".join(written))
-        for released, rc in ((True, 0), (False, 7)):
-            self.release.return_value = released
-            meanwhile(*lines)
-            got, line, err = self.send()
-            self.assertEqual((got, line, self.record.read_bytes()), (rc, sent, b"".join(lines)), err)
-            self.assertEqual((self.docker.call_count, self.revoke.call_count, ro.grant.call_count), calls)
-            self.assertIn("sent already, and nothing is sent now. ", err)
-        self.assertEqual(self.release.call_count, 3)
-        self.release.return_value = True
-        # The first one has asked, and nobody knows more.
-        meanwhile(*lines[:2])
-        self.time.return_value += 3600
-        self.assertEqual(self.send()[0], 0)
-        self.assertEqual(self.asked[1], {**self.asked[0], "again": True})
-        # The first one had another task under this id.
-        calls = (self.docker.call_count, self.revoke.call_count, ro.grant.call_count)
-        for written, what, rc in ((lines, "not sent", 2), (lines[:2], "unknown", 6)):
-            meanwhile(*written)
-            got, line, err = self.send(minutes=31)
-            self.assertEqual((got, line["what"], self.record.read_bytes()), (rc, what, b"".join(written)), err)
-            self.assertEqual((self.docker.call_count, self.revoke.call_count, ro.grant.call_count), calls)
-            self.assertIn("this operation id belongs to a task with another minutes, since ", err)
-
     def test_when_it_is_not_known_the_same_command_asks_again_with_the_same_deadline(self):
         for name, rc, told in (("no answer", 6, {"outcome": "unknown"}), ("nothing said", 125, b""), ("no JSON", 0, b"SECRETIVE"),
                                ("no object", 0, []), ("another word", 0, {"outcome": "SECRETIVE"}), ("no outcome", 0, {}),
@@ -1207,47 +1175,6 @@ class SendTask(ThroughCall):
         self.says(0, self.sent)
         self.assertEqual(self.send()[0], 0)
         self.assertEqual(self.asked[-1], {**self.asked[0], "deadline": self.asked[0]["deadline"] + 3_600_000})  # a first try once more
-
-    def test_a_line_that_comes_late_settles_nothing_of_a_later_try(self):
-        """The Lease goes back before the line of the outcome is written. Meanwhile another try can ask, and not know the end."""
-        for name, asks in (("it never asked Relay", False), ("Relay refused it", True)):
-            with self.subTest(name):
-                self.record.unlink(missing_ok=True)
-                self.asked.clear()
-                self.says(6, {"outcome": "unknown"})
-                self.send()
-                later = self.record.read_bytes()
-                self.record.unlink()
-                self.release.side_effect = lambda *_: self.record.write_bytes(self.record.read_bytes() + later) > 0
-                self.says(2, {"outcome": "not sent"})
-                ro.grant.side_effect = None if asks else SystemExit("kubectl exec failed")
-                self.assertEqual(self.send()[0], 2)
-                self.release.side_effect = ro.grant.side_effect = None
-                self.assertEqual(self.whats(), ["begun"] + ["asked"] * asks + ["begun", "asked", "unknown", "not sent"])
-                self.time.return_value += 3600
-                self.says(0, {**self.sent, "replayed": True})
-                rc, line, err = self.send()
-                self.assertEqual((rc, line["what"]), (0, "sent"), err)
-                self.assertEqual(self.asked[-1], {**self.asked[0], "again": True})
-                self.time.return_value -= 3600
-
-    def test_without_the_lease_the_record_is_read_again_too(self):
-        """The Lease is not free because another try of this very task has it, and that one has asked Relay by now."""
-        ros = ro._session_module()
-        sent = self.send()[1]
-        lines, calls = self.record.read_bytes().splitlines(True), self.docker.call_count
-        for written, what in ((lines[:2], "unknown"), (lines, "sent")):
-            with self.subTest(what):
-                self.record.unlink()
-
-                def taken(*_):
-                    self.record.write_bytes(b"".join(written))
-                    raise ros.LeaseLost("held")
-                ros.lease_acquire.side_effect = taken
-                rc, line, err = self.send()
-                self.assertEqual((rc, line["what"], line["deadline"], line.get("thisTry")),
-                                 (7, what, sent["deadline"], "not sent" if what == "unknown" else None), err)
-                self.assertEqual((self.record.read_bytes(), self.docker.call_count), (b"".join(written), calls))
 
     def test_a_record_that_takes_no_line_still_says_what_is_open(self):
         import builtins
@@ -1353,10 +1280,10 @@ class SendTask(ThroughCall):
         rc, line, err = self.send()
         self.assertEqual((rc, line["what"], line["exit"], self.lines()), (7, "not sent", 7, []), err)
         ros.lease_acquire.side_effect = None
-        ro.grant.side_effect = SystemExit("kubectl exec failed")
+        ro.counts.side_effect = SystemExit("psql failed")
         rc, line, err = self.send()
         self.assertEqual((rc, line["what"], self.whats(), self.docker.call_count), (2, "not sent", ["begun", "not sent"], 0), err)
-        ro.grant.side_effect = None
+        ro.counts.side_effect = None
         # Nor when the line that says so cannot be written. The membership is there by then, and is taken away.
         real = ro._noted
 
@@ -1403,15 +1330,119 @@ class SendTask(ThroughCall):
 
     def test_the_rest_of_a_line_after_a_crash_ends_nothing_and_hides_nothing(self):
         import hashlib
-        self.record.write_bytes(b'{"what": "a line of another tool"}\n[]\n{"what": "as')
+        self.assertEqual(self.send(operation_id=self.ANSWER)[0], 0)
+        before = self.record.read_bytes() + b'{"what": "as'
+        self.record.write_bytes(before)
         rc, _, err = self.send()
         self.assertEqual(rc, 0, err)
-        self.assertIn(f"line 3 of {self.record} cannot be read, and is left out\n", err)
+        self.assertIn(f"line 4 of {self.record} cannot be read, and is left out\n", err)
         raw = self.record.read_bytes()
-        self.assertTrue(raw.startswith(b'{"what": "a line of another tool"}\n[]\n{"what": "as\n{"at": '))
-        self.assertEqual(raw.count(b"\n"), 6)
+        self.assertTrue(raw.startswith(before + b'\n{"at": '))
+        self.assertEqual(raw.count(b"\n"), 7)
         self.assertEqual(self.send()[2].count("nothing is sent now"), 1)
         self.assertEqual(hashlib.sha256(raw).digest(), hashlib.sha256(self.record.read_bytes()).digest())
+
+    def test_a_row_without_the_mark_of_its_try_makes_it_no_record_of_this_version(self):
+        self.says(6, {"outcome": "unknown"})
+        self.send()
+        lines = self.record.read_bytes().splitlines(True)
+        bare = [self.json.dumps({k: v for k, v in self.json.loads(line).items() if k != "try"}).encode() + b"\n" for line in lines]
+        for name, rows, at in (("all", bare, 1), ("one of this task", [*lines, bare[2]], 4), ("no object", [*lines, b"[]\n"], 4),
+                               ("one of another task", [bare[2].replace(self.OPERATION.encode(), self.ANSWER.encode()), *lines], 1)):
+            with self.subTest(name):
+                self.record.write_bytes(b"".join(rows))
+                self.refused(f"{self.record} is not a record of this version: line {at} has no `try`\nrelay-operator: send-task: the record was not read, "
+                             "so this says nothing of an earlier try: put that right, and keep the operation id\n")
+
+    def test_the_record_is_locked_from_the_first_look_to_the_last_words(self):
+        seen, lock = [], pathlib.Path(f"{self.record}.lock")
+
+        def is_free():
+            fd = os.open(lock, os.O_RDWR | os.O_CREAT)
+            try:
+                return ro._locked(fd)
+            finally:
+                os.close(fd)
+
+        def watched(name):
+            real = getattr(ro, name)
+            return mock.patch.object(ro, name, side_effect=lambda *a, **k: seen.append((name, is_free())) or real(*a, **k))
+        with watched("_tries"), watched("_noted"), watched("_last"):
+            self.assertEqual(self.send()[0], 0)
+        self.assertEqual(seen, [(name, False) for name in ("_tries", "_noted", "_noted", "_noted", "_last")])
+        self.assertTrue(is_free())
+        self.assertEqual(lock.read_bytes(), b"")
+        # A lock that cannot be had for another reason is no other call, and nothing was read.
+        with mock.patch.object(ro, "_locked", side_effect=OSError(37, "No locks available")):
+            self.refused("No locks available\nrelay-operator: send-task: the record was not read, so this says nothing of an earlier try")
+
+    def test_what_the_lock_is_on_each_system(self):
+        """Windows has a library of its own for it. Here stands what it is asked, and that its word for a taken lock is understood."""
+        import types
+        theirs = types.SimpleNamespace(LK_NBLCK=2, locking=mock.Mock())
+        with mock.patch.object(ro.os, "name", "nt"), mock.patch.dict(sys.modules, {"msvcrt": theirs}):
+            self.assertIs(ro._locked(9), True)
+            theirs.locking.assert_called_once_with(9, 2, 1)
+            theirs.locking.side_effect = PermissionError(13, "Permission denied")
+            self.assertIs(ro._locked(9), False)
+            theirs.locking.side_effect = OSError(22, "Invalid argument")
+            self.assertRaises(OSError, ro._locked, 9)
+        theirs = types.SimpleNamespace(LOCK_EX=2, LOCK_NB=4, flock=mock.Mock())
+        with mock.patch.object(ro.os, "name", "posix"), mock.patch.dict(sys.modules, {"fcntl": theirs}):
+            self.assertIs(ro._locked(9), True)
+            theirs.flock.assert_called_once_with(9, 6)
+            theirs.flock.side_effect = BlockingIOError(11, "Resource temporarily unavailable")
+            self.assertIs(ro._locked(9), False)
+            theirs.flock.side_effect = OSError(37, "No locks available")
+            self.assertRaises(OSError, ro._locked, 9)
+
+    def test_a_grant_whose_end_is_not_known_is_a_3_for_every_call(self):
+        """Relay writes the membership by itself, whatever became of the command. So it can come after the revoke that found none."""
+        import signal
+        for name, ends in (("no answer", SystemExit("kubectl ... timed out after 120s")),
+                           ("a signal", lambda *_: signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None))):
+            with self.subTest(name):
+                self.record.unlink(missing_ok=True)
+                self.revoke.reset_mock()
+                ro.grant.side_effect = ends
+                rc, line, err = self.send()
+                self.assertEqual((rc, line["what"], line["exit"], self.whats()), (3, "not sent", 3, ["begun", "not sent"]), err)
+                self.assertIn("Its membership may still come, also when 0 memberships are read below: run `relay-operator.py revoke` once", err)
+                self.assertIn("relay-operator: revoked (0 memberships, 0 sessions)\n", err)
+                self.assertEqual((self.revoke.call_count, self.docker.call_count), (2, 0))
+                self.assertEqual(ro.call(["me"]), 3)
+        # What fails after the grant has ended is no 3, when the revoke is confirmed.
+        ro.grant.side_effect, ro.counts.side_effect = None, SystemExit("psql failed")
+        rc, line, err = self.send()
+        self.assertEqual((rc, line["what"]), (2, "not sent"), err)
+        self.assertNotIn("may still come", err)
+        self.assertEqual(ro.call(["me"]), 1)
+
+    def test_a_signal_while_an_error_is_told_hides_no_3(self):
+        import signal
+        told, heard = [], []
+
+        class Interrupted(io.StringIO):
+            def write(self, words):
+                if "psql failed" in words:
+                    told.append(words)
+                    signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+                return super().write(words)
+        ro.counts.side_effect = SystemExit("psql failed")
+        self.revoke.side_effect = [ro.REVOKED, "1 memberships, 0 sessions"]
+        with mock.patch.object(sys, "stderr", Interrupted()):
+            self.assertEqual(ro.call(["me"], on_deferred=heard.append), 3)
+        self.assertEqual((len(told), heard, self.release.call_count), (1, [1], 1))
+
+    def test_without_a_stderr_call_says_3_all_the_same(self):
+        import signal
+        self.docker.side_effect = None
+        self.docker.return_value = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+        self.revoke.side_effect = [ro.REVOKED, "1 memberships, 0 sessions"]
+        self.release.side_effect = lambda *_: signal.getsignal(signal.SIGINT)(signal.SIGINT, None) is None  # deferred, which has a word too
+        with mock.patch.object(sys, "stderr", None):
+            self.assertEqual(ro.call(["me"]), 3)
+        self.assertEqual(self.release.call_count, 1)
 
     def test_call_does_not_start_it(self):
         for op in (["send-task"], ["--", "send-task"], ["--", "--relay", "https://relay.example", "send-task"]):
@@ -1488,6 +1519,9 @@ def leave(fds):  # what reads them is gone
 def call(args, sink, ready, behind, on_standing):
     ready()
     behind()
+    if told == "hold":
+        print("holds", flush=True)
+        sys.stdin.read()
     sink.write(told.encode())
     on_standing()
     leave(during)
@@ -1505,19 +1539,49 @@ sys.exit(ro.main())
         self.dir = pathlib.Path(there.name)
         (self.dir / "task.md").write_text("a task")
 
-    def run_it(self, record, told="", before="", during="", closed=""):
-        """-> (exit code, stdout, stderr). Each of the last three names descriptors: nobody reads them any more BEFORE the command begins or
-        DURING its call, and CLOSED are those that Python does not find when it starts."""
-        p = subprocess.Popen(
+    def start(self, record, told="", before="", during="", closed="", stdin=subprocess.DEVNULL):
+        """Each of BEFORE, DURING and CLOSED names descriptors: nobody reads them any more before the command begins or during its call, and
+        the last ones are those that Python does not find when it starts."""
+        return subprocess.Popen(
             [sys.executable, "-c", self.PROGRAM, str(_MOD_PATH), told, before, during, SendTask.AGENT, "--name", "runner one",
              "--brief-file", str(self.dir / "task.md"), "--scope", "one line", "--minutes", "30",
              "--operation-id", SendTask.OPERATION, "--record", str(record)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             env={k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"},  # with it nothing is left to flush at the end
             preexec_fn=(lambda: [os.close(int(fd)) for fd in closed]) if closed else None)  # Windows has no such step
+
+    def run_it(self, *given, **more):
+        """-> (exit code, stdout, stderr)"""
+        p = self.start(*given, **more)
         out, err = p.communicate(timeout=60)
         self.assertEqual("Traceback" in err or "Exception ignored" in err, False, err)
         return p.returncode, out, err
+
+    def test_one_call_at_a_time_for_each_record(self):
+        import json
+        whats = lambda: [json.loads(line)["what"] for line in record.read_text("ascii").splitlines()]
+        record, told = self.dir / "trial.jsonl", json.dumps({"outcome": "sent", **{k: SendTask.BUS for k in ("busId", "threadId", "messageId")}})
+        first = self.start(record, "hold", stdin=subprocess.PIPE)
+        try:
+            self.assertEqual(first.stdout.readline(), "holds\n")
+            before, names = record.read_bytes(), [record]
+            self.assertEqual(whats(), ["begun", "asked"])
+            if os.name == "posix":
+                names.append(self.dir / "another-name.jsonl")
+                names[1].symlink_to(record)
+            for name in names:
+                with self.subTest(name.name):
+                    rc, out, err = self.run_it(name, told)
+                    self.assertEqual((rc, out, record.read_bytes()), (7, "", before), err)
+                    self.assertIn("send-task: another send-task uses this record: nothing is granted and nothing is sent by this one. Once that one has "
+                                  f"ended: the same command again, with the SAME --operation-id {SendTask.OPERATION}\n", err)
+            self.assertEqual(self.run_it(self.dir / "other.jsonl", told)[0], 3)  # another record is free
+        finally:
+            first.kill()
+            first.communicate(timeout=60)
+        # It could free nothing itself: the system did.
+        rc, out, err = self.run_it(record, told)
+        self.assertEqual((rc, json.loads(out)["what"], whats()), (3, "sent", ["begun", "asked"] * 2 + ["sent"]), err)
 
     def test_an_output_that_is_closed_hides_no_3(self):
         import json
