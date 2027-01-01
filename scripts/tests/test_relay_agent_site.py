@@ -16,8 +16,10 @@ Held here:
 import datetime
 import gzip
 import hashlib
+import io
 import json
 import pathlib
+import random
 import re
 import shutil
 import subprocess
@@ -810,7 +812,56 @@ class ThePatch(unittest.TestCase):
 
     @staticmethod
     def log_of(patch, packed):
-        return f"----- BEGIN PATCH: 1 rows, sha256 {hashlib.sha256(patch).hexdigest()} -----\n{packed.hex()}\n----- END PATCH -----\n"
+        digits = packed.hex()
+        rows = [digits[at:at + site.ROW] for at in range(0, len(digits), site.ROW)]
+        return "\n".join([f"----- BEGIN PATCH: {len(rows)} rows, sha256 {hashlib.sha256(patch).hexdigest()} -----", *rows, "----- END PATCH -----", ""])
+
+    def command(self, log):
+        """The command of the runbook, on a log of these bytes: its exit, and what it prints on both."""
+        with tempfile.TemporaryDirectory() as tmp:
+            pathlib.Path(tmp, "job.log").write_bytes(log)
+            done = subprocess.run([sys.executable, "-B", site.__file__, "patch", f"{tmp}/job.log"], capture_output=True, timeout=60)
+        return done.returncode, done.stdout, done.stderr.decode("utf-8")
+
+    def test_a_log_of_any_size_is_not_read(self):
+        """It is refused and not cut, so a second attempt at its end is found as before."""
+        patch = b"+a line\n" * 9
+        one = self.log_of(patch, gzip.compress(patch)).encode("ascii")
+        for what, log, wanted, said in (
+                ("the longest", one + b"x" * (site.LONGEST_LOG - len(one)), (0, patch), ""),
+                ("a byte more", one + b"x" * (site.LONGEST_LOG + 1 - len(one)), (1, b""), "this log is larger than 16 MiB"),
+                ("the longest, with a second attempt", one + b"x" * (site.LONGEST_LOG - 2 * len(one) - 1) + b"\n" + one, (1, b""), "2 lines that begin")):
+            with self.subTest(what=what):
+                code, out, err = self.command(log)
+                self.assertEqual((code, out), wanted, err)
+                self.assertIn(said, err)
+        asked = []
+
+        class Log(io.BytesIO):
+            """It keeps what it was asked for: a limit that only looks at the result has read everything by then."""
+            def read(self, most=-1):
+                asked.append(most)
+                return super().read(most)
+
+        with mock.patch.object(site.pathlib.Path, "open", lambda path, mode: Log(one)):
+            self.assertEqual(site.patch_of(site.log_at("job.log")), patch)
+        self.assertEqual(asked, [site.LONGEST_LOG + 1])
+
+    def test_no_row_and_no_number_of_rows_is_larger_than_the_job_prints(self):
+        """Each of the two is a whole patch with the right sum, so nothing but its limit refuses it."""
+        patch = random.Random(1).randbytes(1000)
+        first, second, *others = self.log_of(patch, gzip.compress(patch)).splitlines()
+        joined = "\n".join([first.replace(f" {len(others)} rows", f" {len(others) - 1} rows"), second + others[0], *others[1:], ""])
+        self.assertNotIn(first, joined)
+        big = random.Random(1).randbytes(site.ROWS * site.ROW // 2)
+        for what, log, said in (("a row", joined, "one of its rows is longer than the 160 digits that the job prints"),
+                                ("the rows", self.log_of(big, gzip.compress(big)), f"none of this job has more than {site.ROWS}")):
+            with self.subTest(what=what):
+                code, out, err = self.command(log.encode("ascii"))
+                self.assertEqual((code, out), (1, b""), err)
+                self.assertIn(said, err)
+        small = big[:-4096]
+        self.assertEqual(self.command(self.log_of(small, gzip.compress(small)).encode("ascii")), (0, small, ""))
 
     def test_the_end_of_the_gzip_counts_beside_the_sum(self):
         """Without its last eight bytes all of the patch comes out, and the sum is right: and the log has still lost something."""
