@@ -16,9 +16,9 @@
 # (docs/runbooks/log-store.md). The label set is fixed by the shipper's config (roles/journal_ship),
 # which knows only a URL (journal_ship_loki_url).
 #
-# INTERIM: a gateway that checks a credential replaces this Service; it stays until then so that the
-# reviewers' logs keep arriving. Meanwhile log-store-check does not write the attestation
-# (../log-store-check/check.py).
+# INTERIM: ../loki-push-gateway, which checks a credential, replaces this Service. It stays until both
+# machines have moved there (docs/runbooks/log-store.md, "Move the machines to the gateway"). While it
+# exists log-store-check does not write the attestation (../log-store-check/check.py).
 #
 # Selector matches the loki chart's own Service.
 apiVersion: v1

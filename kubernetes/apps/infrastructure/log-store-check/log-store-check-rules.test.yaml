@@ -43,10 +43,11 @@ tests:
         exp_alerts:
           - exp_labels: { severity: critical, job: log-store-check }
             exp_annotations:
-              summary: "The log store accepted a line from a pod that is not the collector"
+              summary: "The log store accepted a test line that had to be refused"
               description: >-
-                log-store-check pushed a test line to Loki and it was taken, so the policy
-                monitoring/loki-networkpolicy.yaml is missing, changed or not enforced. The attestation is no longer
+                A test line of log-store-check was taken. log_store_check_step_ok says where: foreign_write is Loki
+                itself (the policy monitoring/loki-networkpolicy.yaml is missing, changed or not enforced), outside_door
+                is the gateway for the reviewer machines' journals (loki-push-gateway). The attestation is no longer
                 renewed and runs out within 30 minutes; failure records then say that they are incomplete.
                 docs/runbooks/log-store.md, "The check fails".
       - { eval_time: 12m, alertname: LogStoreForeignWriteAccepted, exp_alerts: [] }

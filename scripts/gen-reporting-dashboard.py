@@ -912,7 +912,7 @@ panels += [
                    "(ReviewerCandidateOrForgeError) and logs a warning in Reviewer Errors below. An escalated "
                    "statuses change also moves the PR's merge hold from reason ci to error in Merge Holds by "
                    "Reason, so that hold's age starts at the third change."),
-    # THE REASON, not just the rate: which PR and why. Shipped by roles/journal_ship (Alloy -> loki-lan). Broad
+    # THE REASON, not just the rate: which PR and why. Shipped by roles/journal_ship (Alloy -> loki-push-gateway). Broad
     # on purpose: the 2026-09-06 failure text matched no term anyone would have searched for in advance.
     logs("Reviewer Errors — reviewer journal (failures, warnings, refusals)", 0, 162, 24, 9,
          '{job="host-journal", unit="reviewer.service"} '

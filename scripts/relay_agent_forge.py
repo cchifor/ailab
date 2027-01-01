@@ -161,11 +161,13 @@ class Forge:
         raise Problem("the list of open pull requests changed at each of three readings")
 
     def open_pulls(self):
-        """{branch: pull request} of the open pull requests whose head is a branch of THIS repository's automation."""
+        """{branch: pull request} of the open pull requests from a branch of THIS repository's automation into main. The branches
+        `relay-agent/` are the automation's own, so whoever opened the pull request, it is brought up to date; one into another
+        branch is somebody else's and stays as it is."""
         found = {}
         for row in self.all_open():
-            head = row.get("head") or {}
-            if head.get("repo_id") == (row.get("base") or {}).get("repo_id") and BRANCH.fullmatch(head.get("ref") or ""):
+            head, base = row.get("head") or {}, row.get("base") or {}
+            if head.get("repo_id") == base.get("repo_id") and base.get("ref") == "main" and BRANCH.fullmatch(head.get("ref") or ""):
                 found[head["ref"]] = row
         return found
 

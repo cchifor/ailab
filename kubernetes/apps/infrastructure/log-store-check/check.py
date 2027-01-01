@@ -17,6 +17,10 @@ one round tells the whole story:
   collector      a random word printed by this pod arrives in the store under this pod's own name within
                  COLLECTOR_WAIT_SECONDS: the collector's path end to end, as the collector takes it. The line pushed
                  in foreign_write must not be there.
+  outside_door   the gateway for the journals of the reviewer machines (../loki-push-gateway) refuses a push without a
+                 credential and one with a wrong credential (401 each) and does not serve reading (404); and what it runs
+                 with, the images of its pod and the data of its two ConfigMaps, is the reviewed one (expected-gateway.json),
+                 and its rollout is finished, so that every replica in service runs it.
   attest         only when every step above passed: write the time at which the round BEGAN into the attestation.
 
 WHAT THE ATTESTATION SAYS: at that time the reviewed policy was seen in force, and a push from a pod it does not name
@@ -26,8 +30,13 @@ time, and the last one expires 30 minutes after it was written. Nothing here wri
 NO ATTESTATION IS NOT A FAILURE. While the reviewed policy has its interim rule for the reviewer machines (loki-lan), a
 round can pass every step, and it does not attest. It then sets outside_writers to 1 and leaves the attestation alone.
 
+THE MOVE TO THE GATEWAY: every round also counts the lines of the last 10 minutes, by their own time, that carry a host
+and not the label only the gateway sets (old_door_lines). It is a number for the person who decides about removing
+loki-lan, not a step; when it cannot be counted, it is absent and not 0.
+
 Standard library only (stock python image).
 """
+import base64
 import json
 import logging
 import os
@@ -47,7 +56,9 @@ SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
 HERE = os.path.dirname(os.path.abspath(__file__))
 PUSH = "/loki/api/v1/push"
 STORE_NAMESPACE, STORE_POLICY, STORE_POD = "monitoring", "loki", "loki-0"
-STEPS = ("policy", "read", "foreign_write", "grpc", "collector")
+GATEWAY = "loki-push-gateway"
+OLD_DOOR = 'sum(count_over_time({host=~".+", via!="%s"}[10m]))' % GATEWAY  # `via`: loki-push-gateway/config.alloy
+STEPS = ("policy", "read", "foreign_write", "grpc", "outside_door", "collector")
 PREFIX = "log_store_check_"
 
 log = logging.getLogger("log-store-check")
@@ -55,6 +66,10 @@ log = logging.getLogger("log-store-check")
 
 class CheckError(Exception):
     """A step did not hold. The message goes to the log; it never carries a token."""
+
+
+class Accepted(CheckError):
+    """A line was taken that had to be refused."""
 
 
 # --- http ------------------------------------------------------------------------------------
@@ -191,6 +206,28 @@ def check_policy(kube, expected):
     return expected
 
 
+def check_gateway(kube, expected):
+    """The images the gateway runs and the data of the ConfigMaps it mounts are the reviewed ones, in every replica."""
+    deployment = kube.call("GET", "/apis/apps/v1/namespaces/loki-push/deployments/%s" % GATEWAY)
+    # The template says what a new replica gets, not what the replicas in service run. During a rollout that has not
+    # finished, the old ones still serve. So the rollout of this generation has to be done: every replica made from it
+    # and available, and no other replica left.
+    status, want = deployment.get("status") or {}, deployment["spec"].get("replicas", 1)
+    if (not want or status.get("observedGeneration") != deployment["metadata"].get("generation")
+            or [status.get(k, 0) for k in ("replicas", "updatedReplicas", "availableReplicas")] != [want] * 3):
+        raise CheckError("the gateway's rollout is not finished: a replica may run another configuration")
+    pod = deployment["spec"]["template"]["spec"]
+    if {c["name"]: c["image"] for c in [*(pod.get("initContainers") or []), *pod["containers"]]} != expected["images"]:
+        raise CheckError("the gateway's images are not the reviewed ones")
+    mounted = {v["name"]: v["configMap"]["name"] for v in pod.get("volumes") or [] if v.get("configMap")}
+    if set(mounted) != set(expected["configmaps"]):
+        raise CheckError("the gateway does not mount the reviewed ConfigMaps")
+    for volume, data in expected["configmaps"].items():
+        live = kube.call("GET", "/api/v1/namespaces/loki-push/configmaps/%s" % mounted[volume])
+        if live.get("data") != data or live.get("binaryData"):
+            raise CheckError("the gateway's %s is not the reviewed one" % volume)
+
+
 # --- the store -------------------------------------------------------------------------------
 class Store:
     def __init__(self, url, grpc):
@@ -206,17 +243,25 @@ class Store:
             raise CheckError("query: status %s" % doc.get("status"))
         return [(s["stream"], line) for s in doc["data"]["result"] for _, line in s["values"]]
 
+    def count(self, logql, now):
+        """The one number of an instant query; nothing found is 0."""
+        status, raw = http_call("GET", "%s/loki/api/v1/query?%s" % (self.url, urllib.parse.urlencode({
+            "query": logql, "time": int(now * 1e9)})), timeout=20)
+        if status != 200:
+            raise CheckError("count: HTTP %s" % status)
+        doc = json.loads(raw)
+        if doc.get("status") != "success" or doc["data"]["resultType"] != "vector":
+            raise CheckError("count: not a number")
+        return sum(float(s["value"][1]) for s in doc["data"]["result"])
+
     def check_read(self, now):
         status, _ = http_call("GET", self.url + "/ready")
         if status != 200:
             raise CheckError("/ready: HTTP %s" % status)
         self.query('{namespace="log-store-check"}', now - 60, now)
 
-    def push(self, line, now):
-        body = json.dumps({"streams": [{"stream": {"namespace": "log-store-check", "pod": "pushed-by-the-check"},
-                                        "values": [[str(int(now * 1e9)), line]]}]}).encode()
-        status, _ = http_call("POST", self.url + PUSH, body, {"Content-Type": "application/json"})
-        return status
+    def push(self, body):
+        return http_call("POST", self.url + PUSH, body, {"Content-Type": "application/json"})[0]
 
     def check_grpc(self):
         """Raises when the port takes a connection. No answer and a closed port both pass (see the module docstring)."""
@@ -229,14 +274,36 @@ class Store:
             return
 
 
+class Door:
+    """The gateway, as a sender without the right credential meets it."""
+
+    def __init__(self, url, ca_file):
+        self.url, self.ca_file = url.rstrip("/"), ca_file
+
+    def check(self, body):
+        """Raises unless every request is refused as it should be; `Accepted` when a push was taken."""
+        ctx = ssl.create_default_context(cafile=self.ca_file)  # per round: the CA file can be renewed
+        wrong = base64.b64encode(("reviewer-1:" + secrets.token_hex(24)).encode()).decode()
+        for what, headers in (("without a credential", {}), ("with a wrong credential", {"Authorization": "Basic " + wrong})):
+            status, _ = http_call("POST", self.url + PUSH, body, {"Content-Type": "application/json", **headers}, ctx)
+            if 200 <= status < 300:
+                raise Accepted("the gateway took a push %s" % what)
+            if status != 401:
+                raise CheckError("a push %s got HTTP %s at the gateway, not 401" % (what, status))
+        status, _ = http_call("GET", self.url + "/loki/api/v1/labels", context=ctx)
+        if status != 404:
+            raise CheckError("reading got HTTP %s at the gateway, not 404" % status)
+
+
 # --- metrics ---------------------------------------------------------------------------------
 HELP = {
     "last_round_timestamp_seconds": "End of the last round, passed or failed",
     "last_success_timestamp_seconds": "Start of the last round in which every step held",
     "attested_timestamp_seconds": "The last time written into the attestation by this pod",
     "step_ok": "1 when the step held in the last round",
-    "foreign_write_accepted": "1 when the store took a line from this pod in the last round",
+    "foreign_write_accepted": "1 when a line was taken in the last round that had to be refused",
     "outside_writers": "1 while the reviewed policy admits writers from outside the cluster (then nothing is attested)",
+    "old_door_lines": "Lines of the last 10 minutes with a host label that did not come through the gateway; absent when unknown",
 }
 
 
@@ -248,6 +315,10 @@ class Metrics:
         assert name in HELP
         with self._lock:
             self._values[(name, tuple(sorted(labels.items())))] = float(value)
+
+    def clear(self, name, **labels):
+        with self._lock:
+            self._values.pop((name, tuple(sorted(labels.items()))), None)
 
     def get(self, name, **labels):
         with self._lock:
@@ -266,6 +337,12 @@ class Metrics:
         return "\n".join(out) + "\n"
 
 
+def pushed(word, now):
+    """The body of a push that has to be refused; the collector step looks for its line in the store."""
+    return json.dumps({"streams": [{"stream": {"namespace": "log-store-check", "pod": "pushed-by-the-check"},
+                                    "values": [[str(int(now * 1e9)), "pushed " + word]]}]}).encode()
+
+
 # --- the round -------------------------------------------------------------------------------
 def emit(record):
     """One JSON line on stdout: the collector picks it up from the node's log file."""
@@ -273,29 +350,40 @@ def emit(record):
 
 
 class Check:
-    def __init__(self, kube, store, metrics, expected, pod_name, attestation, wait=120,
+    def __init__(self, kube, store, door, metrics, expected, gateway, pod_name, attestation, wait=120,
                  clock=time.time, sleep=time.sleep, emit=emit):
-        self.kube, self.store, self.metrics, self.expected = kube, store, metrics, expected
+        self.kube, self.store, self.door, self.metrics = kube, store, door, metrics
+        self.expected, self.gateway = expected, gateway
         self.pod_name, self.attestation, self.wait = pod_name, attestation, wait
         self.clock, self.sleep, self.emit = clock, sleep, emit
 
     def _foreign_write(self, word):
-        status = self.store.push("pushed " + word, self.clock())
+        status = self.store.push(pushed(word, self.clock()))
         # Only Loki's answer to a push it took counts as taken: 204. Another 2xx is not that: Loki answers 260 when
         # ingestion is blocked (block_ingestion_status_code). It fails the step as doubt, and the step `collector`
         # still finds the line if the store kept it after all.
         if status == 204:
-            self.accepted = True
+            raise Accepted("a push from this pod got HTTP %s" % status)
         if status != 403:
             raise CheckError("a push from this pod got HTTP %s, not 403" % status)
+
+    def _outside_door(self, word):
+        self.door.check(pushed(word, self.clock()))  # first, so that an accepted push is reported in any case
+        check_gateway(self.kube, self.gateway)
+
+    def _count_old_door(self):
+        try:
+            self.metrics.set("old_door_lines", self.store.count(OLD_DOOR, self.clock()))
+        except Exception as e:  # noqa: BLE001 - a number that is not known is absent, never 0, and fails no round
+            self.metrics.clear("old_door_lines")
+            log.warning("old_door_lines is not known: %s: %s", type(e).__name__, e)
 
     def _collector(self, word, began):
         deadline = self.clock() + self.wait
         while True:
             lines = self.store.query('{namespace="log-store-check"} |= "%s"' % word, began - 60, self.clock() + 60)
             if any(line.startswith("pushed ") or s.get("pod") == "pushed-by-the-check" for s, line in lines):
-                self.accepted = True
-                raise CheckError("the line pushed by this pod is in the store")
+                raise Accepted("the line pushed by this pod is in the store")
             if any(s.get("pod") == self.pod_name for s, _ in lines):
                 return
             if self.clock() >= deadline:
@@ -320,11 +408,13 @@ class Check:
             "read": lambda: self.store.check_read(began),
             "foreign_write": lambda: self._foreign_write(word),
             "grpc": self.store.check_grpc,
+            "outside_door": lambda: self._outside_door(word),
             "collector": lambda: self._collector(word, began),
         }
         for name in STEPS:
             if not self._run(name, steps[name]):
                 failed.append(name)
+        self._count_old_door()
         open_outside = outside_writers(self.expected)
         self.metrics.set("outside_writers", open_outside)
         self.metrics.set("foreign_write_accepted", self.accepted)
@@ -346,6 +436,7 @@ class Check:
         try:
             step()
         except Exception as e:  # noqa: BLE001 - whatever went wrong, the step did not hold and the loop goes on
+            self.accepted = self.accepted or isinstance(e, Accepted)
             self.metrics.set("step_ok", 0, step=name)
             log.error("step=%s failed: %s: %s", name, type(e).__name__, e)
             return False
@@ -383,8 +474,11 @@ def main():
     interval = int(env.get("INTERVAL_SECONDS", "300"))
     with open(os.path.join(HERE, "expected-policy.json"), encoding="utf-8") as f:
         expected = json.load(f)
+    with open(os.path.join(HERE, "expected-gateway.json"), encoding="utf-8") as f:
+        gateway = json.load(f)
     metrics = Metrics()
-    check = Check(Kube(), Store(env["LOKI_URL"], env["LOKI_GRPC"]), metrics, expected, env["POD_NAME"],
+    check = Check(Kube(), Store(env["LOKI_URL"], env["LOKI_GRPC"]), Door(env["DOOR_URL"], env["DOOR_CA_FILE"]),
+                  metrics, expected, gateway, env["POD_NAME"],
                   (env["ATTESTATION_NAMESPACE"], env["ATTESTATION_CONFIGMAP"]),
                   wait=int(env.get("COLLECTOR_WAIT_SECONDS", "120")))
     server = ThreadingHTTPServer(("0.0.0.0", int(env.get("PORT", "8129"))),

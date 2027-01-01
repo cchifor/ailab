@@ -194,6 +194,10 @@ What comes from the three added repositories is of the build day in both cases.
   All three speak of the image that new VMs are made from, and they begin with the first one. The last one waits while the build VM is
   building or has failed. A deleted ConfigMap comes back from Flux without the labels, and a run writes them again when it finds the image
   that `main` asks for.
+
+  **For one image only there is a fourth**, `RelayAgentVmTemplateNotReplaced`: `relay-vm/image-7-a-way-free` takes the protection off the
+  template for that image, and 24 hours after the alert was loaded the new one is not there. What to do stands in the alert; the head of
+  the file says what it goes by, and that a request takes it out again after the trial.
 - **What builds a new one**: a pull request that pins another relay release, and a host release that contains it
   (`docs/runbooks/relay-agent-jobs.md`, "The image build"). An old image alone leads to none, because the automation compares the relay
   releases and not the days. Then a person asks for it, as below.
@@ -290,6 +294,9 @@ same request, and the plans are offered, approved and cleared like every other o
    `ansible/roles/relay_agent_vm/tests/base-image-kernel.py` when the Ubuntu image is another one, and in both cases start
    [the build in a virtual machine](#the-build-in-a-virtual-machine) on that commit: it uses the time that the commit names. The plan
    replaces the template, and the CronJob builds the new image in the VM that comes.
+   **Before the first newer Ubuntu image the module needs a change:** it would replace the file of Ubuntu's image, and the applier may not
+   delete the old one, so that apply would end red. The module has to keep that file first, as it keeps those of the former relay releases
+   ([How the release reaches the build VM](#how-the-release-reaches-the-build-vm)).
 3. **The protection comes back**, when ConfigMap `relay-agent-vm-image` says `template` again: merge
    `relay-agent/template-protection`. The word on the age changes by itself, with the next run.
 
@@ -511,7 +518,9 @@ credential. So the root filesystem comes as a **disk**, `scsi3`, the same way as
 
 1. `kubernetes/infra/relay-agent-template` reads the generated block. The Proxmox host downloads
    `https://registry.chifor.me/v2/relay/vm-guest/blobs/<rootfs>` to the image storage and compares its sha256. The
-   file's name carries the digest. While the block is null there is no download and no disk.
+   file's name carries the digest. While the block is null there is no download of a release and no disk with one.
+   **The files of former releases stay there**, some 20 MB each: the applier may not delete a file of the image storage, so the module
+   keeps their digests (`former_rootfs` in its `main.tf`), and a plan has nothing to do with them. The disk takes the pinned one alone.
 2. In the build VM `scripts/relay-agent-vm-build-guest.sh` reads the pinned number of bytes from the disk, compares
    their digest with the checkout's own block, and unpacks them. It stops at its `relay` step when the disk is
    missing or holds anything else.
@@ -522,6 +531,27 @@ The serial of this disk is no name of it: it is the time of [Ubuntu's archives](
 **The order of a new release**: the pull request with the digest, then `plan_commit` for the template module, then the
 release tag that asks for the build. A tag before the module is applied gives a build that stops at `relay`: the
 disk still holds the old release. Nothing is damaged; apply, and tag again.
+
+**The same pull request adds the digest that the pin leaves** to `former_rootfs`: the old `rootfs` of the generated block, without
+`sha256:`. `scripts/tests/test_relay_agent_tofu_modules.py` names it and is red until it is there. Without it the plan says `will be
+destroyed` for the old file, and that apply ends red, and so does each one after it. Such a plan is not approved. Nobody just takes a
+digest out of the list again, and nobody removes such a file by hand: the next plan would load it once more.
+
+**A pin that goes back** to a former release finds its file there and in the state. The plan neither loads it nor removes the newer one,
+whose digest goes into the list with that pull request.
+
+**What the list costs.** The test asks for every digest that `main` has pinned, also for one that was never applied. Such a file is loaded
+once: the next plan says one more `to add`, some 20 MB, and nothing else. An estate built from scratch loads every file of the list, so **the
+registry has to keep the blobs of these releases**. It does today: its retention deletes nothing below `relay/**` ([registry-cache.md](registry-cache.md)).
+Whoever changes that reads this list first. Another storage or another node would replace the files, and that plan deletes the old ones,
+which the applier may not do.
+
+**To give one entry up without a delete** takes a pull request of its own. Nothing needs it today. OpenTofu takes no `removed` block for a
+single key. So a `moved` block takes that one file to a name of its own, a `removed` block with `destroy = false` gives up that name, and
+the digest leaves the list. The plan then says `0 to destroy, 1 to forget`, and the file stays on the storage. The module's tests have to be
+told of it in the same pull request: the one on the history, those that want an entry in the list, the one that knows no `moved` and no
+`removed` block, and the one that wants a single place that names the files. This was tried with OpenTofu 1.12.1 on stand-ins, and never on
+the estate.
 
 ## How the build job applies it (for S18a)
 

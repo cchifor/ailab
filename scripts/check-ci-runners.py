@@ -36,7 +36,8 @@ from dataclasses import dataclass, field
 # its entry here carries that address, while variables.tf keeps its Home value (the module derives the Lab one).
 DEFAULT_RUNNERS = [
     ("192.168.3.14", "ci-runner-1"),  # Lab VLAN 3 since 2026-12-30 (C1)
-    ("192.168.3.15", "ci-runner-2"),  # Lab VLAN 3 since 2026-12-30 (C1)
+    # ci-runner-2 (192.168.3.15) left the heavy pool for the light pool (docs/runbooks/ci-runners.md, "Light pool"):
+    # it has no heavy act_runner and no registration under its own name, only ephemeral light-slot rows.
     ("192.168.3.16", "ci-runner-3"),  # Lab VLAN 3 since 2026-12-30 (C1)
     ("192.168.3.17", "ci-runner-4"),  # Lab VLAN 3 since 2026-12-30 (C1)
     ("192.168.3.18", "ci-runner-5"),  # Lab VLAN 3 since 2026-12-30 (C1)
@@ -47,6 +48,10 @@ KNOWN_BY_IP = dict(DEFAULT_RUNNERS)
 # asserts every expected runner is online. They are reported (not gated) with --include-cloud, and the
 # "stale/unexpected runner" warning below stays quiet about them.
 CLOUD_RUNNER_RE = re.compile(r"^cloud-ci-\d+$")
+# The light pool's registrations: <vm>-light-<slot>-<utc stamp>, a fresh ephemeral row at every slot start, which
+# Gitea deletes when its job is done. A slot stopped while idle leaves its row offline. Neither gated nor warned;
+# listed with --include-cloud. The light VM is watched by the alert rules (ci-runners-gitea-rules.yaml).
+LIGHT_RUNNER_RE = re.compile(r"^ci-runner-\d+-light-\d+-\d{14}$")
 
 # ---- invariants ----
 # NB: the registry/gitea URLs are also hardcoded inline in PROBE (a static remote shell string that can't
@@ -210,6 +215,10 @@ def evaluate_api(runners, expected_names, include_cloud: bool = False) -> ApiRes
         if CLOUD_RUNNER_RE.match(name):
             if include_cloud:
                 info.append(f"api: cloud runner {name} status={by_name[name]} (opportunistic — not gating)")
+            continue
+        if LIGHT_RUNNER_RE.match(name):
+            if include_cloud:
+                info.append(f"api: light slot {name} status={by_name[name]} (ephemeral — not gating)")
             continue
         warnings.append(f"api: stale/unexpected runner {name} (status={by_name[name]}) — not gating")
 

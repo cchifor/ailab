@@ -14,6 +14,7 @@ delivers; until then the step does not exist yet.
 | Generated proxy config | `kubernetes/apps/apps/edge/proxy/Caddyfile` (never edit by hand: `just edge-render`) |
 | Proxy workload | `kubernetes/apps/apps/edge/proxy/` (namespace `edge`, DaemonSet `edge-proxy`) |
 | VIP | 192.168.2.51 on the Infra VLAN (Service `edge-proxy-infra`, MetalLB pool `edge-infra`, `kubernetes/apps/infrastructure/metallb-config/`). The former one, 192.168.0.51 on Home (Service `edge-proxy`, pool `edge`), is announced only by control planes on Home, and C2 left none there (`docs/runbooks/infra-zone-move.md`): use it for nothing |
+| Apps VIP | 192.168.2.53 on the Infra VLAN (Service `edge-proxy-apps`, the apps listener `:8444`, the same pool `edge-infra`): the Workbricks Apps only, LAN only ("Workbricks Apps" below) |
 | Gateway desired state / owned IDs | `kubernetes/edge/gateway.yaml` / `kubernetes/edge/gateway-state.yaml` |
 | Cloudflare DNS | `kubernetes/infra/cloudflare` (local state in the operator's checkout) |
 | Tunnel connector | `kubernetes/apps/apps/edge/cloudflared.yaml` |
@@ -490,15 +491,18 @@ renewed. The fixture does not run the commit sequence itself.
   so there is no WAN failover. DDNS for `chifor.me` and `chifor.net` runs on the gateway.
 - **WAN forwards**:
   - 9443 -> 192.168.0.160:443 and 80 -> 192.168.0.160:80 (Nextcloud, not ours);
-  - 443 -> 192.168.2.51:443 (`ailab-edge-https`, from P3).
+  - 443 -> 192.168.2.51:443 (`ailab-edge-https`, from P3);
+  - none to 192.168.2.53, the Apps VIP: the Apps are LAN only, and `gateway.py` stops every plan while any forward
+    targets it (ADR 0040, amendment 2026-12-26).
 - **Removed 2026-10-27**: the dead 443 -> .250 (`k8s`) and 22 -> .68 (`git`) forwards. The DHCP pool
-  then started at .50 (cloud-ci-11's static address) and now starts at .52.
+  then started at .50 (cloud-ci-11's static address) and now starts at .57 (since 2026-12-21).
 
 ## Workbricks Apps: `*.c1.sandbox.chifor.me` (interim)
 
 Registry host `sandbox-c1-apps` sends every `<label>.c1.sandbox.chifor.me` straight to the cell's
 `sandbox-router.workbricks-c1:8080`, until a cell Gateway replaces it (`docs/runbooks/workbricks-cell.md`). Private:
-the admin tier on the direct listener, 404 on the tunnel listener, no Cloudflare record. `auth: native`, the router
+the admin tier on the apps listener (`:8444`, the Apps VIP 192.168.2.53's `:443`, LAN only), 404 on the tunnel
+listener, no Cloudflare record. `auth: native`, the router
 decides; `strip_cookies` drops `Cookie`, `Set-Cookie` and `Clear-Site-Data`. The edge proxy has no egress policy, so
 it reaches the router once the cell's own default-deny admits `edge/edge-proxy` on 8080 (the cell's change, not this
 repo's).
@@ -510,10 +514,12 @@ After the merge:
    404 (a label it does not route). Narrow `smoke` to 404 once the cell serves.
 3. No LAN record yet: the UniFi controller refuses a wildcard static-DNS CNAME (HTTP 400 on
    `*.c1.sandbox.chifor.me` -> `edge-vip.lan`, 2026-12-30), so the host has `lan_dns: false` and the gateway plans
-   nothing for it. Once the form the controller accepts is known: set `lan_dns: true`, render, then
-   `just edge-gateway-plan --only dns` shows one create; `just edge-gateway-apply --only dns --plan-hash <hash>`,
-   commit `gateway-state.yaml`, and check `dig +short app1.c1.sandbox.chifor.me @192.168.0.1`. No `tofu apply`: the
-   host has no Cloudflare record.
+   nothing for it; until then a LAN client reaches an App with `--resolve <name>:443:192.168.2.53`. Once the form the
+   controller accepts is known: set `lan_dns: true`, render, then `just edge-gateway-plan --only dns` shows two
+   creates, `edge-apps-vip.lan` A `192.168.2.53` and the wildcard CNAME to `edge-apps-vip.lan`;
+   `just edge-gateway-apply --only dns --plan-hash <hash>`, commit `gateway-state.yaml`, and check that
+   `dig +short app1.c1.sandbox.chifor.me @192.168.0.1` ends with `192.168.2.53`. No `tofu apply`: the host has no
+   Cloudflare record.
 
 Accepted risk (standard §10; the owner, Workbricks decision 0073): the Apps share `chifor.me`'s registrable domain with
 the admin services, so script on an App page could read non-HttpOnly `chifor.me` cookies and set `Domain=chifor.me`
@@ -521,21 +527,70 @@ ones. Hence never published and LAN admin tier only, which the registry enforces
 `sandbox.chifor.me`, until a dedicated registrable domain with its public-suffix entry exists.
 
 Every answer on these hosts carries a policy and `worker-src 'none'` (ADR 0040, amendment 2026-12-26). To check it on
-the live edge (VIP 192.168.2.51), look for two lines in each answer below, `content-security-policy: default-src
-'none'` and then `content-security-policy: worker-src 'none'` (a router answer: its own policy, then the second one):
+the live edge (the Apps VIP 192.168.2.53), look for two lines in each answer below, `content-security-policy:
+default-src 'none'` and then `content-security-policy: worker-src 'none'` (a router answer: its own policy, then the
+second one):
 - the 403, from a LAN device outside the admin tier:
-  `curl -sS -o /dev/null -D - --resolve app1.c1.sandbox.chifor.me:443:192.168.2.51 https://app1.c1.sandbox.chifor.me/`;
+  `curl -sS -o /dev/null -D - --resolve app1.c1.sandbox.chifor.me:443:192.168.2.53 https://app1.c1.sandbox.chifor.me/`;
 - the 502, from the admin tier while the router has no ready endpoint: the same command without `-o /dev/null`. The
   body is `502` and there is no `server:` line;
-- the redirect:
-  `curl -sS -o /dev/null -D - --resolve app1.c1.sandbox.chifor.me:80:192.168.2.51 http://app1.c1.sandbox.chifor.me/x`;
-- the redirect listener's 404 for a name no host serves, the base and two labels down:
-  `curl -sS -o /dev/null -D - --resolve c1.sandbox.chifor.me:80:192.168.2.51 http://c1.sandbox.chifor.me/x`, and the
+- the redirect, from dev-operator (`ssh c4@op1.lan`, 192.168.2.13). The LAN tier's rule to 192.168.2.53 from the other
+  networks is tcp 443 only, so a LAN device there cannot reach the Apps VIP's :80. dev-operator is on Infra with the
+  Apps VIP, so no gateway rule is in the way, and it is in the LAN tier, so the redirect answers it:
+  `curl -sS -o /dev/null -D - --resolve app1.c1.sandbox.chifor.me:80:192.168.2.53 http://app1.c1.sandbox.chifor.me/x`;
+- the redirect listener's 404 for a name no host serves, the base and two labels down, from dev-operator too:
+  `curl -sS -o /dev/null -D - --resolve c1.sandbox.chifor.me:80:192.168.2.53 http://c1.sandbox.chifor.me/x`, and the
   same for `a.b.c1.sandbox.chifor.me`.
 
-Known gap: the direct listener refuses request heads over 64 KB with Go's own 431, before any cookie is dropped and
-with no policy. A browser holding more cookies than that gets the 431 here, where the router itself accepts 1 MiB. A
-follow-up raises the limit for the App hosts.
+**The apps listener** (ADR 0040, amendment 2026-12-26). The App hosts have the Apps VIP and a listener of their own,
+`:8444`, which reads request heads up to 1 MiB (Workbricks decision 0012, the cookie bomb). The direct listener `:8443`
+on the VIP keeps its 64 KB cap, which Authelia's buffers are sized to, and serves no App: an App name sent to .2.51 gets
+the catch-all's 404 with the policy. Past 1 MiB plus 4 KiB of head, Go still answers its own 431, text/plain, with no
+policy; the limit counts the request line, so a URL that long gets it as a cookie flood does. The listener raises
+that bar from 64 KB; no limit removes the 431, an open exception to rule 12 (ADR 0040). The Service is
+`edge-proxy-apps` (pool `edge-infra`, announced from the Infra control planes with the VIP); the NetworkPolicy admits
+`8444` from the LAN tier's ipBlocks only; no gateway forward targets the address. The gateway routes LAN clients on
+other networks to it like the VIP: the LAN tier's tcp 443 rule to 192.168.2.53 is the networking side's, as for
+192.168.2.51. It is 443 only: the Service's :80 is the https redirect, which no other network needs, so it answers the
+Infra segment alone, and its checks above run from dev-operator. Live checks, after the roll:
+1. `kubectl --context admin@ai -n edge get svc edge-proxy-apps` shows `EXTERNAL-IP 192.168.2.53`.
+2. No LAN record yet (step 3 above): the checks below use `--resolve`. Once the record exists,
+   `dig +short app1.c1.sandbox.chifor.me @192.168.0.1` ends with `192.168.2.53`.
+3. From the admin tier:
+   `curl -sS -D - --resolve app1.c1.sandbox.chifor.me:443:192.168.2.53 https://app1.c1.sandbox.chifor.me/` gives the
+   router's answer, or the edge's 502 while it has none, with a policy.
+4. The ~700 KB head from a LAN device outside the admin tier: `403` with the policy on .2.53, not `431`; and still
+   refused on .2.51. curl 8.5 sends no more than about 128 KB of headers over HTTP/1.1, so use this raw client, with
+   `<vip> <name>` = `192.168.2.53 app1.c1.sandbox.chifor.me`, then `192.168.2.51 app1.c1.sandbox.chifor.me`. .2.51
+   stops reading at its 64 KB cap, answers `431` and closes with most of the head unsent, so the connection can be
+   reset before its answer is read: there the client prints `431`, or `send cut short` / `read ended by
+   ConnectionResetError` with `(no answer)`, and either means refused. On .2.53 only the `403` passes; a reset there
+   is a failure:
+  ```
+  python3 - <vip> <name> <<'PY'
+  import socket, ssl, sys
+  vip, name = sys.argv[1], sys.argv[2]
+  ctx = ssl.create_default_context()
+  ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE  # .2.51 serves no App pair: only the status matters
+  s = ctx.wrap_socket(socket.create_connection((vip, 443), timeout=30), server_hostname=name)
+  cookie = "; ".join("wb%d=%s" % (i, "x" * 4090) for i in range(170))  # ~700 KB
+  try:  # .2.51 stops reading at its cap: the rest of the send can be refused
+      s.sendall(("GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nCookie: %s\r\n\r\n" % (name, cookie)).encode())
+  except OSError as e:
+      print("send cut short:", type(e).__name__)
+  got = b""
+  try:  # read what did arrive, the 431 included, whatever the send did
+      for chunk in iter(lambda: s.recv(65536), b""):
+          got += chunk
+  except OSError as e:
+      print("read ended by", type(e).__name__)
+  print(got.split(b"\r\n\r\n")[0].decode(errors="replace") or "(no answer)")
+  PY
+  ```
+5. `curl -sS -k -D - --resolve app1.c1.sandbox.chifor.me:443:192.168.2.51 https://app1.c1.sandbox.chifor.me/` gives
+   the catch-all's `404` with the policy (`-k`: .2.51 serves the `*.chifor.me` pair, which does not cover the name).
+6. `just edge-gateway-plan` shows no port-forward change, and no error naming the Apps VIP. From off the LAN, the WAN
+   address answers only as .2.51 does: an App name gets the 404, never an App.
 
 ## In-cluster callers of the cluster_access hosts (router, relay, the hosted SpecPulse names)
 

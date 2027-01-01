@@ -1,0 +1,25 @@
+# Alerts for the gateway of the reviewer machines' journals. Fixtures in loki-push-gateway-rules.test.yaml, run by scripts/rules-lint.sh.
+# A gateway that does not answer is Gatus's `Loki push gateway`; a sender that is refused shows as ReviewerLogsDropped
+# (monitoring/reviewbot-rules.yaml). What neither sees is a line the gateway took and could not hand on.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: loki-push-gateway
+  namespace: loki-push
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: loki-push-gateway
+      rules:
+        - alert: LogGatewayDropping
+          expr: sum by (reason) (increase(loki_write_dropped_bytes_total{job="loki-push-gateway"}[1h])) > 0
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "The log gateway dropped lines it had already accepted ({{ $labels.reason }})"
+            description: >-
+              loki-push/loki-push-gateway took lines from a reviewer machine and gave up handing them to
+              Loki, reason `{{ $labels.reason }}`. The sender counts them as delivered, so they are lost from the
+              store; the machine's own journal still has them. Is Loki up, and does its policy still admit the
+              gateway? docs/runbooks/log-store.md, "The gateway".

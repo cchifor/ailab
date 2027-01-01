@@ -1,0 +1,6 @@
+---
+# try-restart: only slots that are running. A running job gets act_runner's 25 s shutdown grace and is then
+# cancelled (light jobs are seconds to minutes; re-run it). The next start registers anew.
+- name: Restart the light slots
+  ansible.builtin.command:
+    argv: "{{ ['systemctl', 'try-restart'] + (range(1, (gitea_light_slots | int) + 1) | map('string') | map('regex_replace', '^(.*)$', 'gitea-light-\\1.service') | list) }}"

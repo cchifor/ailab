@@ -1,0 +1,28 @@
+# What log-store-check may read here, and nothing else: this Deployment and the two ConfigMaps it mounts, to compare them
+# with their reviewed copy (../log-store-check/expected-gateway.json). kustomize puts the hashed names into resourceNames.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: log-store-check
+  namespace: loki-push
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["loki-push-gateway"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["loki-push-gateway-caddy", "loki-push-gateway-alloy"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: log-store-check
+  namespace: loki-push
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: log-store-check
+subjects:
+  - { kind: ServiceAccount, name: log-store-check, namespace: log-store-check }
