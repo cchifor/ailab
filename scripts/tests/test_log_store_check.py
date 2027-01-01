@@ -209,6 +209,15 @@ class TreeShape(unittest.TestCase):
         self.assertNotIn("data", cm)
         self.assertEqual(cm["metadata"]["annotations"]["kustomize.toolkit.fluxcd.io/ssa"], "IfNotPresent")
 
+    def test_a_revert_leaves_the_attestation_and_takes_the_rest(self):
+        # The Flux Kustomization prunes, so deleting it removes what it applied; only the object the reader mounts stays.
+        flux = yaml.safe_load((ROOT / "kubernetes/apps/clusters/ai/log-store-check.yaml").read_text(encoding="utf-8"))
+        self.assertTrue(flux["spec"]["prune"])
+        self.assertNotIn("deletionPolicy", flux["spec"])
+        kept = {key for key, doc in self.objects.items()
+                if (doc["metadata"].get("annotations") or {}).get("kustomize.toolkit.fluxcd.io/prune") == "disabled"}
+        self.assertEqual(kept, {("ConfigMap", "strive-ailab", "failure-source")})
+
     def test_the_pod_is_the_reader_the_policy_names_and_its_own_policy_lets_the_probes_out(self):
         pod = self.objects[("Deployment", "log-store-check", "log-store-check")]["spec"]["template"]
         rule = next(r for r in policy()["spec"]["ingress"] for e in r.get("fromEndpoints", [])
@@ -370,6 +379,26 @@ class Round(unittest.TestCase):
             with self.subTest(status):
                 self.start().push_status = status
                 self.refused("foreign_write")
+
+    def test_a_2xx_that_is_not_204_is_doubt_not_an_accepted_push(self):
+        # Loki answers 260 while ingestion is blocked: the line is not stored, so this is no finding.
+        for status in (200, 202, 260):
+            with self.subTest(status):
+                world = self.start()
+                world.push_status = status
+                self.refused("foreign_write", accepted=False)
+                self.assertEqual([line for _, line in world.lines if line.startswith("pushed ")], [])
+
+    def test_a_2xx_push_whose_line_is_stored_anyway_is_found_by_the_collector_step(self):
+        world = self.start()
+        world.push_status = 260
+        real = self.check.store.push
+
+        def push(line, now):
+            world.lines.append(({"namespace": "log-store-check", "pod": "pushed-by-the-check"}, line))
+            return real(line, now)
+        self.check.store.push = push
+        self.refused("foreign_write", "collector", accepted=True)
 
     def test_no_answer_to_the_push_is_not_a_refusal(self):
         self.start()

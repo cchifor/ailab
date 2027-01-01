@@ -56,21 +56,24 @@ spec:
               pods`, then its log. docs/runbooks/log-store.md, "The check fails".
         # A caller that needs a rule often logs nothing itself (the edge had this on 2026-12-08), so the drop is
         # reported from the other end. Both arms as in edge-direct-callers-rules.yaml: a series that rises, and a
-        # series that is new. The drops of log-store-check's own test connection are expected every round.
+        # series that is new. The drops of log-store-check's own test connection and refused push are expected every round.
+        # Two kinds of refusal: a caller with no rule at all is a packet drop (POLICY_DENIED); a request an HTTP rule does
+        # not admit gets the proxy's 403, which Hubble counts as an L7 flow, reason DROP_REASON_UNKNOWN and protocol HTTP
+        # (Cilium 1.19, pkg/hubble/parser/seven and pkg/hubble/metrics/drop).
         - alert: LogStoreCallerDropped
           expr: |
             sum by (source) (
-              increase(hubble_drop_total{reason="POLICY_DENIED", protocol!~"ICMP.*", destination="monitoring/loki-0", source!~"log-store-check/.*"}[10m])
+              increase(hubble_drop_total{reason=~"POLICY_DENIED|DROP_REASON_UNKNOWN", protocol!~"ICMP.*", destination="monitoring/loki-0", source!~"log-store-check/.*"}[10m])
             ) > 0
             or
             sum by (source) (
-              hubble_drop_total{reason="POLICY_DENIED", protocol!~"ICMP.*", destination="monitoring/loki-0", source!~"log-store-check/.*"}
-                unless hubble_drop_total{reason="POLICY_DENIED", protocol!~"ICMP.*", destination="monitoring/loki-0", source!~"log-store-check/.*"} offset 10m
+              hubble_drop_total{reason=~"POLICY_DENIED|DROP_REASON_UNKNOWN", protocol!~"ICMP.*", destination="monitoring/loki-0", source!~"log-store-check/.*"}
+                unless hubble_drop_total{reason=~"POLICY_DENIED|DROP_REASON_UNKNOWN", protocol!~"ICMP.*", destination="monitoring/loki-0", source!~"log-store-check/.*"} offset 10m
             ) > 0
           labels: { severity: warning }
           annotations:
             summary: "{{ with $labels.source }}{{ . }}{{ else }}A caller that is not a pod{{ end }}: traffic to the log store is dropped by network policy"
             description: >-
-              This caller has no rule in monitoring/loki-networkpolicy.yaml, so its calls to Loki are refused. If it
-              has to read logs, add a rule for the paths it needs and update the reviewed copy
-              (docs/runbooks/log-store.md, "Add a reader").
+              This caller has no rule in monitoring/loki-networkpolicy.yaml, or none for the request it made, so its
+              calls to Loki are refused. If it has to read logs, add a rule for the paths it needs and update the
+              reviewed copy (docs/runbooks/log-store.md, "Add a reader").
