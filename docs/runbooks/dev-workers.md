@@ -3063,21 +3063,35 @@ Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes 
    The file holds no credential, but it is private: it stays in that directory.
 
    ```bash
-   # dev-operator, in a login shell (it sets KUBECONFIG)
-   umask 077 && mkdir -p ~/escrow/reviewer-policy && chmod 700 ~/escrow/reviewer-policy && cd ~/escrow/reviewer-policy
-   pod=$(kubectl --context admin@ai -n gitea get pod -l app.kubernetes.io/name=gitea,app.kubernetes.io/instance=gitea \
-     --field-selector=status.phase=Running -o name | head -n 1)
-   kubectl --context admin@ai -n gitea exec "${pod#pod/}" -c gitea -- \
-     git -C /data/git/gitea-repositories/chifor/reviewer-coord.git cat-file blob "${BLOB:?}" > policy.json.new
-   [ "$(wc -c < policy.json.new)" = "${BYTES:?}" ] &&
-     [ "$(sha256sum < policy.json.new | cut -d' ' -f1)" = "${SUM:?}" ] &&
-     mv policy.json.new policy.json &&
+   # dev-operator, in a login shell (it sets KUBECONFIG). One subshell that stops at the first failure: nothing may
+   # follow it on the same line, because after && or || bash no longer stops there.
+   (
+     set -euo pipefail
+     trap 'echo "NOT KEPT: the copy there is unchanged"' ERR
+     : "${BLOB:?}" "${COMMIT:?}" "${BYTES:?}" "${SUM:?}"
+     umask 077
+     mkdir -p ~/escrow/reviewer-policy
+     chmod 700 ~/escrow/reviewer-policy
+     cd ~/escrow/reviewer-policy
+     pod=$(kubectl --context admin@ai -n gitea get pod \
+       -l app.kubernetes.io/name=gitea,app.kubernetes.io/instance=gitea --field-selector=status.phase=Running -o name |
+       head -n 1)
+     [ -n "$pod" ]
+     kubectl --context admin@ai -n gitea exec "${pod#pod/}" -c gitea -- \
+       git -C /data/git/gitea-repositories/chifor/reviewer-coord.git cat-file blob "$BLOB" > policy.json.new
+     [ "$(wc -c < policy.json.new)" = "$BYTES" ]
+     [ "$(sha256sum < policy.json.new | cut -d' ' -f1)" = "$SUM" ]
+     mv policy.json.new policy.json
      printf 'blob %s\nreviewer-coord main %s\nbytes %s\nsha256 %s\nkept %s\n' \
-       "$BLOB" "${COMMIT:?}" "$BYTES" "$SUM" "$(date -u +%FT%TZ)" > NOTE
+       "$BLOB" "$COMMIT" "$BYTES" "$SUM" "$(date -u +%FT%TZ)" > NOTE
+     echo KEPT
+   )
    ```
 
-   A size or sum that differs leaves `policy.json.new` and the old copy as they were: read again. This copy was not kept
-   for the changes before the one of 2027-01-01 (the three workflows); it is kept from that change on.
+   Only a last line `KEPT` means the copy was replaced. A step that fails stops the subshell, with `NOT KEPT` or the
+   shell's own error (a variable not set), and nothing is written outside that directory. After a size or sum that
+   differs, `policy.json.new` stays beside the old copy: read again. This copy was not kept for the changes before the
+   one of 2027-01-01 (the three workflows); it is kept from that change on.
 
 **To stop a run**, press Ctrl-C once. The tool answers at once: with `stopped`, or after `EXECUTE` with `the run is
 stopping`. If no answer comes, the signal did not arrive: send it from another window with
