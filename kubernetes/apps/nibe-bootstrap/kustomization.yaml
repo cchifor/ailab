@@ -4,9 +4,9 @@ kind: Kustomization
 # deploy key has the shape of muse-stream-bootstrap and cloudlab-bootstrap; the auth Secret, that of
 # apps/llm-router/llm-router-oidc.sops.yaml.
 #
-# PLACEHOLDER: neither exists yet, so nothing is listed. The operator generates them OFF the workstation and adds, in
-# one change, each encrypted with this repo's .sops.yaml (the generic *.sops.yaml rule: data|stringData, recipient
-# age1g0exjq..., the key Flux's sops-age Secret holds; `git diff` must show only ENC[...] leaves):
+# Both were generated OFF the workstation (dev-operator, in RAM) on 2027-01-01 and added in one change, each encrypted
+# with this repo's .sops.yaml (the generic *.sops.yaml rule: data|stringData, recipient age1g0exjq..., the key Flux's
+# sops-age Secret holds; only ENC[...] leaves):
 #   nibe-deploy-key.sops.yaml   Secret flux-system/nibe-deploy-key, stringData identity / identity.pub / known_hosts.
 #                               The public half is registered on cchifor/nibe as a READ-ONLY deploy key.
 #   nibe-auth.sops.yaml         Secret nibe/nibe-auth (the chart's auth.existingSecret, read with envFrom), stringData
@@ -18,7 +18,16 @@ kind: Kustomization
 #                               backend/app/config.py at the pinned commit). All three keys are required. Its metadata
 #                               carries the label velero.io/exclude-from-backup: "true", so Velero leaves it out of every
 #                               backup.
-# and lists both under `resources`.
+# The namespace nibe is not declared here: its one owner is the live unit nibe-operator
+# (infrastructure/nibe-operator/namespace.yaml), which nibe-git-auth dependsOn.
+# Both files, and keycloak-secrets' new key, were written by stock sops 3.13 (`sops encrypt`; `sops set --value-stdin`),
+# so their sops blocks have the layout of the other 3.13 files under kubernetes/apps; each decrypts with its MAC verified
+# (sops 3.9.4 and 3.13.1). test_nibe_manifests checks the namespace chain and the layout.
+# Rotating: generate the new value off the workstation and re-encrypt the file. NIBE_OIDC_CLIENT_SECRET changes together
+# with Keycloak's copy, in the order docs/runbooks/keycloak.md "Client-secret rotation" gives. NIBE_SETTINGS_ENCRYPTION_KEY
+# is not a credential to rotate on a schedule: it decrypts the heat-pump credential the app keeps on its volume, so after
+# a new key that credential cannot be read, and the owner enters it again in the app's settings (docs/runbooks/nibe.md,
+# "After a restore"). Change it only together with that step.
 #
 # THE LABEL GOES INTO nibe-auth.sops.yaml ITSELF, in the Secret's own metadata, not into a kustomize patch or `labels`
 # here: the label belongs with the Secret's own definition, so no patch can drop it.
@@ -26,4 +35,6 @@ kind: Kustomization
 # or update of nibe-auth, from any writer, that leaves the label out or changes it.
 # scripts/tests/test_nibe_manifests.py (Backups) refuses a nibe-auth without the label or without any of the three keys,
 # and a running nibe-git-auth without a nibe-auth.
-resources: []
+resources:
+  - nibe-auth.sops.yaml
+  - nibe-deploy-key.sops.yaml
