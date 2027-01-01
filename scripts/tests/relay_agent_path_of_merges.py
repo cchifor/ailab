@@ -890,12 +890,14 @@ class Clone:
         self.ends.write_text("", encoding="utf-8")
         if proof:
             env["PATH"] = f"{self.shell}{os.pathsep}{env.get('PATH', os.defpath)}"
-        # As in script-tests.yaml, the test and all that it starts are one process group. `timeout` ends the whole group, also when this
-        # program is taken away with a cancelled run, and what is left of it when the test has ended is killed. Until wait() no other
-        # group can have its number. The output goes to a file: a program in a session of its own could hold a pipe open.
+        # As in script-tests.yaml, the test and all that it starts are one process group, and what is left of it when the test has ended is
+        # killed. Until wait() no other group can have its number. Here `timeout` kills the whole group at the limit. ALRM is what its own
+        # clock sends, so it does the same when this program is taken away with a cancelled run. There TERM would not be enough: it can be
+        # ignored, and nobody is left to kill later. The system sends it when the THREAD ends that started the child: a place of the pool,
+        # and that one waits here. The output goes to a file: a program in a session of its own could hold a pipe open.
         begun = time.monotonic()
         with tempfile.TemporaryFile() as said:
-            leader = subprocess.Popen(["setpriv", "--pdeathsig", "TERM", "timeout", "--signal=KILL", str(TIMEOUT), *arguments],
+            leader = subprocess.Popen(["setpriv", "--pdeathsig", "ALRM", "timeout", "--signal=KILL", str(TIMEOUT), *arguments],
                                       cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=said, stderr=subprocess.STDOUT,
                                       process_group=0)
             os.waitid(os.P_PID, leader.pid, os.WEXITED | os.WNOWAIT)
@@ -903,7 +905,7 @@ class Clone:
             status = leader.wait()
             said.seek(0)
             output = said.read().decode("utf-8", "replace")
-        if time.monotonic() - begun >= TIMEOUT:
+        if status != 0 and time.monotonic() - begun >= TIMEOUT:
             status, output = 124, f"{output}\nno end after {TIMEOUT} seconds"
 
         def used(path):
@@ -1035,7 +1037,8 @@ class Tests:
             one(name, 0)
             try:
                 groups = self._groups(name, rows)
-            except Exception:  # noqa: BLE001 - `one` asks the same for each step, and hands the error on
+            except Exception as error:  # noqa: BLE001 - only the order is lost: `one` asks the same for each step, and hands the error on
+                print(f"path-of-merges: no groups for {name}: {type(error).__name__}: {error}", flush=True)
                 groups = [[number] for number in range(1, len(rows))]
             for number, *others in groups:
                 self.pool.submit(one, name, number, others)

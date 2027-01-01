@@ -28,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -47,6 +48,8 @@ BOOTSTRAP = ROOT / "docs/runbooks/relay-agent-bootstrap.md"
 CHECK = ROOT / "scripts/relay-agent-offline-check.sh"
 JUSTFILE = ROOT / "justfile"
 BASH = shutil.which("bash")
+WHERE_RUNNERS_DO = unittest.skipUnless(os.name == "posix" and all(map(shutil.which, ("bash", "setpriv", "timeout"))),
+                                       "the path runs where the runners do: with bash, setpriv and timeout")
 JUST = shutil.which("just")
 
 REWRITTEN = (
@@ -459,11 +462,13 @@ class SmallPath(unittest.TestCase):
             return path_of_merges.main(["--only", only, "--jobs", jobs]), said.getvalue()
 
 
-@unittest.skipUnless(os.name == "posix", "the path runs where the runners do")
+@WHERE_RUNNERS_DO
 class RunsOfThePath(SmallPath):
     """How often the path starts a test: once for each state of the files that the test reads."""
 
-    MODULE = '''import pathlib
+    MODULE = '''import os
+import pathlib
+import signal
 import subprocess
 import time
 import unittest
@@ -481,16 +486,22 @@ class Case(unittest.TestCase):
     # What `state` and `more` hold after each step. After the last one there is a new file besides, in a folder that no test lists.
     STEPS = ("ax", "bx", "bx", "by", "cy", "cy")
     DOES = {
-        "plain": "time.sleep(0.4)  # so that another one would start beside it",
+        # With WAIT_FOR, all but the first one wait until so many have started.
+        "plain": 'begun = time.monotonic()\n'
+                 '        while STATE != "a" and len(pathlib.Path({starts!r}).read_text()) < int(os.environ.get("WAIT_FOR", 0)):\n'
+                 '            self.assertLess(time.monotonic() - begun, 30, "the others do not start")\n            time.sleep(0.05)',
         "fails": 'self.assertNotEqual(STATE, "b")',
         "once": 'self.assertFalse(STATE == "b" and not (path := pathlib.Path({starts!r} + "-once")).exists() and not path.touch())',
         "further": 'STATE == "b" and (ROOT / "more").read_text()  # what the first run does not read',
         "history": 'subprocess.run(["git", "log", "-1"], cwd=ROOT, check=True, capture_output=True)',
         "index": 'subprocess.run(["git", "ls-files"], cwd=ROOT, check=True, capture_output=True)',
-        "leaves": 'child = subprocess.Popen(["sleep", "60"], env=dict())\n'
+        # It leaves a program behind, and after the steps 1 to 3 it is ended as at the limit, by what the clock of `timeout` sends.
+        "leaves": 'child = subprocess.Popen(["sleep", "40"], env=dict())\n'
                   '        with open({starts!r} + "-children", "a") as children:\n            print(child.pid, file=children)\n'
-                  '        print("it began", flush=True)\n        STATE == "b" and child.wait()',
+                  '        STATE == "b" and (os.kill(os.getppid(), signal.SIGALRM), child.wait())',
     }
+    # A program that does not end and does not listen to TERM, and neither does its child. It writes the numbers of both into the file $0.
+    STAYS = ("sh", "-c", 'trap "" TERM; echo it began; sleep 40 & echo $! $$ >"$0.new"; mv "$0.new" "$0"; wait')
 
     def setUp(self):
         super().setUp()
@@ -528,17 +539,59 @@ class Case(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(re.findall(r"(?m)^(?:ok  |FAIL) +(\d) a step: ", said), [*"012345"], "the log has the steps in their order")
 
+    def runs(self, pid):
+        """Whether it runs. What was killed may still have its entry (Z or X)."""
+        try:
+            return re.search(r"\) (\w)", Path(f"/proc/{pid}/stat").read_text())[1] not in "ZX"
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+
+    def assert_ended(self, pids):
+        """The system needs a moment for it. They would go on for 40 seconds."""
+        begun = time.monotonic()
+        while any(map(self.runs, pids)) and time.monotonic() - begun < 10:
+            time.sleep(0.05)
+        self.assertEqual([pid for pid in pids if self.runs(pid)], [], "they still run")
+
     def test_nothing_of_a_test_goes_on_after_it_and_one_without_an_end_saves_nobody(self):
-        with mock.patch.object(path_of_merges, "TIMEOUT", 4):
-            status, said = self.along("leaves", *self.steps, jobs="3")
+        status, said = self.along("leaves", *self.steps, jobs="3")
         self.assertEqual((status, self.started()), (1, {"leaves": "abbbc"}), said)
-        self.assertEqual(said.count("      it began\n      no end after 4 seconds\n"), 3, said)
+        self.assertEqual(said.count("  RED test_relay_agent_leaves\n"), 3, said)
         children = (self.starts / "leaves-children").read_text().split()
         self.assertEqual(len(children), 5)
-        for child in children:
-            with self.subTest(child=child), contextlib.suppress(FileNotFoundError, ProcessLookupError):
-                # Killed, and only its entry is still there.
-                self.assertIn(re.search(r"\) (\w)", Path(f"/proc/{child}/stat").read_text())[1], "ZX", "it still runs")
+        self.assert_ended(children)
+
+    def test_all_of_it_ends_at_the_limit(self):
+        place, pids = self.starts / "place", self.starts / "pids"
+        clone = path_of_merges.Clone(mock.Mock(root=self.root), place)
+        clone.at(self.steps[0])
+        begun = time.monotonic()
+        with mock.patch.object(path_of_merges, "TIMEOUT", 5):
+            status, output, _ = clone.run((*self.STAYS, str(pids)))
+        self.assertLess(time.monotonic() - begun, 35, "it went on to its own end")
+        self.assertEqual((status, output), (124, "it began\n\nno end after 5 seconds"))
+        self.assert_ended(pids.read_text().split())
+        # A good end is good, also when the clock has reached the limit meanwhile. For `timeout` a 0 is no limit at all.
+        with mock.patch.object(path_of_merges, "TIMEOUT", 0):
+            self.assertEqual(clone.run(("echo", "done"))[:2], (0, "done\n"))
+
+    def test_all_of_it_ends_when_the_program_is_taken_away(self):
+        """As with a cancelled run. Nobody is there then to kill what does not listen to TERM."""
+        place, pids = self.starts / "place", self.starts / "pids"
+        text = ("import pathlib, sys, types\nimport relay_agent_path_of_merges as path\n"
+                "clone = path.Clone(types.SimpleNamespace(root=sys.argv[1]), pathlib.Path(sys.argv[2]))\n"
+                "clone.at(sys.argv[3])\nclone.run(sys.argv[4:])\n")
+        program = subprocess.Popen([sys.executable, "-c", text, str(self.root), str(place), self.steps[0], *self.STAYS, str(pids)],
+                                   cwd=ROOT / "scripts/tests")
+        try:
+            begun = time.monotonic()
+            while not pids.exists():
+                self.assertEqual((program.poll(), time.monotonic() - begun < 30), (None, True), "it did not begin")
+                time.sleep(0.05)
+        finally:
+            program.kill()
+            program.wait()
+        self.assert_ended(pids.read_text().split())
 
     def test_one_place_is_enough(self):
         status, said = self.along("plain|fails", *self.steps, jobs="1")
@@ -546,12 +599,19 @@ class Case(unittest.TestCase):
 
     def test_three_starts_instead_of_six(self):
         """Six steps with three states of its files: with the groups one start for each state, and without them one for each step."""
+        status, said = self.along("plain", *self.steps, jobs="6")
+        self.assertEqual((status, self.started()), (0, {"plain": "abc"}), said)
+        (self.starts / "plain").unlink()
         alone = mock.patch.object(path_of_merges.Tests, "_groups", lambda _, name, rows: [[number] for number in range(1, len(rows))])
-        for groups, starts in ((contextlib.nullcontext(), "abc"), (alone, "abbbcc")):
-            with self.subTest(starts), groups:
-                (self.starts / "plain").unlink(missing_ok=True)
-                status, said = self.along("plain", *self.steps, jobs="6")
-                self.assertEqual((status, self.started()), (0, {"plain": starts}), said)
+        with alone, mock.patch.dict(os.environ, WAIT_FOR="6"):
+            status, said = self.along("plain", *self.steps, jobs="6")
+        self.assertEqual((status, self.started()), (0, {"plain": "abbbcc"}), said)
+
+    def test_without_the_groups_every_step_stands_alone_and_the_log_says_so(self):
+        with mock.patch.object(path_of_merges.Tests, "_groups", side_effect=OSError("no such blob")):
+            status, said = self.along("plain", *self.steps)
+        line = "path-of-merges: no groups for test_relay_agent_plain: OSError: no such blob\n"
+        self.assertEqual((status, said.count(line), {*self.started()["plain"]}), (0, 1, {*"abc"}), said)
 
     def test_an_error_of_the_program_ends_it(self):
         with mock.patch.object(path_of_merges.Tests, "_the_same", side_effect=OSError("no such blob")), self.assertRaises(OSError):
@@ -665,7 +725,7 @@ class New(unittest.TestCase):
             with self.subTest(what):
                 self.assertFalse(self.started_by_the_module(*changes))
 
-    @unittest.skipUnless(os.name == "posix" and BASH, "the path runs where the runners do")
+    @WHERE_RUNNERS_DO
     def test_a_script_that_did_not_run_or_ended_badly_is_red_on_the_path(self):
         skip, not_ok, no_end = "@unittest.skipIf(True, 'no tool')\n", "New.test_it does not say ok", "no bash ended it"
         none = "def load_tests(*_):\n    return unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])\n\n\n"
@@ -711,7 +771,7 @@ class New(unittest.TestCase):
         self.assertIn("  RED test-relay-agent-early.sh\n      a fault\n", said)
         self.assertEqual(said.count("  RED "), len(red) + 1, said)
 
-    @unittest.skipUnless(os.name == "posix" and BASH, "the path runs where the runners do")
+    @WHERE_RUNNERS_DO
     def test_the_run_after_one_step_proves_nothing_for_the_next(self):
         late = "(ROOT / 'scripts/late').exists()"
         self.put("good", self.TEST, f"    @unittest.skipIf({late}, 'no tool')\n{self.TEST}",
@@ -722,7 +782,7 @@ class New(unittest.TestCase):
         status, said = self.along("", first, self.commit(), jobs="1")
         self.assertEqual((status, said.count("  RED "), said.count("nowhere else: no bash ended it\n")), (1, 1, 1), said)
 
-    @unittest.skipUnless(os.name == "posix" and BASH, "the path runs where the runners do")
+    @WHERE_RUNNERS_DO
     def test_a_step_that_changes_a_test_stops_the_path(self):
         self.put("good")
         self.git("init", "-q", "-b", "main")
