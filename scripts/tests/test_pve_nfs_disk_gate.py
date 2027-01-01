@@ -30,6 +30,7 @@ fake /etc/pve (qemu-server confs and storage.cfg), a fake /proc/self/mountinfo a
 import errno
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -187,19 +188,25 @@ class Gate(unittest.TestCase):
     def fake_clock(self):
         """run_gate settings for a host up 100 s whose uptime moves only when the gate waits between checks.
 
-        A `sleep` first on PATH adds a whole-second wait (the gate's STEP_S) to the fake uptime at once; a
-        fractional one (a probe's 0.1 s poll, whose limit is counted in polls) really sleeps. So "ready after 0s"
-        is ready on the first check, however long the runner took, and a gate that waits still ends its budget."""
+        A `sleep` first on PATH adds a wait of 1 s or more (the gate's STEP_S; also spelled `1s` or `1.0`) to the
+        fake uptime at once, by its whole seconds; a shorter one (a probe's 0.1 s poll, whose limit is counted in
+        polls) really sleeps. So "ready after 0s" is ready on the first check, however long the runner took, and a
+        gate that waits still ends its budget. A wait the stub does not see (an absolute /bin/sleep) would leave
+        the fake clock still: run_gate's subprocess timeout (90 s) then ends the run with an error."""
+        real_sleep = shutil.which("sleep")
+        if not real_sleep:
+            self.skipTest("no sleep on PATH")
         uptime = self.tmp / "uptime"
         uptime.write_text("100.00 1.00\n", encoding="utf-8", newline="\n")
         bin_dir = self.tmp / "fake-clock-bin"
         bin_dir.mkdir()
         stub = bin_dir / "sleep"
         stub.write_text('#!/usr/bin/env bash\n'
-                        'if [[ "$1" =~ ^[0-9]+$ ]]; then\n'
-                        '  read -r s _ < "$UPTIME"; echo "$(( ${s%%.*} + $1 )).00 1.00" > "$UPTIME"; exit 0\n'
+                        'if [[ "${1%s}" =~ ^([0-9]+)(\\.[0-9]*)?$ ]] && (( BASH_REMATCH[1] >= 1 )); then\n'
+                        '  read -r s _ < "$UPTIME"\n'
+                        '  echo "$(( ${s%%.*} + BASH_REMATCH[1] )).00 1.00" > "$UPTIME"; exit 0\n'
                         'fi\n'
-                        f'exec {shutil.which("sleep")} "$@"\n', encoding="utf-8", newline="\n")
+                        f'exec {shlex.quote(real_sleep)} "$@"\n', encoding="utf-8", newline="\n")
         stub.chmod(0o755)
         return {"UPTIME": uptime.as_posix(), "PATH": f"{bin_dir.as_posix()}{os.pathsep}{os.environ.get('PATH', '')}"}
 
@@ -258,6 +265,7 @@ class Gate(unittest.TestCase):
         self.assertEqual(0, self.run_gate(**self.fake_clock()), self.out)
         # 0s on the fake clock: ready on the first check, no wait between checks.
         self.assertRegex(self.out, r"qnap-nfs ready after 0s: mounted, writable, serving the disks of VM 4001$")
+        self.assertLess(self.elapsed, 30)  # loose: a wait the fake clock does not see, not a load-sensitive window
         probe = self.qnap / ".pve-nfs-disk-gate" / "ai-node9"
         self.assertTrue(probe.read_text(encoding="utf-8").startswith("ai-node9 "), "the node's probe file")
         self.assertEqual([], self.calls(), "a mounted storage is not activated again")
@@ -300,11 +308,25 @@ class Gate(unittest.TestCase):
 
     # ---- the budget's clock: the host's uptime, not the wall clock ----
     def test_the_fake_clock_moves_only_on_the_wait_between_checks(self):
-        # The helper the "ready at once" tests read their 0s from: a storage that never mounts spends the whole
-        # budget in fake seconds, so a gate that waits reads more than 0s there, and the run still ends.
+        # The helper the "ready at once" tests read their 0s from. Its stub: a wait of 1 s or more moves the clock by
+        # its whole seconds at once, a shorter one really sleeps and leaves it.
+        env = self.fake_clock()
+        uptime = Path(env["UPTIME"])
+        stub = env["PATH"].split(os.pathsep)[0] + "/sleep"
+        for arg, after in (("0.1", "100.00 1.00"), ("2", "102.00 1.00"), ("1s", "103.00 1.00"), ("1.0", "104.00 1.00")):
+            t0 = time.monotonic()
+            subprocess.run([BASH, stub, arg], env=dict(os.environ, UPTIME=uptime.as_posix()), check=True, timeout=10)
+            self.assertEqual(after, uptime.read_text(encoding="utf-8").strip(), arg)
+            if arg == "0.1":
+                self.assertGreaterEqual(time.monotonic() - t0, 0.09, "a short wait really sleeps")
+        # In the gate: a storage that never mounts spends the whole budget in fake seconds, so a gate that waits
+        # reads more than 0s, the run still ends, and the clock moved by exactly what the gate reports.
+        uptime.write_text("100.00 1.00\n", encoding="utf-8", newline="\n")
         self.vm(4001, *CP)
-        self.assertEqual(1, self.run_gate(wait_s=3, **self.fake_clock()), self.out)
-        self.assertRegex(self.out, r"qnap-nfs not ready after [34]s: not mounted at ")
+        self.assertEqual(1, self.run_gate(wait_s=3, **env), self.out)
+        waited = re.search(r"qnap-nfs not ready after ([34])s: not mounted at ", self.out)
+        self.assertTrue(waited, self.out)
+        self.assertEqual(f"{100 + int(waited.group(1))}.00 1.00", uptime.read_text(encoding="utf-8").strip())
         self.assertLess(self.elapsed, 60)
 
     def uptime_moves(self, later, mounts):
@@ -490,6 +512,7 @@ class Gate(unittest.TestCase):
         self.mount()
         self.assertEqual(1, self.run_gate(wait_s=30, GATE_STORAGES="local-lvm gone-nfs qnap-nfs", **self.fake_clock()),
                          self.out)
+        self.assertLess(self.elapsed, 30)  # loose: less than the budget, so it did not wait it out in real time
         self.assertIn("local-lvm is a lvmthin storage, not NFS or CIFS: not waiting for it (VM 4001)", self.out)
         self.assertIn(f"gone-nfs is not in {self.cfg.as_posix()}: not waiting for it (VM 4001)", self.out)
         # Without waiting: 0s on the fake clock, so no wait between checks for the two it cannot gate.
