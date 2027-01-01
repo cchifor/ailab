@@ -1,0 +1,191 @@
+# The gateway that takes the journals of the two reviewer VMs (ansible/roles/journal_ship) for Loki.
+#
+#   sender --TLS, name + password--> Caddy :8443 -> Alloy 127.0.0.1:3500 -> Loki
+#
+# Caddy checks the credential and passes on the push alone (Caddyfile). Alloy replaces the labels (config.alloy), so a
+# line has the name of the credential it came with. It answers before Loki has the line and holds lines in memory only:
+# what it holds when it stops, or when Loki is away for longer than its retries last, does not reach the store. Both
+# images are ones the estate already runs. The pod shape is relay-internal-tls/terminators.yaml. Two replicas, on
+# different nodes when the scheduler can.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: loki-push-gateway # part of the match in monitoring/loki-networkpolicy.yaml; it has no rights in the cluster
+  namespace: loki-push
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loki-push-gateway
+  namespace: loki-push
+  labels:
+    app.kubernetes.io/name: loki-push-gateway
+    app.kubernetes.io/part-of: loki-push-gateway
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: loki-push-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: loki-push-gateway
+        app.kubernetes.io/part-of: loki-push-gateway
+    spec:
+      serviceAccountName: loki-push-gateway
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 1000 # the two Secrets are mounted group-readable
+        seccompProfile: { type: RuntimeDefault }
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: loki-push-gateway
+      containers:
+        - name: caddy
+          image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+          command: [caddy, run, --config, /etc/caddy/Caddyfile, --adapter, caddyfile]
+          env:
+            - { name: XDG_DATA_HOME, value: /data }
+            - { name: XDG_CONFIG_HOME, value: /config }
+          ports:
+            - { name: https, containerPort: 8443, protocol: TCP }
+          readinessProbe:
+            tcpSocket: { port: https }
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            tcpSocket: { port: https }
+            periodSeconds: 10
+            timeoutSeconds: 2
+          lifecycle:
+            preStop:
+              exec:
+                command: [sleep, "5"] # the node ports stop sending before Caddy stops listening
+          resources:
+            requests: { cpu: 10m, memory: 48Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+          securityContext: &caddy
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            # The image's binary carries this file capability; with none allowed the kernel does not start it.
+            capabilities: { drop: [ALL], add: [NET_BIND_SERVICE] }
+          volumeMounts: &caddy-mounts
+            - { name: caddy-config, mountPath: /etc/caddy, readOnly: true }
+            - { name: certs, mountPath: /certs, readOnly: true }
+            - { name: users, mountPath: /auth, readOnly: true }
+            - { name: data, mountPath: /data }
+            - { name: config, mountPath: /config }
+        - name: reloader
+          image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+          command: [sh, /etc/caddy/reloader.sh]
+          env:
+            - { name: XDG_DATA_HOME, value: /data }
+            - { name: XDG_CONFIG_HOME, value: /config }
+          resources:
+            requests: { cpu: 5m, memory: 32Mi }
+            limits: { cpu: 200m, memory: 128Mi }
+          securityContext: *caddy
+          volumeMounts: *caddy-mounts
+        - name: alloy
+          # The version of the node collector (the grafana/alloy chart of monitoring/alloy.yaml): move both together.
+          image: docker.io/grafana/alloy:v1.17.0@sha256:41c41849989b7e054ccbadc17938ee1e5592fe26bfbc56ef3ffc109c0b0b2739
+          args:
+            - run
+            - --disable-reporting
+            - --server.http.listen-addr=0.0.0.0:12345
+            - --storage.path=/tmp/alloy
+            - /etc/alloy/config.alloy
+          env:
+            - { name: LOKI_PUSH_URL, value: "http://loki.monitoring.svc.cluster.local:3100/loki/api/v1/push" }
+          ports:
+            - { name: metrics, containerPort: 12345, protocol: TCP }
+          readinessProbe:
+            httpGet: { path: /-/ready, port: metrics }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /-/ready, port: metrics }
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            failureThreshold: 5
+          resources:
+            requests: { cpu: 10m, memory: 96Mi }
+            limits: { cpu: 500m, memory: 384Mi }
+          securityContext:
+            runAsUser: 473 # the image's own `alloy` user
+            runAsGroup: 473
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: alloy-config, mountPath: /etc/alloy, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: caddy-config
+          configMap: { name: loki-push-gateway-caddy }
+        - name: alloy-config
+          configMap: { name: loki-push-gateway-alloy }
+        - name: certs # directory mounts, never subPath: that is how a renewal reaches the pod
+          secret: { secretName: loki-push-gateway-tls, defaultMode: 0440 }
+        - name: users
+          secret: { secretName: loki-push-users, defaultMode: 0440 }
+        - name: data
+          emptyDir: {}
+        - name: config
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: loki-push-gateway
+  namespace: loki-push
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: loki-push-gateway
+---
+# For log-store-check and Gatus. metrics is for the ServiceMonitor.
+apiVersion: v1
+kind: Service
+metadata:
+  name: loki-push-gateway
+  namespace: loki-push
+  labels:
+    app.kubernetes.io/name: loki-push-gateway
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: loki-push-gateway
+  ports:
+    - { name: https, port: 8443, targetPort: https, protocol: TCP }
+    - { name: metrics, port: 12345, targetPort: metrics, protocol: TCP }
+---
+# For the reviewer VMs: Caddy's port under the name in certificate.yaml (journal_ship_loki_url).
+apiVersion: v1
+kind: Service
+metadata:
+  name: loki-push-lan
+  namespace: loki-push
+  labels:
+    app.kubernetes.io/component: lan
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/name: loki-push-gateway
+  ports:
+    - { name: https, port: 8443, targetPort: https, protocol: TCP, nodePort: 30311 }

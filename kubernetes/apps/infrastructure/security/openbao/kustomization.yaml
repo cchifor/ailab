@@ -48,6 +48,7 @@ resources:
   # A SEVENTH, the chatgpt shape with a GENERATED value: owns policy + k8s-auth role
   # af-app-strive-pg-harness OUTRIGHT, CREATES af/strive/pg-harness once with a random password, and
   # never writes it again (the harness service's strive-pg role; infrastructure/strive-pg-harness/).
+  - loki-push-provision-job.yaml # the same shape: policy + role af-app-loki-push, one password per reviewer machine that sends its journal (af/loki-push/<host>; infrastructure/loki-push-gateway)
   - strive-pg-harness-provision-job.yaml # policy + role + af/strive/pg-harness bootstrap (breakglass-auth)
   # An EIGHTH, and the first that is not KV at all: owns the `transit/` engine's three
   # workbricks-c1-* signing keys (created once, never changed, non-exportable) plus four policies and
