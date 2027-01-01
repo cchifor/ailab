@@ -6,14 +6,16 @@ proxy's tunnel listener), its Keycloak realm (staged until its client secret exi
 suspended source pinned to one commit), which nodes its pods run on (the three the heat-pump firewall admits), that
 no pod in nibe holds an API token or runs as the Helm applier, and the namespace's fence: who writes what in nibe, the
 HelmRelease to the letter, no exec, foreign binding, token, ExternalSecret or NetworkPolicy (the admission guards'
-CEL, evaluated).
+CEL, evaluated), no probe or lifecycle hook in any namespace that names the heat pump, and nibe-auth out of Velero.
 
     python3 -m unittest scripts.tests.test_nibe_manifests
 
 The live proof of the ingress limit is scripts/edge/nibe-ingress-check.sh, after deploy.
 """
 import copy
+import fnmatch
 import functools
+import ipaddress
 import json
 import re
 import unittest
@@ -442,10 +444,10 @@ class FluxUnit(unittest.TestCase):
 # can, so a policy that outgrows the subset fails here rather than passing untested. A missing field raises KeyError:
 # in the API server that is an evaluation error, and with failurePolicy Fail the request is refused.
 _CEL_TOKEN = re.compile(
-    r"\s*(?:(?P<str>'[^'\\]*')|(?P<num>\d+)|(?P<id>[A-Za-z_]\w*)|(?P<op>&&|\|\||==|!=|[!?:.(),\[\]{}]))")
-_CEL_LEVELS = (("||",), ("&&",), ("==", "!=", "in"))
-_CEL_FUNCTIONS = {"has", "size", "dyn"}
-_CEL_METHODS = {"all", "exists", "startsWith"}
+    r"\s*(?:(?P<str>'[^'\\]*')|(?P<num>\d+)|(?P<id>[A-Za-z_]\w*)|(?P<op>&&|\|\||==|!=|[!?:.(),\[\]{}+]))")
+_CEL_LEVELS = (("||",), ("&&",), ("==", "!=", "in"), ("+",))
+_CEL_FUNCTIONS = {"has", "size", "dyn", "isIP", "ip", "cidr"}
+_CEL_METHODS = {"all", "exists", "filter", "map", "startsWith", "containsIP"}
 _CEL_ERRORS = (KeyError, TypeError, IndexError)
 
 
@@ -579,6 +581,32 @@ class _Cel:
         raise ValueError(f"CEL outside the subset: {val!r}")
 
 
+def _cel_ip(s):
+    """CEL's ip() (k8s.io/apiserver pkg/cel/library/ip.go): netip.ParseAddr, with no zone and no IPv4-mapped IPv6."""
+    if not isinstance(s, str):
+        raise TypeError(f"ip({s!r})")
+    try:
+        addr = ipaddress.ip_address(s)
+    except ValueError as e:
+        raise TypeError(str(e)) from None
+    if "%" in s or (addr.version == 6 and addr.ipv4_mapped is not None):
+        raise TypeError(f"ip({s!r}): a zone or an IPv4-mapped IPv6 address")
+    return addr
+
+
+def _cel_cidr(s):
+    """CEL's cidr() (cidr.go): netip.ParsePrefix, no bits set past the mask, no IPv4-mapped IPv6."""
+    if not isinstance(s, str):
+        raise TypeError(f"cidr({s!r})")
+    try:
+        net = ipaddress.ip_network(s, strict=True)
+    except ValueError as e:
+        raise TypeError(str(e)) from None
+    if net.version == 6 and net.network_address.ipv4_mapped is not None:
+        raise TypeError(f"cidr({s!r}): an IPv4-mapped IPv6 prefix")
+    return net
+
+
 def _truth(v):
     if not isinstance(v, bool):
         raise TypeError(f"not a bool: {v!r}")
@@ -638,6 +666,11 @@ def cel(node, env):
         return _decide(op == "||", (lambda n=n: cel(n, env) for n in node[1:]))
     if op in ("==", "!="):
         return _eq(cel(node[1], env), cel(node[2], env)) == (op == "==")
+    if op == "+":
+        a, b = cel(node[1], env), cel(node[2], env)
+        if (isinstance(a, list) and isinstance(b, list)) or (type(a) is type(b) and type(a) in (str, int)):
+            return a + b
+        raise TypeError(f"{a!r} + {b!r}")
     if op == "in":
         item, within = cel(node[1], env), cel(node[2], env)
         if not isinstance(within, (list, dict)):
@@ -658,6 +691,27 @@ def cel(node, env):
         return len(v)
     if name == "dyn":
         return cel(args[0], env)
+    if name == "isIP":
+        s = cel(args[0], env)
+        if not isinstance(s, str):
+            raise TypeError(f"isIP({s!r})")
+        try:
+            _cel_ip(s)
+        except TypeError:
+            return False
+        return True
+    if name == "ip":
+        return _cel_ip(cel(args[0], env))
+    if name == "cidr":
+        return _cel_cidr(cel(args[0], env))
+    if name == "containsIP" and len(args) == 1:
+        net, addr = cel(target, env), cel(args[0], env)
+        if not isinstance(net, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+            raise TypeError(f"{net!r}.containsIP()")
+        addr = _cel_ip(addr) if isinstance(addr, str) else addr
+        if not isinstance(addr, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+            raise TypeError(f"containsIP({addr!r})")
+        return addr.version == net.version and addr in net
     if name == "startsWith" and len(args) == 1:
         s, prefix = cel(target, env), cel(args[0], env)
         if not (isinstance(s, str) and isinstance(prefix, str)):
@@ -669,7 +723,20 @@ def cel(node, env):
             raise TypeError(f"{name}() on {items!r}")
         var, body = args[0][1], args[1]
         return _decide(name == "exists", (lambda x=x: cel(body, {**env, var: x}) for x in list(items)))
+    if name in ("filter", "map") and len(args) == 2 and args[0][0] == "id":
+        items = cel(target, env)
+        if not isinstance(items, (list, dict)):
+            raise TypeError(f"{name}() on {items!r}")
+        var, body = args[0][1], args[1]
+        if name == "map":
+            return [cel(body, {**env, var: x}) for x in list(items)]
+        return [x for x in list(items) if _truth(cel(body, {**env, var: x}))]
     raise ValueError(f"CEL outside the subset: {name}()")
+
+
+@functools.lru_cache(maxsize=None)
+def _tree(expr):
+    return _Cel(expr).tree
 
 
 class _Variables(dict):
@@ -682,7 +749,7 @@ class _Variables(dict):
     def __missing__(self, name):
         if name not in self.exprs:
             raise ValueError(f"no variable {name!r}: the API server does not compile it")
-        self[name] = cel(_Cel(self.exprs[name]).tree, self.env)
+        self[name] = cel(_tree(self.exprs[name]), self.env)
         return self[name]
 
 
@@ -695,7 +762,7 @@ def refusals(policy, obj, request=None, old=None):
     out = []
     for v in spec["validations"]:
         try:
-            ok = cel(_Cel(v["expression"]).tree, env)
+            ok = cel(_tree(v["expression"]), env)
         except _CEL_ERRORS:
             ok = False
         if ok is not True:
@@ -901,7 +968,9 @@ RESOURCE = {"Pod": ("", "pods"), "Deployment": ("apps", "deployments"), "Replica
             "NetworkPolicy": ("networking.k8s.io", "networkpolicies"),
             "CiliumNetworkPolicy": ("cilium.io", "ciliumnetworkpolicies"),
             "HelmRelease": ("helm.toolkit.fluxcd.io", "helmreleases"),
-            "TokenRequest": ("", "serviceaccounts/token")}
+            "TokenRequest": ("", "serviceaccounts/token"), "StatefulSet": ("apps", "statefulsets"),
+            "DaemonSet": ("apps", "daemonsets"), "Job": ("batch", "jobs"), "CronJob": ("batch", "cronjobs"),
+            "ReplicationController": ("", "replicationcontrollers")}
 # Every resource a rule here may name: all namespaced. A namespaceSelector never skips a cluster-scoped resource, so a
 # rule on one would hold the whole cluster.
 NAMESPACED = {"pods", "pods/exec", "pods/attach", "pods/portforward", "pods/proxy", "pods/ephemeralcontainers",
@@ -910,7 +979,9 @@ NAMESPACED = {"pods", "pods/exec", "pods/attach", "pods/portforward", "pods/prox
               "roles", "rolebindings", "networkpolicies", "ciliumnetworkpolicies", "helmreleases", "externalsecrets",
               "secretstores", "pushsecrets"}
 FENCES = {"nibe-helmrelease-scope", "nibe-service-exposure", "nibe-workload-identity", "nibe-no-token-secrets",
-          "nibe-fence-never", "nibe-fence-workloads", "nibe-fence-objects", "nibe-fence-tokens"}
+          "nibe-fence-never", "nibe-fence-workloads", "nibe-fence-objects", "nibe-fence-tokens", "nibe-fence-deletes"}
+CLUSTER_WIDE = {"nibe-heat-pump-probe-hosts"}  # no namespaceSelector: it holds every namespace
+HEAT_PUMP = "192.168.30.250"
 
 
 @functools.lru_cache(maxsize=None)
@@ -930,16 +1001,20 @@ def from_unit(obj, unit):
     return obj
 
 
-def verdicts(obj, user, op="CREATE", old=None, resource=None, name=None, groups=()):
+def verdicts(obj, user, op="CREATE", old=None, resource=None, name=None, groups=(), namespace="nibe"):
     """{policy: its refusals} for each policy of admission-guards.yaml that matches the request and refuses it. {} is
-    admitted."""
-    group, res = resource or RESOURCE[obj["kind"]]
-    request = {"operation": op, "namespace": "nibe", "name": obj["metadata"]["name"] if name is None else name,
+    admitted. A DELETE has no `obj`: admission gives the object as `old`."""
+    subject = obj if obj is not None else old
+    group, res = resource or RESOURCE[subject["kind"]]
+    request = {"operation": op, "namespace": namespace, "name": subject["metadata"]["name"] if name is None else name,
                "userInfo": {"username": user, "groups": list(groups)},
                "resource": {"group": group, "version": "v1", "resource": res.partition("/")[0]},
                "subResource": res.partition("/")[2]}
     out = {}
     for p in _policies():
+        selector = p["spec"]["matchConstraints"].get("namespaceSelector")
+        if selector and selector != {"matchLabels": {"kubernetes.io/metadata.name": namespace}}:
+            continue
         if any(op in r["operations"] and group in r["apiGroups"] and res in r["resources"]
                for r in p["spec"]["matchConstraints"]["resourceRules"]):
             refused = refusals(p, obj, request, old)
@@ -987,12 +1062,14 @@ class NamespaceFence(unittest.TestCase):
     and no exec, foreign binding, token, ExternalSecret or NetworkPolicy gets in."""
 
     def test_every_policy_compiles_holds_nibe_and_denies(self):
-        self.assertEqual({p["metadata"]["name"] for p in _policies()}, FENCES)
+        self.assertEqual({p["metadata"]["name"] for p in _policies()}, FENCES | CLUSTER_WIDE)
         for p in _policies():
             spec, name = p["spec"], p["metadata"]["name"]
             self.assertEqual(spec["failurePolicy"], "Fail", name)
-            self.assertEqual(spec["matchConstraints"]["namespaceSelector"],
-                             {"matchLabels": {"kubernetes.io/metadata.name": "nibe"}}, name)
+            self.assertEqual(spec["matchConstraints"].get("namespaceSelector"),
+                             None if name in CLUSTER_WIDE else {"matchLabels": {"kubernetes.io/metadata.name": "nibe"}},
+                             name)
+            self.assertNotIn("objectSelector", spec["matchConstraints"], name)
             self.assertNotIn("matchConditions", spec, name)
             declared = {v["name"] for v in spec.get("variables") or []}
             for expr in [v["expression"] for v in spec.get("variables") or []] + [v["expression"]
@@ -1013,9 +1090,18 @@ class NamespaceFence(unittest.TestCase):
         suspended = copy.deepcopy(hr)
         suspended["spec"]["suspend"] = True
         self.assertEqual(verdicts(suspended, "admin", "UPDATE", hr), {})  # `flux suspend`, by hand
+        for before in (False, True):  # set from false, and kept while metadata changes
+            old = copy.deepcopy(hr)
+            old["spec"]["suspend"] = before
+            with self.subTest(before=before):
+                self.assertEqual(verdicts(suspended, "admin", "UPDATE", old), {})
+        annotated = copy.deepcopy(suspended)
+        annotated["metadata"]["annotations"] = {"reconcile.fluxcd.io/requestedAt": "now"}
+        self.assertEqual(verdicts(annotated, HELM, "UPDATE", suspended), {})
+        self.assertEqual(verdicts(hr, FLUX, "UPDATE", suspended), {})  # the unit clears it
 
     def test_no_other_chart_values_or_post_render(self):
-        # Codex, major 1: with the approved source and identity kept, nothing else renders, and nothing patches it.
+        # Refused, with the source and the identity unchanged: another chart, values file, value or post-render.
         changes = {
             "postRenderers": lambda s: s.update(postRenderers=[{"kustomize": {"patches": [{"patch": "x"}]}}]),
             "valuesFrom": lambda s: s.update(valuesFrom=[{"kind": "Secret", "name": "nibe-auth"}]),
@@ -1051,7 +1137,8 @@ class NamespaceFence(unittest.TestCase):
                 self.assertIn(pin, verdicts(hr, FLUX).get("nibe-helmrelease-scope", []))
 
     def test_only_flux_unit_nibe_writes_the_helmrelease(self):
-        alone = "HelmReleases in nibe come from Flux's unit nibe (kubernetes/apps/nibe) alone. Suspending one is allowed."
+        alone = ("HelmReleases in nibe come from Flux's unit nibe (kubernetes/apps/nibe) alone. Anybody else may only "
+                 "suspend one (spec.suspend: true); clearing it is the unit's.")
         for hr, user in ((helmrelease("other"), FLUX), (helmrelease("nibe-operator"), FLUX), (helmrelease(None), FLUX),
                          (helmrelease(None), "admin"), (helmrelease(), "admin"), (helmrelease(), HELM), (helmrelease(), CHART)):
             with self.subTest(user=user, labels=hr["metadata"].get("labels")):
@@ -1059,6 +1146,23 @@ class NamespaceFence(unittest.TestCase):
         old, new = helmrelease(), helmrelease()
         new["spec"]["interval"] = "1m"
         self.assertEqual(verdicts(new, "admin", "UPDATE", old), {"nibe-helmrelease-scope": [alone]})
+        # Outside the unit, suspend is set and never cleared: true to false, and true to absent, are refused.
+        suspended = helmrelease()
+        suspended["spec"]["suspend"] = True
+        for after in (False, None):
+            resumed = helmrelease()
+            if after is not None:
+                resumed["spec"]["suspend"] = after
+            for user in ("admin", HELM, CHART, FLUX + "-x"):
+                with self.subTest(after=after, user=user):
+                    self.assertEqual(verdicts(resumed, user, "UPDATE", suspended), {"nibe-helmrelease-scope": [alone]})
+            with self.subTest(after=after, unit="other"):
+                other = from_unit(resumed, "other")
+                self.assertEqual(verdicts(other, FLUX, "UPDATE", from_unit(suspended, "other")),
+                                 {"nibe-helmrelease-scope": [alone]})
+        both = copy.deepcopy(suspended)  # setting it does not carry another change
+        both["spec"]["interval"] = "1m"
+        self.assertEqual(verdicts(both, "admin", "UPDATE", helmrelease()), {"nibe-helmrelease-scope": [alone]})
 
     def test_the_rendered_chart_passes_every_fence(self):
         for obj in chart_objects():
@@ -1095,15 +1199,15 @@ class NamespaceFence(unittest.TestCase):
         self.assertEqual(verdicts(from_unit(helmrelease(None), "nibe"), FLUX), {})
 
     def test_no_workload_but_the_charts(self):
-        # Codex, major 2: a foreign Flux manifest starts a Deployment as `nibe`, automount off, with nibe-auth and the
-        # volume. The identity guards admit it; the fence does not.
-        thief = {**CHART_POD, "containers": [{"name": "t", "image": "registry.chifor.me/nibe/nibe:v0.1.0",
+        # Refused: a Deployment from any writer but the chart, whatever its account, image or mounts. The identity
+        # guards admit one as `nibe` with automount off; the fence does not.
+        foreign = {**CHART_POD, "containers": [{"name": "t", "image": "registry.chifor.me/nibe/nibe:v0.1.0",
                                               "command": ["sh", "-c", "env"],
                                               "envFrom": [{"secretRef": {"name": "nibe-auth"}}]}]}
         who = ("The one workload in nibe is Deployment nibe, from the chart (helm-controller as nibe-helm). Its ReplicaSets "
                "and Pods come only from the controllers of Kubernetes.")
         for unit in ("other", "nibe-operator", "nibe"):
-            self.assertEqual(verdicts(from_unit(workload("Deployment", thief, "t"), unit), FLUX),
+            self.assertEqual(verdicts(from_unit(workload("Deployment", foreign, "t"), unit), FLUX),
                              {"nibe-fence-workloads": [who]}, unit)
         for obj, user in ((workload("Deployment", CHART_POD, "nibe"), "admin"),
                           (workload("Deployment", CHART_POD, "nibe"), HELM),
@@ -1135,7 +1239,7 @@ class NamespaceFence(unittest.TestCase):
                 self.assertEqual(verdicts(workload(kind, spec, name), user), {"nibe-fence-workloads": [image]}, kind)
 
     def test_no_binding_but_the_appliers(self):
-        # Codex, major 2: a foreign Flux manifest binds nibe-helm-applier to another account.
+        # Refused: a binding of nibe-helm-applier from any unit but nibe-operator, or to any subject but nibe-helm.
         rb = from_unit(one(OPS / "helm-applier-rbac.yaml", "RoleBinding", "nibe-helm-applier"), "nibe-operator")
         another = {"kind": "ServiceAccount", "name": "default", "namespace": "nibe"}
         cases = {"a second subject": lambda b: b["subjects"].append(another),
@@ -1159,8 +1263,8 @@ class NamespaceFence(unittest.TestCase):
         self.assertIn("nibe-fence-objects", verdicts(thing("Role", "x", rules=[]), CHART))
 
     def test_no_token_for_anybody_but_a_kubelet(self):
-        # Codex, major 2: whoever holds `create serviceaccounts/token` mints nibe-helm a token, and keeps it in a
-        # Secret. Neither gets in.
+        # Refused: a TokenRequest for nibe-helm from anybody, for another account of nibe from anybody but a kubelet
+        # for a pod, and a Secret that would hold a token.
         tokens = ("A token of a ServiceAccount of nibe goes only to a kubelet, for a pod. nibe-helm's goes to nobody: "
                   "helm-controller impersonates it and needs none.")
         pod = {"spec": {"audiences": ["https://kubernetes.default.svc"], "boundObjectRef": {"kind": "Pod", "name": "p"}}}
@@ -1254,6 +1358,218 @@ class NamespaceFence(unittest.TestCase):
         self.assertEqual(rules, want)
         for op, g, r in sorted(want):
             self.assertIn("nibe-fence-never", verdicts(thing("X", "x"), "admin", op, resource=(g, r)), (op, r))
+
+
+CNPS = ("nibe-ingress-edge-proxy-only", "nibe-oidc-egress")
+
+
+class FenceDeletes(unittest.TestCase):
+    """The two CiliumNetworkPolicies are deleted by their unit's prune or with the namespace, by nobody else."""
+
+    def test_only_the_unit_or_the_namespace_controller_deletes_them(self):
+        gone = ("The CiliumNetworkPolicies in nibe are deleted only by Flux's unit nibe-operator (its prune) or by the "
+                "namespace controller, when the namespace itself is deleted.")
+        for name in CNPS:
+            (f,) = [f for f in OPS.glob("*.yaml") if any(d["kind"] == "CiliumNetworkPolicy" and
+                                                           d["metadata"]["name"] == name for d in docs(f))]
+            live = from_unit(one(f, "CiliumNetworkPolicy", name), "nibe-operator")
+            with self.subTest(name):
+                self.assertEqual(verdicts(None, FLUX, "DELETE", live), {})  # Flux's prune
+                self.assertEqual(verdicts(None, KCM + "namespace-controller", "DELETE", live), {})
+                self.assertEqual(verdicts(None, KCM + "namespace-controller", "DELETE",
+                                          one(f, "CiliumNetworkPolicy", name)), {})
+                for user, old in (("admin", live), (HELM, live), (CHART, live), (KCM + "generic-garbage-collector", live),
+                                  (FLUX, from_unit(live, "other")), (FLUX, one(f, "CiliumNetworkPolicy", name))):
+                    self.assertEqual(verdicts(None, user, "DELETE", old), {"nibe-fence-deletes": [gone]}, user)
+                # Creating and changing them is nibe-fence-objects' matter, not this policy's.
+                self.assertNotIn("nibe-fence-deletes", verdicts(live, "admin"))
+                self.assertNotIn("nibe-fence-deletes", verdicts(live, "admin", "UPDATE", live))
+
+    def test_it_matches_deletes_of_the_policies_alone(self):
+        spec = one(GUARDS, "ValidatingAdmissionPolicy", "nibe-fence-deletes")["spec"]
+        self.assertEqual(spec["matchConstraints"]["resourceRules"], [
+            {"apiGroups": ["cilium.io"], "apiVersions": ["*"], "operations": ["DELETE"],
+             "resources": ["ciliumnetworkpolicies"]}])
+        for kind in ("Secret", "RoleBinding", "NetworkPolicy"):
+            self.assertEqual(verdicts(None, "admin", "DELETE", thing(kind, "x")), {}, kind)
+
+
+PROBES = ("livenessProbe", "readinessProbe", "startupProbe")
+HOOKS = ("postStart", "preStop")
+
+
+def with_handler(kind, place, action, host, init=False):
+    """`kind` whose one container (or one sidecar init container) has the handler `place` (a probe or a lifecycle hook)
+    with an `action` (httpGet or tcpSocket) to `host` (None: no host field)."""
+    handler = {action: {"port": 8443, **({"path": "/"} if action == "httpGet" else {}),
+                        **({} if host is None else {"host": host})}}
+    container = {"name": "c", "image": "example/x:1"}
+    if place in HOOKS:
+        container["lifecycle"] = {place: handler}
+    else:
+        container[place] = handler
+    spec = {"containers": [{"name": "main", "image": "example/x:1"}]}
+    if init:
+        spec["initContainers"] = [{**container, "restartPolicy": "Always"}]
+    else:
+        spec["containers"].append(container)
+    return workload(kind, spec)
+
+
+class HeatPumpProbeHosts(unittest.TestCase):
+    """The kubelet's probes and lifecycle hooks, in every namespace: a host is unset, localhost or an IP address, and
+    never the heat pump's (the CIDR of heat-pump-egress.yaml)."""
+
+    hosts = "The host of a probe or lifecycle hook (httpGet, tcpSocket) is unset, localhost or an IP address, and never "
+    hosts += "192.168.30.250, the heat pump (infrastructure/nibe-operator/heat-pump-egress.yaml)."
+
+    def verdict(self, obj, namespace="default", op="CREATE", old=None):
+        return verdicts(obj, "admin", op, old, namespace=namespace).get("nibe-heat-pump-probe-hosts", [])
+
+    def test_the_evaluator_knows_lists_and_the_ip_library(self):
+        def ev(expr):
+            return cel(_Cel(expr).tree, {})
+
+        self.assertEqual(ev("[1] + [2, 3]"), [1, 2, 3])
+        self.assertEqual(ev("['a', 'b'].filter(x, x == 'b')"), ["b"])
+        self.assertEqual(ev("['a', 'b'].map(x, x + '!')"), ["a!", "b!"])
+        self.assertIs(ev("isIP('192.168.30.250')"), True)
+        self.assertIs(ev("isIP('::1')"), True)
+        for host in ("::ffff:192.168.30.250", "192.168.030.250", "fe80::1%eth0", "localhost", "", "1.2.3.4."):
+            self.assertIs(ev("isIP('%s')" % host), False, host)
+        self.assertIs(ev("cidr('192.168.30.250/32').containsIP(ip('192.168.30.250'))"), True)
+        self.assertIs(ev("cidr('192.168.30.250/32').containsIP('192.168.30.250')"), True)
+        self.assertIs(ev("cidr('192.168.30.250/32').containsIP(ip('192.168.30.251'))"), False)
+        self.assertIs(ev("cidr('192.168.30.250/32').containsIP(ip('::1'))"), False)
+        for bad in ("ip('localhost')", "ip('::ffff:1.2.3.4')", "cidr('10.0.0.1/8')", "[1] + 'a'", "isIP(1)"):
+            with self.assertRaises(_CEL_ERRORS, msg=bad):
+                ev(bad)
+        self.assertIs(ev("isIP('x') && ip('x') == ip('x')"), False)  # && decides before the error
+
+    def test_the_cidr_is_the_egress_deny(self):
+        spec = one(GUARDS, "ValidatingAdmissionPolicy", "nibe-heat-pump-probe-hosts")["spec"]
+        (cidr,) = [v["expression"] for v in spec["variables"] if v["name"] == "heatPump"]
+        deny = one(OPS / "heat-pump-egress.yaml", "CiliumClusterwideNetworkPolicy")["spec"]["egressDeny"]
+        self.assertEqual(cidr, "cidr('%s')" % deny[0]["toCIDR"][0])
+        self.assertEqual(deny[0]["toCIDR"][0], HEAT_PUMP + "/32")
+        self.assertEqual(CHART_NETPOL["egress"][1]["to"], [{"ipBlock": {"cidr": HEAT_PUMP + "/32"}}])
+
+    def test_it_holds_every_namespace_and_every_pod_kind(self):
+        spec = one(GUARDS, "ValidatingAdmissionPolicy", "nibe-heat-pump-probe-hosts")["spec"]
+        self.assertNotIn("namespaceSelector", spec["matchConstraints"])
+        self.assertEqual(one(GUARDS, "ValidatingAdmissionPolicyBinding", "nibe-heat-pump-probe-hosts")["spec"],
+                         {"policyName": "nibe-heat-pump-probe-hosts", "validationActions": ["Deny"]})
+        matched = {(g, r) for rule in spec["matchConstraints"]["resourceRules"] for g in rule["apiGroups"]
+                   for r in rule["resources"] if rule["operations"] == ["CREATE", "UPDATE"]}
+        self.assertEqual(matched, {RESOURCE[k] for k in POD_KINDS})
+
+    def test_the_heat_pump_is_refused_everywhere(self):
+        refused = [HEAT_PUMP, "::ffff:" + HEAT_PUMP, "::ffff:c0a8:1efa", "192.168.030.250", HEAT_PUMP + ".",
+                   "heat-pump.lan", "LOCALHOST", "localhost.", " " + HEAT_PUMP, "fe80::1%eth0"]
+        for host in refused:
+            for kind in POD_KINDS:
+                for place in PROBES + HOOKS:
+                    for action in ("httpGet", "tcpSocket"):
+                        for namespace in ("default", "kube-system", "nibe"):
+                            with self.subTest(host=host, kind=kind, place=place, action=action, ns=namespace):
+                                self.assertEqual(self.verdict(with_handler(kind, place, action, host), namespace),
+                                                 [self.hosts])
+            with self.subTest(host=host, init=True):
+                self.assertEqual(self.verdict(with_handler("Pod", "startupProbe", "httpGet", host, init=True)),
+                                 [self.hosts])
+
+    def test_other_hosts_pass(self):
+        admitted = [None, "", "localhost", "127.0.0.1", "::1", "10.0.0.7", "192.168.30.251", "192.168.30.249",
+                    "192.168.2.47"]
+        for host in admitted:
+            for kind in POD_KINDS:
+                for place in PROBES + HOOKS:
+                    for action in ("httpGet", "tcpSocket"):
+                        with self.subTest(host=host, kind=kind, place=place, action=action):
+                            self.assertEqual(self.verdict(with_handler(kind, place, action, host)), [])
+        # a probe with no host at all: exec and grpc (the latter always dials the pod's own address)
+        for handler in ({"exec": {"command": ["true"]}}, {"grpc": {"port": 9090}}):
+            pod = workload("Pod", {"containers": [{"name": "c", "image": "x", "livenessProbe": handler}]})
+            self.assertEqual(self.verdict(pod), [], handler)
+
+    def test_what_runs_today_passes(self):
+        # The hosts the live cluster's pods and workloads name (read 2027-01-01: 97 handlers, all 127.0.0.1 or
+        # localhost, in cilium, cilium-envoy, cilium-operator, csi-nfs and metallb-speaker), and the chart's pod.
+        cilium = {"containers": [{"name": "cilium-agent", "image": "x",
+                                  "livenessProbe": {"httpGet": {"host": "127.0.0.1", "path": "/healthz", "port": 9879}},
+                                  "startupProbe": {"httpGet": {"host": "127.0.0.1", "path": "/healthz", "port": 9879}}}],
+                  "initContainers": [{"name": "init", "image": "x"}], "hostNetwork": True}
+        nfs = {"containers": [{"name": "nfs", "image": "x",
+                               "livenessProbe": {"httpGet": {"host": "localhost", "path": "/healthz", "port": 29653}}}]}
+        for kind, spec, namespace in (("DaemonSet", cilium, "kube-system"), ("Deployment", nfs, "kube-system"),
+                                      ("Deployment", CHART_POD, "nibe"), ("Pod", CHART_POD, "nibe")):
+            with self.subTest(kind=kind, namespace=namespace):
+                self.assertEqual(self.verdict(workload(kind, spec), namespace), [])
+        old = workload("Pod", CHART_POD)
+        self.assertEqual(self.verdict(old, "nibe", "UPDATE", old), [])
+
+    def test_a_chart_pod_with_the_heat_pump_in_a_probe_is_refused_in_nibe_too(self):
+        pod = copy.deepcopy(CHART_POD)
+        pod["containers"][0]["readinessProbe"]["httpGet"]["host"] = HEAT_PUMP
+        self.assertEqual(verdicts(workload("Deployment", pod, "nibe"), CHART),
+                         {"nibe-heat-pump-probe-hosts": [self.hosts]})
+
+
+VELERO = ROOT / "kubernetes/apps/backup/velero/helmrelease.yaml"
+
+
+def nibe_auth_declarations(root=ROOT / "kubernetes/apps"):
+    """(file, document) for every Secret nibe-auth that a manifest under `root` declares."""
+    found = []
+    for path in sorted(root.rglob("*.y*ml")):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "nibe-auth" not in text:
+            continue
+        try:
+            documents = list(yaml.safe_load_all(text))
+        except yaml.YAMLError:
+            continue
+        found += [(path, d) for d in documents if isinstance(d, dict) and d.get("kind") == "Secret"
+                  and (d.get("metadata") or {}).get("name") == "nibe-auth"]
+    return found
+
+
+def unlabelled(found):
+    """The files among `found` whose nibe-auth does not carry velero.io/exclude-from-backup: "true"."""
+    return [str(path) for path, d in found
+            if ((d.get("metadata") or {}).get("labels") or {}).get("velero.io/exclude-from-backup") != "true"]
+
+
+class Backups(unittest.TestCase):
+    """Velero's nightly schedules take namespace nibe with filesystem backup: the volume is in them, nibe-auth is not
+    (its own label). kubernetes/apps/nibe-bootstrap/kustomization.yaml says where the label goes."""
+
+    def test_nibe_auth_carries_the_exclusion_label(self):
+        self.assertEqual(unlabelled(nibe_auth_declarations()), [])
+        bare = {"kind": "Secret", "metadata": {"name": "nibe-auth", "namespace": "nibe"}}
+        other = copy.deepcopy(bare)
+        other["metadata"]["labels"] = {"velero.io/exclude-from-backup": "false"}
+        good = copy.deepcopy(bare)
+        good["metadata"]["labels"] = {"velero.io/exclude-from-backup": "true"}
+        self.assertEqual(unlabelled([("bare", bare), ("other", other), ("good", good)]), ["bare", "other"])
+
+    def test_nibe_git_auth_runs_only_with_nibe_auth_declared(self):
+        unit = one(CLUSTER / "nibe-git-auth.yaml", "Kustomization", "nibe-git-auth")
+        listed = one(BOOTSTRAP / "kustomization.yaml", "Kustomization").get("resources") or []
+        declared = [path for path, _ in nibe_auth_declarations(BOOTSTRAP) if path.name in listed]
+        if unit["spec"].get("suspend") is not True:
+            self.assertTrue(declared, "nibe-git-auth runs, so kubernetes/apps/nibe-bootstrap lists nibe-auth")
+        text = (BOOTSTRAP / "kustomization.yaml").read_text(encoding="utf-8")
+        self.assertIn('velero.io/exclude-from-backup: "true"', text)
+
+    def test_the_volume_is_in_the_nightly_backups(self):
+        schedules = one(VELERO, "HelmRelease")["spec"]["values"]["schedules"]
+        nightly = [s["template"] for s in schedules.values() if not s.get("disabled")
+                   and "*" in s["template"].get("includedNamespaces", [])]
+        self.assertGreaterEqual(len(nightly), 2)
+        for template in nightly:
+            self.assertIs(template.get("defaultVolumesToFsBackup"), True)
+            self.assertFalse([p for p in template.get("excludedNamespaces", []) if fnmatch.fnmatchcase("nibe", p)])
 
 
 if __name__ == "__main__":

@@ -15,6 +15,12 @@ kind: Kustomization
 #                               realm-nibe.json in that kustomization's realm generator), NIBE_SESSION_SECRET and
 #                               NIBE_SETTINGS_ENCRYPTION_KEY (its own value: without it the app derives the key that
 #                               encrypts the heat-pump credential on its volume from the session secret, so rotating
-#                               sessions would lose that credential).
+#                               sessions would lose that credential). Its metadata carries the label
+#                               velero.io/exclude-from-backup: "true", so Velero leaves it out of every backup.
 # and lists both under `resources`.
+#
+# THE LABEL GOES INTO nibe-auth.sops.yaml ITSELF, before it is encrypted, not into a kustomize patch or `labels` here:
+# SOPS leaves metadata in plain text but its MAC covers it, so a label added after encryption fails decryption.
+# scripts/tests/test_nibe_manifests.py (Backups) refuses a nibe-auth without the label, and a running nibe-git-auth
+# without a nibe-auth.
 resources: []

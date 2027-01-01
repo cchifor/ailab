@@ -6,7 +6,9 @@ resources:
   - namespace.yaml # nibe, Pod Security restricted, prune disabled (the history volume lives here)
   - quota.yaml # LimitRange + ResourceQuota, no LoadBalancer/NodePort Services
   - helm-applier-rbac.yaml # nibe/nibe-helm, the identity helm-controller installs the chart as
-  - admission-guards.yaml # the namespace's fence (ADR 0052): one writer per object, the HelmRelease to the letter, no exec
+  # admission-guards.yaml: the namespace's fence (ADR 0052): one writer per object, the HelmRelease to the letter, no
+  # exec; and, cluster-wide, no probe or lifecycle hook with the heat pump as its host
+  - admission-guards.yaml
   - ingress-edge-proxy-only.yaml # defence in depth: the nibe pods admit the edge proxy (and the kubelet) and nothing else
   - oidc-egress.yaml # the nibe pods may reach https://id.chifor.me (realm nibe's back-channel), through Cloudflare
   - heat-pump-egress.yaml # cluster-wide: no namespace but nibe may send to the heat pump

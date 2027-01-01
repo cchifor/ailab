@@ -1,0 +1,48 @@
+# nibe: backups, restore and a suspended release
+
+The NIBE heat-pump app at nibe.chifor.me: Flux units `nibe-operator`, `nibe-git-auth` and `nibe`
+(`kubernetes/apps/clusters/ai/nibe*.yaml`), the namespace's guards in
+`kubernetes/apps/infrastructure/nibe-operator/admission-guards.yaml`.
+
+## What the backups hold
+
+Both nightly Velero schedules (`kubernetes/apps/backup/velero/helmrelease.yaml`) take namespace `nibe` with filesystem
+backup:
+
+- **In them:** the volume `nibe-data` (the app's history and its settings, where the heat pump's credential is kept
+  encrypted with `NIBE_SETTINGS_ENCRYPTION_KEY`) and the namespace's objects.
+- **Not in them:** the Secret `nibe-auth` (`NIBE_SETTINGS_ENCRYPTION_KEY`, `NIBE_SESSION_SECRET`,
+  `NIBE_OIDC_CLIENT_SECRET`). It carries `velero.io/exclude-from-backup: "true"`, set in
+  `kubernetes/apps/nibe-bootstrap/nibe-auth.sops.yaml` before encryption. `scripts/tests/test_nibe_manifests.py`
+  (`Backups`) refuses a `nibe-auth` without it. Flux's unit `nibe-git-auth` applies it from git.
+
+## After a restore
+
+- While `nibe-auth` in git is unchanged, the restored volume's credential opens with the key Flux applies. Nothing to do.
+- If `NIBE_SETTINGS_ENCRYPTION_KEY` was changed since the backup, or the restore goes to a cluster without this repo's
+  `nibe-auth`, the restored credential cannot be read: the owner enters the heat pump's password again in the app's
+  settings.
+
+## Restoring into nibe (break-glass)
+
+`nibe-helmrelease-scope`, `nibe-fence-workloads` and `nibe-fence-objects` admit only the writers they name, and
+`velero-server` is not one of them; `nibe-fence-workloads` also refuses the helper container that Velero adds to a pod
+whose volume it restores. So a restore lifts those three bindings for its duration:
+
+```sh
+K="kubectl --context admin@ai"
+flux --context admin@ai suspend kustomization nibe-operator     # so Flux does not apply the bindings mid-restore
+$K delete validatingadmissionpolicybinding nibe-helmrelease-scope nibe-fence-workloads nibe-fence-objects
+velero restore create --from-backup <backup> --include-namespaces nibe
+velero restore describe <restore>                                # wait for Completed
+flux --context admin@ai resume kustomization nibe-operator      # applies the three bindings again
+$K get validatingadmissionpolicybinding -l app.kubernetes.io/part-of=nibe   # 10 bindings
+```
+
+The other bindings stay, among them `nibe-heat-pump-probe-hosts`, which holds every namespace.
+
+## A HelmRelease suspended by hand
+
+Outside Flux's unit `nibe`, the HelmRelease `nibe/nibe` can be suspended (`flux suspend helmrelease nibe -n nibe`) and
+not resumed: `nibe-helmrelease-scope` refuses clearing `spec.suspend`. To resume it, merge a PR that sets
+`spec.suspend: false` in `kubernetes/apps/nibe/helmrelease.yaml`; the unit's server-side apply takes the field over.
