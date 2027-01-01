@@ -1031,19 +1031,20 @@ class ImageAge(unittest.TestCase):
             self.assertEqual(unknown["expr"].count(part), 1, part)
 
     def test_a_template_that_is_not_replaced_is_told_from_the_next_one(self):
-        """For one image only. It goes by the label that the driver writes: `none` for the template of before, a day for the next one. A build
-        that runs or has failed leaves the label as it is, because what it writes then names no day."""
-        rule = self.rules[self.NOT_REPLACED]
+        """For one image only. It goes by the label that the driver writes: `none` for the template of before, a day for the next one, and
+        nothing else counts as one. What the driver writes for a build that runs or has failed does not have this label."""
+        rule, day = self.rules[self.NOT_REPLACED], "20[0-9]{2}-[0-9]{2}-[0-9]{2}"
         label, where = job.exported(job.IMAGE_PACKAGES), f'namespace="{NAMESPACE}", configmap="{JOBS["build"]["configmap"]}"'
-        self.assertEqual(rule["expr"].split(), f'absent( kube_configmap_labels{{{where}, {label}=~"20.+"}} )'.split())
+        self.assertEqual(rule["expr"].split(), f'absent( kube_configmap_labels{{{where}, {label}=~"{day}"}} )'.split())
         self.assertEqual(rule["for"], "24h")
         address = "https://cloud-images.ubuntu.com/releases/noble/release-20261213/x.img"
         before, after = (job.image_days({"image_url": address, "apt_snapshot": time_})[job.IMAGE_PACKAGES] for time_ in ("none", "20261231T235959Z"))
         self.assertEqual((before, after), ("none", "2026-12-31"))
-        self.assertEqual([bool(re.fullmatch("20.+", word)) for word in (before, after, "unknown")], [False, True, False])
+        self.assertEqual([word for word in (before, after, "unknown", "2026", "20-invalid") if re.fullmatch(day, word)], [after])
         for state in ("building", "failed"):
             self.assertNotIn(job.IMAGE_PACKAGES, job.image_labels(state, "relay-agent-host-7"))
-        for word in ("sets `protection` under `template` of kubernetes/infra/relay-agent-identity/site.yaml back to true", "To do: "):
+        for word in ("When the request relay-vm/image-7-a-way-free was merged and its plan applied, ", "When that plan was not applied, ",
+                     "sets `protection` under `template` of kubernetes/infra/relay-agent-identity/site.yaml back to true"):
             self.assertEqual(rule["annotations"]["description"].count(word), 1)
 
     def test_all_are_warnings_that_flux_applies_and_the_fixtures_fire(self):

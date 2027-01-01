@@ -30,9 +30,15 @@
 # approval, only the new image.
 #   - It goes by the day of the packages: `none` for the template of before, a day for every one after it, because the next image is the
 #     first with a state of Ubuntu's archives. The label stays at `none` while the new image is built and when its build has failed.
-#   - No word is not "replaced": without the label, without the ConfigMap or without kube-state-metrics the hours run on.
+#   - No word is not "replaced", and neither is a word that is no day: without the label, without the ConfigMap or without
+#     kube-state-metrics the hours run on. So when the new image is there and its label is gone for 24 hours, the alert comes as well. That
+#     is known, and its text then names the CronJob whose last run to read.
 #   - It goes by the image alone. So it also comes when the protection was not off at all, and it goes on when the protection came back
 #     without a new image.
+#   - What holds the 24 hours: the state of `for`, which Prometheus keeps on its own volume (`storageSpec` in kube-prometheus-stack.yaml).
+#     It takes it up again after a stop of up to one hour; that is its default, and nothing here changes it. After a longer stop, or when
+#     the group or the alert gets another name, the hours begin again. So the time of the merge is on the operator's sheet too: this alert
+#     is the second hold and not the only one.
 # After the trial on the new image an ordinary request of relay#1051 takes it out again: the second group, its fixtures, its case in
 # alertmanager-routes.test.txt, its test, and the words on it here, in kustomization.yaml and in the runbook.
 apiVersion: monitoring.coreos.com/v1
@@ -94,11 +100,11 @@ spec:
         - alert: RelayAgentVmTemplateNotReplaced
           expr: |
             absent(
-              kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_packages=~"20.+"}
+              kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_packages=~"20[0-9]{2}-[0-9]{2}-[0-9]{2}"}
             )
           for: 24h
           labels:
             severity: warning
           annotations:
             summary: "The agent VMs' template may be without its protection: after 24 hours the new image that it was taken off for is not there. Nothing to do at night. By day: bring the protection back."
-            description: "For 24 hours ConfigMap {{ $labels.configmap }} has not named a new image, or nothing says what it names. Since the request relay-vm/image-7-a-way-free was merged and its plan applied, the template is without its protection. To do: a pull request that sets `protection` under `template` of kubernetes/infra/relay-agent-identity/site.yaml back to true, and then the approval of its plan, as in docs/runbooks/relay-agent-vm-image.md \"A new image of the same relay release\". When that line says true already, the approval is missing, or the build of the new image has not ended: read the plan that waits and the last run of the CronJob relay-agent-vm-image-build. This alert goes by the image alone: when the protection is back without a new image, take the alert out."
+            description: "For 24 hours ConfigMap {{ $labels.configmap }} has not named a new image, or nothing says what it names. When the request relay-vm/image-7-a-way-free was merged and its plan applied, the template is without its protection. To do then: a pull request that sets `protection` under `template` of kubernetes/infra/relay-agent-identity/site.yaml back to true, and then the approval of its plan, as in docs/runbooks/relay-agent-vm-image.md \"A new image of the same relay release\". When that plan was not applied, there is nothing to bring back: where the line says false, an ordinary pull request sets it back to true. When that line says true already, the approval is missing, or the build of the new image has not ended: read the plan that waits and the last run of the CronJob relay-agent-vm-image-build. This alert goes by the image alone: when the protection is back without a new image, take the alert out."

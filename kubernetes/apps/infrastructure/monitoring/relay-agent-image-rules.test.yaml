@@ -316,7 +316,7 @@ tests:
             exp_labels: { severity: warning, namespace: relay-agent-vm, configmap: relay-agent-vm-image }
             exp_annotations:
               summary: "The agent VMs' template may be without its protection: after 24 hours the new image that it was taken off for is not there. Nothing to do at night. By day: bring the protection back."
-              description: "For 24 hours ConfigMap relay-agent-vm-image has not named a new image, or nothing says what it names. Since the request relay-vm/image-7-a-way-free was merged and its plan applied, the template is without its protection. To do: a pull request that sets `protection` under `template` of kubernetes/infra/relay-agent-identity/site.yaml back to true, and then the approval of its plan, as in docs/runbooks/relay-agent-vm-image.md \"A new image of the same relay release\". When that line says true already, the approval is missing, or the build of the new image has not ended: read the plan that waits and the last run of the CronJob relay-agent-vm-image-build. This alert goes by the image alone: when the protection is back without a new image, take the alert out."
+              description: "For 24 hours ConfigMap relay-agent-vm-image has not named a new image, or nothing says what it names. When the request relay-vm/image-7-a-way-free was merged and its plan applied, the template is without its protection. To do then: a pull request that sets `protection` under `template` of kubernetes/infra/relay-agent-identity/site.yaml back to true, and then the approval of its plan, as in docs/runbooks/relay-agent-vm-image.md \"A new image of the same relay release\". When that plan was not applied, there is nothing to bring back: where the line says false, an ordinary pull request sets it back to true. When that line says true already, the approval is missing, or the build of the new image has not ended: read the plan that waits and the last run of the CronJob relay-agent-vm-image-build. This alert goes by the image alone: when the protection is back without a new image, take the alert out."
       # 25h is after the failed build; 31h is in the second one.
       - { eval_time: 25h, alertname: RelayAgentVmTemplateNotReplaced, exp_alerts: [*not_replaced] }
       - { eval_time: 31h, alertname: RelayAgentVmTemplateNotReplaced, exp_alerts: [*not_replaced] }
@@ -339,8 +339,8 @@ tests:
       - { eval_time: 27h, alertname: RelayAgentVmTemplateNotReplaced, exp_alerts: [] }
       - { eval_time: 3d, alertname: RelayAgentVmTemplateNotReplaced, exp_alerts: [] }
 
-  # No word is not "replaced", and it does not stop the clock either: no label for a while, `unknown`, and then no series at all. What
-  # another ConfigMap says, or one elsewhere, is no answer.
+  # No word is not "replaced", and it does not stop the clock either: no label for a while, `unknown`, two words that begin like a day and
+  # are none, and then no series at all. What another ConfigMap says, or one elsewhere, is no answer.
   - interval: 5m
     name: nothing says what the template is made of
     input_series:
@@ -348,6 +348,10 @@ tests:
         values: "1x35 stale"
       - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_packages="unknown"}'
         values: "_x36 1x35 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_packages="2026"}'
+        values: "_x72 1x35 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_packages="20-invalid"}'
+        values: "_x108 1x35 stale"
       - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="another", label_relay_agent_jobs_image_packages="2026-12-31"}'
         values: "1x400"
       - series: 'kube_configmap_labels{namespace="elsewhere", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_packages="2026-12-31"}'
@@ -356,3 +360,17 @@ tests:
       - { eval_time: 23h55m, alertname: RelayAgentVmTemplateNotReplaced, exp_alerts: [] }
       - { eval_time: 24h, alertname: RelayAgentVmTemplateNotReplaced, exp_alerts: [*not_replaced] }
       - { eval_time: 33h, alertname: RelayAgentVmTemplateNotReplaced, exp_alerts: [*not_replaced] }
+
+  # Known, and as long as the alert is there: the new image is there, and at 12h its label goes and no run writes it again. 24 hours later
+  # the alert comes, although the template was replaced.
+  - interval: 5m
+    name: the new image is there, and then nothing says so for a day
+    input_series:
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_packages="2026-12-31"}'
+        values: "1x143 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image"}'
+        values: "_x144 1x400"
+    alert_rule_test:
+      - { eval_time: 24h, alertname: RelayAgentVmTemplateNotReplaced, exp_alerts: [] }
+      - { eval_time: 35h55m, alertname: RelayAgentVmTemplateNotReplaced, exp_alerts: [] }
+      - { eval_time: 36h, alertname: RelayAgentVmTemplateNotReplaced, exp_alerts: [*not_replaced] }
