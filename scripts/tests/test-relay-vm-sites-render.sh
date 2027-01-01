@@ -121,9 +121,12 @@ def load(name):
 
 
 def without_hash(documents, name):
-    """DOCUMENTS with the one ConfigMap NAME-<hash> as NAME, in itself and in what mounts it."""
-    (hashed,) = [key[2] for key in documents if key[0] == "ConfigMap" and key[2].startswith(f"{name}-")]
-    return by_name(json.loads(json.dumps(list(documents.values())).replace(f'"{hashed}"', f'"{name}"')))
+    """DOCUMENTS with the one ConfigMap NAME-<hash> as NAME, in itself and in the one pod that mounts it. That pod has to mount it by the name that
+    it has: one that is left at NAME would look right afterwards."""
+    found = [key[2] for key in documents if key[:2] == ("ConfigMap", "relay-vm-agent") and key[2].startswith(f"{name}-")]
+    text = json.dumps(list(documents.values()))
+    assert [text.count(f'"{one}"') for one in (*found, name)] == [2, 0], f"{name}: the agent's namespace has {found}, and a pod mounts another one"
+    return by_name(json.loads(text.replace(f'"{found[0]}"', f'"{name}"')))
 
 
 def pod(documents):

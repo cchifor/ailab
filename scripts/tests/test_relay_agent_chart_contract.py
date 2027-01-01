@@ -110,6 +110,13 @@ class TheManifestsAreTheCharts(unittest.TestCase):
             with self.subTest(new=new), mock.patch.object(runtime, "text_of", lambda root, one, rel=rel, text=text.replace(old, new), real=runtime.text_of: (
                     text if one == rel else real(root, one))):
                 self.assertEqual([line.split(": ")[0] for line in tool.differences(self.chart, tool.estate(ROOT))], paths)
+        # A key that comes from somewhere else than `files`, or a member of the ConfigMap itself, is not overlooked.
+        text = runtime.text_of(ROOT, sites)
+        for more, said in (("  literals: [a=b]\n", "literals"), ("  envs: [x.env]\n", "envs"), ("  options:\n    immutable: true\n", "options.immutable")):
+            new = text.replace("  options:\n" if said.startswith("options") else "  files:\n", more + ("" if said.startswith("options") else "  files:\n"))
+            with self.subTest(more=more), self.assertRaisesRegex(tool.Problem, f"generated with `{said}`"), mock.patch.object(
+                    runtime, "text_of", lambda root, one, new=new, real=runtime.text_of: new if one == sites else real(root, one)):
+                tool.estate(ROOT)
 
     def test_the_file_holds_digests_and_nothing_else_of_relay(self):
         """This repository is mirrored in public. A part's name is one that the manifests here have too, or a row of DELIBERATE."""
@@ -330,6 +337,29 @@ class TheInstallersObjects(unittest.TestCase):
             tool.applied(bundle)
         self.assertEqual(self.found(bundle, given=[runtime.KEY_SECRET.format("0123456789ab")]), [])
 
+    def test_a_word_that_stands_for_something_is_refused_in_an_object(self):
+        """It would look like what it stands for: an object that says it and one where it was put in have the same digest."""
+        text = json.dumps(tool.measure.agent_objects())
+        start = re.search(r'read-at-start": "[0-9a-f]{64}"', text)[0]
+        for old, new in (('"namespace": "relay-89abcdef-control"', '"namespace": "relay-N-control"'), ("config-5tm4gc4m6m", "config-N"),
+                         ("installation-key-0123456789ab", "installation-key-N"), (start, 'read-at-start": "N"'),
+                         (json.dumps(tool.guards.release_images(tool.measure.read)[0]), json.dumps(tool.THE_RELEASES))):
+            with self.subTest(new=new), self.assertRaisesRegex(tool.Problem, "stands for something else here"):
+                tool.applied(self.again((old, new)))
+        documents = self.again()
+        policies = [d for d in documents if d["kind"] == "NetworkPolicy" and d["spec"].get("egress")]
+        policies[0]["spec"]["egress"] = tool.THE_SITES
+        with self.assertRaisesRegex(tool.Problem, "stands for something else here"):
+            tool.applied(documents)
+        # A text may have the words, and a list of the names in a ConfigMap is no ConfigMap.
+        documents = self.again()
+        config = next(d for d in documents if d["kind"] == "ConfigMap")
+        config["data"] = {name: 'it is "the site\'s"' for name in config["data"]}
+        self.assertEqual(self.found(documents), [])
+        config["data"] = sorted(config["data"])
+        with self.assertRaises(AttributeError):
+            tool.applied(documents)
+
     def test_two_volumes_or_mounts_of_one_name_are_refused(self):
         for member, row in (("volumes", {"name": "config", "emptyDir": {}}), ("volumeMounts", {"name": "tmp", "mountPath": "/tmp"})):
             documents = self.again()
@@ -389,6 +419,22 @@ class TheChart(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(tool.Problem, "than its pod"):
                 tool.deployment_additions(whole(self.BEFORE), whole(self.after(), **change))
 
+    def test_the_charts_run_is_one_in_all_of_its_names(self):
+        def made(job="0123456789", inputs=("0123456789",), mounted="0123456789"):
+            volumes = [{"name": "tmp", "emptyDir": {}}, {"name": "site-input", "configMap": {"name": runtime.SITE_INPUT.format(mounted)}}]
+            return [*({"kind": "ConfigMap", "metadata": {"name": runtime.SITE_INPUT.format(run)}} for run in inputs),
+                    {"kind": "Job", "metadata": {"name": f"relay-vm-agent-install-{job}"}, "spec": {"template": {"spec": {"volumes": volumes}}}}]
+
+        self.assertEqual(tool.without_run(made())["metadata"]["name"], "relay-vm-agent-install")
+        other = "9876543210"
+        for bad in ({"job": other}, {"inputs": (other,)}, {"mounted": other}, {"inputs": ()}, {"inputs": ("0123456789", other)},
+                    {"job": "N", "inputs": ("N",), "mounted": "N"}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(tool.Problem, "they have to be one, of one run"):
+                tool.without_run(made(**bad))
+        for name in (runtime.SITE_INPUT, runtime.KEY_SECRET):
+            with self.assertRaisesRegex(tool.Problem, "ends with N already"):
+                tool.numbered({"a": name.format("N")})
+
     def test_an_object_of_a_new_kind_is_refused(self):
         """Nothing here would compare it, and it would be missing in this estate."""
         made = [{"kind": kind, "metadata": {"name": "x"}, "spec": {"a": 1}} for kind in ("Job", "Role", "Certificate", "NetworkPolicy")]
@@ -415,6 +461,7 @@ class TheChart(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ):
             for name in [name for name in os.environ if name.startswith("GIT_")]:
                 del os.environ[name]
+            os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")  # no signing, no hooks: nobody's own settings
             checkout = pathlib.Path(directory)
 
             def git(*argv):
@@ -423,6 +470,7 @@ class TheChart(unittest.TestCase):
             for rel in files:
                 (checkout / rel).parent.mkdir(parents=True, exist_ok=True)
                 (checkout / rel).write_text("a\n", encoding="utf-8")
+            (checkout / ".gitignore").write_text("dist/\n__pycache__/\n*.log\n", encoding="utf-8")
             git("init", "-q")
             git("add", "-A")
             git("commit", "-q", "-m", "x")
@@ -437,6 +485,18 @@ class TheChart(unittest.TestCase):
                 with self.subTest(rel=rel), self.assertRaisesRegex(tool.Problem, f"changes of its own: {re.escape(rel)}$"):
                     tool.from_checkout(checkout)
                 (checkout / rel).write_text("a\n", encoding="utf-8")
+            # What Git ignores is a build of Relay's own, but for the directories that helm and kustomize read whole.
+            for rel, fine in (("packages/vm-agent/dist/config.js", True), ("deploy/ci/__pycache__/a.pyc", True), ("npm.log", True),
+                              ("deploy/helm/templates/dist/local.yaml", False), ("deploy/vm-agent/manifests/a.log", False)):
+                (checkout / rel).parent.mkdir(parents=True, exist_ok=True)
+                (checkout / rel).write_text("a\n", encoding="utf-8")
+                with self.subTest(rel=rel):
+                    if fine:
+                        tool.from_checkout(checkout)
+                    else:
+                        with self.assertRaisesRegex(tool.Problem, f"changes of its own: {re.escape(rel)}$"):
+                            tool.from_checkout(checkout)
+                (checkout / rel).unlink()
             (checkout / "packages/vm-provider").mkdir()
             (checkout / "packages/vm-provider/new.ts").write_text("a\n", encoding="utf-8")
             with self.assertRaisesRegex(tool.Problem, "packages/vm-provider"):

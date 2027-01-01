@@ -108,6 +108,11 @@ WRITTEN = {**{f"Secret/relay-vm-agent/relay-vm-agent-{name}": ITSELF for name in
 GENERATED = {"relay-N-control": ("Namespace", r"relay-[0-9a-f]{8}-control"),
              **{f"{stem}-N": (kind, guards.ended(stem)) for stem, kind in (("relay-vm-agent-config", "ConfigMap"),
                                                                           ("relay-vm-agent-installation-key", "Secret"))}}
+THE_SITES, THE_RELEASES, AT_START = "the site's", "the release's", '"relay.vm-agent/read-at-start": '
+# Each of these words as JSON has it. An object that comes with one would look like what the word stands for.
+RESERVED = (*GENERATED, f'"{THE_SITES}"', f'"{THE_RELEASES}"', f'{AT_START}"N"')
+# Of a checkout, what is read as whole directories: there a file that Git ignores counts too. No build of Relay's own writes into them.
+WHOLE = ("deploy/helm", "deploy/vm-agent")
 
 
 # ---- what is compared --------------------------------------------------------------------------------------------
@@ -180,7 +185,10 @@ def specs(documents, namespace):
 def numbered(value, run="unset|[0-9a-f]{12}"):
     """VALUE without the part of a name that is this pairing's (the key's Secret) or this run's (the installer's input). RUN is the form of a
     run: the guards ask for this one here, and the chart counts in ten places."""
-    text = re.sub(r"(relay-vm-agent-installation-key-)(?:unset|[0-9a-f]{12})(?![0-9a-z-])", r"\1N", json.dumps(value))
+    text = json.dumps(value)
+    if any(name.format("N") in text for name in (runtime.KEY_SECRET, runtime.SITE_INPUT)):
+        raise Problem("a name ends with N already, which stands for the pairing or the run here")
+    text = re.sub(r"(relay-vm-agent-installation-key-)(?:unset|[0-9a-f]{12})(?![0-9a-z-])", r"\1N", text)
     return json.loads(re.sub(rf"(relay-vm-agent-site-input-)(?:{run})(?![0-9a-z-])", r"\1N", text))
 
 
@@ -271,6 +279,19 @@ def deployment_additions(before, after):
     return hub_additions(*pods)
 
 
+def without_run(documents):
+    """The Job among DOCUMENTS gets the name that it has here, where Flux replaces the one Job and the guards know its name. The chart makes a Job
+    for each run, with the run as the last word. It has to be the run of the one site input that is there, and that the Job mounts."""
+    (job,) = [d for d in documents if d["kind"] == "Job"]
+    name, _, run_of_it = job["metadata"]["name"].rpartition("-")
+    inputs = [d["metadata"]["name"] for d in documents if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith(runtime.SITE_INPUT.format(""))]
+    mounted = [v["configMap"]["name"] for v in job["spec"]["template"]["spec"]["volumes"] if v["name"] == "site-input"]
+    if not re.fullmatch(CHARTS_RUN, run_of_it) or not inputs == mounted == [runtime.SITE_INPUT.format(run_of_it)]:
+        raise Problem(f"the chart's Job {job['metadata']['name']} mounts {mounted}, and the site inputs are {inputs}: they have to be one, of one run")
+    job["metadata"]["name"] = name
+    return job
+
+
 def rendered_chart(checkout, root):
     """What the chart of `checkout` adds for VM sites, as {path: value}."""
     namespace = runtime.HUB_NAMESPACE
@@ -286,9 +307,7 @@ def rendered_chart(checkout, root):
     added = [d for key, d in on.items() if key not in off]
     if any(on.get(key) != d for key, d in off.items()):
         raise Problem("the chart changes another object of the hub for VM sites: this script does not know that")
-    (job,) = [d for d in added if d["kind"] == "Job"]
-    # The chart makes a Job for each run, with the run as the last word of its name. Here Flux replaces the one Job, and the guards know its name.
-    job["metadata"]["name"] = re.sub(f"-{CHARTS_RUN}$", "", job["metadata"]["name"])
+    job = without_run(added)
     text = (checkout / "deploy/vm-agent/manifests/deployment.yaml").read_text(encoding="utf-8")
     (agent,) = [c for d in yaml.safe_load_all(text) if d and d["kind"] == "Deployment" for c in d["spec"]["template"]["spec"]["containers"]]
     if agent.get("command") or agent.get("env") or agent.get("envFrom"):
@@ -308,11 +327,16 @@ def component(root, rel):
 
 def config_maps(root):
     """The ConfigMaps of the hub's components and of the agent's tree, by the names before kustomize adds a hash. The agent's copy of the
-    signed policy is left out: it is there only while there is a policy, and scripts/relay_agent_runtime.py holds it against the hub's."""
+    signed policy is left out: it is there only while there is a policy, and scripts/relay_agent_runtime.py holds it against the hub's. A generator
+    that says more than is read here is refused, as an object of a new kind is."""
+    rows = [row for rel in (runtime.SITES, pairing.COMPONENT, runtime.POLICY, runtime.RUNTIME)
+            for row in yaml.safe_load(runtime.text_of(root, f"{rel}/kustomization.yaml"))["configMapGenerator"]]
+    strange = sorted({*(name for row in rows for name in row), *(f"options.{name}" for row in rows for name in row.get("options", {}))}
+                     - {"name", "namespace", "files", "options", "options.labels", "options.disableNameSuffixHash"})
+    if strange:
+        raise Problem(f"a ConfigMap is generated with `{strange[0]}`: this script does not know that")
     found = [{"kind": "ConfigMap", "metadata": {"namespace": row["namespace"], "name": row["name"]},
-              "data": {one.split("=")[0].rpartition("/")[2]: "" for one in row["files"]}}
-             for rel in (runtime.SITES, pairing.COMPONENT, runtime.POLICY, runtime.RUNTIME)
-             for row in yaml.safe_load(runtime.text_of(root, f"{rel}/kustomization.yaml"))["configMapGenerator"]]
+              "data": {one.split("=")[0].rpartition("/")[2]: "" for one in row["files"]}} for row in rows]
     return found + [d for d in yaml.safe_load_all(runtime.text_of(root, runtime.GENERATED)) if d and d["kind"] == "ConfigMap"
                     and "config.kubernetes.io/local-config" not in d["metadata"].get("annotations", {})
                     and d["metadata"]["name"] != runtime.REFERENCES["fleetPolicyConfigMap"]]
@@ -375,11 +399,14 @@ def applied(documents, root=ROOT, given=(), image=None):
     Nothing gets out of sight by that. A name becomes its N only in the form that the guards admit, as the one name of its kind in all of
     DOCUMENTS, and when an object has it: so each reference points at its object. The ways out of a network policy become one word only when
     they are the guards' own for this site, every destination and port, in their order, and so does the image when it is IMAGE. Anything else
-    stays as it is, and differs."""
+    stays as it is, and differs. An object that has one of these words by itself is refused."""
     def read(rel):
         return runtime.text_of(root, rel)
 
     text, ways, image, out = json.dumps(documents), guards.ways_out(read), image or guards.release_images(read)[0], {}
+    for word in RESERVED:
+        if word in text:
+            raise Problem(f"an object says {word}, which stands for something else here")
     for neutral, (kind, form) in GENERATED.items():
         whole = re.compile(rf"(?<![0-9A-Za-z-]){form}(?![0-9A-Za-z-])")
         names = set(whole.findall(text))
@@ -388,16 +415,16 @@ def applied(documents, root=ROOT, given=(), image=None):
         if not names <= {*given, *(d["metadata"]["name"] for d in documents if d["kind"] == kind)}:
             raise Problem(f"the objects name {names.pop()}, and no {kind} has that name")
         text = whole.sub(neutral, text)
-    for doc in json.loads(re.sub(r'("relay\.vm-agent/read-at-start": )"[0-9a-f]{64}"', r'\1"N"', text)):
+    for doc in json.loads(re.sub(rf'({re.escape(AT_START)})"[0-9a-f]{{64}}"', r'\1"N"', text)):
         if doc["kind"] == "ConfigMap":
-            doc["data"] = sorted(doc["data"])
+            doc["data"] = sorted(doc["data"].keys())  # which a list of the same words does not have
         if doc["kind"] == "NetworkPolicy" and doc["spec"].get("egress") and doc["spec"]["egress"] == ways.get(doc["metadata"]["name"]):
-            doc["spec"]["egress"] = "the site's"
+            doc["spec"]["egress"] = THE_SITES
         if doc["kind"] == "Deployment":
             pod = doc["spec"]["template"]["spec"]
             pod["volumes"] = named(pod["volumes"])
             for one in pod["containers"]:
-                one["image"] = "the release's" if one["image"] == image else one["image"]
+                one["image"] = THE_RELEASES if one["image"] == image else one["image"]
                 one["volumeMounts"] = named(one["volumeMounts"], "mountPath")
         where = [doc["metadata"]["namespace"]] if "namespace" in doc["metadata"] else []
         path = "/".join([doc["kind"], *where, doc["metadata"]["name"]])
@@ -512,9 +539,11 @@ def local_model(checkout, release, before):
 def from_checkout(checkout):
     """`FROM` of a checkout in which nothing was changed: the installer takes sources from everywhere in it. Its modules are no part of it."""
     git = ["git", "-C", str(checkout)]
-    changed = run([*git, "status", "--porcelain", "--untracked-files=normal", "--", ".", ":(exclude)node_modules"]).splitlines()
+    status = run([*git, "status", "--porcelain", "--untracked-files=normal", "--", ".", ":(exclude)node_modules"]).splitlines()
+    ignored = run([*git, "ls-files", "--others", "--ignored", "--exclude-standard", "--", *WHOLE]).splitlines()
+    changed = [*(line[3:] for line in status), *ignored]
     if changed:
-        raise Problem(f"the Relay checkout {checkout} has changes of its own: {', '.join(line[3:] for line in changed[:5])}")
+        raise Problem(f"the Relay checkout {checkout} has changes of its own: {', '.join(changed[:5])}")
     tags = [t for t in run([*git, "tag", "--points-at", "HEAD"]).split() if re.fullmatch(r"v" + runtime.VERSION.pattern, t)]
     return dict(zip(FROM, (digest_of(run([*git, "rev-parse", "HEAD"]).strip()), tags[0] if len(tags) == 1 else None)))
 
