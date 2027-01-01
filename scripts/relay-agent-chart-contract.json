@@ -89,5 +89,23 @@
   "rights.RoleBinding/relay-vm-agent/relay-vm-agent-install": "8dca1bf3e129812f8b424d1e9f995aeb0492255d6c31c291f502d04b43dc0629",
   "rights.RoleBinding/relay/relay-vm-agent-install": "8dca1bf3e129812f8b424d1e9f995aeb0492255d6c31c291f502d04b43dc0629",
   "rights.ServiceAccount/relay-vm-agent/relay-vm-agent-install": "2e5fcb57598d921ed68edd1b91e60679fa8f15f4ac7e183db11df58d16e65325"
+ },
+ "installer": {
+  "Certificate/relay-vm-agent/relay-vm-agent-fleet-tls": "5812e890b9a44e6ccc5c9164cd027d6eccc64eb01a39fdfc0215cee56341d136",
+  "ClusterRole/relay-vm-agent-relay-vm-agent-cluster-uid": "53a216bd194e23d7f92c021d60d6f6f58c5f5829d8134d33c420100c5e78b2b4",
+  "ClusterRoleBinding/relay-vm-agent-relay-vm-agent-cluster-uid": "c3c90836beb37c93034ff659a25ff13cc094f92421f2445eb2a304d862fa7acd",
+  "ConfigMap/relay-vm-agent/relay-vm-agent-config-N": "a172d63e296554aff4c1d6950d0a894f5257d66ed731c44cd52667f2c5e5038d",
+  "ConfigMap/relay/relay-vm-site-binding": "0330c47a328d38b6396c3fb59bff19532da7afdfb227cd6289ec1bd0fa7e6ae9",
+  "Deployment/relay-vm-agent/relay-vm-agent": "21c654545c6642f044ef141b4f556725ab0abcc00dc336863bff19793dbea165",
+  "Namespace/relay-N-control": "04d6429db168186b8bdc9e75db23cdbecf9095ebe11ccba2026f2445920ad2eb",
+  "NetworkPolicy/relay-vm-agent/relay-vm-agent-default-deny": "b32fdc2dbb4e8bb5fe3cfa3c0b4127572701aac0a3b0524db4f121ecf84231da",
+  "NetworkPolicy/relay-vm-agent/relay-vm-agent-egress-dns": "5ea48846883d884cf7a80c445df948087109b43ac4dbe1d0e225ebc49f3f629d",
+  "NetworkPolicy/relay-vm-agent/relay-vm-agent-egress-hub": "3df91e0f09207e75df7f15e9c7b5270851bf2e31ada417e8a08e21d8c79144e0",
+  "NetworkPolicy/relay-vm-agent/relay-vm-agent-egress-kubernetes-api": "e491e16c4bee142994c853fb54726fabb51a2e40b7bc61d055692e76351fd0f8",
+  "NetworkPolicy/relay-vm-agent/relay-vm-agent-egress-proxmox": "6949b4d1796aec06f75d02d3781210f8606d4d1edb3b90796c4f0db2764ee9ef",
+  "NetworkPolicy/relay-vm-agent/relay-vm-agent-ingress-hub": "5fa036a51d94a3710917663162bba4501a4bff25c2934527d68e971227916898",
+  "RoleBinding/relay-N-control/relay-vm-agent-control": "f68d16ced94352d9d2aa442fcf7de5b58d7ccb9b6aa2f9bcd1f1dc9eed45351d",
+  "Service/relay-vm-agent/relay-vm-agent": "d4217f08c53ee703b2d5d87be3f5b7fd82e29bc0cadc485c90eb0c22f98d7d6f",
+  "ServiceAccount/relay-vm-agent/relay-vm-agent": "8812cf034e165150656d7898d797ea21dc8e8bbfb3d22044c540cba520693114"
  }
 }

@@ -4,9 +4,6 @@ The VM-per-agent provider (relay issue 1051), gate R2. **Everything here ships o
 ([The switches](#the-switches)); `python3 scripts/relay_agent_runtime.py check` says what is on. It needs a hub release that knows
 VM sites: see [Which Relay release](#which-relay-release).
 
-**One program that this page names is still to come**, `scripts/relay_agent_chart_contract.py`. Until then, and while no VM site is on, a
-release of the hub goes as [relay.md](relay.md) says.
-
 One fleet agent runs in one Proxmox VM. For that, two programs run in the cluster:
 
 - **the hub**, which is there already. It runs from plain manifests (`kubernetes/apps/apps/relay/relay.yaml`), not from
@@ -498,9 +495,6 @@ If the hub still does not start after this change, the reason is not on this pag
 
 ## At each Relay release
 
-**Not yet:** the programs and the checks of this section come with the next requests. Until then, and while no VM site is on, a
-release of the hub goes as [relay.md](relay.md) says, without this step.
-
 The live hub is not the chart, so the two could drift. `scripts/relay-agent-chart-contract.json` holds a digest for each part of what the
 chart renders for this estate's values: names, variables, paths, ports, rights, limits. No line, name or value of Relay's
 repository is in it, because this repository is mirrored in public.
@@ -514,7 +508,9 @@ python3 scripts/relay_agent_chart_contract.py generate --relay <relay checkout>
 
 It renders the chart with VM sites off and on, refuses a chart that changes anything else of the hub, writes the file,
 compares it with the manifests here, and lets Relay's installer read this estate's input (`plan`, which calls nothing). It also
-writes down the first release that knows [the statement](#no-token-limit) about the token limit.
+writes down the first release that knows [the statement](#no-token-limit) about the token limit, and a digest of each object that the
+installer applies. With these the objects are compared that `scripts/relay_agent_guards_measure.py` asks the admission rules about: when
+one differs, change `agent_objects` there, and the next measurement says whether the rules admit it.
 Repair each difference that it prints, or add it to `DELIBERATE` in the script with its reason. With the checkout it says what
 the chart has; without it, `check` only names the part that differs.
 

@@ -22,7 +22,10 @@ The check that a fleet policy is for the approved site stands on it.
 
 A DIFFERENCE IS EITHER REPAIRED OR A ROW OF `DELIBERATE` WITH ITS REASON. A row that no longer differs fails too.
 
-`--relay` needs helm, git and that checkout's node_modules. Nothing is contacted, and nothing is written into the checkout.
+THE OBJECTS THAT THE INSTALLER APPLIES ARE THERE TOO, a digest for each. scripts/relay_agent_guards_measure.py asks a real API server what
+the admission guards do with them, and it types its own. So the two are compared.
+
+`--relay` needs helm, kustomize, git and that checkout's node_modules. Nothing is contacted, and nothing is written into the checkout.
 """
 import argparse
 import hashlib
@@ -36,6 +39,7 @@ import tempfile
 import yaml
 
 sys.path[:0] = [str(pathlib.Path(__file__).resolve().parents[1] / rel) for rel in ("scripts", "kubernetes/apps/relay-agent-runtime")]
+import relay_agent_guards_measure as measure  # noqa: E402
 import relay_agent_pairing as pairing  # noqa: E402
 import relay_agent_runtime as runtime  # noqa: E402
 import relay_agent_runtime_input as completing  # noqa: E402
@@ -78,6 +82,10 @@ DELIBERATE = {
     "guard.agent.mounts./run/relay/enrollment": "Relay's installer adds this one to its base manifest, for a site whose agents get "
                                                 "their identity as a file",
 }
+ITSELF = "the installer writes it by itself and not from its bundle; the guards hold its name"
+WRITTEN = {**{f"Secret/relay-vm-agent/relay-vm-agent-{name}": ITSELF for name in ("installation-key-N", "liveness-key", "enrollment-token")},
+           **{f"ConfigMap/relay-vm-agent/{name}": ITSELF for name in (
+               "relay-vm-agent-proxmox-ca", "relay-vm-agent-hub-client-ca", "relay-vm-site-approval-request", "relay-vm-agent-install-state")}}
 
 
 # ---- what is compared --------------------------------------------------------------------------------------------
@@ -313,6 +321,41 @@ def live_env(root):
                         yield from c.get("env", [])
 
 
+# ---- what the installer applies -------------------------------------------------------------------------------------
+
+def applied(documents):
+    """{Kind/namespace/name: object}, without what is another one at each pairing or release: the site's own names, what a ConfigMap says, and the
+    image. The addresses are left out too: tests compare them with the input."""
+    out = {}
+    for doc in documents:
+        text = re.sub(r"relay-[0-9a-f]{8}-control", "relay-N-control", json.dumps(doc))
+        text = re.sub(r"relay-vm-agent-config-[a-z0-9]{10}", "relay-vm-agent-config-N", text)
+        doc = numbered(json.loads(re.sub(r'("relay\.vm-agent/read-at-start": )"[0-9a-f]{64}"', r'\1"N"', text)))
+        if doc["kind"] == "ConfigMap":
+            doc["data"] = sorted(doc["data"])
+        for rule in doc["spec"].get("egress", []) if doc["kind"] == "NetworkPolicy" else []:
+            if all(set(peer) == {"ipBlock"} for peer in rule["to"]):
+                rule["to"] = sorted({member for peer in rule["to"] for member in peer["ipBlock"]})
+        if doc["kind"] == "Deployment":
+            pod = doc["spec"]["template"]["spec"]
+            pod["volumes"] = named(pod["volumes"])
+            for one in pod["containers"]:
+                del one["image"]
+                one["volumeMounts"] = named(one["volumeMounts"], "mountPath")
+        where = [doc["metadata"]["namespace"]] if "namespace" in doc["metadata"] else []
+        out["/".join([doc["kind"], *where, doc["metadata"]["name"]])] = doc
+    return out
+
+
+def places(ours, theirs, at=""):
+    """Where two values differ, and what they say there."""
+    if isinstance(ours, dict) and isinstance(theirs, dict):
+        return [line for key in sorted({*ours, *theirs}) for line in places(ours.get(key), theirs.get(key), f"{at}.{key}")]
+    if isinstance(ours, list) and isinstance(theirs, list) and len(ours) == len(theirs):
+        return [line for n, pair in enumerate(zip(ours, theirs)) for line in places(*pair, f"{at}[{n}]")]
+    return [] if ours == theirs else [f"{at}: {runtime.canonical(ours)[:200]} here, {runtime.canonical(theirs)[:200]} there"]
+
+
 # ---- the comparison -----------------------------------------------------------------------------------------------
 
 def covers(row, path):
@@ -335,15 +378,31 @@ def differences(chart, here, deliberate=None, said=None):
 
 def contract(root):
     document = runtime.json_of(root, CONTRACT)
-    if set(document) != {"generated_by", "relay_commit_sha256", "relay_release", "local_model", "installation", "chart"} \
-            or not isinstance(document["chart"], dict):
+    if set(document) != {"generated_by", "relay_commit_sha256", "relay_release", "local_model", "installation", "chart", "installer"} \
+            or not all(isinstance(document[part], dict) for part in ("chart", "installer")):
         raise Problem(f"{CONTRACT} is not of its form")
     return document
 
 
-def check(root, said=None):
+def measured(theirs, said=None):
+    """What differs between the objects that the guards are measured with and THEIRS, the digests of the ones that the installer applies. SAID: its
+    own objects, for whoever has them."""
+    ours = applied(measure.agent_objects())
+    mine, found = digests(ours), []
+    for path in sorted({*theirs, *mine}):
+        if path in WRITTEN and path in mine and path not in theirs:
+            continue
+        if path in WRITTEN or theirs.get(path) != mine.get(path):
+            why = "the installer does not apply it" if path not in theirs else "it is not asked about" if path not in mine else \
+                "the installer applies another one"
+            found.append(f"scripts/relay_agent_guards_measure.py, agent_objects: {path}: {why}"
+                         + "".join(f"\n    {line}" for line in (places(ours[path], said[path]) if said and path in said and path in ours else [])))
+    return found + [f"{path}: listed as written by the installer itself, and nobody asks about it" for path in WRITTEN if path not in mine]
+
+
+def check(root, said=None, installer=None):
     document = contract(root)
-    found = differences(document["chart"], estate(root), said=said)
+    found = differences(document["chart"], estate(root), said=said) + measured(document["installer"], installer)
     if runtime.installation_of(document["installation"]["public_key"]) != document["installation"]["id"]:
         found.append("Relay makes another installation of a site's public key than relay_agent_runtime.py: `installation_of`")
     hub = re.match(r"relay-([0-9.]+)-", runtime.manifests(root)["hub_release"])
@@ -365,14 +424,14 @@ def local_model(checkout, release, before):
 
 
 def from_checkout(checkout, root):
-    """-> (the file's text, the chart's own values)."""
+    """-> (the file's text, the chart's own values, the installer's own objects)."""
     checkout = checkout.resolve()
     git = ["git", "-C", str(checkout)]
     if run([*git, "status", "--porcelain", "--", *COMPARED]).strip():
         raise Problem(f"the Relay checkout has changes of its own under {', '.join(COMPARED)}")
     tags = [t for t in run([*git, "tag", "--points-at", "HEAD"]).split() if re.fullmatch(r"v" + runtime.VERSION.pattern, t)]
     release = tags[0] if len(tags) == 1 else None
-    said = rendered_chart(checkout, root)
+    said, objects = rendered_chart(checkout, root), applied(bundle(checkout, root))
     return json.dumps({
         "generated_by": "scripts/relay_agent_chart_contract.py generate; do not edit",
         "relay_commit_sha256": hashlib.sha256(run([*git, "rev-parse", "HEAD"]).strip().encode("ascii")).hexdigest(),
@@ -380,7 +439,8 @@ def from_checkout(checkout, root):
         "local_model": local_model(checkout, release, runtime.json_of(root, CONTRACT).get("local_model")),
         "installation": installation(checkout),
         "chart": dict(sorted(digests(said).items())),
-    }, indent=1) + "\n", said
+        "installer": dict(sorted(digests(objects).items())),
+    }, indent=1) + "\n", said, objects
 
 
 def relays_node(checkout):
@@ -400,6 +460,36 @@ def installation(checkout):
         return {"public_key": SAMPLE_KEY, "id": run([*relays_node(checkout), str(path)], cwd=checkout).strip()}
 
 
+TAKEN = "{ BUNDLE_OPTIONS, completed, placeholders, readInput, withoutDelivered, writeVmAgentSiteBundle }"
+BUNDLE = f'import {TAKEN} from "./install.mts";' + """
+import { createHash } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+const { raw, input } = await readInput("input.json");
+await writeFile("site.json", JSON.stringify(completed(raw, input, placeholders(input))));
+const pin = createHash("sha256").update(await readFile("site.json")).digest("hex");
+await writeVmAgentSiteBundle("site.json", pin, "bundle", undefined, BUNDLE_OPTIONS);
+await withoutDelivered("bundle");
+"""
+
+
+def bundle(checkout, root):
+    """Every object of the bundle that Relay's installer renders from the estate's input and applies, as kustomize builds it. Its values of a key and
+    of an approval are the ones that it renders with itself before there are any. It exports none of these functions, so they are taken from a
+    copy of its file."""
+    with tempfile.TemporaryDirectory() as directory:
+        here = pathlib.Path(directory)
+        (here / "node_modules").symlink_to(checkout / "node_modules", target_is_directory=True)
+        source = re.sub(r'(?m)^(.*\bfrom )"(\.\.?/[^"]+)\.js";$',
+                        lambda found: f'{found[1]}"{(checkout / "scripts" / found[2]).as_uri()}.ts";',
+                        (checkout / "scripts/vm-agent-install.ts").read_text(encoding="utf-8"))
+        (here / "install.mts").write_text(f"{source}\nexport {TAKEN};\n", encoding="utf-8")
+        (here / "ask.mjs").write_text(BUNDLE, encoding="utf-8")
+        (here / "input.json").write_bytes(input_text(root).encode("utf-8"))
+        run([*relays_node(checkout), "ask.mjs"], cwd=here)
+        return [doc for part in ("control", "hub", "kubernetes") for doc in yaml.safe_load_all(run(["kustomize", "build", str(here / "bundle" / part)]))
+                if doc]
+
+
 def installer_reads(checkout, root):
     """Relay's installer reads the estate's input and prints its plan. `plan` calls nothing."""
     with tempfile.TemporaryDirectory() as directory:
@@ -417,10 +507,10 @@ def main(argv=None, root=ROOT):
     sub.add_parser("generate").add_argument("--relay", type=pathlib.Path, required=True)
     args = parser.parse_args(argv)
     try:
-        text, said = from_checkout(args.relay, root) if args.relay else (None, None)
+        text, said, objects = from_checkout(args.relay, root) if args.relay else (None, None, None)
         if args.command == "generate":
             (root / CONTRACT).write_bytes(text.encode("utf-8"))
-        found = check(root, said)
+        found = check(root, said, objects)
         if args.relay:
             if text != runtime.text_of(root, CONTRACT):
                 found.append(f"{CONTRACT} is not what this Relay checkout renders: run `generate`")

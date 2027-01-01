@@ -2,8 +2,8 @@
 """Offline tests of scripts/relay_agent_chart_contract.py: the live hub's VM parts and the installer are what Relay's chart
 renders for the same values, a difference on either side is found, and the committed file holds digests and nothing else of Relay.
 
-RELAY_CHECKOUT=<a Relay checkout with node_modules> also renders that chart and compares the file with it (needs helm, git and
-node). Without it that one test is skipped: this repository's CI has no access to Relay.
+RELAY_CHECKOUT=<a Relay checkout with node_modules> also renders that chart and compares the file with it (needs helm, kustomize, git
+and node). Without it that one test is skipped: this repository's CI has no access to Relay.
 """
 import hashlib
 import json
@@ -85,6 +85,9 @@ class TheManifestsAreTheCharts(unittest.TestCase):
         for path, value in self.chart.items():
             self.assertRegex(value, r"^[0-9a-f]{64}$", path)
             self.assertTrue(path in self.here or any(tool.covers(row, path) for row in tool.DELIBERATE), path)
+        for path, value in self.document["installer"].items():
+            self.assertRegex(value, r"^[0-9a-f]{64}$", path)
+        self.assertLessEqual(set(self.document["installer"]), set(tool.applied(tool.measure.agent_objects())))
 
     def test_another_way_to_the_installation_is_found(self):
         with mock.patch.object(runtime, "installation_of", return_value="another"):
@@ -109,6 +112,55 @@ class TheManifestsAreTheCharts(unittest.TestCase):
             for release, fine in (("v0.29.0", True), ("v0.28.0", False)):
                 tree.write(tool.CONTRACT, json.dumps({**document, "relay_release": release}))
                 self.assertEqual(tool.check(tree.root) == [], fine, release)
+
+
+class TheInstallersObjects(unittest.TestCase):
+    """What the admission guards are measured with is what Relay's installer applies."""
+
+    def setUp(self):
+        self.theirs = tool.contract(ROOT)["installer"]
+        self.ours = tool.applied(tool.measure.agent_objects())
+
+    def test_the_guards_are_measured_with_them(self):
+        self.assertEqual(tool.measured(self.theirs), [])
+        kinds = {path.split("/")[0] for path in self.theirs}
+        self.assertLessEqual({"Namespace", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "Certificate", "NetworkPolicy", "ServiceAccount",
+                              "Service", "ConfigMap", "Deployment"}, kinds)
+
+    def test_each_that_differs_is_found(self):
+        for path in self.theirs:
+            self.assertEqual(len(tool.measured({**self.theirs, path: "0" * 64})), 1, path)
+            self.assertIn("the installer does not apply it", tool.measured({k: v for k, v in self.theirs.items() if k != path})[0])
+        self.assertIn("Role/x/y: it is not asked about", tool.measured({**self.theirs, "Role/x/y": "0" * 64})[0])
+        # One of its own that comes with the bundle now is compared from then on.
+        (row, *_) = tool.WRITTEN
+        self.assertIn(f"{row}: the installer applies another one", tool.measured({**self.theirs, row: "0" * 64})[0])
+        with mock.patch.dict(tool.WRITTEN, {"Secret/relay-vm-agent/x": "as above"}):
+            self.assertEqual(tool.measured(self.theirs), ["Secret/relay-vm-agent/x: listed as written by the installer itself, and nobody asks about it"])
+
+    def test_whoever_has_the_checkout_reads_where_they_differ(self):
+        path = "Deployment/relay-vm-agent/relay-vm-agent"
+        changed = json.loads(json.dumps(self.ours[path]))
+        changed["spec"]["template"]["spec"]["hostNetwork"] = True
+        (line,) = tool.measured({**self.theirs, path: "0" * 64}, {path: changed})
+        self.assertTrue(line.endswith("\n    .spec.template.spec.hostNetwork: false here, true there"), line)
+        self.assertEqual(tool.places({"a": [1, 2]}, {"a": [1, 3], "b": None}), [".a[1]: 2 here, 3 there"])
+
+    def test_another_pairing_and_another_release_are_no_difference(self):
+        """And nothing else is left out: a right, a port or a label that changes is another object."""
+        again = json.loads(json.dumps(tool.measure.agent_objects()).replace("relay-89abcdef-control", "relay-01234567-control")
+                           .replace("installation-key-0123456789ab", "installation-key-ba9876543210"))
+        for doc in again:
+            if doc["kind"] == "Deployment":
+                doc["spec"]["template"]["spec"]["containers"][0]["image"] = "x"
+            if doc["kind"] == "NetworkPolicy":
+                for block in (peer["ipBlock"] for rule in doc["spec"].get("egress", []) for peer in rule["to"] if "ipBlock" in peer):
+                    block["cidr"] = "192.0.2.77/32"
+        self.assertEqual(tool.applied(again), self.ours)
+        for doc in again:
+            if doc["kind"] == "NetworkPolicy" and doc["spec"].get("egress"):
+                doc["spec"]["egress"][0]["ports"][0]["port"] = 1
+                self.assertNotIn(tool.applied([doc]).popitem()[1], self.ours.values())
 
 
 class TheStatement(unittest.TestCase):
@@ -192,7 +244,8 @@ class TheChart(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("RELAY_CHECKOUT"), "RELAY_CHECKOUT names no Relay checkout")
     def test_the_file_is_what_the_checkout_renders(self):
         checkout = pathlib.Path(os.environ["RELAY_CHECKOUT"])
-        self.assertEqual(json.loads(tool.from_checkout(checkout, ROOT)[0])["chart"], tool.contract(ROOT)["chart"])
+        rendered = json.loads(tool.from_checkout(checkout, ROOT)[0])
+        self.assertEqual([rendered[part] for part in ("chart", "installer")], [tool.contract(ROOT)[part] for part in ("chart", "installer")])
         tool.installer_reads(checkout.resolve(), ROOT)
 
 

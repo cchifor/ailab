@@ -317,6 +317,7 @@ def begin(estate):
     """Nothing is switched on, whatever main has reached by now. The lock files that CI writes are there."""
     unset.applier(estate.root)
     unset.vm_site(estate.root)
+    unset.agents_rules(estate.root)
     for name in (*APPLIER, *GUARDED, "relay-agent-release", "relay-agent-jobs"):
         estate.suspend(name, "true")
     for workflow in runtime.LOOKING.values():
