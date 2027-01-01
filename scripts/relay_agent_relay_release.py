@@ -42,9 +42,12 @@ import argparse
 import datetime
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
+
+import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -54,6 +57,7 @@ import relay_agent_plan_review as review  # noqa: E402
 import relay_agent_runtime as runtime  # noqa: E402
 
 BRANCH = "relay-agent/relay-release"
+MODULE = "kubernetes/infra/relay-agent-template/main.tf"  # `former_rootfs`: the files of former releases, which the applier may not delete
 LOOK = 3  # how many runs above the pinned release are looked at, the newest first: each one is a download
 # The suites that read what follows from the digest: the ones the workflow of a typed digest runs before it prints its patch.
 SUITES = ("relay_agent_guest_units", "relay_agent_vm_build_seed", "relay_agent_vm_image", "relay_agent_jobs_manifests")
@@ -144,10 +148,23 @@ def keep(tree, older, work, image):
                  + "\n\n" + review.what_moves(have, new, approved))
 
 
+def keep_the_file(tree, left):
+    """The root filesystem of the release that the pin leaves stays on the image storage: the module names it from now on. LEFT: what main has
+    under `units.RELEASE_KEY`."""
+    if left["rootfs"] is None:
+        return
+    text, digest = (tree / MODULE).read_text(encoding="utf-8"), left["rootfs"].removeprefix("sha256:")
+    found = re.search(r"(?ms)^  former_rootfs = \[\n(.*?)^  \]$", text)
+    if found is None:
+        raise Problem(f"{MODULE} has no list `former_rootfs`, and it has to name the file of relay {left['version']}, which stays")
+    if f'\n    "{digest}",' not in f"\n{found[1]}":
+        (tree / MODULE).write_bytes(f'{text[:found.end(1)]}    "{digest}", # {left["version"]}\n{text[found.end(1):]}'.encode("utf-8"))
+
+
 def prepare(tree, release, digest, work, image=None):
     """Make the change in a checkout of main: the digest and everything that follows from it, or, when IMAGE stands and has the same guest, the
     pair. -> (paths, what is in the release, whether it has a VM agent, what runs with the pair or None, what is said about that)."""
-    older = units.pinned(tree)
+    older, left = units.pinned(tree), yaml.safe_load((tree / units.INPUTS).read_text(encoding="utf-8"))[units.RELEASE_KEY]
     units.pin(tree, digest)
     units.fetch(tree, work)
     units.signature(tree, work)
@@ -161,13 +178,14 @@ def prepare(tree, release, digest, work, image=None):
         units.render(tree, work)
         runtime.guest(tree, work)
         runtime.render(tree)
-    left = [*units.check(tree, work.with_name("kept") if pair else work)[0], *runtime.check(tree)[0]]
-    if left:
-        raise Problem("; ".join(left))
+        keep_the_file(tree, left)
+    wrong = [*units.check(tree, work.with_name("kept") if pair else work)[0], *runtime.check(tree)[0]]
+    if wrong:
+        raise Problem("; ".join(wrong))
     run_suites(tree)
     paths = forge_api.git(tree, "diff", "--name-only").split()
     # What runs moves with the image: here only with the one that stands.
-    strange = sorted(set(paths) - {runtime.GUEST_RELEASE, *(review.RUNS_FILES if pair else (units.INPUTS, units.JOBS))})
+    strange = sorted(set(paths) - {runtime.GUEST_RELEASE, *(review.RUNS_FILES if pair else (units.INPUTS, units.JOBS, MODULE))})
     if strange:
         raise Problem(f"the release changed something else: {', '.join(strange)}")
     return paths, units.show(tree, work), runtime.pinned_release(tree)["agent_image"] is not None, pair, said

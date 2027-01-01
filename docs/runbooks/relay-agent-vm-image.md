@@ -538,7 +538,8 @@ release tag that asks for the build. A tag before the module is applied gives a 
 disk still holds the old release. Nothing is damaged; apply, and tag again.
 
 **The same pull request adds the digest that the pin leaves** to `former_rootfs`: the old `rootfs` of the generated block, without
-`sha256:`. `scripts/tests/test_relay_agent_tofu_modules.py` names it and is red until it is there. Without it the plan says `will be
+`sha256:`. The automation's own proposal (`relay-agent/relay-release`) has it. For a digest that a person types,
+`scripts/tests/test_relay_agent_tofu_modules.py` names it and is red until it is there. Without it the plan says `will be
 destroyed` for the old file, and that apply ends red, and so does each one after it. Such a plan is not approved. Nobody just takes a
 digest out of the list again, and nobody removes such a file by hand: the next plan would load it once more.
 

@@ -47,7 +47,7 @@ AGENT, INSTALLER, WORKER = ("sha256:" + digit * 64 for digit in "456")
 class Proposal(Case):
     def setUp(self):
         super().setUp()
-        for rel in (units.ROLE_VARS, units.ROLE_DEFAULTS, units.SIGNER, *units.PUBLIC_KEYS, units.JOBS):
+        for rel in (units.ROLE_VARS, units.ROLE_DEFAULTS, units.SIGNER, *units.PUBLIC_KEYS, units.JOBS, tool.MODULE):
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.root / rel).write_bytes((ROOT / rel).read_bytes())
         for harness in ("codex/0.159.1", "pi/1.1.0"):  # those of the made-up release
@@ -143,6 +143,34 @@ class Proposal(Case):
         code, out = self.run_it()
         self.assertEqual((code, self.forge.open_branches()), (0, []), "main has it")
         self.assertIn("main pins relay v0.31.0", out)
+
+    def test_the_file_of_the_release_that_the_pin_leaves_is_named_in_the_module(self):
+        """The applier may not delete it. test_relay_agent_tofu_modules.py is red while one is missing that main has pinned."""
+        def former():
+            return re.search(r"(?ms)^  former_rootfs = \[\n(.*?)^  \]$", (self.root / tool.MODULE).read_text(encoding="utf-8"))[1]
+
+        before = former()
+        self.publish("v0.30.0")
+        self.run_it()
+        self.merge()
+        self.run_it()  # it closes what was merged
+        self.assertEqual(former(), before, "nothing was pinned before")
+        left = yaml.safe_load((self.root / units.INPUTS).read_text(encoding="utf-8"))[units.RELEASE_KEY]["rootfs"].removeprefix("sha256:")
+        self.publish("v0.31.0", files={units.TURN_DRIVER: b"another\n"})
+        code, out = self.run_it()
+        self.assertEqual(code, 0, out)
+        self.merge()
+        self.run_it()
+        self.assertEqual(former(), f'{before}    "{left}", # v0.30.0\n')
+        text = (self.root / tool.MODULE).read_text(encoding="utf-8")
+        tool.keep_the_file(self.root, {"rootfs": f"sha256:{left}", "version": "v0.30.0"})
+        self.assertEqual((self.root / tool.MODULE).read_text(encoding="utf-8"), text, "once is enough")
+        (self.root / tool.MODULE).write_text(text.replace("former_rootfs = [", "former = ["), encoding="utf-8")
+        self.commit()
+        self.publish("v0.32.0", files={units.TURN_DRIVER: b"a third\n"})
+        code, out = self.run_it()
+        self.assertEqual((code, self.forge.open_branches()), (1, []), out)
+        self.assertIn("has no list `former_rootfs`, and it has to name the file of relay v0.31.0", out)
 
     def test_an_unsigned_release_waits(self):
         self.publish("v0.30.0", signed=False)
