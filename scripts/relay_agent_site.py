@@ -9,6 +9,7 @@ no Proxmox, no forge and no network, and needs no credential.
     python scripts/relay_agent_site.py render    write the generated files (CI does, and prints the patch)
     python scripts/relay_agent_site.py show      every generated value and where it comes from
     python scripts/relay_agent_site.py files     the names of the generated files, one on each line
+    python scripts/relay_agent_site.py patch <log>   the patch out of the saved log of CI's job, when all of it is there
 
 THE RULE IT HOLDS: a value is typed in ONE file. The sources are
     kubernetes/infra/relay-agent-identity/identity.yaml   node, pools, storage ids, the template VMID, the
@@ -89,6 +90,7 @@ exits 1 and `render` writes nothing.
 """
 import argparse
 import datetime
+import gzip
 import hashlib
 import ipaddress
 import json
@@ -98,6 +100,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zlib
 
 import yaml
 
@@ -1268,6 +1271,30 @@ def behind(root, git):
     return known[0] if stale(root, Behind(git)) == ([], []) else None
 
 
+# What relay-agent-site-render.yaml prints above its packed patch: the number of rows, and the sum of the patch itself.
+PATCH = re.compile(r"----- BEGIN PATCH: ([0-9]+) rows, sha256 ([0-9a-f]{64}) -----")
+
+
+def patch_of(log):
+    """The patch that CI's job printed into its LOG, as gzip in rows of hexadecimal digits. A log can lose its end, and a line of the runner can
+    stand between two rows. So the sum of the patch decides, and one that is not whole is refused."""
+    lines = [re.sub(r"^[0-9-]+T[0-9:.]+Z ", "", line) for line in log.splitlines()]
+    begins = [number for number, line in enumerate(lines) if PATCH.fullmatch(line)]
+    if len(begins) != 1:
+        raise Problem(f"this log has {len(begins)} lines that begin a patch, and not one: save the log of a run of "
+                      "relay-agent-site-render that ended red for a stale file")
+    rows, wanted = PATCH.fullmatch(lines[begins[0]]).groups()
+    packed = [line for line in lines[begins[0] + 1:] if re.fullmatch("[0-9a-f]+", line)][:int(rows)]
+    try:
+        patch = gzip.decompress(bytes.fromhex("".join(packed)))
+    except (ValueError, OSError, EOFError, zlib.error):
+        patch = b""
+    if hashlib.sha256(patch).hexdigest() != wanted:
+        raise Problem(f"the patch in this log is NOT WHOLE: it has {len(packed)} of {rows} rows, and not the sum that the job named. "
+                      "Nothing comes out of it. Run the job again, and save the log of that run")
+    return patch
+
+
 def main(argv=None, root=ROOT):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1276,12 +1303,16 @@ def main(argv=None, root=ROOT):
         one.add_argument("--no-git", action="store_true",
                          help="take plan_commit and source_commit as committed (a shallow clone)")
     sub.add_parser("files")
+    sub.add_parser("patch").add_argument("log", help="the saved log of the job relay-agent-site-render")
     args = parser.parse_args(argv)
     if args.command == "files":
         print("\n".join(GENERATED))
         return 0
-    git = None if args.no_git else Git(root)
+    git = None if args.command == "patch" or args.no_git else Git(root)
     try:
+        if args.command == "patch":
+            sys.stdout.buffer.write(patch_of(pathlib.Path(args.log).read_text(encoding="utf-8", errors="replace")))
+            return 0
         if args.command == "show":
             site, jobs_site, jobs_json, apply_nodes, release, problems = values(root, git)
             for title, rows in (("site-values.yaml", site), ("probe-config.yaml, site values", jobs_site),

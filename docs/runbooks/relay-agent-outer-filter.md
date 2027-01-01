@@ -909,10 +909,9 @@ Each of these is an assumption of the draft. The step that settles it is named.
     and `relay-agent-sdn-guard` compares the full rules, this table included, and the switches around it
     ([relay-agent-host-pull.md](relay-agent-host-pull.md), "What an SDN apply may change, and what it
     may not").
-13. **The render workflow has never run.** `.gitea/workflows/relay-agent-site-render.yaml`
-    renders the table on a pull request and prints it, with everything else that is generated, as one patch.
-    Unconfirmed on this forge: that the patch comes out of the job's log as it went in. The next run of the
-    job says so: it renders again and compares.
+13. **Closed: the patch comes out of the log as it went in, or not at all.** `.gitea/workflows/relay-agent-site-render.yaml`
+    renders the table on a pull request and prints it, with everything else that is generated, as one patch. A log can lose
+    its end, so the job names the sum of the patch, and the command that takes it out refuses another one.
 14. **Closed: the counters are read.** That a refused attempt was refused by this table, and not by a route that was
     missing, is in the counters, and the Jobs read them before and after the network rows ([The watch](#the-watch)). The
     log lines in the journal of `ai-node3` are still read by nobody.
