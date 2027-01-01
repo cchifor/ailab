@@ -146,8 +146,11 @@ spec:
       #   that v0.31.4 does not store itself: of the hub's code only the terminals (server/broker.ts,
       #   server/connector-status.ts, one optional field of a request in server/main.ts, web/src/TerminalTile.tsx), the
       #   version in server/config.ts and web/src/fleet/Environments.tsx differ.
-      #   The connector does not move with this pin: that of v0.31.5 has the code of v0.31.4's. After a revert the hub
-      #   gives out the connector of v0.31.4 again.
+      #   No connector pin moves, and the machines that are connected keep the connector of v0.31.4. This hub gives out
+      #   that of v0.31.5 to a machine that installs one anew: the same code under another version number. Such a
+      #   machine keeps it after a revert, and the hub gives out the connector of v0.31.4 again then.
+      #   A page of v0.31.5 that is still open after a revert can take control all the same: it names the stream that it
+      #   shows, and v0.31.4 drops a field that it does not know (server/main.ts:1307-1313 there, a plain z.object).
       #   Every hub restart, a revert's too, ends the tmux clients of watched panes and of Full tmux views, and that can
       #   end a machine's tmux server with every session on it. The newer connectors wait for tmux's answer first, but
       #   for at most two seconds. So before EVERY restart, with any connector, and on every older way back below too, all
@@ -168,9 +171,9 @@ spec:
       #   below 122 once the installed schema is 118 or later (line 13). Keep the release floor. v0.31.4 stores nothing
       #   that v0.31.3 does not store itself: of the hub's code only server/broker.ts, the version in server/config.ts
       #   and the Fleet pages (web/src/fleet) differ.
-      #   Connectors of v0.31.4 work with a hub of v0.31.3, but for one "0" and one invisible character too many in the
-      #   text of a screen that the Assistant reads. Without these: the connectors go back first. After a revert that
-      #   hub gives out the connector of v0.31.3 again.
+      #   Connectors of v0.31.4, and those of v0.31.5 with the same code, work with a hub of v0.31.3, but for one "0"
+      #   and one invisible character too many in the text of a screen that the Assistant reads. Without these: the
+      #   connectors of both versions go back first. After a revert that hub gives out the connector of v0.31.3 again.
       #   Full tmux views and watched panes: before every restart as in the block for v0.31.5 above.
       # Pre-roll backup SET for v0.31.4: REQUIRED, as for v0.31.3. A coordinated set with its Velero copy, VERIFIED,
       #   taken before its pin merged; its ID, completedAt and Velero backup name are recorded on ailab #3057. Every
@@ -908,7 +911,9 @@ spec:
       # A terminal that is left right after it was opened ends on the machine too (#1119). One whose machine or pane is
       # gone says so (#1122). Fleet > Environments calls a bookmarked machine or cluster missing only after it has read
       # the list, and shows a part of the ID behind equal names (#1118, #1120). The connector, the VM guest and the
-      # worker images have v0.31.4's code, so nothing else is pinned for this release: the machines keep v0.31.4.
+      # worker images have v0.31.4's code, so nothing else is pinned for this release. /install.sh,
+      # /downloads/connector/ and the connect skill are those of v0.31.5: a machine that connects anew gets its
+      # connector, and one that is connected already keeps v0.31.4's. Both versions side by side are no drift.
       # Carried from v0.31.4 (relay #1117): Fleet > Environments is one list of the Kubernetes environments, the managed
       # runtimes and the machines that connect by themselves (#1114). A viewer on a slow connection gets a pane's screen
       # again by itself, as soon as there is room for it, and the line drawing of a screen leaves no "0" in the text
@@ -1082,7 +1087,9 @@ spec:
       # A terminal that is left right after it was opened ends on the machine too (#1119). One whose machine or pane is
       # gone says so (#1122). Fleet > Environments calls a bookmarked machine or cluster missing only after it has read
       # the list, and shows a part of the ID behind equal names (#1118, #1120). The connector, the VM guest and the
-      # worker images have v0.31.4's code, so nothing else is pinned for this release: the machines keep v0.31.4.
+      # worker images have v0.31.4's code, so nothing else is pinned for this release. /install.sh,
+      # /downloads/connector/ and the connect skill are those of v0.31.5: a machine that connects anew gets its
+      # connector, and one that is connected already keeps v0.31.4's. Both versions side by side are no drift.
       # Carried from v0.31.4 (relay #1117): Fleet > Environments is one list of the Kubernetes environments, the managed
       # runtimes and the machines that connect by themselves (#1114). A viewer on a slow connection gets a pane's screen
       # again by itself, as soon as there is room for it, and the line drawing of a screen leaves no "0" in the text
