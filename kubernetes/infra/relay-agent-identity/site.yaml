@@ -166,5 +166,5 @@ runs:
   # run": the gate Job is committed suspended with them, and `.invalid` never resolves (RFC 2606).
   # BEFORE A NEW VALUE IS MERGED HERE THE HOST HAS SAID THAT THE TEST VM IS GONE and that the template is protected: the gate's token
   # sees the test VM, and the gate fails beside it (docs/runbooks/relay-agent-jobs.md, "Before a run of the gate").
-  gate: r1-3
+  gate: r1-4
   gate_image: registry.chifor.me/relay/vm-provider-cli@sha256:966717b550d9067dca427196d3281444cf9ab1cbdf98e2466cb3e990383af6f3
