@@ -24,7 +24,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 TOOL = os.path.join(REPO, "scripts", "reviewer-policy-edit.py")
 ROLE = os.path.join(REPO, "ansible", "roles", "pr_reviewer", "defaults", "main.yml")
 FIVE = ["ailab", "llm-router", "dsh-team-conductor", "cloudlab", "platform"]
-NEW = ["scripts/relay-operator.py", "scripts/relay-admin-call.py"]
+NEW = [".gitea/workflows/s2s-phase4.yaml", ".gitea/workflows/edge-runtime.yaml", ".gitea/workflows/workbricks-c1-provision.yaml"]
 LINES = [f'owner_approval_paths_by_repo > cchifor/ailab: "{path}"' for path in NEW]  # as the tool prints them, after its + or -
 
 # The stand-in for both programs. State is files in FAKE: policy.git, token (the live owner token), dsh (the repositories

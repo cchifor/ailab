@@ -3014,11 +3014,12 @@ paths, so list any case variant that exists in the tree, or keep such a PR vetoe
 
 **A decided change of `policy.json`** goes in as one commit that the operator sends with
 `scripts/reviewer-policy-edit.py`. The policy is private, so this repository holds only the change, in the code of that
-tool. The present one adds two more paths to the owner's paths of `cchifor/ailab` (`owner_approval_paths_by_repo`):
-`scripts/relay-operator.py` and `scripts/relay-admin-call.py`, as the role's `pr_reviewer_owner_approval_paths_by_repo`
-names them. It starts from the commit of `chifor/reviewer-coord` `main` that the tool names (`BEFORE_COMMIT`). The one
-before it, which that commit holds, added `kubernetes/apps/infrastructure/monitoring/relay-agent-image-rules.yaml` to the
-same list. `epoch` and `v` stay: a reviewer that sees another epoch stops until it is restarted.
+tool. The present one adds three more paths to the owner's paths of `cchifor/ailab` (`owner_approval_paths_by_repo`):
+`.gitea/workflows/s2s-phase4.yaml`, `.gitea/workflows/edge-runtime.yaml` and `.gitea/workflows/workbricks-c1-provision.yaml`,
+as the role's `pr_reviewer_owner_approval_paths_by_repo` names them. They hold three suites that were steps of the
+owner-only `manifests.yaml` until #3071 (2027-01-01). It starts from the commit of `chifor/reviewer-coord` `main` that the
+tool names (`BEFORE_COMMIT`). The one before it, which that commit holds, added `scripts/relay-operator.py` and
+`scripts/relay-admin-call.py` to the same list. `epoch` and `v` stay: a reviewer that sees another epoch stops until it is restarted.
 
 The tool knows two files, the one before and the one after the change, and does nothing while another one is live. It
 finds both itself, through git in the forge's pod, so nobody copies the policy or builds a request. It starts a write only
@@ -3035,7 +3036,7 @@ Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes 
    python3 scripts/reviewer-policy-edit.py write
    ```
 
-   It prints exactly two lines with `+` and none with `-`: `+ owner_approval_paths_by_repo > cchifor/ailab: "…"`, one for
+   It prints exactly three lines with `+` and none with `-`: `+ owner_approval_paths_by_repo > cchifor/ailab: "…"`, one for
    each path above. If the list has one of them already, or in another spelling (another letter case, a `/` in front), the
    tool refuses and says which, and nothing is sent.
 3. The same with `--execute`. It ends with `LIVE`, the digest that both reviewers must report, and the ids of the new

@@ -601,6 +601,10 @@ pr_reviewer_owner_approval_paths_by_repo:
     - .gitea/workflows/manifests.yaml
     - .gitea/workflows/rules-lint.yaml
     - .gitea/workflows/script-tests.yaml
+    #   the three suites #3071 took out of manifests.yaml (2027-01-01): their steps were owner-only there
+    - .gitea/workflows/s2s-phase4.yaml
+    - .gitea/workflows/edge-runtime.yaml
+    - .gitea/workflows/workbricks-c1-provision.yaml
     - scripts/manifest-lint.sh
     - scripts/manifest-paths.py   # which paths it builds
     - scripts/rules-lint.sh

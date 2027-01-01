@@ -4,7 +4,8 @@
 The policy is private (`main` of chifor/reviewer-coord). This file holds only the change:
   - NEW_PATHS join the paths of cchifor/ailab that need the owner's approval, as the last entries (the role's
     pr_reviewer_owner_approval_paths_by_repo names them too); a file that has one already, in this or another spelling, is refused.
-The change before it is live and part of `before`: relay-agent-image-rules.yaml is one of those paths. A reviewed pull request
+The change before it is live and part of `before`: scripts/relay-operator.py and scripts/relay-admin-call.py are two of
+those paths. A reviewed pull request
 gives this file each new start and change.
 It knows two files: `before`, the one the operator read (BEFORE_BLOB), and `after`, the same with the change. It gets the
 first from the forge's git repository, which keeps it, and makes the second itself. While any other policy.json is live, it
@@ -44,12 +45,16 @@ from collections import Counter
 HERE = os.path.dirname(os.path.abspath(__file__))
 # `before`, as the operator read it: `git rev-parse main`, then `git rev-parse main:policy.json`. The first is the id of the
 # COMMIT, the second that of the FILE. They look the same, and neither is accepted in the other's place.
-BEFORE_COMMIT = "181d80b8abdaa85abce0fdf7e485baa9cdfdcb31"
-BEFORE_BLOB = "e5796ed696cdbdfd38673e7721ca5a62a245dccc"
-BEFORE_SHA256 = "2d7f620f80ccdf61d7ce96ca54e2df600a1bcacb4d7a1d43d391b6543b603a71"
-# Two more paths. The role's list of the repository names them too.
+# Read 2027-01-01 16:59Z with `verify`: the file after the change before this one (relay-operator.py and
+# relay-admin-call.py), live since that change.
+BEFORE_COMMIT = "35fdde291fcfa7cb91df6f33faac97e97d88afe0"
+BEFORE_BLOB = "d98a61a0740353569414df71a7856207ec09a639"
+BEFORE_SHA256 = "59c46c8479be38da66206eafba9224bcfb17f74c41fab37f5c4963595a3f1dc5"
+# Three more paths: the workflows of the three suites that #3071 took out of manifests.yaml, an owner-only file, on
+# 2027-01-01. Their steps were owner-only there. The role's list of the repository names them too.
 LISTS, PATHS_OF = "owner_approval_paths_by_repo", "cchifor/ailab"
-NEW_PATHS = ["scripts/relay-operator.py", "scripts/relay-admin-call.py"]
+NEW_PATHS = [".gitea/workflows/s2s-phase4.yaml", ".gitea/workflows/edge-runtime.yaml",
+             ".gitea/workflows/workbricks-c1-provision.yaml"]
 MESSAGE = f"{' and '.join(NEW_PATHS)} join the owner's paths of {PATHS_OF}"
 REPOSITORY = "/data/git/gitea-repositories/chifor/reviewer-coord.git"  # in the forge's pod
 STOPS = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)]
