@@ -177,6 +177,12 @@ class Proposal(Case):
                 else:
                     tool.keep_the_file(self.root, {"rootfs": f"sha256:{left}", "version": "v0.30.0"})
                 self.assertEqual((self.root / tool.MODULE).read_text(encoding="utf-8"), text.replace(entry, other + (added or "")))
+        block = re.search(r"(?ms)^  former_rootfs = \[\n.*?^  \]\n", text)[0]
+        twice = text.replace(block, f"  /*\n{block}  */\n{block}")
+        (self.root / tool.MODULE).write_text(twice, encoding="utf-8")
+        with self.assertRaisesRegex(tool.Problem, "`former_rootfs = .` more than once.*the file of relay v0.30.0"):
+            tool.keep_the_file(self.root, {"rootfs": f"sha256:{'0' * 64}", "version": "v0.30.0"})
+        self.assertEqual((self.root / tool.MODULE).read_text(encoding="utf-8"), twice)
         (self.root / tool.MODULE).write_text(text.replace("former_rootfs = [", "former = ["), encoding="utf-8")
         self.commit()
         self.publish("v0.32.0", files={units.TURN_DRIVER: b"a third\n"})
@@ -216,7 +222,7 @@ class Proposal(Case):
         code, out = self.run_it()
         self.assertEqual((code, self.forge.open_branches(), self.forge.pulls[1]["title"].split()[-1]), (0, [tool.BRANCH], "v0.31.0"), out)
         self.assertEqual(len(self.forge.pulls), 1)
-        self.assertIn(digest, self.git("show", f"{branch()}:{units.INPUTS}"), "the branch has the release that the title names")
+        self.assertEqual(units.named(self.root, branch()), digest, "the branch pins the release that the title names")
 
     def test_a_check_that_did_not_run_fails_the_run(self):
         self.publish("v0.30.0", signed=False)

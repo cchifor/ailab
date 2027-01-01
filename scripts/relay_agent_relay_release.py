@@ -157,6 +157,9 @@ def keep_the_file(tree, left):
     found = re.search(r"(?ms)^  former_rootfs = \[\n(.*?)^  \]$", text)
     if found is None:
         raise Problem(f"{MODULE} has no list `former_rootfs`, and it has to name the file of relay {left['version']}, which stays")
+    if text.count("former_rootfs = [") != 1:  # the first of them could stand in a comment
+        raise Problem(f"{MODULE} has `former_rootfs = [` more than once, comments included, so nothing is added to it: leave one. "
+                      f"It has to name the file of relay {left['version']}, which stays")
     # In another form, a block comment for example, this could not tell an entry from a comment, or `tofu fmt` would want other spaces.
     if not all(re.fullmatch(r'    (?:"[0-9a-f]{64}",(?: # .*)?|#.*)', line) for line in found[1].splitlines()):
         raise Problem(f"{MODULE}: `former_rootfs` has a line that is neither one digest nor a `#` comment, so nothing is added to it: bring the "
