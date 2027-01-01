@@ -356,7 +356,7 @@ def sources(root):
     release = release_of(root)
     pinned_release(root)  # it is read when the next image is built, and must be of the pinned artifact now
     policy, epoch, owner_key = policy_of(root)
-    site, ca_file = inputs["agent_site"], inputs["hub"]["ca_file"]
+    site = inputs["agent_site"]
     here = f"{site_values.INPUTS} agent_site"
     return [
         ("name", site["name"], here),
@@ -367,7 +367,6 @@ def sources(root):
         ("starts_per_day", site["starts_per_day"], here),
         ("half", half, f"{site_values.RELAY_SITE} (scripts/relay_agent_site.py)"),
         ("proxmox_ca", host_facts.committed(root)["proxmox_ca_certificate"] or None, host_facts.FILE),
-        ("hub_ca_sha256", hashlib.sha256(text_of(root, ca_file).encode("utf-8")).hexdigest(), ca_file),
         ("control_planes", sorted(a for a, name in firewall.KUBERNETES_NODES.items() if name.startswith("talos-cp")),
          "scripts/relay_agent_firewall.py"),
         ("endpoints", {e["name"]: (e["host"], e["port"]) for e in hub["endpoints"]}, HUB_RELEASE),
@@ -436,8 +435,9 @@ def site_file(v):
             "endpoints": [{"name": name, "host": host, "port": port, "pinnedAddresses": [edge(v)]}
                           for name, (host, port) in sorted(v["endpoints"].items())],
             "template": {**part["template"], "harness": {**part["template"]["harness"], "modelPolicy": v["model_policy"]}},
-            # The CA file of the guest image, which is what the guest checks the Router with.
-            "router": {**v["router"], "caSha256": v["hub_ca_sha256"]},
+            # No `caSha256`: the guest checks the Router with the public roots, and the CA file of its image is the hub's. As a pin it would
+            # be refused, because it holds more than 64 certificates, and comments.
+            "router": v["router"],
             **local_model(v),
         },
     }
