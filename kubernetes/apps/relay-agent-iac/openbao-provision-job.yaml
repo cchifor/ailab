@@ -63,11 +63,12 @@
 #                                             each Proxmox host and compares the key this repository pins with it. A
 #                                             token of it is good for ONE request. The bootstrap login above stays on
 #                                             one host.
-#   * transit key `relay-fleet-policy`        ed25519, not exportable, no plaintext backup, no deletion, not imported: the key the
-#                                             policy of Relay's agents is signed with (docs/runbooks/relay-agent-automation.md,
-#                                             "Secret names"). Its public half comes into Git by a merge. The name is fixed here,
-#                                             and the same in the signer. A key of that name with another setting is REFUSED,
-#                                             with the name of the setting: this Job never changes it, and never turns it.
+#   * transit key `relay-fleet-policy`        ed25519, not exportable, no plaintext backup, no deletion, not imported, and it
+#                                             never renews itself: the key the policy of Relay's agents is signed with
+#                                             (docs/runbooks/relay-agent-automation.md, "Secret names"). Its public half comes
+#                                             into Git by a merge. The name is fixed here, and the same in the signer. A key
+#                                             of that name with another setting is REFUSED, with the name of the setting: this
+#                                             Job never changes it, and never turns it.
 #   * policy + k8s auth role `relay-agent-policy-signer`  `update` on transit/sign/relay-fleet-policy and `read` on
 #                                             transit/keys/relay-fleet-policy, and nothing else: no export, backup,
 #                                             config or rotate. Bound to ServiceAccount relay-agent-policy-signer in
@@ -470,7 +471,7 @@ data:
 
     # The key of the policy of Relay's agents. A key that is there gets no write at all, only this look at it.
     if not_in "${TRANSIT}/keys" "$FLEET_KEY"; then
-      bao write -f "${TRANSIT}/keys/${FLEET_KEY}" type=ed25519 exportable=false allow_plaintext_backup=false >/dev/null
+      bao write -f "${TRANSIT}/keys/${FLEET_KEY}" type=ed25519 exportable=false allow_plaintext_backup=false auto_rotate_period=0 >/dev/null
     fi
     kj="$(bao read -format=json "${TRANSIT}/keys/${FLEET_KEY}")" || {
       echo "transit key $FLEET_KEY could not be read back; aborting" >&2
@@ -482,20 +483,29 @@ data:
     for setting in exportable allow_plaintext_backup deletion_allowed imported_key; do
       key_has "$kj" "$setting" false || other="$other $setting"
     done
+    # In seconds. A key that renews itself would have another public half one day than the one that Git names.
+    key_has "$kj" auto_rotate_period '0,\{0,1\}$' || other="$other auto_rotate_period"
     [ -z "$other" ] || {
       echo "REFUSING: transit key $FLEET_KEY exists with another setting than ed25519 / exportable=false /" >&2
-      echo "allow_plaintext_backup=false / deletion_allowed=false / imported_key=false. Not as it is written here:$other." >&2
+      echo "allow_plaintext_backup=false / deletion_allowed=false / imported_key=false / auto_rotate_period=0. Not as it is written here:$other." >&2
       echo "This Job does not change it: the owner must decide." >&2
       exit 1
     }
     # Its public half and a signature have the form that the signer and Relay read: 32 bytes and 64 bytes in base64, the second
     # behind `vault:v<version>:`. The text that is signed for it is not a policy: one begins with its schema and a zero byte.
     # Neither is a secret, and still a refusal names the form alone, by its length and its first characters.
+    # Each is taken as it stands: a decoder may give the right number of bytes and refuse what comes after them, so its word
+    # counts, and the same bytes in base64 again have to be the same text.
     bytes_of() { # <base64> ; the number of bytes, or `none` when it is no base64
       case "$1" in '' | *[!A-Za-z0-9+/=]*) echo none; return 0 ;; esac
-      printf '%s' "$1" | base64 -d 2>/dev/null | wc -c | tr -d ' '
+      if printf '%s' "$1" | base64 -d >/dev/null 2>&1 && [ "$(printf '%s' "$1" | base64 -d | base64 | tr -d '\n')" = "$1" ]; then
+        printf '%s' "$1" | base64 -d | wc -c | tr -d ' '
+      else
+        echo none
+      fi
     }
-    half="$(printf '%s' "$kj" | tr -d '[:space:]' | sed -n 's/.*"public_key":"\([^"]*\)".*/\1/p')"
+    # The JSON has one field on a line. With more than one version of the key it is the last one named.
+    half="$(printf '%s\n' "$kj" | sed -n 's/^ *"public_key": "\([^"]*\)",\{0,1\}$/\1/p' | tail -n 1)"
     [ "$(bytes_of "$half")" = 32 ] || {
       echo "REFUSING: the public half of $FLEET_KEY is not 32 bytes in base64: ${#half} characters that begin with" >&2
       echo "'$(printf '%.10s' "$half")', $(bytes_of "$half") bytes. The signer could not read it." >&2
@@ -787,7 +797,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/provision-script: "4ec53739dd52"
+        checksum/provision-script: "8ec7b60d505f"
         relay-agent-iac/provision-key: ""
         relay-agent-iac/provision-key-previous: ""
         relay-agent-iac/provision-mode: ""

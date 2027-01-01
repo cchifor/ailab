@@ -1231,7 +1231,7 @@ class OpenBaoProvision(unittest.TestCase):
         self.assertIn("\nFLEET_KEY=relay-fleet-policy\nFLEET_POLICY=relay-agent-policy-signer\n", self.script)
         # What may be written to the keys, in the teardown too: that one gets its creation, while the list says that it is not there.
         writes = [line.strip() for line in re.findall(r"(?m)^ *bao (?:write|delete)[^\n]*/keys/[^\n]*$", self.script)]
-        made = 'bao write -f "${TRANSIT}/keys/${FLEET_KEY}" type=ed25519 exportable=false allow_plaintext_backup=false >/dev/null'
+        made = 'bao write -f "${TRANSIT}/keys/${FLEET_KEY}" type=ed25519 exportable=false allow_plaintext_backup=false auto_rotate_period=0 >/dev/null'
         self.assertEqual(writes, [
             'bao write "${TRANSIT}/keys/${KEY}/config" deletion_allowed=true >/dev/null', 'bao delete "${TRANSIT}/keys/${KEY}" >/dev/null',
             'bao write -f "${TRANSIT}/keys/${KEY}" type=ecdsa-p256 exportable=false allow_plaintext_backup=false >/dev/null', made])
