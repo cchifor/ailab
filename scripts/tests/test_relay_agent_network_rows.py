@@ -76,7 +76,8 @@ class Counters(unittest.TestCase):
         self.assertEqual(openbao, PROBE_OPENBAO + [f"192.168.2.{node}:30820" for node in (41, 42, 43)])
         self.assertLessEqual({f"192.168.2.{node}:30820" for node in (47, 48, 49)}, set(denied), "where the probe's own list does not look")
         self.assertEqual([target for target in PROBE_DENY if target not in NETWORK["network"]["deny"]], [])
-        self.assertEqual([address for address in PROBE_RESOLVERS if address not in NETWORK["dns"]["others"]], [])
+        self.assertEqual(rows.OTHER_RESOLVERS, PROBE_RESOLVERS, "the probe asks its own ones and those of the settings, each once")
+        self.assertEqual(NETWORK["dns"]["others"], list(rows.OTHER_RESOLVERS))
         self.assertEqual(set(denied) & set(openbao), set(NETWORK["network"]["openbao"]), "tried by two rows, and counted twice")
 
     def test_the_probes_own_lists_were_read_at_the_relay_release_that_is_pinned(self):

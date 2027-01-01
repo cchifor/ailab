@@ -413,10 +413,11 @@ and tries them whatever the settings say. Such a row shows only that the host's 
 have counted it. So `deny` keeps those of the first list, and `PROBE_NODEPORTS` in `scripts/relay_agent_network_rows.py` has the
 second: without them the table would count more than `counted` names.
 
-**The probe has a third list of its own**, the other resolvers (`DEFAULT_OTHER_RESOLVERS`), and `OTHER_RESOLVERS` in the same file has to name
-them. The three lists change with the relay release whose probe has other ones. `test_relay_agent_network_rows.py` has all three and the
-commit of relay at which they were read. It is red in a request that pins another relay release, until somebody has read them again at
-the commit of that one and has written it there.
+**The probe has a third list of its own**, the other resolvers (`DEFAULT_OTHER_RESOLVERS`), and `OTHER_RESOLVERS` in
+`scripts/relay_agent_network_rows.py` has to name them: the table counts each question to one of them, one over UDP and one over TCP. The
+three lists change with the relay release whose probe has other ones. `test_relay_agent_network_rows.py` has all three and the commit of
+relay at which they were read. It is red in a request that pins another relay release, until somebody has read them again at the commit
+of that one and has written it there.
 
 **Four files still name addresses that these machines had before**, and each of them changes in a change of its own:
 
