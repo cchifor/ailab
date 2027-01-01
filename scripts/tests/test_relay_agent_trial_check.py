@@ -4,7 +4,9 @@ import argparse
 import contextlib
 import copy
 import functools
+import fractions
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -55,31 +57,34 @@ def look(minute, state=None, place=None, fleet=None, **other):
             "installationsAt": at + 20, "installations": [{"installationId": SITE, "name": "site", **(place or (TAKEN if state else FREE))}]}
 
 
-def right():
-    """What is read of a right run: 14 minutes, one look a minute and Proxmox's exporter every 30 seconds."""
-    looks = [look(0), look(1, place=PAUSED), look(2), look(3, "pending"), look(4, "starting"), look(5, "starting"), look(6, "ready"),
-             look(7, "running"), look(8, "ready"), look(9, "ready"), look(10, "stopping", REPLACED), look(11, "stopped"), look(12, "stopped"),
-             *(look(minute, place=REMOVED, fleet=True) for minute in (13, 14, 16, 18, 19))]
+def right(later=0):
+    """What is read of a right run: 14 minutes, one look a minute and Proxmox's exporter every 30 seconds. `later`: the agent is ready so many
+    minutes later, and so is all that comes after it."""
+    then = T0 + later * 60
+    looks = [look(0), look(1, place=PAUSED), look(2), look(3, "pending"), *(look(4 + n, "starting") for n in range(2 + later)),
+             *(look(minute + later, *more) for minute, *more in ((6, "ready"), (7, "running"), (8, "ready"), (9, "ready"), (10, "stopping", REPLACED),
+                                                                 (11, "stopped"), (12, "stopped"))),
+             *(look(minute + later, place=REMOVED, fleet=True) for minute in (13, 14, 16, 18, 19))]
 
     def every(first, last):
-        return [float(T0 + s) for s in range(first * 60, last * 60 + 1, 30)]
+        return [float(T0 + s) for s in range(first * 60, (last + later) * 60 + 1, 30)]
     log = [[T0 + 5, "pod-1", "inventory_reported", 0, 0, None], [T0 + 330, "pod-1", "operation_result", None, None, None],
-           [T0 + 598, "pod-1", "destroy_sent", None, None, None], [T0 + 599, "pod-1", "admission_halted", None, None, "stopped"],
-           [T0 + 600, "pod-2", "starting", None, None, None], [T0 + 602, "pod-2", "inventory_reported", 1, 1, None],
-           [T0 + 610, "pod-2", "operation_result", None, None, None],
-           [T0 + 700, "pod-2", "inventory_reported", 0, 1, None], [T0 + 770, "pod-2", "inventory_reported", 0, 1, None]]
+           [then + 598, "pod-1", "destroy_sent", None, None, None], [then + 599, "pod-1", "admission_halted", None, None, "stopped"],
+           [then + 600, "pod-2", "starting", None, None, None], [then + 602, "pod-2", "inventory_reported", 1, 1, None],
+           [then + 610, "pod-2", "operation_result", None, None, None],
+           [then + 700, "pod-2", "inventory_reported", 0, 1, None], [then + 770, "pod-2", "inventory_reported", 0, 1, None]]
     return {
         "looks": looks,
         "read": {"unread": {}, "log": log,
-                 "recovery": [[T0 + 598.5, "job", "deleting", None, STOP, None, "pod-1"],
-                              [T0 + 601, "job", "recovery", "hit", STOP, True, "pod-1"]],
+                 "recovery": [[then + 598.5, "job", "deleting", None, STOP, None, "pod-1"],
+                              [then + 601, "job", "recovery", "hit", STOP, True, "pod-1"]],
                  "vms": [["qemu/9000", every(-5, 19)], ["qemu/9160", every(4, 19)], [VM, every(4, 10)]],
-                 "requests": [[[at, 5.0 + (3 if at > T0 + 420 else 0)] for at in every(0, 19)]]},
-        "tasks": [{"type": "qmdestroy", "id": "9100", "starttime": T0 + 605, "endtime": T0 + 611, "status": "OK"},
-                  {"type": "qmdestroy", "id": "9180", "starttime": T0 + 600, "status": "OK"},
+                 "requests": [[[at, 5.0 + (3 if at > then + 420 else 0)] for at in every(0, 19)]]},
+        "tasks": [{"type": "qmdestroy", "id": "9100", "starttime": then + 605, "endtime": then + 611, "status": "OK"},
+                  {"type": "qmdestroy", "id": "9180", "starttime": then + 600, "status": "OK"},
                   {"type": "qmdestroy", "id": "9100", "starttime": T0 - 9000, "status": "OK"}],
         "seen": list(trial.SEEN), "operation": STOP,
-        "image": {"site": SITE, "at": T0 + 420, "vm": 9100, "vmImage": BUILT, "built": BUILT, "approved": BUILT, "main": MAIN},
+        "image": {"site": SITE, "at": then + 420, "vm": 9100, "vmImage": BUILT, "built": BUILT, "approved": BUILT, "main": MAIN},
         "approval": ({"approvedBy": "Person One", "approvedAt": trial.utc(T0 + 150), "installation": "site", "tokenLimit": NO_LIMIT}, T0 + 150)}
 
 
@@ -127,6 +132,122 @@ def checked(run, limit=trial.READY_SECONDS):
 
 def judged(run):
     return {name: check["result"] for name, check in checked(run).items()}
+
+
+def against():
+    """{check: [(what speaks against it, the observations that this is made of)]}, at the first moment at which it can and at the last one of the
+    watch: 60 seconds before the first look, and 1160 after it. Two observations stand there where one alone says nothing: a fleet or a VM
+    and the look that says that none may be there, two deletions of the Job, `stopped` and what came after it. And a new pod that is missing in
+    the log can stand in the part that was not read."""
+    first, last = T0 - 60, T0 + 1160
+
+    def vm(at, name="qemu/9102"):
+        return lambda run: run["read"]["vms"].append([name, [float(at)]])
+
+    def report(at, instances, volumes=1):
+        return adds([at, "pod-1", "inventory_reported", instances, volumes, None])
+
+    def line(at, pod, event, code=None):
+        return adds([at, pod, event, None, None, code])
+
+    def job(at, *said):
+        return lambda run: run["read"].update(recovery=sorted([*run["read"]["recovery"], [at, *said]], key=lambda one: one[0]))
+
+    def site(index, **place):
+        return lambda run: run["looks"][index]["installations"][0].update(place)
+
+    def paused_to_the_end(*change):
+        """The watch ends with the first paused look, 80 seconds after the first one began."""
+        return lambda run: run["looks"].__delitem__(slice(2, None)) or [one(run) for one in change]
+
+    def nobody_saw_the_agent(run):
+        """The watch ends before the fleet was made, and a VM is there between two looks without one."""
+        run["looks"] = [look(0), look(1, place=PAUSED), look(2), look(3), look(4)]
+        vm(T0 + 110)(run)
+
+    def waits(run):
+        for minute in (6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 18):
+            sees(minute, "starting")(run)
+
+    def nobody_saw_it_before(run):
+        waits(run)
+        sees(19, "ready")(run)
+        run["looks"][:3] = []
+    again, deletes = {**PAUSED, "availableForNewFleet": 1}, {"type": "qmdestroy", "id": "9100", "status": "OK"}
+    return {
+        "pause.not-offered-while-paused": ((site(0, **again), "site 0"), (site(-1, **again), "site 19")),
+        "pause.no-fleet-made": ((sees(0, None, fleet=True), "fleets 0, site 1"),
+                                (paused_to_the_end(sees(1, None, place=PAUSED, fleet=True)), "fleets 1, site 1")),
+        "pause.no-vm-made": ((vm(first), "vms"), (report(first, 1), "log, log -60"), (paused_to_the_end(vm(T0 + 80)), "vms, site 1"),
+                             (paused_to_the_end(report(T0 + 80, 1)), "log, log 80, site 1"), (nobody_saw_the_agent, "vms")),
+        "create.one-agent-on-the-site": ((sees(0, "ready", id="b"), "fleets 0"), (sees(19, "ready", id="b"), "fleets 19"), (vm(first), "vms"),
+                                         (vm(last), "vms"), (report(first, 2), "log, log -60"), (report(last, 2), "log, log 1160")),
+        "create.approval-names-site-no-limit": tuple(  # a person's file has no time in the watch: here no look has a fleet
+            (lambda run, said=said: run["approval"][0].update(said) or run.update(looks=[look(n) for n in range(9)]), "approval")
+            for said in ({"installation": "another-site"}, {"tokenLimit": "1000 tokens"})),
+        "ready.ready-in-time": ((sees(0, "failed"), "fleets 0"), (sees(5, "failed"), "fleets 5"), (waits, ""), (nobody_saw_it_before, "")),
+        "image.vm-has-the-approved-image": tuple(
+            (lambda run, at=at: run["image"].update(at=at, vm=9101, built="0" * 64), "image") for at in (first, last)),
+        "stop.hub-has-the-evidence": ((sees(5, "stopped"), "fleets 5"), (sees(12, "ready"), "fleets 11, fleets 12"), (sees(19, "held"), "fleets 19"),
+                                      (sees(19, "failed"), "fleets 19")),
+        "stop.agent-pod-replaced-once": (
+            (line(first, "pod-3", "site_reported"), "log, log -60"), (line(last, "pod-3", "site_reported"), "log, log 1160"),
+            (job(first, "job-0", "recovery", "hit", STOP, True, "pod-2"), "job, job -60, job 601"),
+            (job(last, "job-2", "recovery", "hit", STOP, True, "pod-2"), "job, job 1160, job 601"),
+            (line(T0 + 538, "pod-2", "site_reported"), "log, log 538, job"), (no_new_pod, "log, job, job 601, more lines than one answer holds")),
+        "stop.recovery-of-this-delete": ((job(first, "job-0", "deleting", None, OTHER, None, "pod-1"), "job, job -60, operation"),
+                                         (job(last, "job", "deleting", None, OTHER, None, "pod-1"), "job, job 1160, operation")),
+        "stop.disk-on-its-holder": ((report(T0 + 660, 0, 0), "log, log 660, fleets 11"), (report(last, 0, 0), "log, log 1160"),
+                                    (report(last, 1), "log, log 1160"),
+                                    # The report of 602 has a VM, and is from after this `stopped` as well.
+                                    (lambda run: sees(5, "stopped")(run) or report(T0 + 325, 0, 0)(run), "log, fleets 5")),
+        "stop.one-delete-sent": tuple((lambda run, at=at: run["tasks"].append({**deletes, "starttime": at}), "tasks") for at in (first, last)),
+        "remove.agent-gone": ((sees(19, "stopped"), "fleets 19"),),
+        "remove.slot-free": ((site(-1, **TAKEN), "site 19"),),
+        "remove.no-vm-left": ((vm(T0 + 930), "vms, fleets 13"), (report(T0 + 930, 1), "log, log 930, fleets 13"), (vm(last), "vms"),
+                              (report(last, 1), "log, log 1160")),
+        "whole-run.agents-log-has-no-alarm": (
+            (line(first, "pod-1", "receipt_refused"), "log, log -60"), (line(last, "pod-2", "receipt_refused"), "log, log 1160"),
+            (line(first, "pod-0", "admission_halted", "stopped"), "log, log -60"), (line(last, "pod-2", "admission_halted", "stopped"), "log, log 1160")),
+    }
+
+
+def one_less(make):
+    """What `make` gives, each time with another observation taken out or with noise in it: (what was done, the run). Taken out are both answers of
+    each look, each answer of a source, each line of the two logs (`job` is the recovery Job's), and what the persons gave."""
+    keys = {"fleets": "fleets", "site": "installations", "log": "log", "job": "recovery"}
+
+    def take(run, what):
+        name, _, at = what.partition(" ")
+        key = keys.get(name, name)
+        if name in ("fleets", "site"):
+            next(seen for seen in run["looks"] if seen["fleetsAt"] == T0 + float(at) * 60)[key] = None
+        elif at:
+            run["read"][key] = [line for line in run["read"][key] if line[0] - T0 != float(at)]
+        else:
+            (run["read"] if key in run["read"] else run)[key] = None
+
+    def more(name, *lines):
+        return lambda run: run["read"].update({name: sorted([*run["read"][name], *lines], key=lambda line: line[0])})
+
+    def full(name, *line):
+        """Ordinary lines up to the limit, all from before the stop."""
+        def change(run):
+            more(name, *([T0 + n / 10, *line] for n in range(trial.LOG_LIMIT - len(run["read"][name]))))(run)
+            run["read"]["unread"][name] = trial.CUT
+        return change
+    noise = {"a line that names no pod": more("log", [T0 + 1, None, "starting", None, None, None]),
+             "the same in the Job's log": more("recovery", [T0 + 1, None, "following", None, None, None, None]),
+             "more lines than one answer holds": full("log", "pod-1", "site_reported", None, None, None),
+             "the same of the Job": full("recovery", "job", "following", None, None, None, "pod-1")}
+    run = make()
+    whats = [*(f"{name} {(seen['fleetsAt'] - T0) / 60:g}" for seen in run["looks"] for name in ("fleets", "site")),
+             *(f"{name} {line[0] - T0:g}" for name in ("log", "job") for line in run["read"][keys[name]]),
+             "vms", "requests", "log", "job", "tasks", "image", "approval", "operation"]
+    for what in (*whats, *noise):
+        run = make()
+        noise.get(what, lambda run: take(run, what))(run)
+        yield what, run
 
 
 class Judge(unittest.TestCase):
@@ -191,66 +312,12 @@ class Judge(unittest.TestCase):
         self.assertEqual((got["create.one-agent-on-the-site"], got["ready.ready-in-time"]), (FAILED, PASSED))
 
     def test_what_speaks_against_a_check_counts_in_the_whole_watch(self):
-        """At the first moment at which it can, and at the last one of the watch: 60 seconds before the first look, and 1160 after it. Nothing
-        lifts it: no answer of a person, and it needs no VM that was seen while the agent ran."""
-        first, last = T0 - 60, T0 + 1160
-
-        def vm(at, name="qemu/9102"):
-            return lambda run: run["read"]["vms"].append([name, [float(at)]])
-
-        def report(at, instances, volumes=1):
-            return adds([at, "pod-1", "inventory_reported", instances, volumes, None])
-
-        def line(at, pod, event, code=None):
-            return adds([at, pod, event, None, None, code])
-
-        def job(at, *said):
-            return lambda run: run["read"].update(recovery=sorted([*run["read"]["recovery"], [at, *said]], key=lambda one: one[0]))
-
-        def site(index, **place):
-            return lambda run: run["looks"][index]["installations"][0].update(place)
-
-        def paused_to_the_end(*change):
-            """The watch ends with the first paused look, 80 seconds after the first one began."""
-            return lambda run: run["looks"].__delitem__(slice(2, None)) or [one(run) for one in change]
-
-        def waits(run):
-            for minute in (6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 18):
-                sees(minute, "starting")(run)
-
-        def nobody_saw_it_before(run):
-            waits(run)
-            sees(19, "ready")(run)
-            run["looks"][:3] = []
-        again, deletes = {**PAUSED, "availableForNewFleet": 1}, {"type": "qmdestroy", "id": "9100", "status": "OK"}
-        cases = {
-            "pause.not-offered-while-paused": (site(0, **again), site(-1, **again)),
-            "pause.no-fleet-made": (sees(0, None, fleet=True), paused_to_the_end(sees(1, None, place=PAUSED, fleet=True))),
-            "pause.no-vm-made": (vm(first), report(first, 1), paused_to_the_end(vm(T0 + 80)), paused_to_the_end(report(T0 + 80, 1))),
-            "create.one-agent-on-the-site": (sees(0, "ready", id="b"), sees(19, "ready", id="b"), vm(first), vm(last), report(first, 2), report(last, 2)),
-            "create.approval-names-site-no-limit": tuple(  # a person's file has no time in the watch: here no look has a fleet
-                lambda run, said=said: run["approval"][0].update(said) or run.update(looks=[look(n) for n in range(9)])
-                for said in ({"installation": "another-site"}, {"tokenLimit": "1000 tokens"})),
-            "ready.ready-in-time": (sees(0, "failed"), lambda run: waits(run) or sees(19, "failed")(run), nobody_saw_it_before),
-            "image.vm-has-the-approved-image": tuple(
-                lambda run, at=at: run["image"].update(at=at, vm=9101, built="0" * 64) for at in (first, last)),
-            "stop.hub-has-the-evidence": (sees(12, "ready"), sees(19, "held"), sees(19, "failed")),
-            "stop.agent-pod-replaced-once": (line(first, "pod-3", "site_reported"), line(last, "pod-3", "site_reported"),
-                                             job(first, "job-0", "recovery", "hit", STOP, True, "pod-2"), job(last, "job-2", "recovery", "hit", STOP, True, "pod-2")),
-            "stop.recovery-of-this-delete": (job(first, "job-0", "deleting", None, OTHER, None, "pod-1"), job(last, "job", "deleting", None, OTHER, None, "pod-1")),
-            "stop.disk-on-its-holder": (report(T0 + 660, 0, 0), report(last, 0, 0), report(last, 1)),
-            "stop.one-delete-sent": tuple(lambda run, at=at: run["tasks"].append({**deletes, "starttime": at}) for at in (first, last)),
-            "remove.agent-gone": (sees(19, "stopped"),),
-            "remove.slot-free": (site(-1, **TAKEN),),
-            "remove.no-vm-left": (vm(T0 + 930), report(T0 + 930, 1), vm(last), report(last, 1)),
-            "whole-run.agents-log-has-no-alarm": (line(first, "pod-1", "receipt_refused"), line(last, "pod-2", "receipt_refused"),
-                                                  line(first, "pod-0", "admission_halted", "stopped"), line(last, "pod-2", "admission_halted", "stopped")),
-        }
-
+        """Nothing lifts it: no answer of a person, and it needs no VM that was seen while the agent ran."""
         def not_seen_while_it_ran(run):
             run["read"]["vms"][2][1][:] = [at for at in run["read"]["vms"][2][1] if not T0 + 360 <= at <= T0 + 535]
+        cases = against()
         for name, changes in cases.items():
-            for n, change in enumerate(changes):
+            for n, (change, _) in enumerate(changes):
                 for what, more in (("as it is", lambda run: None), ("no VM while it ran", not_seen_while_it_ran),
                                    ("with every answer", lambda run: run["seen"].extend(trial.ANSWERED))):
                     with self.subTest(name, n=n, what=what):
@@ -260,6 +327,60 @@ class Judge(unittest.TestCase):
         rows = re.findall(r"(?m)^# ([a-z-]+) +\| (.+?) +\| \S", text)
         self.assertEqual(sorted(name for name, _ in rows), sorted(name.split(".")[1] for name in judged(right())))
         self.assertEqual({name for name, against in rows if against != "nothing does"}, {name.split(".")[1] for name in cases})
+
+    def test_what_speaks_against_a_check_needs_nothing_but_itself(self):
+        """Each other observation is taken out, one after the other, and noise comes in: it stays `failed`, also with every answer of a person."""
+        for name, changes in against().items():
+            for n, (change, made_of) in enumerate(changes):
+                def wrong():
+                    run = right()
+                    change(run)
+                    run["seen"] += trial.ANSWERED
+                    return run
+                with self.subTest(name, n=n):
+                    self.assertEqual(sorted(what for what, run in one_less(wrong) if judged(run)[name] != FAILED),
+                                     sorted(made_of.split(", ") if made_of else []))
+
+    def test_a_right_run_of_which_something_was_not_read_never_failed(self):
+        """A quick one and a slow one. Right after the removal the hub still names the stop that it waits for."""
+        for later in (0, 3):
+            def settles():
+                run = right(later)
+                for seen in run["looks"][13 + later:15 + later]:
+                    seen["installations"][0].update(said_of_the_site(1, 0, ["fleet-limit"], ["pending-settlement"]))
+                return run
+
+            def gap(first, last):
+                """No look at the hub was read for some time."""
+                run = settles()
+                for seen in run["looks"][first:last]:
+                    seen.update(fleets=None, installations=None)
+                return run
+            self.assertEqual(set(judged(settles()).values()), {PASSED})
+            gaps = ((f"no look from {first} to {last}", gap(first, last))
+                    for first, last in itertools.combinations(range(len(settles()["looks"]) + 1), 2))
+            with self.subTest(later=later):
+                self.assertEqual({what: wrong for what, run in (*one_less(settles), *gaps)
+                                  if (wrong := [name for name, result in judged(run).items() if result == FAILED])}, {})
+
+    def test_what_is_missing_at_the_end_of_a_log_is_not_absent(self):
+        """Loki gives the oldest lines. No pod came instead of the one that the Job deleted at 598.5: that counts when 150 seconds after it were read."""
+        def cut(*logs, last=None):
+            def change(run):
+                run["read"]["unread"].update(dict.fromkeys(logs, trial.CUT))
+                if last:
+                    no_new_pod(run)
+                    adds([T0 + last, "pod-1", "site_reported", None, None, None])(run)
+            return change
+        names = "stop.agent-pod-replaced-once", "whole-run.agents-log-has-no-alarm", "stop.recovery-of-this-delete"
+        for change, results in ((cut(), (PASSED, PASSED, PASSED)), (cut("log"), (NOT_READ, NOT_READ, PASSED)),
+                                (cut("recovery"), (NOT_READ, NOT_READ, NOT_READ)), (cut("log", last=748), (NOT_READ, NOT_READ, PASSED)),
+                                (cut("log", last=748.5), (FAILED, NOT_READ, PASSED))):
+            with self.subTest(results):
+                got = self.after(change)
+                self.assertEqual(tuple(got[name] for name in names), results)
+        # Of an answer with no line that can be read nothing is known.
+        self.assertNotIn(FAILED, self.after(lambda run: cut("log")(run) or run["read"].update(log=[])).values())
 
     def test_the_fleet_keeps_its_id_and_may_get_another_name(self):
         def renamed(run, first):
@@ -551,6 +672,13 @@ class Judge(unittest.TestCase):
         # Until the site's agent was asked again the hub names a stop that it waits for, also right after the agent is gone.
         self.assertEqual(self.after(lambda run: [seen["installations"][0].update(said_of_the_site(1, 0, ["fleet-limit"], ["pending-settlement"]))
                                                  for seen in run["looks"][13:15]])["remove.slot-free"], PASSED)
+        # It counts from 150 seconds after the removal on, which the look of 780 shows.
+        for at, result in ((929, NOT_READ), (930, FAILED)):
+            def ends(run):
+                run["looks"][14:] = []
+                run["looks"][13].update(installationsAt=T0 + at)
+                after("pending-settlement")(run)
+            self.assertEqual(self.after(ends)["remove.slot-free"], result)
         # A slot that was never seen taken is not seen freed, and the limit of agents is no slot.
         for place in (REPLACED, said_of_the_site(1, 0, ["fleet-limit"], ["agent-limit"])):
             self.assertEqual(self.after(lambda run: [seen["installations"][0].update(place) for seen in run["looks"][3:13]])["remove.slot-free"],
@@ -562,6 +690,8 @@ class Judge(unittest.TestCase):
         for recovery, started, replaced, tied in (
                 (job("no line"), 0, NOT_READ, NOT_READ), ([], 0, NOT_READ, NOT_READ), (None, 0, NOT_READ, NOT_READ),
                 (job("missed", STOP), 0, NOT_READ, PASSED), (job("missed", STOP, True), 1, PASSED, PASSED),
+                # It says that it deleted one, and not which, when or for what.
+                (job("hit", None, True), 1, NOT_READ, NOT_READ), (job("hit", None, True), 0, NOT_READ, NOT_READ),
                 # It says that it deleted no pod: whatever started, it is not that replacement.
                 (job("missed", STOP), 1, NOT_READ, PASSED), (job("hit", STOP, True), 0, FAILED, PASSED), (job("no line"), 1, NOT_READ, NOT_READ),
                 # It was stopped before its record, or ended with a fault: what it was about to do is in the line before, and not that it did it.
@@ -593,7 +723,8 @@ class Judge(unittest.TestCase):
                 ("the same, and the Job does not say that it deleted it", lambda run: starts((600, "pod-1"))(run) or run["read"]["recovery"].pop(), NOT_READ),
                 ("another pod that was there before the deletion", starts((598, "pod-2")), NOT_READ),
                 ("the old container starts again before it", starts((560, "pod-1"), (600, "pod-2")), PASSED),
-                ("a line that names no pod", starts((600, None)), NOT_READ), ("one more beside it", starts((600, "pod-2"), (620, None)), NOT_READ),
+                ("a line that names no pod", starts((600, None)), NOT_READ), ("one from a minute before", starts((538.5, None)), NOT_READ),
+                ("one from before that is not of the new one", starts((538, None)), FAILED), ("one more beside it", starts((600, "pod-2"), (620, None)), NOT_READ),
                 ("two of them", starts((600, "pod-2"), (620, "pod-3")), FAILED),
                 # Pods are counted, and not the starts of their containers.
                 ("the new one starts twice", starts((600, "pod-2"), (620, "pod-2")), PASSED),
@@ -737,7 +868,9 @@ class Judge(unittest.TestCase):
                 ("no disk before Stopped", report(659, 0), PASSED), ("no disk when the first look says it", report(660, 0), FAILED),
                 # Relay deletes no disk, also not when the agent is removed.
                 ("no disk after the removal", report(800, 0), FAILED),
-                ("it was never seen stopped", lambda run: [sees(m, "stopping")(run) for m in (11, 12)], NOT_READ)):
+                ("it was never seen stopped", lambda run: [sees(m, "stopping")(run) for m in (11, 12)], NOT_READ),
+                ("the same, and no disk after the removal", lambda run: [sees(m, "stopping")(run) for m in (11, 12)] and report(780, 0)(run), FAILED),
+                ("the same, and no disk before it", lambda run: [sees(m, "stopping")(run) for m in (11, 12)] and report(779, 0)(run), NOT_READ)):
             with self.subTest(what):
                 self.assertEqual(self.after(change)["stop.disk-on-its-holder"], result)
         self.assertEqual(checked(right())["stop.disk-on-its-holder"], {"result": PASSED, "source": "a person"})
@@ -787,11 +920,15 @@ class Reading(unittest.TestCase):
                                                        ["1000000000", "no json"], ["1500000000", '{"event":"starting"}']]}]
         self.assertEqual(trial.log_lines(streams, "instances", "volumes"),
                          [[1.5, "p", "starting", None, None], [2.0, "p", "inventory_reported", 0, 1]])
-        half = {"stream": {"pod": "p"}, "values": [["1", "x"]] * (trial.LOG_LIMIT // 2)}
-        self.assertEqual(trial.log_lines([half, {**half, "values": half["values"][1:]}]), [])
-        for full in ([{"stream": {}, "values": half["values"] * 2}], [half, half]):  # the limit is of the answer, not of a stream
-            with self.assertRaises(ValueError):
-                trial.log_lines(full)
+
+    def test_an_answer_with_as_many_lines_as_it_can_hold_is_read_and_named(self):
+        half = {"stream": {"pod": "p"}, "values": [["1", "x"], ["1000000000", '{"event":"starting"}']] * (trial.LOG_LIMIT // 4)}
+        for streams, lines, cut in (([half, {**half, "values": half["values"][1:]}], trial.LOG_LIMIT // 2, False),
+                                    ([{**half, "values": half["values"] * 2}], trial.LOG_LIMIT // 2, True),
+                                    ([half, half], trial.LOG_LIMIT // 2, True)):  # the limit is of the answer, not of a stream
+            got = trial.sources(0, 9, "local", lambda base, *_, **__: streams if base == trial.where()[1] else [])
+            self.assertEqual((len(got["log"]), len(got["recovery"]), got["log"][0][:3]), (lines, lines, [1, "p", "starting"]))
+            self.assertEqual(got["unread"], dict.fromkeys(("log", "recovery"), trial.CUT) if cut else {})
 
     def test_a_source_that_does_not_answer_is_named_and_the_others_are_read(self):
         def get(base, path, **query):
@@ -989,6 +1126,28 @@ class Commands(unittest.TestCase):
             self.assertEqual((got["answers"], [checks[name] for name in ("no-vm-made", "disk-on-its-holder", "local-model-answered", "no-vm-left")]),
                              (answers, [FAILED, FAILED, asked, PASSED]))
 
+    def test_the_record_has_the_times_of_the_log_as_they_are(self):
+        """A pod that was there one nanosecond more than a minute before the Job's line fails the run, and the record shows why."""
+        run = right()
+        job = (T0 + 598) * 10**9
+        run["read"]["recovery"][0][0] = fractions.Fraction(job, 10**9)
+        adds([fractions.Fraction(job - 60 * 10**9 - 1, 10**9), "pod-2", "starting", None, None, None])(run)
+        self.record(self.HEAD, *run["looks"], read=lambda *_: run["read"])
+        (why,) = [check["why"] for row in json.loads((self.dir / "r").read_text())["rows"] for name, check in row["checks"].items()
+                  if name == "agent-pod-replaced-once" and check["result"] == FAILED]
+        self.assertEqual((why["at"], why["others"]), (str(job), {"pod-2": str(job - 60 * 10**9 - 1)}))
+
+    def test_a_vm_that_was_stopped_from_outside_gives_a_record(self):
+        """The site was paused during the start, and the VM was stopped on its host: no delete, no line of the Job, and no shutdown in the log."""
+        run = right()
+        run["looks"][6:] = [look(minute, "starting", PAUSED) for minute in range(6, 12)]
+        run["read"].update(vms=[[VM, [T0 + 240.0, T0 + 300.0]]], requests=[], recovery=[], log=[
+            [T0 + 5, "pod-1", "inventory_reported", 0, 0, None], [T0 + 400, "pod-1", "operation_result", None, None, "create-failed"]])
+        for looks in (run["looks"], [{**seen, "fleets": None} for seen in run["looks"]]):
+            code, _, there = self.record(self.HEAD, *looks, read=lambda *_: run["read"])
+            self.assertEqual((code, there), (1, True))
+            self.assertNotEqual(json.loads((self.dir / "r").read_text())["verdict"], PASSED)
+
     def person(self, run):
         """What the persons give to `record`, each from its own file."""
         for name in ("tasks", "image"):
@@ -1172,6 +1331,10 @@ class Commands(unittest.TestCase):
             every = trial.main(["watch", "--site", SITE, "--fleet", "trial", "--out", "x"])
         self.assertRegex(interval, r"^\d+s$")
         self.assertGreaterEqual((["one", "two", "three", "four", "five", "six"].index(lines)) * every, int(interval[:-1]))
+        # A line comes after its look. So only the second one after the comparison is of a look that began after it.
+        self.assertIn("At least two of them came after the `equal` of 10", steps[13][3])
+        # Step 10 and the program end a run with another image in the same words.
+        self.assertIn(f"`THEY DIFFER`: **{trial.VOID}**", steps[9][6])
 
     def test_the_watch_ends_at_once_when_the_admin_was_not_taken_back(self):
         self.assertEqual(self.watch([look(0), look(1)], stop=True), 1)
