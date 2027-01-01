@@ -8053,8 +8053,9 @@ class ParseResetDateTest(unittest.TestCase):
         """codex review of PR 2: a message that names a session reset (hours) and a weekly one
         (days) must not park to the later one - a park that lapses re-probes for free, a park
         that overshoots idles the persona."""
-        text = "session resets 11pm (UTC); weekly resets Jan 2, 12pm (UTC)"
-        at = self.m.parse_reset(text)
+        # Three days on, and no fixed day: on the evening before a fixed one the weekly reset IS the earlier.
+        weekly = real_time.strftime("%b %d", real_time.gmtime(real_time.time() + 3 * 86400))
+        at = self.m.parse_reset(f"session resets 11pm (UTC); weekly resets {weekly}, 12pm (UTC)")
         self.assertEqual(23, real_time.gmtime(at)[3])
         self.assertLess(at, real_time.time() + 86400 + 60)
 
