@@ -306,6 +306,18 @@ class RelayConnector(unittest.TestCase):
         for values in (host_vars, GROUP_VARS):
             self.assertNotIn("relay_connector_user", values, "the play names the account")
 
+    def test_the_play_has_these_tasks_in_this_order_and_no_other(self):
+        """Each task runs as root on the VM. So the module of each one, and every key beside it, is written out here: a
+        task more, one that is gone, another order or a condition on a task is a change of this list."""
+        command, ask = "ansible.builtin.command", ["changed_when", "check_mode", "failed_when", "register"]
+        self.assertEqual([sorted(set(t) - {"name"}) for t in self.tasks],
+                         [["ansible.builtin.user"], ["ansible.builtin.file"], [command, *ask],
+                          ["ansible.posix.acl", "loop", "when"], [command],
+                          ["ansible.builtin.shell", "args", "become_user", "changed_when", "check_mode", "environment", "when"]])
+        # Linger is the one of them that no other test here reads.
+        self.assertEqual(self.tasks[4][command], {"cmd": f"loginctl enable-linger {self.ACCOUNT}",
+                                                  "creates": f"/var/lib/systemd/linger/{self.ACCOUNT}"})
+
     def test_the_account_has_no_other_group_no_password_and_no_login_shell(self):
         self.assertEqual([t["ansible.builtin.user"] for t in self.tasks if "ansible.builtin.user" in t],
                          [{"name": self.ACCOUNT, "system": True, "home": self.HOME, "create_home": False,

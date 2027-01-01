@@ -1172,8 +1172,10 @@ python scripts/relay-operator.py call approve-host <host-uuid> --expect-name <NA
   Lease was not surely its own). Then `sent` in the report says whether the approval went out; without a report, read the
   host with `list-hosts --match ID` before anything else.
 - **The way back, at once and without a browser:** stop and disable the connector's unit on the machine, in a login shell
-  of the account the connector runs as. It is a user unit named after the ID
-  (`ansible/roles/relay_connector/templates/connector.service.j2`; `relay-connector service install` writes the same):
+  of the account the connector runs as. On `dev-operator` that account has no login: use the shell that step 2 of
+  [relay-connectors.md, "The operator VM"](relay-connectors.md#the-operator-vm) opens. The connector is a user unit named
+  after the ID (`ansible/roles/relay_connector/templates/connector.service.j2`; `relay-connector service install` writes
+  the same):
 
   ```bash
   systemctl --user show relay-connector-<host-uuid>.service -p KillMode   # KillMode=mixed
