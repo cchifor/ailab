@@ -1,0 +1,181 @@
+---
+# Where the tools find the admin set the bao agent renders (tasks/openbao.yml), so the repo's commands work
+# on this VM as written for the workstation:
+#   - KUBECONFIG, TALOSCONFIG and SOPS_AGE_KEY_FILE for the admin user's shells;
+#   - in each configured ailab checkout that exists: kubernetes/infra/_out/{kubeconfig,talosconfig,age.agekey}
+#     (CLAUDE.md, the justfile's SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey) and
+#     _out/talosctl-<digits>.exe (the client name scripts/talos-upgrade-node.sh globs for and asks for its
+#     version), plus zz-pve-credentials.auto.tfvars in each VM tofu module;
+#   - ~/.git-credentials -> the rendered Gitea login (the read-only helper dev_worker installs reads that path);
+#   - ~/.ssh/id_ed25519 -> the Proxmox SSH key (scripts/node-ssh.py reads that path), only if none exists;
+#   - the global git commit identity.
+# Every target is in the fixed admin directory, outside the home: a link is all the home holds, and git commits
+# a link as its target path, never the content. A path that already holds a regular file is left alone and
+# reported: it was put there by hand.
+# ROOT RUNS THESE TASKS ON PATHS THE ADMIN USER CONTROLS. Every file task here has `follow: false`, so a link
+# (ours into the admin directory, or one the user made) is changed itself and its target never is: with the
+# default follow, owner/group would land on an existing target and hand the admin set to the user
+# (scripts/tests/test_dev_operator_role.py holds this; tests/test-dev-operator.sh [E] runs it twice as c4).
+# lineinfile has no follow and writes through a link, so a ~/.bashrc that is a link is left alone and reported.
+
+- name: Export the admin set's locations for the admin user's login shells
+  ansible.builtin.template:
+    src: profile.d-03-dev-operator-admin.sh.j2
+    dest: /etc/profile.d/03-dev-operator-admin.sh
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Look at ~/.bashrc (not following a link)
+  ansible.builtin.stat:
+    path: "{{ dev_operator_admin_home }}/.bashrc"
+    follow: false
+  register: dev_operator_bashrc_stat
+
+- name: Report a ~/.bashrc that is a link (left alone; add the line by hand)
+  ansible.builtin.debug:
+    msg: >-
+      {{ dev_operator_admin_home }}/.bashrc is a link (to {{ dev_operator_bashrc_stat.stat.lnk_target }}); it is left
+      alone. Add "[ -r /etc/profile.d/03-dev-operator-admin.sh ] && . /etc/profile.d/03-dev-operator-admin.sh" to it by hand.
+  when: dev_operator_bashrc_stat.stat.islnk | default(false)
+
+# /etc/profile.d covers login shells only; tmux panes are interactive non-login shells.
+- name: Source the same from interactive non-login shells (tmux panes)
+  ansible.builtin.lineinfile:
+    path: "{{ dev_operator_admin_home }}/.bashrc"
+    line: "[ -r /etc/profile.d/03-dev-operator-admin.sh ] && . /etc/profile.d/03-dev-operator-admin.sh"
+    create: true
+    owner: "{{ dev_operator_admin_user }}"
+    group: "{{ dev_operator_admin_user }}"
+    mode: "0644"
+  when: not (dev_operator_bashrc_stat.stat.islnk | default(false))
+
+- name: Look for the configured ailab checkouts
+  ansible.builtin.stat:
+    path: "{{ item }}/.git"
+  loop: "{{ dev_operator_ailab_checkouts }}"
+  register: dev_operator_checkout_stat
+
+- name: Report the configured checkouts that do not exist yet (nothing is created there)
+  ansible.builtin.debug:
+    msg: >-
+      {{ item.item }} is not a git checkout yet; clone ailab there as {{ dev_operator_admin_user }} and re-run
+      with -t admin-links to link the admin set into it.
+  loop: "{{ dev_operator_checkout_stat.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: not item.stat.exists
+
+- name: Record the checkouts to link into
+  ansible.builtin.set_fact:
+    dev_operator_live_checkouts: "{{ dev_operator_checkout_stat.results | selectattr('stat.exists') | map(attribute='item') | list }}"
+
+# The talosctl client under the name the upgrade wrapper globs (talosctl-*.exe; on Linux the linux-amd64
+# build under the same name, docs/runbooks/talos-upgrade.md). The wrapper asks each client its version, so
+# the name is only a convention: v1.14.2 -> talosctl-1142.exe.
+- name: Record every link this host gets (link -> target)
+  vars:
+    talos: "{{ dev_operator_tools.talosctl }}"
+    talos_bin: "{{ dev_operator_tool_root }}/talosctl-{{ talos.version }}/{{ (talos.bins | first).path }}"
+    talos_name: "talosctl-{{ talos.version | regex_replace('[^0-9]', '') }}.exe"
+    tfvars: "{{ dev_operator_admin_dir }}/pve-credentials.auto.tfvars"
+  ansible.builtin.set_fact:
+    dev_operator_links: >-
+      {%- set out = [{'link': dev_operator_admin_home ~ '/.git-credentials', 'target': dev_operator_admin_dir ~ '/git-credentials'},
+                     {'link': dev_operator_admin_home ~ '/.ssh/id_ed25519', 'target': dev_operator_pve_ssh_key_path, 'keep': true}] -%}
+      {%- for c in dev_operator_live_checkouts -%}
+        {%- for f in ['kubeconfig', 'talosconfig', 'age.agekey'] -%}
+          {%- set _ = out.append({'link': c ~ '/kubernetes/infra/_out/' ~ f, 'target': dev_operator_admin_dir ~ '/' ~ f}) -%}
+        {%- endfor -%}
+        {%- set _ = out.append({'link': c ~ '/kubernetes/infra/_out/' ~ talos_name, 'target': talos_bin}) -%}
+        {%- for m in dev_operator_pve_tofu_modules -%}
+          {%- set _ = out.append({'link': c ~ '/' ~ m ~ '/zz-pve-credentials.auto.tfvars', 'target': tfvars}) -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {{ out }}
+
+# _out/ is gitignored; created only inside a checkout that exists.
+- name: Ensure kubernetes/infra/_out exists in each checkout (the user's, 0700)
+  ansible.builtin.file:
+    path: "{{ item }}/kubernetes/infra/_out"
+    state: directory
+    owner: "{{ dev_operator_admin_user }}"
+    group: "{{ dev_operator_admin_user }}"
+    mode: "0700"
+    follow: false
+  loop: "{{ dev_operator_live_checkouts }}"
+
+- name: Ensure ~/.ssh exists (the user's, 0700)
+  ansible.builtin.file:
+    path: "{{ dev_operator_admin_home }}/.ssh"
+    state: directory
+    owner: "{{ dev_operator_admin_user }}"
+    group: "{{ dev_operator_admin_user }}"
+    mode: "0700"
+    follow: false
+
+- name: Look at each link path
+  ansible.builtin.stat:
+    path: "{{ item.link }}"
+    follow: false
+  loop: "{{ dev_operator_links }}"
+  loop_control:
+    label: "{{ item.link }}"
+  register: dev_operator_link_stat
+
+# A checkout of another branch may lack a module directory; that link is skipped, not created with it.
+- name: Look at each link's directory
+  ansible.builtin.stat:
+    path: "{{ item.link | dirname }}"
+  loop: "{{ dev_operator_links }}"
+  loop_control:
+    label: "{{ item.link | dirname }}"
+  register: dev_operator_link_dir_stat
+
+# A path that holds a file of its own is left alone. So is ANY existing ~/.ssh/id_ed25519 (a `keep` entry), a
+# link included, even a dangling one (stat does not follow it): the Proxmox key is linked there only when
+# the VM has no key of its own at that path.
+- name: Report link paths that are left alone (a file of its own, an existing key, or no such directory)
+  ansible.builtin.debug:
+    msg: >-
+      {{ item.0.item.link }}: {{ 'its directory does not exist; skipped' if not item.1.stat.exists
+      else 'exists and is not ours; left as it is (remove it to get a link to ' ~ item.0.item.target ~ ')' }}
+  loop: "{{ dev_operator_link_stat.results | zip(dev_operator_link_dir_stat.results) | list }}"
+  loop_control:
+    label: "{{ item.0.item.link }}"
+  when: >-
+    not item.1.stat.exists
+    or (item.0.stat.exists and not item.0.stat.islnk)
+    or (item.0.stat.exists and item.0.item.keep | default(false) and item.0.stat.lnk_target | default('') != item.0.item.target)
+
+- name: Link the admin set, the Gitea login, the talosctl client and the tofu credentials into place
+  ansible.builtin.file:
+    src: "{{ item.0.item.target }}"
+    dest: "{{ item.0.item.link }}"
+    state: link
+    force: true # the target may not be rendered yet (first run before enrolment)
+    follow: false # owner/group on the LINK; with follow they would land on the rendered file it points at
+    owner: "{{ dev_operator_admin_user }}"
+    group: "{{ dev_operator_admin_user }}"
+  loop: "{{ dev_operator_link_stat.results | zip(dev_operator_link_dir_stat.results) | list }}"
+  loop_control:
+    label: "{{ item.0.item.link }}"
+  when: >-
+    item.1.stat.exists
+    and (not item.0.stat.exists or (item.0.stat.islnk and not item.0.item.keep | default(false)))
+
+- name: Global git commit identity of the admin user
+  become: true
+  become_user: "{{ dev_operator_admin_user }}"
+  community.general.git_config:
+    scope: global
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+  loop:
+    - { key: user.name, value: "{{ dev_operator_git_user_name }}" }
+    - { key: user.email, value: "{{ dev_operator_git_user_email }}" }
+  loop_control:
+    label: "{{ item.key }}"
+  when:
+    - dev_operator_git_user_name | length > 0
+    - dev_operator_git_user_email | length > 0

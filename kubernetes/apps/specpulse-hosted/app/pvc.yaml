@@ -7,6 +7,12 @@ metadata:
   namespace: specpulse-hosted
   labels:
     app.kubernetes.io/part-of: specpulse-hosted
+    # In no Velero backup: the registry holds members and encrypted sign-in tickets, and this volume is never copied as
+    # it is. The rule is in backup/velero/volume-policy.yaml. The registry leaves the volume as CIPHERTEXT ONLY: the
+    # nightly Job of ../registry-copy encrypts a copy of it for OpenBao's transit key and the owner's escrow key onto a
+    # claim of its own, and that claim is in Velero's schedule velero-specpulse-identity. The matched set of the whole
+    # site is the offline set (docs/runbooks/specpulse-hosted.md).
+    ailab.io/velero-skip: always
   annotations:
     kustomize.toolkit.fluxcd.io/prune: disabled
 spec:
@@ -35,9 +41,11 @@ spec:
       # beside the old file; a refresh's `check` (formula below) must still fit afterwards.
       # The sizing: about 78.5 GiB of filesystem (an estimate from the overhead at 60Gi: write the measured figure here
       # once the resize is done), so about 28.6 GiB free, and about 24.9 GiB after the copy of 3.66 GiB, against a
-      # `check` of 20.3 GiB. That is about 4.6 GiB of margin: one more restore point of a roll fits, a second does
-      # not, and the 4 x of the formula uses it up once the source is about 1.15 GiB larger. Grow again (100Gi)
-      # before the source reaches 5.0 GiB or before a second restore point is kept, whichever comes first.
+      # `check` of 20.3 GiB. That is about 4.6 GiB of margin, and it pays for one more restore point OR about 1 GiB of
+      # source growth, not both: a restore point of a roll takes nearly all of it, and so does the larger source, 4 x
+      # in the formula and once more on this volume. Grow again (100Gi) before the second of the two, whichever comes
+      # first: with one more restore point kept, before the source grows; with the source about 1 GiB larger, before
+      # a restore point is kept.
       # Before that 60Gi since 2026-12-23 (40Gi from the evening of
       # 2026-12-20, 30Gi from 17:05Z that day, 20Gi before), for the kartra.com refreshes from the standalone. A refresh's
       # `check` needs 4 x the source + the base + 2 GiB free: about 20.3 GiB at the 3.85 GiB source of 12-23, with a

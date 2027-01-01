@@ -1,0 +1,294 @@
+# `promtool test rules` fixtures for relay-agent-image-rules.yaml. Run by scripts/rules-lint.sh on every PR.
+# `rule_files` is the extracted spec name (rules-lint.sh hands promtool each PrometheusRule's `spec:` body under the
+# manifest's basename). The series are what kube-state-metrics makes of the CronJob and of the labels of the ConfigMap. The clock begins
+# at 0, and the last good run is a time on it: 86400 is the end of the first day.
+rule_files:
+  - relay-agent-image-rules.yaml
+
+evaluation_interval: 5m
+
+# The first three cases are the estate without an image of the automation: silent.
+tests:
+  - interval: 5m
+    name: no series at all
+    input_series: []
+    alert_rule_test:
+      - { eval_time: 3d, alertname: RelayAgentVmImageOld, exp_alerts: [] }
+      - { eval_time: 3d, alertname: RelayAgentVmImagePackagesOld, exp_alerts: [] }
+      - { eval_time: 3d, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+
+  - interval: 5m
+    name: the CronJob runs, and no build was ever started
+    input_series:
+      - series: 'kube_cronjob_created{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0x900"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0+300x900"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image"}'
+        values: "1x900"
+    alert_rule_test:
+      - { eval_time: 3d, alertname: RelayAgentVmImageOld, exp_alerts: [] }
+      - { eval_time: 3d, alertname: RelayAgentVmImagePackagesOld, exp_alerts: [] }
+      - { eval_time: 3d, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+
+  - interval: 5m
+    name: the first build runs for a day, and fails
+    input_series:
+      - series: 'kube_cronjob_created{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0x900"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0+300x900"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="building", label_relay_agent_jobs_image_release="relay-agent-host-4"}'
+        values: "1x287 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="failed", label_relay_agent_jobs_image_release="relay-agent-host-4"}'
+        values: "_x288 1x611"
+    alert_rule_test:
+      - { eval_time: 20h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+      - { eval_time: 3d, alertname: RelayAgentVmImageOld, exp_alerts: [] }
+      - { eval_time: 3d, alertname: RelayAgentVmImagePackagesOld, exp_alerts: [] }
+      - { eval_time: 3d, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+
+  # Fresh for a day, then the word changes. A new build begins at 48h and fails at 50h; the next one is an image at 60h. Its packages are
+  # those of the Ubuntu image all the time, so there is one alert, and not a second one on the packages.
+  - interval: 5m
+    name: an image gets old, and another one takes its place
+    input_series:
+      - series: 'kube_cronjob_created{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0x900"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0+300x900"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="fresh", label_relay_agent_jobs_image_packages="none", label_relay_agent_jobs_image_packages_age="none"}'
+        values: "1x287 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="old", label_relay_agent_jobs_image_packages="none", label_relay_agent_jobs_image_packages_age="none"}'
+        values: "_x288 1x287 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="building", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="old", label_relay_agent_jobs_image_packages="none", label_relay_agent_jobs_image_packages_age="none"}'
+        values: "_x576 1x23 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="failed", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="old", label_relay_agent_jobs_image_packages="none", label_relay_agent_jobs_image_packages_age="none"}'
+        values: "_x600 1x119 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="2027-01-31", label_relay_agent_jobs_image_age="fresh", label_relay_agent_jobs_image_packages="none", label_relay_agent_jobs_image_packages_age="none"}'
+        values: "_x720 1x180"
+    alert_rule_test:
+      - { eval_time: 24h, alertname: RelayAgentVmImageOld, exp_alerts: [] }
+      - { eval_time: 24h55m, alertname: RelayAgentVmImageOld, exp_alerts: [] }
+      - eval_time: 25h
+        alertname: RelayAgentVmImageOld
+        exp_alerts:
+          - &old
+            exp_labels: { severity: warning, namespace: relay-agent-vm, configmap: relay-agent-vm-image, label_relay_agent_jobs_image_ubuntu: "2026-12-13" }
+            exp_annotations:
+              summary: "New agent VMs are made from an image with the Ubuntu image of 2026-12-13, and that is older than it may get. Nothing to do at night. By day: look whether Ubuntu has a newer one, and ask for a new image."
+              description: "The Ubuntu image in the template is of 2026-12-13, and every VM made from it starts with the kernel of that day, and with its packages too while `apt_snapshot` is `none`. Look first at https://cloud-images.ubuntu.com/releases/noble/ : while it has no release-<day> after that day, there is nothing to do but to wait for one. To do: a pull request that names the newest, the three lines url, sha256 and file_name of `image` in kubernetes/infra/relay-agent-identity/site.yaml. What goes before it and after it: docs/runbooks/relay-agent-vm-image.md \"A new image of the same relay release\"."
+      - { eval_time: 47h, alertname: RelayAgentVmImageOld, exp_alerts: [*old] }
+      - { eval_time: 48h, alertname: RelayAgentVmImageOld, exp_alerts: [*old] }
+      - { eval_time: 50h, alertname: RelayAgentVmImageOld, exp_alerts: [*old] }
+      - { eval_time: 59h, alertname: RelayAgentVmImageOld, exp_alerts: [*old] }
+      - { eval_time: 60h, alertname: RelayAgentVmImageOld, exp_alerts: [] }
+      - { eval_time: 3d, alertname: RelayAgentVmImageOld, exp_alerts: [] }
+      - { eval_time: 47h, alertname: RelayAgentVmImagePackagesOld, exp_alerts: [] }
+      - { eval_time: 3d, alertname: RelayAgentVmImagePackagesOld, exp_alerts: [] }
+      # And the third alert has nothing to say all the time: old is an answer.
+      - { eval_time: 23h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+      - { eval_time: 47h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+      - { eval_time: 59h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+      - { eval_time: 3d, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+
+  # The same with a state of the archives: its packages get old after a day, the Ubuntu image after two. The build with a newer time
+  # begins at 60h and is an image at 62h; it has the same Ubuntu image, so the alert on that one stays.
+  - interval: 5m
+    name: the packages of an image get old, and a newer time ends that
+    input_series:
+      - series: 'kube_cronjob_created{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0x900"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0+300x900"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="fresh", label_relay_agent_jobs_image_packages="2026-12-24", label_relay_agent_jobs_image_packages_age="fresh"}'
+        values: "1x287 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="fresh", label_relay_agent_jobs_image_packages="2026-12-24", label_relay_agent_jobs_image_packages_age="old"}'
+        values: "_x288 1x287 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="old", label_relay_agent_jobs_image_packages="2026-12-24", label_relay_agent_jobs_image_packages_age="old"}'
+        values: "_x576 1x143 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="building", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="old", label_relay_agent_jobs_image_packages="2026-12-24", label_relay_agent_jobs_image_packages_age="old"}'
+        values: "_x720 1x23 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="old", label_relay_agent_jobs_image_packages="2027-02-11", label_relay_agent_jobs_image_packages_age="fresh"}'
+        values: "_x744 1x156"
+    alert_rule_test:
+      - { eval_time: 24h55m, alertname: RelayAgentVmImagePackagesOld, exp_alerts: [] }
+      - eval_time: 25h
+        alertname: RelayAgentVmImagePackagesOld
+        exp_alerts:
+          - &packages
+            exp_labels: { severity: warning, namespace: relay-agent-vm, configmap: relay-agent-vm-image, label_relay_agent_jobs_image_packages: "2026-12-24" }
+            exp_annotations:
+              summary: "New agent VMs are made from an image whose packages are Ubuntu's of 2026-12-24, and that is older than it may get. Nothing to do at night. By day: name a newer time in `apt_snapshot`, and ask for a new image."
+              description: "The packages in the template are those that Ubuntu's archives held on 2026-12-24, and every VM made from it starts with them. To do: a pull request that moves `apt_snapshot` of `image` in kubernetes/infra/relay-agent-identity/site.yaml to a newer time, for example the end of yesterday; Ubuntu's snapshot archive has every one. What goes before it and after it: docs/runbooks/relay-agent-vm-image.md \"A new image of the same relay release\"."
+      - { eval_time: 47h, alertname: RelayAgentVmImageOld, exp_alerts: [] }
+      # Both are old: two alerts, one act each, and neither starts anew because the other word changed.
+      - { eval_time: 48h, alertname: RelayAgentVmImagePackagesOld, exp_alerts: [*packages] }
+      - { eval_time: 50h, alertname: RelayAgentVmImageOld, exp_alerts: [*old] }
+      - { eval_time: 50h, alertname: RelayAgentVmImagePackagesOld, exp_alerts: [*packages] }
+      - { eval_time: 61h, alertname: RelayAgentVmImagePackagesOld, exp_alerts: [*packages] }
+      - { eval_time: 62h, alertname: RelayAgentVmImagePackagesOld, exp_alerts: [] }
+      - { eval_time: 62h, alertname: RelayAgentVmImageOld, exp_alerts: [*old] }
+      - { eval_time: 3d, alertname: RelayAgentVmImagePackagesOld, exp_alerts: [] }
+      - { eval_time: 3d, alertname: RelayAgentVmImageOld, exp_alerts: [*old] }
+      - { eval_time: 23h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+      - { eval_time: 47h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+      - { eval_time: 3d, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+
+  # The minutes between the merge that brings these alerts and the first run that writes the words.
+  - interval: 5m
+    name: the image has no word yet, and gets both 15 minutes later
+    input_series:
+      - series: 'kube_cronjob_created{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0x100"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0+300x100"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template"}'
+        values: "1x2 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="fresh", label_relay_agent_jobs_image_packages="none", label_relay_agent_jobs_image_packages_age="none"}'
+        values: "_x3 1x97"
+    alert_rule_test:
+      - { eval_time: 10m, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+      - { eval_time: 1h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+      - { eval_time: 8h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+
+  - interval: 5m
+    name: the image has no word, and gets none
+    input_series:
+      - series: 'kube_cronjob_created{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0x100"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0+300x100"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template"}'
+        values: "1x100"
+    alert_rule_test:
+      - { eval_time: 55m, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+      - eval_time: 1h
+        alertname: RelayAgentVmImageAgeUnknown
+        exp_alerts:
+          - &unknown
+            exp_labels: { severity: warning, namespace: relay-agent-vm, cronjob: relay-agent-vm-image-build }
+            exp_annotations:
+              summary: "Nothing says how old the image is that new agent VMs are made from. Nothing to do at night. By day: read the last run of the image's CronJob."
+              description: "There may be an image, but there is no valid word on its age: the day of its Ubuntu image or that of its packages cannot be read, or no run of the CronJob relay-agent-vm-image-build has ended well for a day. It may be older than it may get. To do: `kubectl -n relay-agent-vm logs -l app.kubernetes.io/name=relay-agent-vm-image-build --tail=50`, and what the last line means is in docs/runbooks/relay-agent-vm-image.md \"Nothing says how old the image is\"."
+      - { eval_time: 8h, alertname: RelayAgentVmImageOld, exp_alerts: [] }
+      - { eval_time: 8h, alertname: RelayAgentVmImagePackagesOld, exp_alerts: [] }
+
+  # One of the two words is no answer for the other, in both directions: missing for the first four hours, then `unknown`.
+  - interval: 5m
+    name: there is a word on the packages, and none on the Ubuntu image
+    input_series:
+      - series: 'kube_cronjob_created{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0x100"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0+300x100"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_packages="2026-12-24", label_relay_agent_jobs_image_packages_age="fresh"}'
+        values: "1x47 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="unknown", label_relay_agent_jobs_image_age="unknown", label_relay_agent_jobs_image_packages="2026-12-24", label_relay_agent_jobs_image_packages_age="fresh"}'
+        values: "_x48 1x52"
+    alert_rule_test:
+      - { eval_time: 1h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [*unknown] }
+      - { eval_time: 8h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [*unknown] }
+      - { eval_time: 8h, alertname: RelayAgentVmImageOld, exp_alerts: [] }
+      - { eval_time: 8h, alertname: RelayAgentVmImagePackagesOld, exp_alerts: [] }
+
+  - interval: 5m
+    name: there is a word on the Ubuntu image, and none on the packages
+    input_series:
+      - series: 'kube_cronjob_created{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0x100"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0+300x100"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="fresh"}'
+        values: "1x47 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="fresh", label_relay_agent_jobs_image_packages="unknown", label_relay_agent_jobs_image_packages_age="unknown"}'
+        values: "_x48 1x52"
+    alert_rule_test:
+      - { eval_time: 1h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [*unknown] }
+      - { eval_time: 8h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [*unknown] }
+      - { eval_time: 8h, alertname: RelayAgentVmImagePackagesOld, exp_alerts: [] }
+
+  - interval: 5m
+    name: kube-state-metrics exports no label of the ConfigMap, or the ConfigMap is gone
+    input_series:
+      - series: 'kube_cronjob_created{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0x100"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0+300x100"
+      # What another ConfigMap says, or one elsewhere, is no answer for this one, and no alert about it.
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="another", label_relay_agent_jobs_image_state="building", label_relay_agent_jobs_image_age="fresh", label_relay_agent_jobs_image_packages_age="fresh"}'
+        values: "1x100"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="a-third", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="old", label_relay_agent_jobs_image_packages="2026-12-24", label_relay_agent_jobs_image_packages_age="old"}'
+        values: "1x100"
+      - series: 'kube_configmap_labels{namespace="elsewhere", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="old", label_relay_agent_jobs_image_packages="2026-12-24", label_relay_agent_jobs_image_packages_age="old"}'
+        values: "1x100"
+    alert_rule_test:
+      - { eval_time: 1h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [*unknown] }
+      - { eval_time: 8h, alertname: RelayAgentVmImageOld, exp_alerts: [] }
+      - { eval_time: 8h, alertname: RelayAgentVmImagePackagesOld, exp_alerts: [] }
+
+  # The last good run is that of 24h. A day later the word counts no more, and one hour after that the alert is there. The run of 60h ends it.
+  - interval: 5m
+    name: the runs end badly or do not come, and the word stays at fresh
+    input_series:
+      - series: 'kube_cronjob_created{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0x900"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0+300x288 86400x431 216000+300x179"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="fresh", label_relay_agent_jobs_image_packages="2026-12-24", label_relay_agent_jobs_image_packages_age="fresh"}'
+        values: "1x900"
+    alert_rule_test:
+      - { eval_time: 24h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+      - { eval_time: 48h55m, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+      - { eval_time: 49h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [*unknown] }
+      - { eval_time: 59h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [*unknown] }
+      - { eval_time: 60h30m, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+      - { eval_time: 3d, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+
+  - interval: 5m
+    name: no run has ever ended well, and the word is of an earlier CronJob
+    input_series:
+      - series: 'kube_cronjob_created{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0x100"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="fresh", label_relay_agent_jobs_image_packages="none", label_relay_agent_jobs_image_packages_age="none"}'
+        values: "1x100"
+    alert_rule_test:
+      - { eval_time: 1h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [*unknown] }
+
+  # Two pods of it for a while, each with series of its own, then a gap of 15 minutes.
+  - interval: 5m
+    name: kube-state-metrics is replaced, and comes back later
+    input_series:
+      - series: 'kube_cronjob_created{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build", pod="a"}'
+        values: "0x40 stale"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build", pod="a"}'
+        values: "0+300x40 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="old", label_relay_agent_jobs_image_packages="2026-12-24", label_relay_agent_jobs_image_packages_age="old", pod="a"}'
+        values: "1x40 stale"
+      - series: 'kube_cronjob_created{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build", pod="b"}'
+        values: "_x30 0x20 stale _x2 0x146"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build", pod="b"}'
+        values: "_x30 9000+300x20 stale _x2 16200+300x146"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="old", label_relay_agent_jobs_image_packages="2026-12-24", label_relay_agent_jobs_image_packages_age="old", pod="b"}'
+        values: "_x30 1x20 stale _x2 1x146"
+    alert_rule_test:
+      - { eval_time: 175m, alertname: RelayAgentVmImageOld, exp_alerts: [*old] }
+      - { eval_time: 4h, alertname: RelayAgentVmImageOld, exp_alerts: [*old] }
+      - { eval_time: 8h, alertname: RelayAgentVmImageOld, exp_alerts: [*old] }
+      - { eval_time: 175m, alertname: RelayAgentVmImagePackagesOld, exp_alerts: [*packages] }
+      - { eval_time: 8h, alertname: RelayAgentVmImagePackagesOld, exp_alerts: [*packages] }
+      - { eval_time: 4h20m, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+      - { eval_time: 8h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+
+  - interval: 5m
+    name: the Jobs are taken down
+    input_series:
+      - series: 'kube_cronjob_created{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0x12 stale"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="relay-agent-vm", cronjob="relay-agent-vm-image-build"}'
+        values: "0+300x12 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", label_relay_agent_jobs_image_state="template", label_relay_agent_jobs_image_ubuntu="2026-12-13", label_relay_agent_jobs_image_age="fresh", label_relay_agent_jobs_image_packages="none", label_relay_agent_jobs_image_packages_age="none"}'
+        values: "1x12 stale"
+    alert_rule_test:
+      - { eval_time: 3h, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }
+      - { eval_time: 3d, alertname: RelayAgentVmImageAgeUnknown, exp_alerts: [] }

@@ -727,23 +727,28 @@ panels += [
 ]
 
 # ───────────────────────── CI Runners (Gitea Actions) ─────────────────────────
-# Two scrape jobs, one pool: the 8 always-on ailab runner VMs (job="ci-runner-node") and the
-# opportunistic cloud-ci-N VMs on the cloudlab cluster (job="ci-runner-cloud", ADR 0032), which are
-# OFF at night by design — so "Up" is split: the ailab count has a floor (red below 8), the cloud
-# count is blue at 0 (every night, normal), orange while only part of the 12 active cloud runners
-# answer (a host missing or a VM down while its host is up) and green at all 12 (cloud1 x2, cloud2 x3,
-# cloud3 x7 since 2026-10-04; cloud-ci-6 quarantined — ADR 0032 amendment 2026-10-04). Per-runner panels carry `nodename` (set by the
-# cloud scrape's Endpoints hostname; empty on the ailab job) beside the instance IP.
+# Two scrape jobs, two pools (docs/runbooks/ci-runners.md, "Naming"): the 24/7 ci-runner-N VMs
+# (job="ci-runner-node") and the opportunistic cloud-ci-N VMs on the cloudlab cluster
+# (job="ci-runner-cloud", ADR 0032), which cloud-power can power off. The two tiles carry no runner
+# count, because every hard-coded count went stale ("of 12" while 14 ran; the 24/7 pool shrinks to 7
+# when ci-runner-10 retires): "Runners Up" is red only at 0 (no CI at all), and "Runners Down" counts a
+# ci-runner target down, or a cloud-ci one down while its host is up (a cluster OFF is not a runner
+# down), green at 0, orange from 1, red from 3. Which runner, and its Gitea status, is on the CI
+# Runners dashboard (ci-runners-dashboard.yaml). Every target carries `nodename`, the runner's name
+# (from its Endpoints hostname), so the per-runner legends show the name alone, on the right where a
+# list of 20-odd runners fits.
 RUNNERS = 'job=~"ci-runner-node|ci-runner-cloud"'
 RUNNERS_AILAB = 'job="ci-runner-node"'
 RUNNERS_CLOUD = 'job="ci-runner-cloud"'
-RUNNER_LEGEND = "{{nodename}} {{instance}}"
-panels.append(row("CI Runners (host node_exporter: ailab 24/7 + cloud opportunistic)", 86))
+RUNNER_LEGEND = "{{nodename}}"
+panels.append(row("CI Runners (ci-runner 24/7 + cloud-ci opportunistic; each runner: CI Runners dashboard)", 86))
 panels += [
-    stat("ailab Runners Up", 0, 87, 4, 4, f'count(up{{{RUNNERS_AILAB}}} == 1) or vector(0)',
-         steps=[{"color": "red", "value": None}, {"color": "green", "value": 8}]),
-    stat("Cloud Runners Up (of 12)", 4, 87, 4, 4, f'count(up{{{RUNNERS_CLOUD}}} == 1) or vector(0)',
-         steps=[{"color": "blue", "value": None}, {"color": "orange", "value": 1}, {"color": "green", "value": 12}]),
+    stat("Runners Up", 0, 87, 4, 4, f'count(up{{{RUNNERS}}} == 1) or vector(0)',
+         steps=[{"color": "red", "value": None}, {"color": "green", "value": 1}]),
+    stat("Runners Down", 4, 87, 4, 4,
+         f'count((up{{{RUNNERS_AILAB}}} == 0) or (up{{{RUNNERS_CLOUD}}} == 0 and on (cloud_host) cloud_host:up == 1))'
+         ' or vector(0)',
+         steps=[{"color": "green", "value": None}, {"color": "orange", "value": 1}, {"color": "red", "value": 3}]),
     stat("Runner Cores", 8, 87, 4, 4, f'count(node_cpu_seconds_total{{{RUNNERS},mode="idle"}}) or vector(0)'),
     stat("Runner Memory", 12, 87, 4, 4, f'sum(node_memory_MemTotal_bytes{{{RUNNERS}}}) or vector(0)', unit="bytes", decimals=1),
     stat("Avg Fleet CPU", 16, 87, 4, 4,
@@ -754,17 +759,17 @@ panels += [
          unit="percent", decimals=1, steps=PCT, avg=True),
     ts("CPU % per Runner", 0, 91, 12, 7,
        [f'100 * (1 - avg by (instance, nodename) (rate(node_cpu_seconds_total{{{RUNNERS},mode="idle"}}[5m])))'],
-       "percent", maxv=100, legends=[RUNNER_LEGEND]),
+       "percent", maxv=100, legends=[RUNNER_LEGEND], legend_placement="right"),
     ts("Memory % per Runner", 12, 91, 12, 7,
        [f'100 * (1 - node_memory_MemAvailable_bytes{{{RUNNERS}}} / node_memory_MemTotal_bytes{{{RUNNERS}}})'],
-       "percent", maxv=100, legends=[RUNNER_LEGEND]),
+       "percent", maxv=100, legends=[RUNNER_LEGEND], legend_placement="right"),
     ts("Root Disk Used % per Runner", 0, 98, 12, 7,
        [f'100 * (1 - node_filesystem_avail_bytes{{{RUNNERS},mountpoint="/"}} / node_filesystem_size_bytes{{{RUNNERS},mountpoint="/"}})'],
-       "percent", maxv=100, legends=[RUNNER_LEGEND]),
+       "percent", maxv=100, legends=[RUNNER_LEGEND], legend_placement="right"),
     ts("Network per Runner (RX+ / TX-)", 12, 98, 12, 7,
        [f'sum by (instance, nodename) (rate(node_network_receive_bytes_total{{{RUNNERS},{NETDEV}}}[5m]))',
         f'0 - sum by (instance, nodename) (rate(node_network_transmit_bytes_total{{{RUNNERS},{NETDEV}}}[5m]))'],
-       "Bps", legends=[RUNNER_LEGEND + " rx", RUNNER_LEGEND + " tx"]),
+       "Bps", legends=[RUNNER_LEGEND + " rx", RUNNER_LEGEND + " tx"], legend_placement="right"),
 ]
 
 # ───────────────────────── Dev Workers ─────────────────────────

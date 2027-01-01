@@ -1,0 +1,136 @@
+---
+- name: Assert this is an amd64 Ubuntu 24.04 machine
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['architecture'] == "x86_64"
+      - ansible_facts['distribution'] == "Ubuntu"
+      - ansible_facts['distribution_release'] == "noble"
+    fail_msg: "relay_agent_vm targets amd64 Ubuntu 24.04 (noble) only: the manifest's platform."
+
+# This role makes an IMAGE: it purges the SSH server and never starts Docker. A host of the inventory must not
+# get it, whatever play names the role: every estate host is in a group of inventory/hosts.yml, and the build
+# machine is in none but the build job's own.
+- name: Refuse a host of the estate inventory
+  ansible.builtin.assert:
+    that:
+      - group_names | difference(['ungrouped', 'relay_agent_vm_image']) | length == 0
+    fail_msg: >-
+      '{{ inventory_hostname }}' is in the inventory group(s) {{ group_names | join(', ') }}. relay_agent_vm is
+      applied to a throwaway image build machine only (docs/runbooks/relay-agent-vm-image.md).
+
+# The home is directly below /home, because that is where the image check looks for keys and logins (`homes`).
+- name: Check the user, path and kernel-panic settings
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_user is match('^[a-z_][a-z0-9_-]{0,30}$')
+      - relay_agent_vm_group is match('^[a-z_][a-z0-9_-]{0,30}$')
+      - relay_agent_vm_uid | int >= 1000
+      - relay_agent_vm_gid | int >= 1000
+      - relay_agent_vm_home is match('^/home/[A-Za-z0-9_][A-Za-z0-9._-]*$')
+      - relay_agent_vm_npm_dir is match('^[A-Za-z0-9._-]+$')
+      - relay_agent_vm_workspace_mount is match('^/[A-Za-z0-9/._-]+$')
+      - relay_agent_vm_pi_root is match('^/[A-Za-z0-9/._-]+$')
+      - relay_agent_vm_kernel_panic_timeout | int >= 0
+      - relay_agent_vm_kernel_panic_on_oops | int in [0, 1]
+    fail_msg: >-
+      relay_agent_vm_user, _group, _uid, _gid, _home, _npm_dir, _workspace_mount, _pi_root or the
+      kernel-panic settings are malformed (defaults/main.yml says what each is), or the home is not a directory
+      directly below /home.
+    quiet: true
+
+# The mount point's shape is what makes the unit's name (vars/main.yml, relay_agent_vm_cache_mount_unit) need
+# no escaping; the label is what the build wrapper writes on the template's disk. The switch is `true` or
+# `false` and no other word (`-e name=true` hands over a string): a misspelt one must not read as "no cache
+# disk".
+- name: Check the cache disk settings
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_cache_disk | string | lower in ['true', 'false']
+      - relay_agent_vm_cache_mount is match('^(/[a-z0-9_]+)+$')
+      - relay_agent_vm_cache_mount != relay_agent_vm_workspace_mount
+      - not (relay_agent_vm_cache_mount ~ '/') is match((relay_agent_vm_workspace_mount ~ '/') | regex_escape)
+      - not (relay_agent_vm_workspace_mount ~ '/') is match((relay_agent_vm_cache_mount ~ '/') | regex_escape)
+      - relay_agent_vm_cache_label is match('^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$')
+      - relay_agent_vm_cache_fstype is match('^[a-z0-9]+$')
+      - relay_agent_vm_cache_mount_options is match('^[a-z0-9_=,.-]+$')
+      - relay_agent_vm_kernel_extra_packages is iterable
+      - relay_agent_vm_kernel_extra_packages is not string
+      - relay_agent_vm_kernel_extra_packages is not mapping
+    fail_msg: >-
+      relay_agent_vm_cache_disk must be true or false and no other word;
+      relay_agent_vm_cache_mount must be an absolute path of lower-case letters, digits and `_`, outside
+      {{ relay_agent_vm_workspace_mount }}; relay_agent_vm_cache_label a label of at most 16 characters;
+      relay_agent_vm_cache_fstype and _cache_mount_options plain mount settings; and
+      relay_agent_vm_kernel_extra_packages a list.
+    quiet: true
+
+# The hub's CA is in every agent VM and anyone in one may read it: certificates, and no private key beside them.
+- name: Check the hub's CA file
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_hub_ca_source | string | length > 0
+      - relay_agent_vm_hub_ca is search('-----BEGIN CERTIFICATE-----')
+      - relay_agent_vm_hub_ca is not search('PRIVATE KEY')
+    fail_msg: >-
+      relay_agent_vm_hub_ca_source must name a controller-local PEM file with the public CA certificates of the hub
+      and the Router, and nothing else (kubernetes/infra/relay-agent-identity/site.yaml, `hub.ca_file`).
+    quiet: true
+  vars:
+    relay_agent_vm_hub_ca: >-
+      {{ lookup('ansible.builtin.file', relay_agent_vm_hub_ca_source, errors='ignore') | default('', true)
+         if relay_agent_vm_hub_ca_source | string | length > 0 else '' }}
+
+# A relay release comes unpacked and compared with its pin (defaults/main.yml). Read before anything is installed, so
+# a build without one stops in its first seconds.
+- name: Check that a relay release is given
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_release_dir | string | length > 0
+    fail_msg: >-
+      relay_agent_vm_release_dir must name what `scripts/relay_agent_guest_units.py unpack` made of the relay release
+      that ansible/relay-agent-vm-image-inputs.yml pins.
+    quiet: true
+
+- name: Read the release's own list
+  ansible.builtin.set_fact:
+    relay_agent_vm_release: "{{ lookup('ansible.builtin.file', relay_agent_vm_release_dir ~ '/release.json') | from_json }}"
+
+# The pin tool has refused all of this already, with more words. It is asked again here because this is the list by
+# which the role writes files as root.
+- name: Refuse a release that puts something where the role does not take it
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_release.release.artifact is match('^sha256:[0-9a-f]{64}$')
+      - relay_agent_vm_release.entries | rejectattr('owner', 'eq', 'root:root') | list | length == 0
+      - relay_agent_vm_release.entries | rejectattr('type', 'in', ['directory', 'file', 'link']) | list | length == 0
+      - >-
+        relay_agent_vm_release.entries | selectattr('type', 'eq', 'directory') | rejectattr('mode', 'eq', '0755')
+        | list | length == 0
+      - >-
+        relay_agent_vm_release.entries | selectattr('type', 'eq', 'directory') | map(attribute='path')
+        | reject('match', '^/etc/systemd/system/[a-z0-9-]+[.]target[.]wants$')
+        | difference(relay_agent_vm_release_directories) | length == 0
+      - >-
+        relay_agent_vm_release_files_taken | map(attribute='path') | map('dirname')
+        | difference(relay_agent_vm_release_places) | length == 0
+      - relay_agent_vm_release_files_taken | rejectattr('mode', 'in', ['0755', '0644']) | list | length == 0
+      - >-
+        relay_agent_vm_release.entries | selectattr('type', 'eq', 'link') | map(attribute='path') | map('dirname')
+        | reject('match', '^/etc/systemd/system/[a-z0-9-]+[.]target[.]wants$')
+        | difference(relay_agent_vm_release_places) | length == 0
+      - >-
+        relay_agent_vm_release.entries | selectattr('type', 'eq', 'link') | map(attribute='target')
+        | difference(relay_agent_vm_release_files_taken | map(attribute='path') | list) | length == 0
+      - >-
+        relay_agent_vm_harness_units | map('regex_replace', '^', '/usr/lib/systemd/system/')
+        | difference(relay_agent_vm_release_files_taken | map(attribute='path') | list) | length == 0
+      - relay_agent_vm_release.release.harness | list | difference(relay_agent_vm_harness_tools | list) | length == 0
+      - relay_agent_vm_harness_from_release | difference(relay_agent_vm_release.release.harness | list) | length == 0
+      - >-
+        relay_agent_vm_release.release.harness.values() | reject('match', '^[0-9]+[.][0-9]+[.][0-9]+$') | list | length == 0
+    fail_msg: >-
+      {{ relay_agent_vm_release_dir }}/release.json has an entry outside {{ relay_agent_vm_release_places | join(', ') }},
+      with another owner, type or mode than a release may have, or a link to a file that is not in it, or lacks one of
+      {{ relay_agent_vm_harness_units | join(', ') }}, or names no exact version of
+      {{ relay_agent_vm_harness_from_release | join(' and ') }}. scripts/relay_agent_guest_units.py says which.
+    quiet: true

@@ -1,0 +1,541 @@
+---
+# Role-internal constants, not settings. DRAFT (relay VM-per-agent provider plan, stages S17a, S17b and D13).
+
+# The manifest this role reads (../dev_worker/files/tool-manifest.json, ailab #2660). tasks/manifest.yml refuses
+# another schema.
+relay_agent_vm_manifest_schema: ailab.dev-worker.tool-manifest/v1
+
+# ---- what the image takes from the manifest ----
+# Tool names of the manifest, by the task file of this role that installs them. A name here that the manifest
+# does not have stops the role. `npm` and `cargo` come with nodejs and rust (install: bundled); they are listed
+# so that the manifest check probes them.
+relay_agent_vm_tool_groups:
+  # tasks/packages.yml
+  base:
+    - build-essential
+    - curl
+    - wget
+    - git
+    - jq
+    - ripgrep
+    - fzf
+    - bat
+    - tmux
+    - htop
+    - ncdu
+    - unzip
+    - ca-certificates
+    - gnupg
+    - lsb-release
+    - acl
+    - qemu-guest-agent
+    - poppler-utils
+    - pandoc
+    - yq
+  # tasks/docker.yml
+  docker:
+    - docker
+    - containerd
+    - docker-buildx
+    - docker-compose
+  # tasks/node.yml
+  node:
+    - nodejs
+    - npm
+  # tasks/harness.yml and tasks/sandbox.yml
+  harness:
+    - claude-code
+    - codex
+    - pi
+    - qwen-node
+    - bubblewrap
+  # tasks/toolchains.yml
+  toolchains:
+    - python3
+    - python3-venv
+    - python3-pip
+    - pipx
+    - golang
+    - rust
+    - cargo
+  # tasks/k8s_tools.yml
+  k8s:
+    - kubectl
+    - helm
+    - k9s
+
+# Manifest tools the image does NOT take, each with the reason. Every manifest tool must be in the groups above
+# or here: a tool added to the manifest stops this role (and scripts/tests/test_relay_agent_vm_image.py) until
+# someone decides. The manifest check skips these names.
+relay_agent_vm_tools_excluded:
+  ufw: Nothing listens in the guest and guest code is root; the boundary is outside the VM (plan A5).
+  postgresql-client: "`platform psql` is dev-worker estate access; an agent VM has none."
+  oxker: The dev-worker dashboard's Docker TUI.
+  gh: The dev-worker dashboard's GitHub tooling; agent VMs reach the forge through the gateway (plan S47, S48).
+  gh-dash: The dev-worker dashboard's GitHub tooling.
+  ttyd: Excluded by the guest contract (plan A4) -- no terminal server.
+  caddy: Excluded by the guest contract (plan A4).
+  python3-jwt: Only the web terminal's gate uses it.
+  python3-cryptography: Only the web terminal's gate uses it.
+  tpm: tmux session persistence; every boot of an agent VM is a first boot.
+  tmux-resurrect: tmux session persistence; every boot of an agent VM is a first boot.
+  tmux-continuum: tmux session persistence; every boot of an agent VM is a first boot.
+  bao: Excluded by the guest contract (plan A4) -- no agent VM reaches OpenBao; the hub brokers credentials.
+  herdr: The dev-worker-4 pilot.
+  restic: dev-worker backups; the workspace volume is the provider's.
+  cloudflared: Excluded by the guest contract (plan A4) -- no tunnel.
+  cloud-guest-utils: Not installed by this role (the cloud image may carry it); the root disk is not grown in the guest.
+
+# ---- the lists the tasks read (the manifest's values, never a second copy) ----
+relay_agent_vm_tool_names: "{{ relay_agent_vm_tool_groups | dict2items | map(attribute='value') | flatten }}"
+relay_agent_vm_tools_skipped: "{{ relay_agent_vm_tools | list | difference(relay_agent_vm_tool_names) }}"
+relay_agent_vm_base_packages: >-
+  {{ relay_agent_vm_tool_groups.base | map('extract', relay_agent_vm_tools) | selectattr('install', 'eq', 'apt')
+     | map(attribute='packages') | flatten }}
+relay_agent_vm_docker_packages: >-
+  {{ relay_agent_vm_tool_groups.docker | map('extract', relay_agent_vm_tools) | selectattr('install', 'eq', 'apt')
+     | map(attribute='packages') | flatten }}
+relay_agent_vm_toolchain_packages: >-
+  {{ relay_agent_vm_tool_groups.toolchains | map('extract', relay_agent_vm_tools) | selectattr('install', 'eq', 'apt')
+     | map(attribute='packages') | flatten }}
+
+# ---- the digests of what does not come from a signed apt repository ----
+# {tool: {version: sha256}} of the manifest tools that are one file or one archive. SOURCE, read on 2026-12-26, and each
+# file fetched and hashed as well: yq, the SHA-256 column of `checksums` of its release; Helm, <archive>.sha256sum at
+# get.helm.sh; k9s, checksums.sha256 of its release. A version of the manifest that is not here stops the role
+# (tasks/manifest.yml) and the offline test.
+relay_agent_vm_download_digests: "{{ lookup('ansible.builtin.file', role_path ~ '/files/download-digests.json') | from_json }}"
+# The npm packages have theirs in a lock file for each tool and version, files/npm/<tool>/<version>/package-lock.json:
+# every package below the tool with its exact version and the integrity the registry published. An npm install of
+# this role takes a lock and nothing else. scripts/relay-agent-vm-npm-lock.sh makes one.
+# Where npm keeps what it installs for the relay user, and where the packages come in (tasks/harness.yml).
+relay_agent_vm_npm_packages: "{{ relay_agent_vm_home }}/{{ relay_agent_vm_npm_dir }}/lib/node_modules"
+relay_agent_vm_npm_staging: "{{ relay_agent_vm_home }}/{{ relay_agent_vm_npm_dir }}/lib/.from-lock"
+# What `tar` takes out of each archive.
+relay_agent_vm_archive_members:
+  helm: ["--strip-components=1", "--wildcards", "*/helm"]
+  k9s: [k9s]
+# The Rust release: its version, rustup's, and each file by its path at the source with its sha256. SOURCE, read on
+# 2026-12-26, and each file fetched and hashed as well: <file>.sha256 beside each one at static.rust-lang.org; the parts
+# are those of rustup's default profile in dist/channel-rust-<version>.toml.
+relay_agent_vm_rust: "{{ lookup('ansible.builtin.file', role_path ~ '/files/rust-toolchain.json') | from_json }}"
+# Where they are during the install (tasks/toolchains.yml), and gone after it.
+relay_agent_vm_rust_files: /var/tmp/relay-agent-vm-rust
+
+# ---- what the image does not do by itself: Ubuntu's own upgrades ----
+# Ubuntu upgrades a machine every day: two timers of the package `apt`, and unattended-upgrades behind the second one. In an agent
+# VM that would change packages and the kernel under an agent's work, and needrestart then restarts the services that use a changed
+# library. It would also come early: both timers are `Persistent`, so in a clone that starts on a later day than its image was built
+# both are overdue from its first boot on.
+# An agent VM is replaced and not upgraded: a new image takes the upgrades' place (docs/runbooks/relay-agent-vm-image.md, "How old an
+# image gets"). tasks/own_upgrades.yml masks these units, so that nothing starts them, neither a timer nor a package that is
+# installed later. The packages stay: `apt` works as before for whoever calls it, and `systemctl unmask` takes the masks away.
+relay_agent_vm_units_off:
+  - apt-daily.timer
+  - apt-daily.service
+  - apt-daily-upgrade.timer
+  - apt-daily-upgrade.service
+  - unattended-upgrades.service
+
+# ---- the state of Ubuntu's archives during the build ----
+# The setting of apt that the build's seed writes before the first install (roles/relay_agent_vm_build_seed has the same path). It holds
+# apt to one state of the archives, and to that state for good: so tasks/checks.yml takes it away, and the image check fails on an
+# image that still has it. An agent that installs a package takes it from Ubuntu's archives as they are on that day.
+relay_agent_vm_apt_setting: /etc/apt/apt.conf.d/50relay-agent-vm-build
+
+# ---- operating-system packages that are not manifest tools ----
+# python3-debian: ansible's deb822_repository needs it on the target. apparmor: apparmor_parser, which checks and
+# loads the bwrap profile (the cloud image has it; a bare container does not).
+# systemd-zram-generator: the zram swap device (tasks/memory.yml). netplan.io: the network configuration the
+# role writes in place of cloud-init's (tasks/network.yml); the cloud image has it, a bare container does not.
+# Both names are Ubuntu 24.04's and UNVERIFIED offline: an unknown name fails the converge check.
+# util-linux and e2fsprogs carry programs of the image contract (relay_agent_vm_guest_programs below). The cloud
+# image has them; named here, the image has them because the role says so and not because its base happened to.
+# fd-find: `fd`, one of the two search programs Pi needs (relay_agent_vm_search_programs below; the other, ripgrep,
+# is a manifest tool). openssl is not here: nothing of the image or of a relay release runs it.
+relay_agent_vm_os_packages:
+  - python3-debian
+  - apparmor
+  - systemd-zram-generator
+  - netplan.io
+  - util-linux
+  - e2fsprogs
+  - fd-find
+
+# ---- memory (plan A4, D13) ----
+# zram-generator's size expression: `ram` is the machine's memory in MiB at boot, so the device is half of
+# MemTotal on either profile (4 GiB of 8, 8 GiB of 16). A constant, not a setting: the plan fixes it, and the
+# image check compares the installed file with it. The generator's own default would cap the device at 4 GiB.
+relay_agent_vm_zram_size: "ram / 2"
+# Kernel modules the guest needs and that nothing in the image may blacklist: zram for the swap device,
+# virtio_balloon because the template's balloon floor is the VM's real size (plan A4). The role loads neither
+# and configures neither; it asserts that the image's kernel has them (tasks/memory.yml, the image check).
+relay_agent_vm_kernel_modules:
+  - zram
+  - virtio_balloon
+
+# ---- the cache disk's mount unit ----
+# systemd names a mount unit after its mount point. tasks/preflight.yml allows only [a-z0-9_] in each part of
+# relay_agent_vm_cache_mount, so the name is the path with `-` for `/` and no escape sequence.
+relay_agent_vm_cache_mount_unit: "{{ relay_agent_vm_cache_mount[1:] | replace('/', '-') }}.mount"
+
+# ---- the parity probe (tasks/probe.yml) ----
+# Where the probe Job of the cluster writes its request and reads the verdict, through the guest agent:
+# `request_dir` and `result_dir` of kubernetes/apps/relay-agent-jobs/probe-config.yaml are <this>/request and
+# <this>/result. A constant, not a setting, because the Job names the same paths; in a tree that has the Job,
+# scripts/tests/test_relay_agent_vm_image.py fails when the two differ.
+relay_agent_vm_probe_dir: /run/relay-agent-vm-probe
+# The role's own units, in /etc/systemd/system. Only the path unit is enabled; it starts the service.
+relay_agent_vm_probe_units:
+  - relay-agent-vm-probe.path
+  - relay-agent-vm-probe.service
+# NodeSource's node, as the relay repository's units call it.
+relay_agent_vm_probe_node: /usr/bin/node
+# The probe itself is a file of the relay release. Nothing in the guest starts it but a request of the probe Job, which
+# names its sha256 (scripts/relay_agent_guest_units.py, PROBE, writes that pin from the same release).
+relay_agent_vm_probe_program: /opt/relay/guest/fleet-parity-probe.mjs
+# What the unit's two root steps run under: two capabilities and no way to gain another. setpriv is in
+# util-linux, an essential package. The image check compares the installed unit with this value.
+relay_agent_vm_probe_root_prefix: /usr/bin/setpriv --no-new-privs --inh-caps=-all --bounding-set=-all,+chown,+dac_override --
+
+# ---- the network configuration ----
+# After cloud-init's own file name (50-cloud-init.yaml), which tasks/exclusions.yml removes.
+relay_agent_vm_netplan_file: /etc/netplan/60-relay-agent-vm.yaml
+
+# The keyring file of each manifest apt repository this role adds. All three keys are ASCII-armoured.
+relay_agent_vm_apt_keyrings:
+  docker: /etc/apt/keyrings/docker.asc
+  nodesource: /etc/apt/keyrings/nodesource.asc
+  kubernetes: /etc/apt/keyrings/kubernetes.asc
+# WHOSE PACKAGES THE IMAGE TAKES: the full fingerprint of each key, which is the file files/apt-keys/<name>.asc. Read on
+# 2026-12-26 from the manifest's key_url of each, and the same key asked for by its fingerprint at keyserver.ubuntu.com.
+# scripts/tests/test_relay_agent_vm_image.py works the fingerprint of each file out and compares. The Kubernetes key
+# ends on 2029-02-22; the other two have no end.
+relay_agent_vm_apt_key_fingerprints:
+  docker: 9DC858229FC7DD38854AE2D88D81803C0EBFCD88
+  nodesource: 6F71F525282841EEDAF851B42F59B5F99B1BE0B4
+  kubernetes: DE15B14486CD377B9E876E1A234654DA9A296436
+
+# ---- Playwright's operating-system libraries (Ubuntu 24.04, amd64) ----
+# What `npx playwright install-deps chromium firefox webkit` installs on Ubuntu 24.04, so that the browsers an
+# agent fetches at run time start without root. NOT in the tool manifest: the dev_worker role does not install
+# them (the manifest's `not_installed.playwright`). UNVERIFIED: this list was written from memory of Playwright's
+# nativeDeps table for ubuntu24.04-x64, not read from a release, and the table changes between Playwright
+# versions. An unknown package name fails the converge check; tests/converge/converge.sh compares the list with
+# `playwright install-deps --dry-run` when PLAYWRIGHT_VERSION is set. docs/runbooks/relay-agent-vm-image.md.
+relay_agent_vm_playwright_packages:
+  # tools and fonts
+  - xvfb
+  - fonts-noto-color-emoji
+  - fonts-unifont
+  - libfontconfig1
+  - libfreetype6
+  - xfonts-cyrillic
+  - xfonts-scalable
+  - fonts-liberation
+  - fonts-ipafont-gothic
+  - fonts-wqy-zenhei
+  - fonts-tlwg-loma-otf
+  - fonts-freefont-ttf
+  # chromium
+  - libasound2t64
+  - libatk-bridge2.0-0t64
+  - libatk1.0-0t64
+  - libatspi2.0-0t64
+  - libcairo2
+  - libcups2t64
+  - libdbus-1-3
+  - libdrm2
+  - libgbm1
+  - libglib2.0-0t64
+  - libnspr4
+  - libnss3
+  - libpango-1.0-0
+  - libx11-6
+  - libxcb1
+  - libxcomposite1
+  - libxdamage1
+  - libxext6
+  - libxfixes3
+  - libxkbcommon0
+  - libxrandr2
+  # firefox
+  - libcairo-gobject2
+  - libgdk-pixbuf-2.0-0
+  - libgtk-3-0t64
+  - libharfbuzz0b
+  - libpangocairo-1.0-0
+  - libx11-xcb1
+  - libxcb-shm0
+  - libxcursor1
+  - libxi6
+  - libxrender1
+  # webkit
+  - gstreamer1.0-libav
+  - gstreamer1.0-plugins-bad
+  - gstreamer1.0-plugins-base
+  - gstreamer1.0-plugins-good
+  - libicu74
+  - libatomic1
+  - libenchant-2-2
+  - libepoxy0
+  - libevent-2.1-7t64
+  - libflite1
+  - libgles2
+  - libgstreamer-gl1.0-0
+  - libgstreamer-plugins-bad1.0-0
+  - libgstreamer-plugins-base1.0-0
+  - libgstreamer1.0-0
+  - libgtk-4-1
+  - libharfbuzz-icu0
+  - libhyphen0
+  - libjpeg-turbo8
+  - liblcms2-2
+  - libmanette-0.2-0
+  - libopus0
+  - libpng16-16t64
+  - libsecret-1-0
+  - libvpx9
+  - libwayland-client0
+  - libwayland-egl1
+  - libwayland-server0
+  - libwebp7
+  - libwebpdemux2
+  - libwoff1
+  - libxml2
+  - libxslt1.1
+  - libx264-164
+  - libavif16
+
+# Where Playwright puts the browsers it downloads for the relay user. The AppArmor profile of its Chromium names each of
+# these directories (templates/apparmor-relay-agent-chromium.j2).
+# The first is in the user's own home, on the root disk. The parity probe's browsers go there (templates/relay-toolchain-env.conf.j2),
+# and a harness's with a relay release whose guest launcher sets PLAYWRIGHT_BROWSERS_PATH to it (relay repository,
+# packages/worker-runtime/vm-guest-launch.mjs; planned for v0.31.1).
+# The second is for an older release only: there the browsers go below the home that the launcher gives a harness, in memory.
+# Take it out once the image has a release that sets the variable (relay-agent-vm-image-inputs.yml has the pin).
+relay_agent_vm_browser_dirs:
+  - "{{ relay_agent_vm_home }}/.cache/ms-playwright"
+  - /run/relay/harness/.cache/ms-playwright
+
+# ==== the image contract: a relay release, and what it needs in the image ====
+# WHAT A RELEASE HOLDS IS NOT LISTED HERE. Its guest artifact says it: every unit, program, link and mode
+# (relay repository, deploy/vm-guest/README.md, "Guest artifact"). The estate pins the artifact by one digest
+# (ansible/relay-agent-vm-image-inputs.yml), the role installs what is in it, and the image check compares the
+# image with the release's own list. Below is only what the ROLE decides: where a release may put something, and
+# what the image provides to it. scripts/relay_agent_guest_units.py refuses to pin a release that does not fit.
+
+# The directories a release may put a file or a command into; besides these it may only enable its own units, with
+# links below /etc/systemd/system/<target>.wants, and bring the file of the next list.
+relay_agent_vm_release_places:
+  - /opt/relay/bin
+  - /opt/relay/etc
+  - /opt/relay/guest
+  - /opt/relay/runtime
+  - /usr/lib/systemd/system
+  - /usr/lib/systemd/system-preset
+  - /usr/lib/tmpfiles.d
+# In a release, and not installed by the role: the mark of a sealed image. The build's last step writes the same
+# line (scripts/relay-agent-vm-build-guest.sh, `seal`), after everything that still needs the machine's identity.
+relay_agent_vm_release_not_installed:
+  - /etc/machine-id
+# The directories a release's list names, each with mode 0755: the places above, what is above them, above that file and above
+# the links that enable a unit. Besides these only the <target>.wants directories themselves. The test works the list out.
+relay_agent_vm_release_directories:
+  - /etc
+  - /etc/systemd
+  - /etc/systemd/system
+  - /opt
+  - /opt/relay
+  - /opt/relay/bin
+  - /opt/relay/etc
+  - /opt/relay/guest
+  - /opt/relay/runtime
+  - /usr
+  - /usr/lib
+  - /usr/lib/systemd
+  - /usr/lib/systemd/system
+  - /usr/lib/systemd/system-preset
+  - /usr/lib/tmpfiles.d
+# What the role installs of the release's files (relay_agent_vm_release: tasks/preflight.yml).
+relay_agent_vm_release_files_taken: >-
+  {{ relay_agent_vm_release.entries | selectattr('type', 'eq', 'file')
+     | rejectattr('path', 'in', relay_agent_vm_release_not_installed) | list }}
+# Where the role leaves the release's own list, for the image check.
+relay_agent_vm_release_record: /usr/local/lib/relay-agent-vm/release.json
+
+# ---- the programs the guest programs and units run ----
+# The operating-system programs of the relay template's own list (VM_GUEST_IMAGE_PROVIDES), by the paths the
+# guest programs use and no other; minimum = that list's minimumVersion; package = what carries the program on
+# Ubuntu 24.04. Node's major is also what tasks/manifest.yml installs. For the others this is data for the image check:
+# NOTHING IN THIS ROLE RUNS ONE. blkid, wipefs and mkfs.ext4 are
+# vm-guest-workspace-init.mjs's, in the guest, on a blank workspace volume.
+relay_agent_vm_guest_programs:
+  - {path: /usr/bin/node, package: nodejs, minimum: "22"}
+  - {path: /usr/bin/tmux, package: tmux, minimum: "3.2"}
+  - {path: /usr/sbin/blkid, package: util-linux}
+  - {path: /usr/sbin/wipefs, package: util-linux}
+  - {path: /usr/sbin/mkfs.ext4, package: e2fsprogs, minimum: "1.43"}
+# The harness programs, and the only directories vm-guest-launch.mjs looks for them in (the same list's
+# `programs` entry). The launcher sets its own PATH and reads no drop-in, so what is only in the relay user's
+# npm prefix or below relay_agent_vm_pi_root does not exist for it: tasks/harness.yml puts each program into
+# relay_agent_vm_harness_link_dir.
+relay_agent_vm_harness_programs: [claude, codex, pi]
+# Pi searches files with these two and may not download them: the launcher starts it with PI_OFFLINE=1. minimum and package as
+# above. Pi calls fd with --no-require-git, which came with 8.7; Ubuntu 24.04 has 9.0.
+relay_agent_vm_search_programs:
+  - {name: fd, package: fd-find, minimum: "8.7"}
+  - {name: rg, package: ripgrep}
+relay_agent_vm_harness_program_dirs: [/opt/relay/bin, /usr/local/bin, /usr/bin, /bin]
+relay_agent_vm_harness_link_dir: /usr/local/bin
+# The tool manifest's name of each. The manifest says where a program comes from and how it is looked for.
+relay_agent_vm_harness_tools: {claude: claude-code, codex: codex, pi: pi}
+# Its VERSION is the release's where the release names one (`screensOf` of the same list): the turn driver reads the
+# screens of exactly that version, so the image has exactly that one and not the manifest's, which moves with the
+# dev-workers. No version is written here: another release changes the image with its pin. A release that names none for
+# one of these is refused. Claude Code is not among them: no release has captured its screen yet, so the image has
+# exactly the manifest's version, and a release that names one is followed without a change here.
+relay_agent_vm_harness_from_release: [codex, pi]
+
+# The units the harness runs below. They are started by systemd, which reads no profile.d file, so the image
+# gives them the tool PATH with a drop-in (templates/relay-toolchain-env.conf.j2).
+relay_agent_vm_harness_units:
+  - relay-holder.service
+  - relay-turn-driver.service
+relay_agent_vm_toolchain_drop_in: 10-relay-agent-vm-toolchain.conf
+
+# What a relay release leaves to the site (`imageMustAdd` of its guest manifest, kind `site`), and what this image
+# does about each. A name that is not here stops the pin until somebody decides.
+relay_agent_vm_guest_site_content:
+  # THE GUEST'S TRUST FOR THE HUB AND THE ROUTER, public certificates. With this file the hub is verified against it
+  # alone, the connector gets it as --ca-file, and a Router policy that pins a CA digest must name this file's digest.
+  # Which certificates: kubernetes/infra/relay-agent-identity/site.yaml, `hub.ca_file`.
+  hub-ca: {path: /opt/relay/etc/hub-ca.pem}
+  # Nothing in the image reads either: the enrolment of a VM brings the hub's address, and the hub knows the site.
+  hub-url: {path: no place}
+  site-id: {path: no place}
+
+# ---- the exclusions of the guest contract (plan A4): no sshd, ttyd, Caddy, cloudflared, user key, credential,
+# ---- no OpenBao client or `cred` helper, and cloud-init dead ----
+# Purged by tasks/exclusions.yml (the Ubuntu cloud image ships openssh-server and cloud-init) and asserted
+# absent by files/relay-agent-vm-image-check.py, which reads every list from the JSON the role writes next to it.
+#
+# cloud-init (plan A4, D13): its NoCloud source reads `ds=nocloud;s=<url>` from the SMBIOS serial, so whoever
+# can set that field of a VM's configuration could make a guest fetch and run user data as root. That holds
+# whatever the enrolment channel turns out to be (owner decision O20 is open, and this role builds nothing for
+# that channel). Of the plan's two ways the role takes the PURGE: nothing is left to read the serial, and the
+# image check can prove it from files alone. tasks/exclusions.yml also leaves the two settings that keep a
+# cloud-init that came back as a dependency dead.
+#
+# OpenBao (plan A4, A5): no agent VM has an OpenBao identity. `openbao` and `vault` are the package names of the
+# two upstream apt repositories; `bao` is the manifest's tarball tool, which this role does not take; `cred` is
+# the dev_worker role's helper (/usr/local/bin/cred).
+relay_agent_vm_excluded_packages:
+  - openssh-server
+  - openssh-sftp-server
+  - ttyd
+  - caddy
+  - cloudflared
+  - cloud-init
+  - openbao
+  - vault
+relay_agent_vm_excluded_units:
+  - ssh.service
+  - ssh.socket
+  - sshd.service
+  - ttyd.service
+  - caddy.service
+  - cloudflared.service
+  - cloudflared-update.service
+  - cloudflared-update.timer
+  - cloud-init-local.service
+  - cloud-init.service
+  - cloud-config.service
+  - cloud-final.service
+  - cloud-init-main.service
+  - cloud-init-network.service
+  - cloud-init-hotplugd.service
+  - cloud-init-hotplugd.socket
+  - openbao-agent.service
+  - openbao.service
+  - vault-agent.service
+  - vault.service
+relay_agent_vm_excluded_commands:
+  - sshd
+  - ttyd
+  - caddy
+  - cloudflared
+  - cloud-init
+  - cloud-id
+  - bao
+  - openbao
+  - vault
+  - cred
+# Paths that must not exist in the image, each reported by its own line of the image check.
+#   * cloud-init's leftovers, which its purge does not remove: the network file it generated for the BUILD
+#     machine (it matches that machine's MAC address, so a clone would get no network from it) and its state
+#     directory (which holds the build machine's user data); and its systemd generator, which the purge does
+#     remove and which is what would read the SMBIOS serial at boot (it runs ds-identify);
+#   * the sudo rule and the home of the user that cloud-init makes (relay_agent_vm_excluded_users below);
+#   * disk swap: the plan allows zram only. The role removes neither a swap file nor an fstab line; like a user
+#     key, one in a build machine means the base was wrong, and the image check fails;
+#   * an OpenBao agent's or server's configuration directory;
+#   * the build's setting of apt (relay_agent_vm_apt_setting).
+relay_agent_vm_absent_paths:
+  - /etc/netplan/50-cloud-init.yaml
+  - /etc/ssh/sshd_config.d/50-cloud-init.conf
+  - /etc/sudoers.d/90-cloud-init-users
+  - /home/ubuntu
+  - /var/lib/cloud
+  - /usr/lib/systemd/system-generators/cloud-init-generator
+  - /lib/systemd/system-generators/cloud-init-generator
+  - /swap.img
+  - /swapfile
+  - /etc/openbao-agent
+  - /etc/openbao
+  - /etc/vault.d
+  - /etc/apt/apt.conf.d/50relay-agent-vm-build
+# What tasks/exclusions.yml removes of the list above: cloud-init's leftovers only. The home goes with its user.
+relay_agent_vm_cloud_init_leftovers:
+  - /etc/netplan/50-cloud-init.yaml
+  - /etc/ssh/sshd_config.d/50-cloud-init.conf
+  - /etc/sudoers.d/90-cloud-init-users
+  - /var/lib/cloud
+# Accounts that must not be in the image. `ubuntu` is the default user of Ubuntu's cloud image (`system_info.default_user` in
+# cloud-init's /etc/cloud/cloud.cfg): cloud-init makes it at the build machine's first boot, with a sudo rule of its own. No
+# unit and no program of the image runs as it, and the contract names one user, relay_agent_vm_user.
+relay_agent_vm_excluded_users:
+  - ubuntu
+# What is in such a home when nobody has put anything there: /etc/skel's files, and the directory that cloud-init makes for SSH.
+relay_agent_vm_untouched_home: [.bash_logout, .bashrc, .profile, .ssh]
+# Paths below a home directory (/root and each /home/<user>) that would be a user key or a credential. A name
+# ending in `*` is a prefix match in that directory. The check reports the path, never the content.
+relay_agent_vm_excluded_home_paths:
+  - .ssh/authorized_keys
+  - .ssh/authorized_keys2
+  - .ssh/id_*
+  - .claude/.credentials.json
+  - .codex/auth.json
+  - .git-credentials
+  - .netrc
+  - .docker/config.json
+  - .config/gh/hosts.yml
+  - .config/relay
+  - .kube/config
+  - .vault-token
+# System paths that would be a key: the SSH host keys (a clone of the template would share them).
+relay_agent_vm_excluded_system_paths:
+  - /etc/ssh/ssh_host_*
+  - /root/.docker/config.json
+
+# Ranges no Docker address pool may overlap. A Docker network on a range the guest must reach makes that range
+# unreachable from every container. The list is the one plan section D gives for O1, with one range wider: the
+# whole of 192.168.0.0/16 and not only the home LAN, because every VLAN of docs/network-plan.md has its range there and
+# a new one needs no change here; the pod and service CIDRs (docs/network-plan.md) and 10.55.0.0/23 (the plan's two
+# storage ranges; not in docs/network-plan.md at the time of writing). relay_agent_vm_segment_cidr
+# (defaults/main.yml) is added when it is set.
+relay_agent_vm_docker_pool_forbidden_cidrs:
+  - 192.168.0.0/16
+  - 10.244.0.0/16
+  - 10.96.0.0/12
+  - 10.55.0.0/23

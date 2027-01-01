@@ -1,0 +1,125 @@
+# The change notice and precheck (relay#1051; docs/runbooks/relay-agent-jobs.md, "The change notice").
+# `relay_agent_vm_job.py notice`, from the generated ConfigMap, every five minutes.
+#
+# An SDN apply reloads networking on every Proxmox host, and the dev-workers get ten minutes of notice
+# before any host network change. THE NOTICE IS THE PROMETHEUS ALERT HostNetworkChange (tier `api`;
+# kubernetes/apps/infrastructure/monitoring/host-network-change-rules.yaml), which Alertmanager sends to its
+# receiver `ntfy`. This Job sends nothing anywhere and knows no address: it writes the change id as a label of
+# its ConfigMap, and kube-state-metrics exports that. Each run:
+#   - reads the three Terraform objects of the applier and finds the plans that wait for approval;
+#   - reads relay_agent_sdn_guard_ready of every host from the in-cluster Prometheus, and REFUSES TO
+#     ANNOUNCE unless the reading succeeded, every host of the inventory reports (`guard_hosts_expected`) and
+#     every one of them says ready: nothing is raised, no `earliest_apply` is recorded, the reason is stored
+#     under `refusals`, and the run fails;
+#   - for a pending plan of the SDN object that it has not announced yet, gives the change an id and raises the
+#     alert (label relay-agent-jobs/change-before of ConfigMap relay-agent-change-notice);
+#   - in a LATER run, when Prometheus says that this alert fires, records `earliest_apply`: ten minutes and the
+#     time a message needs from then. An alert that does not fire ten minutes after it was raised fails the run,
+#     and `earliest_apply` stays empty, so nothing can be approved;
+#   - when that plan no longer waits, moves the id to the label relay-agent-jobs/change-after for 30 minutes: the
+#     same alert, phase `after`;
+#   - lists under `approvals_to_clear` every object that still carries an approval while no plan waits;
+#   - writes the approval report (ConfigMap relay-agent-approval-report of namespace relay-agent-release): each
+#     waiting plan with its id, the hash of the committed spec it was made from, its text and the notice's
+#     record. The forge's plan-review workflow turns it into the pull request the approver reads.
+# One notice per object, plan id and spec: the workspaces' source is pinned, so every plan of one pin has
+# the same id, and the spec (without approvePlan) is what tells two plans apart. A changed spec is announced
+# again, under a new change id.
+#
+# IT APPROVES NOTHING and cannot: its ServiceAccount may only `get` the Terraform objects. The approval is
+# the merged commit that writes the plan id and its annotation (scripts/relay_agent_approval.py). That pull
+# request is opened by .gitea/workflows/relay-agent-plan-review.yaml, for an SDN plan not before
+# `earliest_apply` and never while a refusal stands.
+#
+# This pod mounts no Secret and holds no credential but its own ServiceAccount.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: relay-agent-change-notice
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/name: relay-agent-change-notice
+    app.kubernetes.io/part-of: relay-agent-jobs
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 120
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 240
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: relay-agent-change-notice
+            app.kubernetes.io/part-of: relay-agent-jobs
+            relay-agent-jobs/reaches: notice
+        spec:
+          serviceAccountName: relay-agent-change-notice
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          enableServiceLinks: false
+          hostNetwork: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          initContainers:
+            # kubectl is one static binary: copied out of the image the estate already pins.
+            - name: kubectl
+              image: docker.io/alpine/k8s:1.34.13@sha256:4011c68d73de6803987509ad1ab9520124a27e31484e3f0e45f95a74ecac7a45
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "-ec", 'cp "$(command -v kubectl)" /tools/kubectl']
+              volumeMounts:
+                - { name: tools, mountPath: /tools }
+              resources:
+                requests: { cpu: 10m, memory: 32Mi }
+                limits: { memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                privileged: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+          containers:
+            - name: notice
+              image: mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
+              imagePullPolicy: IfNotPresent
+              command: [python3, -u, -B, /scripts/relay_agent_vm_job.py, notice, --config, /config/jobs.json]
+              env:
+                - { name: PATH, value: "/tools:/usr/local/bin:/usr/bin:/bin" }
+                - { name: PYTHONDONTWRITEBYTECODE, value: "1" }
+              volumeMounts:
+                - { name: scripts, mountPath: /scripts, readOnly: true }
+                - { name: config, mountPath: /config, readOnly: true }
+                - { name: tools, mountPath: /tools, readOnly: true }
+              resources:
+                requests: { cpu: 10m, memory: 48Mi }
+                limits: { cpu: 200m, memory: 192Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                privileged: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+          volumes:
+            - name: scripts
+              configMap:
+                name: relay-agent-jobs-scripts
+                defaultMode: 0555
+            - name: config
+              configMap:
+                name: relay-agent-jobs-config
+            - name: tools
+              emptyDir:
+                sizeLimit: 128Mi

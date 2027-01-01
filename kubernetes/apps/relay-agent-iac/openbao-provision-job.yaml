@@ -1,0 +1,724 @@
+# Provisions the OpenBao side of the Relay agent VM applier (docs/runbooks/relay-agent-applier.md). The
+# applier is the in-cluster, pull-based OpenTofu executor of the VM-per-agent provider: tofu-controller
+# applies merged main to Proxmox with two static, privilege-separated tokens that live ONLY in this vault.
+# This Job owns, declaratively, everything in the vault that makes that possible, and nothing else:
+#
+#   * policy `af-app-relay-agent-iac-sdn`     read on af/data/relay-agent-iac/{pve-sdn,
+#                                             state-encryption-sdn}.
+#   * policy `af-app-relay-agent-iac-vm`      read on af/data/relay-agent-iac/{pve-vm,
+#                                             state-encryption-vm}.
+#   * k8s auth role `af-app-relay-agent-iac-sdn`  bound to ServiceAccount relay-agent-iac-sdn-eso in
+#                                             namespace relay-agent-sdn, and to nothing else.
+#   * k8s auth role `af-app-relay-agent-iac-vm`   bound to ServiceAccount relay-agent-iac-vm-eso in
+#                                             namespace relay-agent-vm, and to nothing else.
+#     Two roles, two ServiceAccounts, two namespaces: no single login reads both Proxmox tokens.
+#   * policy + k8s auth role `af-app-relay-agent-vm-gate`  read on af/data/relay-agent-vm/provider-test ONLY,
+#                                             bound to ServiceAccount relay-agent-gate-eso in namespace
+#                                             relay-agent-gate, where no runner is: the R1 gate's login
+#                                             (kubernetes/apps/relay-agent-jobs/rbac.yaml). The gate tests
+#                                             the provider with the provider's TEST token; the applier's
+#                                             login cannot read it, and this one reads nothing else.
+#   * policy + k8s auth role `relay-agent-iac-bootstrap`  the ONE bootstrap credential: the login of the
+#                                             ServiceAccount of that name in namespace relay-agent-bootstrap, where no
+#                                             pod may run (kubernetes/apps/relay-agent-guards). Its token has an audience of
+#                                             its own and lives for ten minutes; scripts/relay-agent-owner-bootstrap.sh logs
+#                                             in with it. NOBODY LOGS IN AS ROOT FOR IT. THE ROLE IS THERE FOR THE
+#                                             BOOTSTRAP ONLY: site.yaml `bootstrap_login.open_until` opens it, and the closing
+#                                             pull request (`closed` there) ends it; that time alone does so only at this
+#                                             Job's next run, up to a day later, and only while the unit runs (section 8 below).
+#                                             Ten minutes at most, no default
+#                                             policy: `create`/`update` on the four token documents
+#                                             (af/data/relay-agent-iac/{pve-sdn,pve-vm} and
+#                                             af/data/relay-agent-vm/{provider-test,provider}) and on
+#                                             af/data/relay-agent-iac/host-facts, revoke-self, and the two
+#                                             self-inspection paths (auth/token/lookup-self,
+#                                             sys/capabilities-self) with which the bootstrap script checks
+#                                             its token BEFORE it creates anything on Proxmox. `read` on the
+#                                             definition of the logins this Job writes (the applier's two, the
+#                                             gate's, the signer's), and on the METADATA
+#                                             of the two state passphrases: the script then refuses when a part is
+#                                             missing, and nobody looks it up by hand. It can read no document, not
+#                                             even what it wrote.
+#   * transit key `<RELAY_AGENT_HOST_SIGNING_KEY>`  ecdsa-p256, not exportable, no plaintext backup: the key
+#                                             the in-cluster signer signs a host-tier release manifest with.
+#                                             ITS NAME COMES FROM kubernetes/infra/relay-agent-identity/
+#                                             site.yaml (`release.signing_key`): an empty or malformed name
+#                                             REFUSES the whole run before anything is written.
+#   * policy + k8s auth role `relay-agent-host-signer`  `update` on transit/sign/<name>/sha2-256 and `read` on
+#                                             transit/keys/<name> (the public key), and `read` on
+#                                             af/data/relay-agent-iac/host-facts: public facts of the hosts (the
+#                                             CA certificate of their API, the link networks) that the bootstrap
+#                                             recorded and the signer's report publishes. Bound to ServiceAccount
+#                                             relay-agent-host-signer in namespace relay-agent-release
+#                                             (kubernetes/apps/relay-agent-release), and to nothing else. NO
+#                                             TOKEN THAT SIGNS IS STORED ANYWHERE, in the forge least of all.
+#   * policy + k8s auth role `relay-agent-release-key-read`  `read` on transit/keys/<name> and nothing else: the public
+#                                             half of that key. A login of its own, with a ServiceAccount of its own,
+#                                             open as long as the one above. The bootstrap script logs in with it on
+#                                             each Proxmox host and compares the key this repository pins with it. A
+#                                             token of it is good for ONE request. The bootstrap login above stays on
+#                                             one host.
+#   * documents af/relay-agent-iac/state-encryption-sdn and -vm, field `passphrase`: 32 random bytes as 64
+#                                             hex characters each, GENERATED INSIDE OpenBao (sys/tools/random)
+#                                             and created once (-cas=0), while site.yaml
+#                                             `state_encryption.may_generate` is true. After that a missing document
+#                                             is a wiped vault: REFUSED, never generated anew. ONE PER CREDENTIAL NAMESPACE (ADR 0052):
+#                                             it keys the client-side encryption of every OpenTofu state and plan
+#                                             of its namespace, so neither runner can read the other's state. No
+#                                             person sees one; it never appears in argv or in a log.
+#
+# IT WRITES NO PROXMOX TOKEN, and it cannot: the four token documents are written by the owner bootstrap
+# script, on a Proxmox host, with the bootstrap login above. This Job never reads, writes or
+# patches any of them in `present` mode.
+#
+# THE `transit/` AND `af/` MOUNTS AND THE `kubernetes/` AUTH MOUNT ARE NOT THIS JOB'S. It refuses to run
+# without them, or with another engine type at either path, rather than become a second owner.
+#
+# AUTH: the openbao-breakglass-token Secret, as for the sibling provision Jobs in
+# kubernetes/apps/infrastructure/security/openbao: the scoped provisioner token cannot write policies,
+# auth roles, token roles or keys. `optional: false`, so an absent Secret turns this Job red.
+#
+# THE OWNERSHIP CONTRACT (the sibling Jobs' contract):
+#   * GIT OWNS THE POLICIES AND THE ROLES WHOLE. `bao policy write` replaces a policy; each
+#     role write spells out every login-deciding field, empty ones included. A grant or binding changed by
+#     hand is reverted on the next run, and a policy that matches neither reviewed form is REFUSED before
+#     anything is written.
+#   * THE KEY AND THE PASSPHRASES ARE CREATED, NEVER CHANGED. Losing one means every state of its namespace has
+#     to be re-imported, so they live in the vault's raft snapshots and nowhere else.
+#   * REMOVING THIS FILE FROM GIT DOES NOT UNDO ITS WRITES. Teardown is the `absent` mode below, a
+#     reviewed commit (runbook, "Teardown").
+#
+# MODES (ConfigMap openbao-relay-agent-iac-provision-config):
+#   RELAY_AGENT_IAC_PROVISION_MODE=present   the default and the only value the draft carries.
+#   RELAY_AGENT_IAC_PROVISION_MODE=absent    removes the six k8s-auth roles, the six policies
+#       and the documents under af/relay-agent-iac/ and af/relay-agent-vm/{provider-test,provider}. It
+#       refuses unless RELAY_AGENT_IAC_ABSENT_CONFIRM is exactly `workspaces-destroyed`: deleting the state
+#       passphrase while a workspace still has state makes that state unreadable, and this Job cannot see
+#       the cluster. The signing key stays unless the value is `workspaces-destroyed-and-signing-key`. The two logins
+#       of the bootstrap go in this mode also when it refuses the value.
+#
+# THE MAINTENANCE RULE for a policy change (relay-budget-provision-job.yaml has the reasoning): edit the
+# heredoc, set *_DESIRED to the new normalised form, and set *_BASELINE to the OUTGOING *_DESIRED. A
+# change of the signing key's NAME is the same rule through a variable: set
+# RELAY_AGENT_HOST_SIGNING_KEY_PREVIOUS to the outgoing name in the same commit.
+#
+# THE WAY BACK of such a change is one plain revert, when a commit BEFORE it named the new form as *_LATER and
+# gave it to `guard` as the fourth argument. Without that the Job that the revert brings back refuses the form.
+# The commit that makes that form *_DESIRED drops *_LATER and the argument. So does the one that gives the change
+# up: a form that nobody is going to write is not accepted any longer.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-relay-agent-iac-provision-config
+  namespace: openbao
+  labels:
+    app.kubernetes.io/name: openbao-relay-agent-iac-provision
+    app.kubernetes.io/component: bootstrap
+    app.kubernetes.io/part-of: relay-agent-iac
+data:
+  RELAY_AGENT_IAC_PROVISION_MODE: "present"
+  RELAY_AGENT_IAC_ABSENT_CONFIRM: ""
+  # Whether a missing state passphrase may be generated. REPLACED from site-values.yaml (`state_may_generate`), whose
+  # source is site.yaml `state_encryption.may_generate`. Anything but `true` is no.
+  RELAY_AGENT_IAC_STATE_MAY_GENERATE: ""
+  # Until when the two logins of the bootstrap are open. REPLACED from site-values.yaml (`bootstrap_open_until`), whose
+  # source is site.yaml `bootstrap_login.open_until`. Empty or `closed` is closed.
+  RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL: ""
+  # The name of the transit key the host-tier releases are signed with. REPLACED by kustomization.yaml from
+  # site-values.yaml (`signing_key_name`), which is generated from its one source, site.yaml
+  # `release.signing_key`; the in-cluster signer gets the same value the same way. Do not type it here.
+  RELAY_AGENT_HOST_SIGNING_KEY: ""
+  # Only while a rename is in flight: the outgoing name, so the drift guard accepts the policy it finds.
+  RELAY_AGENT_HOST_SIGNING_KEY_PREVIOUS: ""
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-relay-agent-iac-provision-script
+  namespace: openbao
+  labels:
+    app.kubernetes.io/name: openbao-relay-agent-iac-provision
+    app.kubernetes.io/component: bootstrap
+    app.kubernetes.io/part-of: relay-agent-iac
+data:
+  provision.sh: |
+    #!/bin/sh
+    # Idempotent and fail-closed: `set -eu`, no blanket `|| true`. The one credential this script
+    # handles is the state passphrase: it goes from one `bao` call to the next through a shell variable
+    # and STDIN, never through a command line, a file or a log. A POLICY is not a credential, so the
+    # previous policy IS printed before it is replaced: that log line is the audit trail.
+    set -eu
+
+    MODE="${RELAY_AGENT_IAC_PROVISION_MODE:-}"
+    CONFIRM="${RELAY_AGENT_IAC_ABSENT_CONFIRM:-}"
+    KEY="${RELAY_AGENT_HOST_SIGNING_KEY:-}"
+    KEY_PREVIOUS="${RELAY_AGENT_HOST_SIGNING_KEY_PREVIOUS:-}"
+    MAY_GENERATE="${RELAY_AGENT_IAC_STATE_MAY_GENERATE:-}"
+    OPEN_UNTIL="${RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL:-}"
+
+    KV=af
+    TRANSIT=transit
+    SDN_POLICY=af-app-relay-agent-iac-sdn
+    VM_POLICY=af-app-relay-agent-iac-vm
+    BOOTSTRAP_POLICY=relay-agent-iac-bootstrap
+    SIGNER_POLICY=relay-agent-host-signer
+    GATE_POLICY=af-app-relay-agent-vm-gate
+    KEY_POLICY=relay-agent-release-key-read
+    STATE_PATHS="relay-agent-iac/state-encryption-sdn relay-agent-iac/state-encryption-vm"
+    FACTS=host-facts
+    FACTS_PATH=relay-agent-iac/$FACTS
+    # The two logins of the bootstrap: role, policy and ServiceAccount have one name each.
+    LOGIN_ROLES="$BOOTSTRAP_POLICY $KEY_POLICY"
+    LOGIN_NAMESPACE=relay-agent-bootstrap
+    LOGIN_AUDIENCE=relay-agent-bootstrap # what a token of theirs is for: this login, and not the API server
+    OPEN_AT_MOST_S=43200 # twelve hours
+
+    # ---- 0. The inputs, BEFORE the vault is touched ---------------------------------------------
+    case "$MODE" in
+      present | absent) ;;
+      *)
+        echo "REFUSING: RELAY_AGENT_IAC_PROVISION_MODE must be 'present' or 'absent'" >&2
+        exit 1
+        ;;
+    esac
+    valid_key_name() { # <name> ; lowercase letters, digits, hyphens; 3..63; starts with a letter
+      case "$1" in
+        '' | *[!a-z0-9-]* | [!a-z]* | *-) return 1 ;;
+      esac
+      [ "${#1}" -ge 3 ] && [ "${#1}" -le 63 ]
+    }
+    if [ -z "$KEY" ]; then
+      echo "REFUSING: RELAY_AGENT_HOST_SIGNING_KEY is empty. The name of the host-tier signing key is" >&2
+      echo "chosen by a reviewed commit (release.signing_key of relay-agent-identity/site.yaml); nothing" >&2
+      echo "is written until it is." >&2
+      exit 1
+    fi
+    valid_key_name "$KEY" || {
+      echo "REFUSING: RELAY_AGENT_HOST_SIGNING_KEY is not a valid transit key name (lowercase letters," >&2
+      echo "digits and hyphens, 3 to 63 characters, starting with a letter, not ending with a hyphen)" >&2
+      exit 1
+    }
+    if [ -n "$KEY_PREVIOUS" ]; then
+      valid_key_name "$KEY_PREVIOUS" || {
+        echo "REFUSING: RELAY_AGENT_HOST_SIGNING_KEY_PREVIOUS is not a valid transit key name" >&2
+        exit 1
+      }
+    fi
+
+    bao token lookup >/dev/null || {
+      echo "openbao unreachable/sealed or the breakglass token was rejected; aborting" >&2
+      exit 1
+    }
+
+    # Is the time of the two logins still to come? closed, past, open, or `bad`: a time that is not one, or too far ahead.
+    login_window() {
+      case "$OPEN_UNTIL" in
+        '' | closed) echo closed; return 0 ;;
+        [2-9][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9]T[01][0-9]:[0-5][0-9]:[0-5][0-9]Z) ;;
+        [2-9][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9]T2[0-3]:[0-5][0-9]:[0-5][0-9]Z) ;;
+        *) echo bad; return 0 ;;
+      esac
+      # As fourteen digits a later time is the greater number, and neither `date` has to read a time.
+      until="$(printf '%s' "$OPEN_UNTIL" | tr -d 'TZ:-')"
+      if seconds="$(date -u +%s)" && now="$(date -u -d "@$seconds" +%Y%m%d%H%M%S)" &&
+        latest="$(date -u -d "@$((seconds + OPEN_AT_MOST_S))" +%Y%m%d%H%M%S)"; then
+        if [ "$until" -le "$now" ]; then echo past; elif [ "$until" -le "$latest" ]; then echo open; else echo bad; fi
+      else
+        echo bad
+      fi
+    }
+    not_in() { # <path of a list> <name> : the list was read, and the name is not in it
+      # A list without an entry is answered with `{}` and exit code 2; a refusal has the same code and prints no list.
+      listed="$(bao list -format=json "$1" 2>/dev/null)" || [ "$listed" = '{}' ] || return 1
+      if printf '%s\n' "$listed" | grep -q "\"$2\""; then return 1; fi
+    }
+    # Takes both logins away, and the token role that an earlier form of this file made, and looks that they are gone. Each
+    # is tried, whatever happened to the one before.
+    close_logins() {
+      left=
+      for r in $LOGIN_ROLES; do
+        bao delete "auth/kubernetes/role/$r" >/dev/null || echo "auth/kubernetes/role/$r: the deletion was refused" >&2
+      done
+      bao delete "auth/token/roles/$BOOTSTRAP_POLICY" >/dev/null || echo "auth/token/roles/$BOOTSTRAP_POLICY: the deletion was refused" >&2
+      for r in $LOGIN_ROLES; do
+        not_in auth/kubernetes/role "$r" || left="$left auth/kubernetes/role/$r"
+      done
+      not_in auth/token/roles "$BOOTSTRAP_POLICY" || left="$left auth/token/roles/$BOOTSTRAP_POLICY"
+      [ -z "$left" ] || {
+        echo "THE BOOTSTRAP IS NOT CLOSED. Still there, or not to be looked for:$left" >&2
+        exit 1
+      }
+      echo "bootstrap logins: both roles are gone ($LOGIN_ROLES)"
+    }
+
+    # ---- absent: teardown, and nothing else -----------------------------------------------------
+    if [ "$MODE" = absent ]; then
+      # Before the confirm value is looked at: a teardown that waits for it does not keep the bootstrap's logins.
+      close_logins
+      case "$CONFIRM" in
+        workspaces-destroyed | workspaces-destroyed-and-signing-key) ;;
+        *)
+          echo "REFUSING: absent mode deletes the state passphrases. Set RELAY_AGENT_IAC_ABSENT_CONFIRM" >&2
+          echo "to 'workspaces-destroyed' in the commit that follows the last workspace reporting" >&2
+          echo "destroyed (docs/runbooks/relay-agent-applier.md, Teardown). Nothing else was removed." >&2
+          exit 1
+          ;;
+      esac
+      # Logins first, so that nothing can read a document while it is being removed.
+      bao delete "auth/kubernetes/role/$SDN_POLICY" >/dev/null
+      bao delete "auth/kubernetes/role/$VM_POLICY" >/dev/null
+      bao delete "auth/kubernetes/role/$GATE_POLICY" >/dev/null
+      bao delete "auth/kubernetes/role/$SIGNER_POLICY" >/dev/null
+      for p in "$SDN_POLICY" "$VM_POLICY" "$GATE_POLICY" "$BOOTSTRAP_POLICY" "$SIGNER_POLICY" "$KEY_POLICY"; do
+        bao policy delete "$p" >/dev/null
+      done
+      echo "the six k8s-auth roles and the six policies removed"
+      for doc in relay-agent-iac/pve-sdn relay-agent-iac/pve-vm \
+        relay-agent-vm/provider-test relay-agent-vm/provider "$FACTS_PATH" $STATE_PATHS; do
+        bao kv metadata delete -mount="$KV" "$doc" >/dev/null
+        echo "af/$doc removed, every version"
+      done
+      if [ "$CONFIRM" = workspaces-destroyed-and-signing-key ]; then
+        # The Job runs again, about once a day, until its file is out of Git. OpenBao takes no setting for a key that is gone.
+        if not_in "${TRANSIT}/keys" "$KEY"; then
+          echo "transit key $KEY is already gone"
+        else
+          bao write "${TRANSIT}/keys/${KEY}/config" deletion_allowed=true >/dev/null
+          bao delete "${TRANSIT}/keys/${KEY}" >/dev/null
+          echo "transit key $KEY deleted: no release can be signed for the hosts that still pin it"
+        fi
+      else
+        echo "transit key $KEY left in place (confirm value did not name it)"
+      fi
+      echo "absent: done. A login of the bootstrap lives at most ten minutes, one of the other four k8s-auth roles"
+      echo "at most one hour; with its policy gone neither can do anything."
+      exit 0
+    fi
+
+    # ---- 1. The mounts this Job does not own: present AND of the right type ----------------------
+    AUTHS="$(bao auth list -format=json)" || {
+      echo "cannot list auth mounts; aborting rather than writing blind" >&2
+      exit 1
+    }
+    echo "$AUTHS" | grep -q '"kubernetes/"' || {
+      echo "the kubernetes/ auth mount is absent (provision-job.yaml enables it); aborting before any write" >&2
+      exit 1
+    }
+    # BEFORE ANYTHING ELSE, AT EVERY RUN THAT GETS PAST THE CHECK OF ITS INPUTS: the two logins of the bootstrap go. Only
+    # section 8, the last step of a run in which all went well, puts them back, and only before the time site.yaml names. So
+    # a run that refuses anything below, a time that is past, and one that nobody can read all leave them closed.
+    close_logins
+    WINDOW="$(login_window)"
+    case "$WINDOW" in
+      open) echo "bootstrap logins: opened at the end of this run, until $OPEN_UNTIL" ;;
+      closed) echo "bootstrap logins: closed (bootstrap_login.open_until of site.yaml names no time)" ;;
+      past) echo "bootstrap logins: closed ($OPEN_UNTIL is past)" ;;
+      *)
+        echo "REFUSING: RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL is neither 'closed' nor a time like 2026-12-27T02:00:00Z that is" >&2
+        echo "at most twelve hours away now. Both logins are closed. Set bootstrap_login.open_until of site.yaml back to" >&2
+        echo "'closed': a time that is too far away today opens them at a later run." >&2
+        exit 1
+        ;;
+    esac
+    MOUNTS="$(bao secrets list -format=json)" || {
+      echo "cannot list secrets engines; aborting rather than writing blind" >&2
+      exit 1
+    }
+    mount_is() { # <mount> <type>
+      echo "$MOUNTS" | grep -q "\"$1/\"" || {
+        echo "the $1/ engine is absent; aborting before any write" >&2
+        exit 1
+      }
+      mj="$(bao read -format=json "sys/mounts/$1")" || {
+        echo "$1/ is listed but its mount could not be read; aborting" >&2
+        exit 1
+      }
+      echo "$mj" | grep -q "\"type\": \"$2\"" || {
+        echo "REFUSING: $1/ is mounted, but not as a $2 engine; aborting before any write" >&2
+        exit 1
+      }
+    }
+    mount_is "$TRANSIT" transit
+    mount_is "$KV" kv
+    echo "$mj" | grep -q '"version": "2"' || {
+      echo "REFUSING: $KV/ is a kv engine, but not version 2; aborting before any write" >&2
+      exit 1
+    }
+    echo "kubernetes/ auth mount, ${TRANSIT}/ (transit) and ${KV}/ (kv v2) present"
+
+    # ---- 2. Drift guard for ALL SIX policies, BEFORE replacing anything --------------------------
+    # Whole-document comparison after stripping full-line comments, then every whitespace character.
+    # An unreadable policy must NOT look like an absent one: absence is established from the policy
+    # LIST, and once a policy is known to exist its read must succeed or the Job stops. All six are
+    # checked before any is written, so a refusal leaves the vault exactly as it was.
+    normalise() {
+      sed -e 's/^[[:space:]]*#.*$//' | tr -d '[:space:]'
+    }
+    SDN_BASELINE='path"af/data/relay-agent-iac/pve-sdn"{capabilities=["read"]}path"af/data/relay-agent-iac/state-encryption-sdn"{capabilities=["read"]}'
+    SDN_DESIRED="$SDN_BASELINE"
+    VM_BASELINE='path"af/data/relay-agent-iac/pve-vm"{capabilities=["read"]}path"af/data/relay-agent-iac/state-encryption-vm"{capabilities=["read"]}'
+    VM_DESIRED="$VM_BASELINE"
+    BOOTSTRAP_BASELINE='path"af/data/relay-agent-iac/pve-sdn"{capabilities=["create","update"]}path"af/data/relay-agent-iac/pve-vm"{capabilities=["create","update"]}path"af/data/relay-agent-vm/provider-test"{capabilities=["create","update"]}path"af/data/relay-agent-vm/provider"{capabilities=["create","update"]}path"af/data/relay-agent-iac/host-facts"{capabilities=["create","update"]}path"auth/token/lookup-self"{capabilities=["read"]}path"sys/capabilities-self"{capabilities=["update"]}path"auth/token/roles/relay-agent-iac-bootstrap"{capabilities=["read"]}path"auth/kubernetes/role/af-app-relay-agent-iac-sdn"{capabilities=["read"]}path"auth/kubernetes/role/af-app-relay-agent-iac-vm"{capabilities=["read"]}path"auth/kubernetes/role/af-app-relay-agent-vm-gate"{capabilities=["read"]}path"auth/kubernetes/role/relay-agent-host-signer"{capabilities=["read"]}path"af/metadata/relay-agent-iac/state-encryption-sdn"{capabilities=["read"]}path"af/metadata/relay-agent-iac/state-encryption-vm"{capabilities=["read"]}path"auth/token/revoke-self"{capabilities=["update"]}'
+    # The outgoing form also read the definition of the token role that is no more.
+    BOOTSTRAP_DESIRED="$(printf '%s' "$BOOTSTRAP_BASELINE" | sed 's|path"auth/token/roles/relay-agent-iac-bootstrap"{capabilities=\["read"\]}||')"
+    # The form of the change that comes next: it also reads the definition of the VM agent's login. After a revert of that
+    # change it is what stands in the vault, and this run takes that right back.
+    BOOTSTRAP_LATER="$(printf '%s' "$BOOTSTRAP_DESIRED" | sed 's|path"auth/kubernetes/role/relay-agent-host-signer"|path"auth/kubernetes/role/af-app-relay-vm-agent"{capabilities=["read"]}&|')"
+    GATE_BASELINE='path"af/data/relay-agent-vm/provider-test"{capabilities=["read"]}'
+    GATE_DESIRED="$GATE_BASELINE"
+    signer_form() { # <key name>
+      printf 'path"transit/sign/%s/sha2-256"{capabilities=["update"]}path"transit/keys/%s"{capabilities=["read"]}path"af/data/%s"{capabilities=["read"]}' "$1" "$1" "$FACTS_PATH"
+    }
+    SIGNER_DESIRED="$(signer_form "$KEY")"
+    SIGNER_BASELINE="$SIGNER_DESIRED"
+    [ -z "$KEY_PREVIOUS" ] || SIGNER_BASELINE="$(signer_form "$KEY_PREVIOUS")"
+    key_form() { # <key name>
+      printf 'path"transit/keys/%s"{capabilities=["read"]}' "$1"
+    }
+    KEY_DESIRED="$(key_form "$KEY")"
+    KEY_BASELINE="$KEY_DESIRED"
+    [ -z "$KEY_PREVIOUS" ] || KEY_BASELINE="$(key_form "$KEY_PREVIOUS")"
+
+    POLICY_LIST="$(bao policy list -format=json)" || {
+      echo "cannot list policies; aborting rather than writing blind" >&2
+      exit 1
+    }
+    guard() { # <policy> <baseline> <desired> [<the form of a later change>]
+      if echo "$POLICY_LIST" | grep -q "\"$1\""; then
+        prev="$(bao policy read "$1")" || {
+          echo "policy $1 exists but could not be read; aborting rather than writing blind" >&2
+          exit 1
+        }
+        echo "--- existing policy $1 (replaced below; kept here as the audit trail) ---"
+        echo "$prev"
+        echo "--- end existing policy ---"
+        prev_norm="$(printf '%s\n' "$prev" | normalise)"
+        if [ "$prev_norm" = "${4:-$3}" ] && [ "$prev_norm" != "$3" ]; then
+          echo "LATER FORM: policy $1 has the form that this Job names as a later one; this run writes the form of this commit"
+        elif [ "$prev_norm" != "$2" ] && [ "$prev_norm" != "$3" ]; then
+          echo "REFUSING: policy $1 does not match the reviewed baseline or the desired" >&2
+          echo "document. Something changed it outside git. Reconcile" >&2
+          echo "kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml with the policy printed above" >&2
+          echo "before letting this Job run again." >&2
+          exit 1
+        fi
+        echo "policy $1 matches a reviewed form; safe to replace"
+      else
+        echo "policy $1 absent (fresh vault, or first run); creating it"
+      fi
+    }
+    guard "$SDN_POLICY" "$SDN_BASELINE" "$SDN_DESIRED"
+    guard "$VM_POLICY" "$VM_BASELINE" "$VM_DESIRED"
+    guard "$GATE_POLICY" "$GATE_BASELINE" "$GATE_DESIRED"
+    guard "$BOOTSTRAP_POLICY" "$BOOTSTRAP_BASELINE" "$BOOTSTRAP_DESIRED" "$BOOTSTRAP_LATER"
+    guard "$SIGNER_POLICY" "$SIGNER_BASELINE" "$SIGNER_DESIRED"
+    guard "$KEY_POLICY" "$KEY_BASELINE" "$KEY_DESIRED"
+
+    # ---- 3. The signing key: created if absent, then verified, never changed ---------------------
+    # Creating an existing key is a no-op, so the Job always creates, then READS BACK and refuses
+    # unless the key has exactly these settings (relay-image-signing-provision-job.yaml).
+    key_has() {
+      echo "$1" | grep -q "\"$2\": $3"
+    }
+    bao write -f "${TRANSIT}/keys/${KEY}" type=ecdsa-p256 exportable=false allow_plaintext_backup=false >/dev/null
+    kj="$(bao read -format=json "${TRANSIT}/keys/${KEY}")" || {
+      echo "transit key $KEY could not be read back; aborting" >&2
+      exit 1
+    }
+    if key_has "$kj" type '"ecdsa-p256"' && key_has "$kj" exportable false &&
+      key_has "$kj" allow_plaintext_backup false && key_has "$kj" deletion_allowed false; then
+      echo "transit key $KEY: ecdsa-p256, not exportable, no plaintext backup, deletion not allowed"
+    else
+      echo "REFUSING: transit key $KEY exists with settings other than ecdsa-p256 /" >&2
+      echo "exportable=false / allow_plaintext_backup=false / deletion_allowed=false. A key's type" >&2
+      echo "cannot change and an exported key cannot be un-exported: the owner must decide." >&2
+      exit 1
+    fi
+
+    # ---- 4. The policies -------------------------------------------------------------------------
+    # `read` on the DATA endpoints only: ESO's `data[].remoteRef` reads KV-v2 data and never
+    # enumerates or fetches metadata. Each applier namespace reads its OWN Proxmox token and its OWN
+    # state passphrase, and nothing of the other's. The gate reads the provider's TEST
+    # token and nothing else. The bootstrap policy writes documents and cannot read one; lookup-self
+    # and capabilities-self tell a token about ITSELF only. The signer signs one key on one path,
+    # and reads its public half and the public facts of the hosts. The last one reads that public half
+    # and nothing else, not even about its own token.
+    bao policy write "$SDN_POLICY" - <<'EOF'
+    path "af/data/relay-agent-iac/pve-sdn" { capabilities = ["read"] }
+    path "af/data/relay-agent-iac/state-encryption-sdn" { capabilities = ["read"] }
+    EOF
+    bao policy write "$VM_POLICY" - <<'EOF'
+    path "af/data/relay-agent-iac/pve-vm" { capabilities = ["read"] }
+    path "af/data/relay-agent-iac/state-encryption-vm" { capabilities = ["read"] }
+    EOF
+    bao policy write "$GATE_POLICY" - <<'EOF'
+    path "af/data/relay-agent-vm/provider-test" { capabilities = ["read"] }
+    EOF
+    bao policy write "$BOOTSTRAP_POLICY" - <<'EOF'
+    path "af/data/relay-agent-iac/pve-sdn" { capabilities = ["create", "update"] }
+    path "af/data/relay-agent-iac/pve-vm" { capabilities = ["create", "update"] }
+    path "af/data/relay-agent-vm/provider-test" { capabilities = ["create", "update"] }
+    path "af/data/relay-agent-vm/provider" { capabilities = ["create", "update"] }
+    path "af/data/relay-agent-iac/host-facts" { capabilities = ["create", "update"] }
+    path "auth/token/lookup-self" { capabilities = ["read"] }
+    path "sys/capabilities-self" { capabilities = ["update"] }
+    path "auth/kubernetes/role/af-app-relay-agent-iac-sdn" { capabilities = ["read"] }
+    path "auth/kubernetes/role/af-app-relay-agent-iac-vm" { capabilities = ["read"] }
+    path "auth/kubernetes/role/af-app-relay-agent-vm-gate" { capabilities = ["read"] }
+    path "auth/kubernetes/role/relay-agent-host-signer" { capabilities = ["read"] }
+    path "af/metadata/relay-agent-iac/state-encryption-sdn" { capabilities = ["read"] }
+    path "af/metadata/relay-agent-iac/state-encryption-vm" { capabilities = ["read"] }
+    path "auth/token/revoke-self" { capabilities = ["update"] }
+    EOF
+    # Unquoted heredoc: ${KEY} is the validated key name and ${FACTS} the constant above. The path's first
+    # part is in full, because test_relay_budget_witness_store reads a policy with an open path as one that reaches everything.
+    bao policy write "$SIGNER_POLICY" - <<EOF
+    path "transit/sign/${KEY}/sha2-256" { capabilities = ["update"] }
+    path "transit/keys/${KEY}" { capabilities = ["read"] }
+    path "af/data/relay-agent-iac/${FACTS}" { capabilities = ["read"] }
+    EOF
+    bao policy write "$KEY_POLICY" - <<EOF
+    path "transit/keys/${KEY}" { capabilities = ["read"] }
+    EOF
+    verify_policy() { # <policy> <desired>
+      [ "$(bao policy read "$1" | normalise)" = "$2" ] || {
+        echo "policy $1 is not the desired document after writing; aborting" >&2
+        exit 1
+      }
+    }
+    verify_policy "$SDN_POLICY" "$SDN_DESIRED"
+    verify_policy "$VM_POLICY" "$VM_DESIRED"
+    verify_policy "$GATE_POLICY" "$GATE_DESIRED"
+    verify_policy "$BOOTSTRAP_POLICY" "$BOOTSTRAP_DESIRED"
+    verify_policy "$SIGNER_POLICY" "$SIGNER_DESIRED"
+    verify_policy "$KEY_POLICY" "$KEY_DESIRED"
+    echo "policies $SDN_POLICY, $VM_POLICY, $GATE_POLICY, $BOOTSTRAP_POLICY, $SIGNER_POLICY and $KEY_POLICY written and verified"
+
+    # ---- 5. The k8s-auth roles, WRITTEN and OWNED WHOLE ------------------------------------------
+    # ONE ServiceAccount and ONE namespace per role. Every field that decides WHO may log in is
+    # written explicitly, empty ones included: above all bound_service_account_namespace_selector,
+    # which would otherwise let the same ServiceAccount NAME log in from any namespace a hand-added
+    # selector matches. Each is read back as the EXACT list, not a substring.
+    write_role() { # <role name> <service account> <namespace>
+      role="auth/kubernetes/role/$1"
+      bao write "$role" \
+        bound_service_account_names="$2" \
+        bound_service_account_namespaces="$3" \
+        bound_service_account_namespace_selector="" \
+        audience="" \
+        token_bound_cidrs="" \
+        token_policies="$1" \
+        token_ttl=1h \
+        alias_name_source=serviceaccount_uid
+      [ "$(bao read -field=token_policies "$role")" = "[$1]" ] || {
+        echo "$role carries a policy other than $1 after writing; aborting" >&2
+        exit 1
+      }
+      [ "$(bao read -field=bound_service_account_names "$role")" = "[$2]" ] || {
+        echo "$role is not bound to exactly ServiceAccount $2 after writing; aborting" >&2
+        exit 1
+      }
+      [ "$(bao read -field=bound_service_account_namespaces "$role")" = "[$3]" ] || {
+        echo "$role is not bound to exactly namespace $3 after writing; aborting" >&2
+        exit 1
+      }
+      sel="$(bao read -field=bound_service_account_namespace_selector "$role")" || {
+        echo "cannot read back $role's namespace selector; aborting" >&2
+        exit 1
+      }
+      [ -z "$sel" ] || {
+        echo "$role still carries a namespace selector after writing; aborting" >&2
+        exit 1
+      }
+      echo "$role written: $2@$3 carries $1"
+    }
+    write_role af-app-relay-agent-iac-sdn relay-agent-iac-sdn-eso relay-agent-sdn
+    write_role af-app-relay-agent-iac-vm relay-agent-iac-vm-eso relay-agent-vm
+    write_role af-app-relay-agent-vm-gate relay-agent-gate-eso relay-agent-gate
+    write_role relay-agent-host-signer relay-agent-host-signer relay-agent-release
+
+    # ---- 6. The state passphrases: created ONCE each, inside the vault ---------------------------
+    # -cas=0 writes only when no version history exists; once the document exists every later run
+    # skips it. A SOFT-DELETED current version is not an absent one and `bao kv get` does not tell
+    # them apart by exit code, so readability is decided on the DATA (strive-pg-harness-provision-job).
+    kv_current_readable() {
+      out="$(bao kv get -mount="$KV" -format=json "$1" 2>/dev/null)" || return 1
+      case "$out" in
+        *'"data": null'*) return 1 ;;
+      esac
+      return 0
+    }
+    for STATE_PATH in $STATE_PATHS; do
+      if kv_current_readable "$STATE_PATH"; then
+        out=
+        echo "af/$STATE_PATH already exists; left untouched (changing it orphans every state of its namespace)"
+      elif [ "$MAY_GENERATE" != true ]; then
+        out=
+        echo "REFUSING: af/$STATE_PATH is missing and generation is closed. A state exists under the old" >&2
+        echo "passphrase: restore it (docs/runbooks/relay-agent-applier.md, \"A lost state passphrase\")." >&2
+        exit 1
+      else
+        out=
+        # 32 bytes from the vault's own generator, as 64 lowercase hex characters: no character of it
+        # needs escaping in the HCL the ExternalSecret renders. Handed on STDIN (`passphrase=-`).
+        pp="$(bao write -field=random_bytes sys/tools/random/32 format=hex)" || {
+          echo "sys/tools/random did not answer; aborting" >&2
+          exit 1
+        }
+        case "$pp" in
+          *[!0-9a-f]* | '') pp=; echo "sys/tools/random returned something other than lowercase hex; aborting" >&2; exit 1 ;;
+        esac
+        [ "${#pp}" -eq 64 ] || { pp=; echo "sys/tools/random returned other than 64 characters; aborting" >&2; exit 1; }
+        if put_out="$(printf '%s' "$pp" | bao kv put -cas=0 -mount="$KV" "$STATE_PATH" passphrase=- 2>&1)"; then
+          pp=
+          echo "af/$STATE_PATH created with a passphrase generated inside the vault (64 hex characters)"
+        elif kv_current_readable "$STATE_PATH"; then
+          pp=
+          out=
+          echo "af/$STATE_PATH created concurrently; leaving it alone"
+        else
+          pp=
+          echo "af/$STATE_PATH is neither readable nor creatable (soft-deleted or destroyed?). A state" >&2
+          echo "encrypted under the lost passphrase cannot be read: the owner must decide." >&2
+          echo "bao kv put said: $put_out" >&2
+          exit 1
+        fi
+      fi
+    done
+
+    # ---- 7. No Proxmox token ---------------------------------------------------------------------
+    echo "no Proxmox token written: af/relay-agent-iac/{pve-sdn,pve-vm,host-facts} and af/relay-agent-vm/{provider-test,provider} are the owner bootstrap's"
+
+    # ---- 8. The two logins of the bootstrap: WRITTEN WHOLE, LAST, and only while their time is to come ----
+    # Closed above. The cluster's token is for this login alone: ten minutes, and the audience
+    # LOGIN_AUDIENCE (relay-agent-guard-tokens in kubernetes/apps/relay-agent-guards asks for both). The role takes it and
+    # gives an OpenBao token with one policy, that ends after ten minutes and cannot be renewed past them. OpenBao knows no
+    # time of day: what closes a role is a run of this Job. WHEN is in docs/runbooks/relay-agent-bootstrap.md, "The two logins".
+    open_login() { # <policy = role = ServiceAccount> <requests a token is good for, 0 = any number>
+      role="auth/kubernetes/role/$1"
+      bao write "$role" \
+        bound_service_account_names="$1" \
+        bound_service_account_namespaces="$LOGIN_NAMESPACE" \
+        bound_service_account_namespace_selector="" \
+        audience="$LOGIN_AUDIENCE" \
+        alias_name_source=serviceaccount_uid \
+        token_policies="$1" \
+        token_no_default_policy=true \
+        token_type=service \
+        token_ttl=10m \
+        token_max_ttl=10m \
+        token_explicit_max_ttl=10m \
+        token_period=0 \
+        token_num_uses="$2" \
+        token_bound_cidrs="" \
+        token_strictly_bind_ip=false >/dev/null || return 1
+      rj="$(bao read -format=json "$role")" || return 1
+      rj="$(printf '%s' "$rj" | tr -d '[:space:]')"
+      for want in "\"bound_service_account_names\":\[\"$1\"\]" \
+        "\"bound_service_account_namespaces\":\[\"$LOGIN_NAMESPACE\"\]" \
+        '"bound_service_account_namespace_selector":""' '"alias_name_source":"serviceaccount_uid"' \
+        "\"audience\":\"$LOGIN_AUDIENCE\"" "\"token_policies\":\[\"$1\"\]" '"token_no_default_policy":true' '"token_type":"service"' \
+        '"token_ttl":600[,}]' '"token_max_ttl":600[,}]' '"token_explicit_max_ttl":600[,}]' \
+        '"token_period":0[,}]' "\"token_num_uses\":$2[,}]" '"token_bound_cidrs":\[\]'; do
+        printf '%s' "$rj" | grep -q "$want" || {
+          echo "$role does not read back $want after writing" >&2
+          return 1
+        }
+      done
+      echo "$role OPEN until $OPEN_UNTIL: $1@$LOGIN_NAMESPACE carries $1 for ten minutes"
+    }
+    [ "$WINDOW" = open ] || exit 0
+    [ "$(login_window)" = open ] || { echo "bootstrap logins: closed ($OPEN_UNTIL passed during this run)"; exit 0; }
+    if open_login "$BOOTSTRAP_POLICY" 0 && open_login "$KEY_POLICY" 1; then
+      exit 0
+    fi
+    echo "the two logins could not be opened as they are written here; closing them again" >&2
+    close_logins
+    exit 1
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: openbao-relay-agent-iac-provision
+  namespace: openbao
+  annotations:
+    # WEDGE GUARD -- same rationale as the other provision Jobs (2026-07-28 immutable-Job outage).
+    kustomize.toolkit.fluxcd.io/force: "enabled"
+  labels:
+    app.kubernetes.io/name: openbao-relay-agent-iac-provision
+    app.kubernetes.io/component: bootstrap
+    app.kubernetes.io/part-of: relay-agent-iac
+spec:
+  backoffLimit: 6
+  # Reaped after a day, which is also how this re-runs: Flux re-applies the reaped Job, so a change in
+  # git (of the script, for one) converges within a day without anyone running `bao` by hand. A change of
+  # the key name or of the mode runs AT ONCE: kustomization.yaml copies the five inputs into the
+  # annotations below, so the Job itself changes, and with force enabled Flux replaces it. Nothing is
+  # bumped by hand.
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      annotations:
+        relay-agent-iac/provision-key: ""
+        relay-agent-iac/provision-mode: ""
+        relay-agent-iac/provision-confirm: ""
+        relay-agent-iac/provision-generate: ""
+        relay-agent-iac/provision-open-until: ""
+      labels:
+        app.kubernetes.io/name: openbao-relay-agent-iac-provision
+        app.kubernetes.io/component: bootstrap
+        app.kubernetes.io/part-of: relay-agent-iac
+    spec:
+      restartPolicy: OnFailure
+      enableServiceLinks: false
+      automountServiceAccountToken: false # talks only to the OpenBao API, never to kube-apiserver
+      securityContext:
+        # uid 100 / gid 1000 is the `openbao` user baked into the image, NUMERIC because a NAMED
+        # image user cannot satisfy runAsNonRoot.
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: provision
+          # Official OpenBao image (bao CLI + busybox sh), the version of the sibling provision Jobs: the server's MINOR
+          # (renovate.json holds the CLI to 2.6.x). With its digest, as every image of this applier, and the same one as the
+          # Job of ../tofu-controller-proof.
+          image: quay.io/openbao/openbao:2.6.6@sha256:91f37e006ca5a1ea274b146c5406e2abfb67e5338267ce56c0874285879d9e2d
+          command: ["/bin/sh", "/scripts/provision.sh"]
+          envFrom:
+            - configMapRef:
+                name: openbao-relay-agent-iac-provision-config
+                optional: false
+          env:
+            # The headless per-pod name, not the `openbao` Service: a pod that is up but sealed
+            # fails with a real error rather than a DNS miss.
+            - { name: BAO_ADDR, value: "https://openbao-0.openbao-internal.openbao.svc.cluster.local:8200" }
+            - { name: BAO_CACERT, value: "/tls/ca.crt" }
+            - name: BAO_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: openbao-breakglass-token
+                  key: root_token # the live Secret carries no `token` key
+                  optional: false
+          volumeMounts:
+            - { name: tls, mountPath: /tls, readOnly: true }
+            - { name: script, mountPath: /scripts, readOnly: true }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 250m, memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            readOnlyRootFilesystem: true
+            seccompProfile: { type: RuntimeDefault }
+      volumes:
+        - name: tls
+          secret:
+            secretName: openbao-tls
+            items:
+              - { key: ca.crt, path: ca.crt }
+        - name: script
+          configMap:
+            name: openbao-relay-agent-iac-provision-script
+            defaultMode: 0555

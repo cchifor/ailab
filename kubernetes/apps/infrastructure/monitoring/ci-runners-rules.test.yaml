@@ -509,3 +509,125 @@ tests:
             exp_annotations:
               summary: Half or more of the CI runner pool is drained for disk
               description: 'The cleanup has taken half or more of the ci-runner-node pool out to sweep their disks, so the queue is served by the rest. Each drained runner returns after its held sweep unless its disk stays at or above the critical threshold: `journalctl -t gitea-runner-cleanup | grep drain:` on each; docs/runbooks/ci-runners.md, "Drain under pressure".'
+  # Target identity since 2026-12-27: `nodename` is the declared name (Endpoints hostname, a target label)
+  # and `exported_nodename` the host's own, as Prometheus renames the clashing node_uname_info label.
+  - interval: 1m
+    name: a foreign host and two wrong declarations fire after 15m; a matching runner does not
+    input_series:
+      # not a runner at all (the 2026-09-07 incident shape): NotARunner and NameMismatch
+      - series: node_uname_info{job="ci-runner-node", instance="192.168.0.16:9100", nodename="ci-runner-3", exported_nodename="cloud3", release="6.14.11-9-pve"}
+        values: 1+0x30
+      # declared and real names agree: silent
+      - series: node_uname_info{job="ci-runner-node", instance="192.168.0.19:9100", nodename="ci-runner-6", exported_nodename="ci-runner-6", release="6.8.0-151-generic"}
+        values: 1+0x30
+      # a runner, but declared as another runner: NameMismatch only
+      - series: node_uname_info{job="ci-runner-node", instance="192.168.0.31:9100", nodename="ci-runner-9", exported_nodename="ci-runner-10", release="6.8.0-151-generic"}
+        values: 1+0x30
+      # the cloud job is checked too: NameMismatch only (NotARunner is the 24/7 job's)
+      - series: node_uname_info{job="ci-runner-cloud", cloud_host="cloud3", instance="192.168.0.30:9100", nodename="cloud-ci-5", exported_nodename="cloud-ci-7", release="6.8.0-155-generic"}
+        values: 1+0x30
+      # no declared name (no exported_nodename either): left to CIRunnerTargetUnnamed, silent here
+      - series: node_uname_info{job="ci-runner-cloud", cloud_host="cloud2", instance="192.168.0.54:9100", nodename="cloud-ci-16", release="6.8.0-155-generic"}
+        values: 1+0x30
+      # an unnamed 24/7 address: the host's own name stays in `nodename`; a runner there is silent...
+      - series: node_uname_info{job="ci-runner-node", instance="192.168.0.14:9100", nodename="ci-runner-1", release="6.8.0-151-generic"}
+        values: 1+0x30
+      # ...and a foreign host there is NotARunner, judged on that `nodename`
+      - series: node_uname_info{job="ci-runner-node", instance="192.168.0.21:9100", nodename="cloud2", release="6.14.11-9-pve"}
+        values: 1+0x30
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CIRunnerTargetNotARunner
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: CIRunnerTargetNameMismatch
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: CIRunnerTargetNotARunner
+        exp_alerts:
+          - exp_labels:
+              job: ci-runner-node
+              instance: 192.168.0.16:9100
+              nodename: ci-runner-3
+              exported_nodename: cloud3
+              release: 6.14.11-9-pve
+              severity: warning
+            exp_annotations:
+              summary: CI runner job is scraping cloud3 (192.168.0.16:9100), which is not a CI runner
+              description: '192.168.0.16:9100 is in the ci-runner-node scrape set but reports nodename "cloud3" (kernel 6.14.11-9-pve), which does not match ci-runner-*. Every job="ci-runner-node" alert is therefore being evaluated against the wrong machine, and whichever runner should hold that slot is unmonitored. Check the Endpoints list in ci-runners-node.yaml against docs/network-plan.md — the IPAM registry — remembering that host numbers .20-.22 and .26-.28 belong to cloudlab (its hosts and CTs, on Infra 192.168.2.x since 2026-12-31: the CTs in C2, the hosts in C3; on Home before), so a runner target with one of those host numbers deserves a second look on any subnet.'
+          - exp_labels:
+              job: ci-runner-node
+              instance: 192.168.0.21:9100
+              nodename: cloud2
+              release: 6.14.11-9-pve
+              severity: warning
+            exp_annotations:
+              summary: CI runner job is scraping cloud2 (192.168.0.21:9100), which is not a CI runner
+              description: '192.168.0.21:9100 is in the ci-runner-node scrape set but reports nodename "cloud2" (kernel 6.14.11-9-pve), which does not match ci-runner-*. Every job="ci-runner-node" alert is therefore being evaluated against the wrong machine, and whichever runner should hold that slot is unmonitored. Check the Endpoints list in ci-runners-node.yaml against docs/network-plan.md — the IPAM registry — remembering that host numbers .20-.22 and .26-.28 belong to cloudlab (its hosts and CTs, on Infra 192.168.2.x since 2026-12-31: the CTs in C2, the hosts in C3; on Home before), so a runner target with one of those host numbers deserves a second look on any subnet.'
+      - eval_time: 20m
+        alertname: CIRunnerTargetNameMismatch
+        exp_alerts:
+          - exp_labels:
+              job: ci-runner-node
+              instance: 192.168.0.16:9100
+              nodename: ci-runner-3
+              exported_nodename: cloud3
+              release: 6.14.11-9-pve
+              severity: warning
+            exp_annotations:
+              summary: Runner target 192.168.0.16:9100 is declared as ci-runner-3 but calls itself cloud3
+              description: The Endpoints entry for 192.168.0.16:9100 (ci-runner-node) declares hostname ci-runner-3, but node_exporter there reports nodename cloud3. Dashboards and alerts are showing this machine under the name of another runner. Fix the hostname in ci-runners-node.yaml or ci-runners-cloud.yaml against docs/network-plan.md.
+          - exp_labels:
+              job: ci-runner-node
+              instance: 192.168.0.31:9100
+              nodename: ci-runner-9
+              exported_nodename: ci-runner-10
+              release: 6.8.0-151-generic
+              severity: warning
+            exp_annotations:
+              summary: Runner target 192.168.0.31:9100 is declared as ci-runner-9 but calls itself ci-runner-10
+              description: The Endpoints entry for 192.168.0.31:9100 (ci-runner-node) declares hostname ci-runner-9, but node_exporter there reports nodename ci-runner-10. Dashboards and alerts are showing this machine under the name of another runner. Fix the hostname in ci-runners-node.yaml or ci-runners-cloud.yaml against docs/network-plan.md.
+          - exp_labels:
+              job: ci-runner-cloud
+              cloud_host: cloud3
+              instance: 192.168.0.30:9100
+              nodename: cloud-ci-5
+              exported_nodename: cloud-ci-7
+              release: 6.8.0-155-generic
+              severity: warning
+            exp_annotations:
+              summary: Runner target 192.168.0.30:9100 is declared as cloud-ci-5 but calls itself cloud-ci-7
+              description: The Endpoints entry for 192.168.0.30:9100 (ci-runner-cloud) declares hostname cloud-ci-5, but node_exporter there reports nodename cloud-ci-7. Dashboards and alerts are showing this machine under the name of another runner. Fix the hostname in ci-runners-node.yaml or ci-runners-cloud.yaml against docs/network-plan.md.
+  - interval: 1m
+    name: a runner target without a declared name fires after 15m, up or down; a named one does not
+    input_series:
+      - series: up{job="ci-runner-node", instance="192.168.0.14:9100"}
+        values: 1+0x30
+      - series: up{job="ci-runner-node", instance="192.168.0.15:9100", nodename="ci-runner-2"}
+        values: 1+0x30
+      - series: up{job="ci-runner-cloud", cloud_host="cloud2", instance="192.168.0.54:9100"}
+        values: 0+0x30
+      - series: up{job="ci-runner-cloud", cloud_host="cloud2", instance="192.168.0.55:9100", nodename="cloud-ci-17"}
+        values: 0+0x30
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CIRunnerTargetUnnamed
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: CIRunnerTargetUnnamed
+        exp_alerts:
+          - exp_labels:
+              job: ci-runner-node
+              instance: 192.168.0.14:9100
+              severity: warning
+            exp_annotations:
+              summary: Runner target 192.168.0.14:9100 (ci-runner-node) has no name
+              description: '192.168.0.14:9100 is in the ci-runner-node scrape set without a `hostname:` on its Endpoints address, so it has no nodename label: Grafana shows it as a bare address and the Gitea runner-status alerts cannot match it to its runner. Add `hostname: <runner name>` to the address in ci-runners-node.yaml or ci-runners-cloud.yaml.'
+          - exp_labels:
+              job: ci-runner-cloud
+              cloud_host: cloud2
+              instance: 192.168.0.54:9100
+              severity: warning
+            exp_annotations:
+              summary: Runner target 192.168.0.54:9100 (ci-runner-cloud) has no name
+              description: '192.168.0.54:9100 is in the ci-runner-cloud scrape set without a `hostname:` on its Endpoints address, so it has no nodename label: Grafana shows it as a bare address and the Gitea runner-status alerts cannot match it to its runner. Add `hostname: <runner name>` to the address in ci-runners-node.yaml or ci-runners-cloud.yaml.'

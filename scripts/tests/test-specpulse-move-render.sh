@@ -11,10 +11,15 @@
 #   * the site on PostgreSQL names the live server, roles and Secrets, and no synthetic name is left; its roles are
 #     those that the Jobs name; the site on SQLite names no server;
 #   * the recovery Jobs (apps/specpulse-move/recovery), at the steps that have them: the path builds, each Job mounts
-#     the generated ConfigMap with the script byte for byte, and asks the server as the nightly dump does;
+#     the generated ConfigMap with the script byte for byte, and checks the server's certificate as the nightly dump;
 #   * the claim can be mounted by a Job beside the site's pod (it is not ReadWriteOncePod), which the comparison and
 #     the resume need; the copy off the volume is an object of the namespace that Velero watches;
-#   * the site on SQLite does not start on a volume without its data file.
+#   * the site on SQLite does not start on a volume without its data file;
+#   * no Job is built since the pin of application #263: the move has ended, and a pin would run a listed Job again.
+# While no Job is listed, what is said above of each Job (the site's image, the mounted script) and the other checks
+# that go over the listed Jobs run over nothing: they apply only when a Job is listed again, and the line that asserts
+# that none is built changes then. Meanwhile `kept()` in test_specpulse_move.py holds the retained Job files to the
+# contract.
 # Whether the image is a real digest is test_specpulse_move.py's. Requires docker.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -58,7 +63,11 @@ def boxes(doc):
 
 deployment = named(site, "Deployment", "specpulse")
 jobs = [doc for doc in move if doc["kind"] == "Job"]
-assert jobs, "no Job is rendered"
+# The image is in every Job's template, and Flux runs a Job again whose template has changed. The move has ended, and
+# the pin of application #263 took its finished Jobs out of the list, so that a pin of the site runs none of them again.
+# A pull request that lists a Job again (the tidying, a way back) changes this line on purpose; what follows holds its
+# Job to the site's image and to the script, as it held the Jobs of the move.
+assert not jobs, f"a pin of the site would run a Job again: {[job['metadata']['name'] for job in jobs]}"
 images = {box["image"] for doc in (deployment, *jobs) for box in boxes(doc)}
 assert len(images) == 1, f"the site and the Jobs differ in their image: {sorted(images)}"
 assert next(iter(images)).startswith("registry.chifor.me/specpulse/specpulse@sha256:"), images
@@ -110,9 +119,10 @@ assert len(authority_problems([*site, *move, *recovery, {
     "kind": "Job", "metadata": {"name": "x"},
     "spec": {"template": {"spec": {"containers": [], "volumes": [{"name": "ca", "secret": {"secretName": CA}}]}}}}])) == 1
 
-# The recovery Jobs, where a step has them: the nightly dump's pod with the script.
+# The recovery Jobs, where a step has them: the nightly dump's pod with the script, to a server that is checked.
 dump = pod(named(site, "CronJob", "specpulse-pg-dump"))
 wanted = {entry["name"]: entry.get("value") for entry in dump["containers"][0]["env"]}
+assert (wanted["PGSSLMODE"], wanted["PGSSLROOTCERT"]) == ("verify-full", "/run/specpulse-db/ca/ca.crt"), wanted
 assert {doc["kind"] for doc in recovery} <= {"Job", "Database", "ConfigMap"}, {doc["kind"] for doc in recovery}
 for job in (doc for doc in recovery if doc["kind"] == "Job"):
     [held] = [doc for doc in recovery if doc["kind"] == "ConfigMap"]
@@ -120,8 +130,9 @@ for job in (doc for doc in recovery if doc["kind"] == "Job"):
     maps = [volume["configMap"]["name"] for volume in pod(job)["volumes"] if "configMap" in volume]
     assert maps == [held["metadata"]["name"]], (job["metadata"]["name"], maps)
     env = {entry["name"]: entry.get("value") for entry in boxes(job)[0]["env"]}
-    for name in ("PGHOST", "PGOPTIONS"):
+    for name in ("PGHOST", "PGSSLMODE", "PGSSLROOTCERT"):
         assert env[name] == wanted[name], (job["metadata"]["name"], name)
+    assert {"name": "ca", "mountPath": "/run/specpulse-db/ca", "readOnly": True} in boxes(job)[0]["volumeMounts"]
 
 # The copy off the volume is Velero's object only in Velero's namespace: anywhere else nothing would ever make it.
 for doc in move:

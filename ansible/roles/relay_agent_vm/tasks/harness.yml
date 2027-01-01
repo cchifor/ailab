@@ -1,0 +1,342 @@
+---
+# Claude Code, Codex and Pi, where a dev-worker has them, so that the manifest's probes and the parity probe
+# find them: the two npm CLIs in the relay user's ~/.npm-global, Pi on its own Node below
+# relay_agent_vm_pi_root. Packages, URL and checksum are the manifest's.
+#
+# THE VERSIONS of Codex and Pi are the ones the relay release names, exactly: its turn driver reads their screens
+# (tasks/manifest.yml has put them into relay_agent_vm_tools). Claude Code is at EXACTLY the manifest's version: no
+# release has captured its screen yet. (On a dev-worker that version is a floor and the role installs @latest below it;
+# an exact install of the floor satisfies the same check.) What is below each version is fixed by a lock file of this
+# role, so an image built twice has the same packages.
+# No login, no API key, no settings: credentials reach a guest per generation, after boot (plan A4).
+- name: The relay user's npm prefix
+  ansible.builtin.file:
+    path: "{{ relay_agent_vm_home }}/{{ relay_agent_vm_npm_dir }}"
+    state: directory
+    owner: "{{ relay_agent_vm_user }}"
+    group: "{{ relay_agent_vm_group }}"
+    mode: "0755"
+
+# So that the CLIs' own self-update, run by the user, writes to the same prefix. Holds the prefix and nothing
+# else; the image check fails on an .npmrc that carries a token.
+- name: The relay user's .npmrc (the prefix only)
+  ansible.builtin.copy:
+    dest: "{{ relay_agent_vm_home }}/.npmrc"
+    owner: "{{ relay_agent_vm_user }}"
+    group: "{{ relay_agent_vm_group }}"
+    mode: "0644"
+    content: |
+      prefix={{ relay_agent_vm_home }}/{{ relay_agent_vm_npm_dir }}
+
+# From a lock file of this role (files/npm/<tool>/<version>/; tasks/manifest.yml has stopped without one): `npm ci` takes
+# exactly the packages the lock names and compares each with its recorded integrity. npm has no such install into a global
+# prefix. So the packages come into a directory beside it, with no script run; each CLI is moved to where `npm install -g`
+# would have put it; and `npm rebuild -g` does there what that command does last: Claude Code's own postinstall, which
+# puts its program in place, and the link in bin/. The result is the same tree, file for file, and one mark of this role.
+#
+# The mark is written last, as Pi's stamp below, so a CLI without the one of its version is an interrupted install, or another
+# version, and is installed again from nothing.
+#
+# runuser, not become: it needs neither sudo nor a temporary file another user must read.
+- name: Which of the two CLIs are there at this version (their marks)
+  ansible.builtin.stat:
+    path: "{{ relay_agent_vm_npm_packages }}/{{ relay_agent_vm_tools[item].packages[0] }}/.installed-{{ relay_agent_vm_tools[item].version }}"
+  loop: [claude-code, codex]
+  register: relay_agent_vm_clis_there
+
+- name: Install Claude Code and Codex for the relay user (npm, from the lock of one exact version)
+  when:
+    - relay_agent_vm_clis_missing | length > 0
+    - not ansible_check_mode
+  vars:
+    relay_agent_vm_clis_missing: "{{ relay_agent_vm_clis_there.results | rejectattr('stat.exists') | map(attribute='item') | list }}"
+  block:
+    # `mv -T` below does not replace a directory that has something in it.
+    - name: Clear a CLI that has no mark
+      ansible.builtin.file:
+        path: "{{ relay_agent_vm_npm_packages }}/{{ relay_agent_vm_tools[item].packages[0] }}"
+        state: absent
+      loop: "{{ relay_agent_vm_clis_missing }}"
+
+    - name: The directories npm would make, and one for the packages on their way
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ relay_agent_vm_user }}"
+        group: "{{ relay_agent_vm_group }}"
+        mode: "0755"
+      loop: >-
+        {{ [relay_agent_vm_npm_packages | dirname, relay_agent_vm_npm_packages, relay_agent_vm_npm_staging]
+           + (relay_agent_vm_clis_missing | map('regex_replace', '^', relay_agent_vm_npm_staging ~ '/') | list)
+           + (relay_agent_vm_clis_missing | map('extract', relay_agent_vm_tools) | map(attribute='packages') | map('first')
+              | map('dirname') | map('regex_replace', '^', relay_agent_vm_npm_packages ~ '/') | list) }}
+
+    - name: The lock file of each
+      ansible.builtin.copy:
+        src: "npm/{{ item }}/{{ relay_agent_vm_tools[item].version }}/"
+        dest: "{{ relay_agent_vm_npm_staging }}/{{ item }}/"
+        owner: "{{ relay_agent_vm_user }}"
+        group: "{{ relay_agent_vm_group }}"
+        mode: "0644"
+      loop: "{{ relay_agent_vm_clis_missing }}"
+
+    - name: Fetch the packages the lock names, each compared with its integrity, no install scripts
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - "{{ relay_agent_vm_user }}"
+          - --
+          - env
+          - "HOME={{ relay_agent_vm_home }}"
+          - "npm_config_cache={{ relay_agent_vm_npm_staging }}/cache"
+          - npm_config_update_notifier=false
+          - timeout
+          - "900"
+          - npm
+          - ci
+          - --ignore-scripts
+          - --no-audit
+          - --no-fund
+        chdir: "{{ relay_agent_vm_npm_staging }}/{{ item }}"
+      loop: "{{ relay_agent_vm_clis_missing }}"
+      changed_when: true
+
+    - name: Move each CLI to its place in the prefix
+      ansible.builtin.command:
+        argv:
+          - mv
+          - -T
+          - "{{ relay_agent_vm_npm_staging }}/{{ item }}/node_modules/{{ relay_agent_vm_tools[item].packages[0] }}"
+          - "{{ relay_agent_vm_npm_packages }}/{{ relay_agent_vm_tools[item].packages[0] }}"
+      loop: "{{ relay_agent_vm_clis_missing }}"
+      changed_when: true
+
+    - name: Let each CLI finish its install there, and link its command
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - "{{ relay_agent_vm_user }}"
+          - --
+          - env
+          - "HOME={{ relay_agent_vm_home }}"
+          - "npm_config_prefix={{ relay_agent_vm_home }}/{{ relay_agent_vm_npm_dir }}"
+          - "npm_config_cache={{ relay_agent_vm_npm_staging }}/cache"
+          - npm_config_update_notifier=false
+          - timeout
+          - "900"
+          - npm
+          - rebuild
+          - -g
+          - "{{ relay_agent_vm_tools[item].packages[0] }}"
+        chdir: "{{ relay_agent_vm_home }}"
+      loop: "{{ relay_agent_vm_clis_missing }}"
+      changed_when: true
+
+    - name: Mark the installed version of each CLI
+      ansible.builtin.copy:
+        content: "{{ relay_agent_vm_tools[item].version }}\n"
+        dest: "{{ relay_agent_vm_npm_packages }}/{{ relay_agent_vm_tools[item].packages[0] }}/.installed-{{ relay_agent_vm_tools[item].version }}"
+        owner: "{{ relay_agent_vm_user }}"
+        group: "{{ relay_agent_vm_group }}"
+        mode: "0644"
+      loop: "{{ relay_agent_vm_clis_missing }}"
+
+# On every run: one that ended before this left the directory in the image.
+- name: Drop the directory the packages came through
+  ansible.builtin.file:
+    path: "{{ relay_agent_vm_npm_staging }}"
+    state: absent
+
+# The service manager starts the harness (relay-holder.service, relay-turn-driver.service) and reads no
+# profile.d file, so those units get the PATH from a drop-in (tasks/guest_units.yml). This file is for a login
+# shell: the operator's break-glass console.
+- name: Tool PATH for login shells
+  ansible.builtin.template:
+    src: profile.d-relay-agent-vm-path.sh.j2
+    dest: /etc/profile.d/03-relay-agent-vm-path.sh
+    owner: root
+    group: root
+    mode: "0644"
+
+# ---- Pi: a private Node and @earendil-works/pi-coding-agent, as on a dev-worker (its tasks/qwen_agent.yml) ----
+- name: Pi release names
+  ansible.builtin.set_fact:
+    relay_agent_vm_pi_release: >-
+      {{ relay_agent_vm_pi_root }}/releases/{{ relay_agent_vm_tools.pi.version }}-node{{ relay_agent_vm_tools['qwen-node'].version }}
+
+- name: Pi directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ relay_agent_vm_pi_root }}"
+    - "{{ relay_agent_vm_pi_root }}/releases"
+
+- name: Is this Pi release already built (its stamp)
+  ansible.builtin.stat:
+    path: "{{ relay_agent_vm_pi_release }}/.stamp"
+  register: relay_agent_vm_pi_stamp
+
+# The stamp is written last, so a release without one is an interrupted build and is built again from nothing.
+- name: Build the Pi release (network only when the release is missing)
+  when:
+    - not relay_agent_vm_pi_stamp.stat.exists
+    - not ansible_check_mode
+  block:
+    - name: Clear an interrupted Pi release
+      ansible.builtin.file:
+        path: "{{ relay_agent_vm_pi_release }}"
+        state: absent
+
+    - name: Directories node/ and bin/ in the Pi release
+      ansible.builtin.file:
+        path: "{{ relay_agent_vm_pi_release }}/{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop: [node, bin]
+
+    - name: Pi's Node tarball, sha256 checked (the manifest's qwen-node)
+      ansible.builtin.get_url:
+        url: "{{ relay_agent_vm_tools['qwen-node'].url | replace('{version}', relay_agent_vm_tools['qwen-node'].version) }}"
+        dest: "{{ relay_agent_vm_pi_release }}/node.tar.gz"
+        checksum: "sha256:{{ relay_agent_vm_tools['qwen-node'].sha256 }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Unpack Node into the Pi release
+      ansible.builtin.unarchive:
+        src: "{{ relay_agent_vm_pi_release }}/node.tar.gz"
+        dest: "{{ relay_agent_vm_pi_release }}/node"
+        remote_src: true
+        extra_opts: ["--strip-components=1"]
+        owner: root
+        group: root
+
+    - name: Drop the Node tarball
+      ansible.builtin.file:
+        path: "{{ relay_agent_vm_pi_release }}/node.tar.gz"
+        state: absent
+
+    # Pi ships no lock and asks for its own family by range: without the role's lock file its packages would be the newest
+    # of the build day.
+    - name: Pi's lock file
+      ansible.builtin.copy:
+        src: "npm/pi/{{ relay_agent_vm_tools.pi.version }}/"
+        dest: "{{ relay_agent_vm_pi_release }}/"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install Pi from it with the release's own npm, no install scripts
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - "900"
+          - "{{ relay_agent_vm_pi_release }}/node/bin/node"
+          - "{{ relay_agent_vm_pi_release }}/node/lib/node_modules/npm/bin/npm-cli.js"
+          - --prefix
+          - "{{ relay_agent_vm_pi_release }}"
+          - ci
+          - --ignore-scripts
+          - --no-audit
+          - --no-fund
+      environment:
+        PATH: "{{ relay_agent_vm_pi_release }}/node/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        npm_config_cache: "{{ relay_agent_vm_pi_release }}/.npm-cache"
+        npm_config_userconfig: /dev/null
+      changed_when: true
+
+    - name: The bin/pi launcher (the dev_worker role's file)
+      ansible.builtin.copy:
+        src: "{{ relay_agent_vm_pi_wrapper_source }}"
+        dest: "{{ relay_agent_vm_pi_release }}/bin/pi"
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Drop npm's cache
+      ansible.builtin.file:
+        path: "{{ relay_agent_vm_pi_release }}/.npm-cache"
+        state: absent
+
+    - name: Root-owned, world-readable
+      ansible.builtin.file:
+        path: "{{ relay_agent_vm_pi_release }}"
+        state: directory
+        recurse: true
+        owner: root
+        group: root
+        mode: "u=rwX,go=rX"
+
+    # As the user who runs it in a guest, not as root: this is the first time its code runs.
+    - name: The built Pi runs (--version)
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - "{{ relay_agent_vm_user }}"
+          - --
+          - env
+          - "HOME={{ relay_agent_vm_home }}"
+          - "{{ relay_agent_vm_pi_release }}/bin/pi"
+          - --version
+        chdir: /
+      changed_when: false
+
+    - name: The Pi release's stamp
+      ansible.builtin.copy:
+        dest: "{{ relay_agent_vm_pi_release }}/.stamp"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          pi={{ relay_agent_vm_tools.pi.version }} node={{ relay_agent_vm_tools['qwen-node'].version }} sha256={{ relay_agent_vm_tools['qwen-node'].sha256 }}
+
+- name: Point current at the Pi release
+  ansible.builtin.file:
+    src: "{{ relay_agent_vm_pi_release }}"
+    dest: "{{ relay_agent_vm_pi_root }}/current"
+    state: link
+    force: true
+  when: not ansible_check_mode
+
+# ---- the same three on the guest launcher's PATH ----
+# vm-guest-launch.mjs starts a harness from a fixed list of directories (vars/main.yml,
+# relay_agent_vm_harness_program_dirs) and gives it a PATH of its own: neither the npm prefix nor Pi's bin/ is on
+# it, and the units' PATH drop-in does not reach it. The installs above stay where the manifest's probes look.
+- name: Link Claude Code and Codex into the launcher's PATH
+  ansible.builtin.file:
+    src: "{{ relay_agent_vm_home }}/{{ relay_agent_vm_npm_dir }}/bin/{{ item }}"
+    dest: "{{ relay_agent_vm_harness_link_dir }}/{{ item }}"
+    state: link
+  loop: "{{ relay_agent_vm_harness_programs | difference(['pi']) }}"
+  when: not ansible_check_mode
+
+# A script, not a link: Pi's own launcher finds its release from the path it was called by.
+- name: Pi on the launcher's PATH
+  ansible.builtin.copy:
+    dest: "{{ relay_agent_vm_harness_link_dir }}/pi"
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec {{ relay_agent_vm_pi_root }}/current/bin/pi "$@"
+
+# ---- Pi's two search programs, in the same directories ----
+# ripgrep's `rg` is in /usr/bin by its package. Ubuntu's fd-find has `fd` under another name (vars/main.yml,
+# relay_agent_vm_search_programs).
+- name: The fd program on the launcher's PATH
+  ansible.builtin.file:
+    src: /usr/bin/fdfind
+    dest: "{{ relay_agent_vm_harness_link_dir }}/fd"
+    state: link
+  when: not ansible_check_mode

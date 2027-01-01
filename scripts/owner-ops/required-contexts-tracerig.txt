@@ -1,0 +1,7 @@
+# Required status contexts on cchifor/tracerig `main`, one glob pattern per line; `#` starts a comment.
+# Read by scripts/gitea-owner-merge.sh, whose gate runs with NO owner credential.
+# The rule scripts/owner-ops/reviewer-onboard.ops applies (2026-12-30): enable_status_check=true,
+# status_check_contexts=["CI / verify (pull_request)"], required_approvals=2. Read it back with
+# GET /repos/cchifor/tracerig/branches/main (readable by the non-admin workstation-bot).
+# The gate also refuses if the live protection starts requiring a context that is not listed here.
+CI / verify (pull_request)

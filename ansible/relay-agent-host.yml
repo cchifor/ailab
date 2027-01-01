@@ -1,0 +1,451 @@
+---
+# DRAFT (relay VM-per-agent provider, relay issue 1051, host tier). Nothing here has run on a host.
+#
+# What a Proxmox host runs ON ITSELF, with a local connection, from a release tag its pull wrapper has verified
+# against the key pinned on the host (roles/relay_agent_host_pull; docs/runbooks/relay-agent-host-pull.md).
+# Nobody runs this from a workstation or from CI: the wrapper is the only caller, plus the one-time owner
+# bootstrap (phase `bootstrap`). The play refuses any other connection and any other caller.
+#
+# The wrapper hands over, with `-e @<file>`:
+#   relay_agent_host_phase       bootstrap | plan | stage | converge
+#   relay_agent_host_plan_file   where phase `plan` writes what this release wants of the host's network
+#   relay_agent_host_release     {tag, commit, sequence} of the verified release
+#
+#   bootstrap  the pull wrapper only (role relay_agent_host_pull). Run once by the owner bootstrap.
+#   plan       changes nothing. Writes the plan file and ends. The wrapper compares its network hash with the
+#              last applied one; a difference is a network change: notice first, then a later run.
+#   stage      what a converge needs from outside this host, before any timer counts: the packages of the DNS service (its
+#              role with state `staged`), and the outer filter with state `staged` while its tool or its list of VNets is missing
+#              or empty on the host. It loads no rule and runs no service. The wrapper runs it before every converge of a host
+#              that wants one of the two.
+#   converge   everything below.
+#
+# WHAT A HOST WANTS is in its host_vars, by pull request, and everything is off until then:
+#   relay_agent_host_vnet_dns_state        off | present | absent   DHCP and DNS for the agent VNet
+#   relay_agent_host_outer_filter_state    off | present | absent   the nftables outer table (`staged`, of either, is
+#                                                                   the wrapper's own step, never written here)
+#   relay_agent_host_sdn_guard_state       off | present | absent   the local guard of an SDN apply
+#   relay_agent_host_deadline_stop_enabled true | false             the deadline stop timer; never false on a host
+#                                                                   whose outer table is `present`
+#   relay_agent_host_build_seed_state      off | present | absent   the build VM's cloud-init snippet
+#   relay_agent_host_notice_minutes        10 unless set higher: the notice before a network change, which is the
+#                                          alert HostNetworkChange (the wrapper raises it, before and after)
+# The three older roles are not edited: the pre_tasks set their own state variables as facts. The DNS role gets this
+# host's row of kubernetes/infra/relay-agent-sdn/vnets.yaml and the VMIDs of identity.yaml; its VNet list is that row's
+# VNet when its bridge exists on this host now, else empty.
+#
+# TEARDOWN is the same play with `absent` (the deadline stop follows the outer filter) in host_vars: the roles then run in
+# the order deadline stop, DNS, outer filter, seed, guard.
+- name: Converge this Proxmox host from a verified release tag
+  hosts: pve_nodes
+  connection: local
+  become: false
+  gather_facts: true
+  pre_tasks:
+    - name: Refuse any caller but the pull wrapper and the owner bootstrap
+      ansible.builtin.assert:
+        that:
+          - relay_agent_host_phase is defined
+          - relay_agent_host_phase in ['bootstrap', 'plan', 'stage', 'converge']
+          - ansible_connection == 'local'
+          - ansible_play_hosts_all | length == 1
+          - inventory_hostname in groups['pve_nodes']
+          - ansible_facts['hostname'] == inventory_hostname
+          - ansible_facts['user_id'] == 'root'
+          - not ansible_check_mode
+        fail_msg: >-
+          ansible/relay-agent-host.yml runs on a Proxmox host, for that host only, as root, with a local
+          connection and a phase: it is started by relay-agent-host-pull, never by hand or from another machine.
+          docs/runbooks/relay-agent-host-pull.md.
+        quiet: true
+      tags: [always]
+
+    - name: Require the verified release and the plan file path
+      ansible.builtin.assert:
+        that:
+          - relay_agent_host_release is mapping
+          - relay_agent_host_release.commit is match('^[0-9a-f]{40}$')
+          - relay_agent_host_release.sequence is integer
+          - relay_agent_host_release.sequence >= 1
+          - relay_agent_host_plan_file is match('^/run/relay-agent-host/[a-z.-]+$')
+        fail_msg: relay_agent_host_release and relay_agent_host_plan_file come from the pull wrapper
+        quiet: true
+      when: relay_agent_host_phase != 'bootstrap'
+      tags: [always]
+
+    - name: Read what this host wants
+      ansible.builtin.set_fact:
+        relay_agent_host_want:
+          vnet_dns: "{{ relay_agent_host_vnet_dns_state | default('off') }}"
+          outer_filter: "{{ relay_agent_host_outer_filter_state | default('off') }}"
+          sdn_guard: "{{ relay_agent_host_sdn_guard_state | default('off') }}"
+          build_seed: "{{ relay_agent_host_build_seed_state | default('off') }}"
+          deadline_stop: "{{ relay_agent_host_deadline_stop_enabled | default(false) | bool }}"
+          outer_drill: "{{ relay_agent_host_outer_drill | default(false) | bool }}"
+        relay_agent_host_sdn_row: >-
+          {{ (lookup('ansible.builtin.file', playbook_dir ~ '/../kubernetes/infra/relay-agent-sdn/vnets.yaml')
+              | from_yaml).hosts[inventory_hostname] }}
+        relay_agent_host_identity: >-
+          {{ lookup('ansible.builtin.file',
+                    playbook_dir ~ '/../kubernetes/infra/relay-agent-identity/identity.yaml') | from_yaml }}
+        relay_agent_host_test_vmid: >-
+          {{ (lookup('ansible.builtin.file', playbook_dir ~ '/../kubernetes/infra/relay-agent-identity/site.yaml')
+              | from_yaml).test_vm.vmid }}
+        # The run of R0. A host that makes the drill makes it once, for this run.
+        relay_agent_host_drill_run: >-
+          {{ (lookup('ansible.builtin.file', playbook_dir ~ '/../kubernetes/infra/relay-agent-identity/site.yaml')
+              | from_yaml).runs.probe }}
+        # What the edge serves to the LAN, and what of it to an agent VM.
+        relay_agent_host_edge_lan: >-
+          {{ lookup('ansible.builtin.file', playbook_dir ~ '/../kubernetes/edge/lan-hosts.json') | from_json }}
+        relay_agent_host_edge_agent: >-
+          {{ (lookup('ansible.builtin.file', playbook_dir ~ '/../kubernetes/infra/relay-agent-identity/agent-pins.yaml') | from_yaml).pins
+             | selectattr('kind', 'equalto', 'edge') | map(attribute='host') | list }}
+      tags: [always]
+
+    - name: Check what this host wants
+      ansible.builtin.assert:
+        that:
+          - relay_agent_host_want.vnet_dns in ['off', 'present', 'absent']
+          - relay_agent_host_want.outer_filter in ['off', 'present', 'absent']
+          - relay_agent_host_want.sdn_guard in ['off', 'present', 'absent']
+          - relay_agent_host_want.build_seed in ['off', 'present', 'absent']
+          - relay_agent_host_notice_minutes | default(10) | int >= 10
+          - relay_agent_host_notice_minutes | default(10) | int <= 120
+          - relay_agent_host_sdn_row is mapping
+          # The image storage exists on one node only (identity.yaml): a seed anywhere else has no storage.
+          - relay_agent_host_want.build_seed == 'off' or inventory_hostname == relay_agent_host_identity.node
+          - >-
+            relay_agent_host_want.sdn_guard != 'present' or inventory_hostname == relay_agent_host_identity.node
+            or relay_agent_host_identity.host_pull.other_hosts == 'guard'
+          # A host whose VNet row is marked `apply` has the outer table and the guard switched on (or, in a
+          # teardown, `absent`): never `off`, which would leave an agent VNet without either.
+          - >-
+            not (relay_agent_host_sdn_row.apply | default(false) | bool)
+            or (relay_agent_host_want.outer_filter != 'off' and relay_agent_host_want.sdn_guard != 'off')
+          # The table is the only filter layer, and the timer is what notices that it is gone. One change, not two.
+          - relay_agent_host_want.outer_filter != 'present' or (relay_agent_host_want.deadline_stop | bool)
+          # The service of DHCP and DNS needs the table's unit: no VM gets an address on a host without the table.
+          - relay_agent_host_want.vnet_dns != 'present' or relay_agent_host_want.outer_filter == 'present'
+          # The drill takes the table away to see the timer stop the test VM: it needs both.
+          - not (relay_agent_host_want.outer_drill | bool) or relay_agent_host_want.outer_filter == 'present'
+          - >-
+            not (relay_agent_host_want.outer_drill | bool)
+            or relay_agent_host_drill_run is match('^[a-z0-9][a-z0-9.-]{0,62}$')
+        fail_msg: >-
+          (A row of vnets.yaml marked `apply` needs relay_agent_host_outer_filter_state and
+          relay_agent_host_sdn_guard_state set to `present` on that host, never `off`. An outer filter that is
+          `present` needs relay_agent_host_deadline_stop_enabled true, and relay_agent_host_vnet_dns_state
+          `present` needs the outer filter `present`, and so does relay_agent_host_outer_drill.)
+          host_vars of {{ inventory_hostname }}: the relay_agent_host_*_state values must be off, present or
+          absent (`staged` is the wrapper's own step), the notice at least 10 minutes, the
+          build seed on for the node of kubernetes/infra/relay-agent-identity/identity.yaml only, the SDN guard on
+          the other hosts only while host_pull.other_hosts of that file is `guard`, and
+          kubernetes/infra/relay-agent-sdn/vnets.yaml must have a row for this host
+        quiet: true
+      tags: [always]
+
+    # Anything that touches the host's network needs a health file to judge the result with. Without one the wrapper's
+    # health check is red; this is the same refusal, earlier and by name.
+    - name: Refuse a network role without health inputs
+      ansible.builtin.assert:
+        that:
+          - relay_agent_host_pull_health_control_plane_vmid | default(none) is not none
+          - relay_agent_host_pull_health_storage_paths | default(none) is not none
+        fail_msg: >-
+          {{ inventory_hostname }} asks for a network role (DNS, outer filter or SDN guard) and
+          relay_agent_host_pull_health_control_plane_vmid or relay_agent_host_pull_health_storage_paths is
+          not set in its host_vars. No network change without the health check.
+        quiet: true
+      when: >-
+        relay_agent_host_want.vnet_dns != 'off' or relay_agent_host_want.outer_filter != 'off'
+        or relay_agent_host_want.sdn_guard != 'off'
+      tags: [always]
+
+    - name: Read whether this host's agent VNet bridge exists now
+      ansible.builtin.stat:
+        path: "/sys/class/net/{{ relay_agent_host_sdn_row.vnet }}/bridge"
+      register: relay_agent_host_bridge
+      when: relay_agent_host_sdn_row.vnet is not none
+      tags: [always]
+
+    # The teardown takes the deadline stop away first, and only the roles after it look at the VNet and refuse. Asked here, in
+    # the plan, it is refused as a whole: the stop, the table and its watch stay, nothing is announced and no release is
+    # blocked. The converge asks again: a VNet can come between the two, and that failed change blocks its release like any
+    # other. The guard is needed to take the VNet itself away.
+    - name: Refuse to take a part of the protection away while this host's agent VNet is there
+      ansible.builtin.assert:
+        that:
+          - >-
+            not (relay_agent_host_bridge.stat.exists | default(false))
+            or (relay_agent_host_want.outer_filter != 'absent' and relay_agent_host_want.vnet_dns != 'absent'
+                and relay_agent_host_want.sdn_guard != 'absent' and (relay_agent_host_want.deadline_stop | bool))
+        fail_msg: >-
+          The agent VNet {{ relay_agent_host_sdn_row.vnet }} is still on {{ inventory_hostname }}, and this release takes the
+          deadline stop, the outer filter, DHCP or the SDN guard away. Take the VMs and the VNet away first
+          (docs/runbooks/relay-agent-automation.md, "Teardown order"). Nothing was changed. Refused in the plan or the stage, the
+          next run goes on by itself once the VNet is gone; refused in the converge of an announced change, the release is blocked
+          and a newer tag is needed.
+        quiet: true
+      when: relay_agent_host_phase != 'bootstrap'
+      tags: [always]
+
+    - name: Read the hash of the rendered outer table of this release
+      ansible.builtin.stat:
+        path: "{{ playbook_dir }}/roles/relay_agent_outer_filter/files/generated/relay-agent-outer.nft"
+        checksum_algorithm: sha256
+        get_checksum: true
+      register: relay_agent_host_outer_table
+      tags: [always]
+
+    # The guard installs it, and it lies in no role.
+    - name: Read the hash of the SDN dead-man script of this release
+      ansible.builtin.stat:
+        path: "{{ playbook_dir }}/../scripts/relay-agent-sdn-deadman.sh"
+        checksum_algorithm: sha256
+        get_checksum: true
+      register: relay_agent_host_sdn_deadman
+      tags: [always]
+
+    # Two files: `deadman arm` is the tool, and it reads the VNets' names in the other. The role installs the names first, so a
+    # stage that failed before the tool is made again. An empty one is what a power cut can leave of a new file.
+    - name: Read whether the outer filter was staged on this host as far as the dead-man timer needs it
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ relay_agent_outer_filter_tool_path | default('/usr/local/sbin/relay-agent-outer-filter') }}"
+        - /etc/sysctl.d/90-relay-agent-vnet-ipv6.conf
+      register: relay_agent_host_outer_staged
+      tags: [always]
+
+    # The facts the three older roles read. The VNet's own stay undefined while vnets.yaml holds null, so the DNS
+    # role's own check refuses `present` then.
+    - name: Set the state of the network roles
+      ansible.builtin.set_fact:
+        relay_agent_vnet_dns_state: >-
+          {{ 'staged' if (relay_agent_host_phase == 'stage' and relay_agent_host_want.vnet_dns == 'present')
+             else relay_agent_host_want.vnet_dns }}
+        relay_agent_vnet_dns_vnets: >-
+          {{ [relay_agent_host_sdn_row.vnet]
+             if (relay_agent_host_bridge.stat.exists | default(false)) else [] }}
+        # Staged until both files are there: the role stages no other file under a loaded table. A converge changes that one,
+        # under the timer.
+        relay_agent_outer_filter_state: >-
+          {{ ('off' if relay_agent_host_outer_staged.results | selectattr('stat.exists') | selectattr('stat.size', 'gt', 0)
+                       | list | length == 2 else 'staged')
+             if (relay_agent_host_phase == 'stage' and relay_agent_host_want.outer_filter == 'present')
+             else relay_agent_host_want.outer_filter }}
+        # The drill of R0, step 4: the test VM's Job may ask for it on a host whose host_vars say so.
+        relay_agent_outer_filter_drill_vmid: >-
+          {{ relay_agent_host_test_vmid if relay_agent_host_want.outer_drill else '' }}
+        relay_agent_outer_filter_drill_run: "{{ relay_agent_host_drill_run if relay_agent_host_want.outer_drill else '' }}"
+        relay_agent_sdn_guard_state: "{{ relay_agent_host_want.sdn_guard }}"
+        relay_agent_sdn_guard_require_outer_table: "{{ relay_agent_host_sdn_row.apply | default(false) | bool }}"
+        # relay is served; the first of the LAN's names that is not an agent's is refused (edge-canary answers everybody).
+        relay_agent_sdn_guard_edge: >-
+          {{ {'address': relay_agent_host_edge_lan.vip,
+              'served': relay_agent_host_edge_lan.hosts | select('match', '^relay[.]') | first,
+              'refused': relay_agent_host_edge_lan.hosts
+                         | reject('match', '^(' ~ relay_agent_host_edge_agent | join('|') ~ '|edge-canary)[.]') | first}
+             if (relay_agent_host_sdn_row.apply | default(false) | bool) else {} }}
+        relay_agent_vm_deadline_stop_enabled: "{{ relay_agent_host_want.deadline_stop }}"
+        relay_agent_vm_build_seed_state: "{{ relay_agent_host_want.build_seed }}"
+        relay_agent_vm_build_seed_storage: "{{ relay_agent_host_identity.storage.image }}"
+        relay_agent_vm_build_seed_commit: "{{ (relay_agent_host_release | default({})).commit | default('') }}"
+        relay_agent_vm_build_seed_release: "{{ (relay_agent_host_release | default({})).tag | default('') }}"
+      tags: [always]
+
+    - name: Set the one interface this host's dnsmasq serves, and which VMID gets which address
+      ansible.builtin.set_fact:
+        relay_agent_vnet_dns_interface: "{{ relay_agent_host_sdn_row.vnet }}"
+        relay_agent_vnet_dns_cidr: "{{ relay_agent_host_sdn_row.cidr }}"
+        relay_agent_vnet_dns_gateway: "{{ relay_agent_host_sdn_row.gateway }}"
+        relay_agent_vnet_dns_range: "{{ [relay_agent_host_sdn_row.dhcp_start, relay_agent_host_sdn_row.dhcp_end] }}"
+        relay_agent_vnet_dns_vmids: >-
+          {{ ([relay_agent_host_identity.vmid.template]
+              + range(relay_agent_host_identity.vmid.agent_band.lower,
+                      relay_agent_host_identity.vmid.agent_band.upper + 1) | list
+              + range(relay_agent_host_identity.vmid.build_band.lower,
+                      relay_agent_host_identity.vmid.build_band.upper + 1) | list) | unique | sort }}
+      when: >-
+        [relay_agent_host_sdn_row.vnet, relay_agent_host_sdn_row.cidr, relay_agent_host_sdn_row.gateway,
+         relay_agent_host_sdn_row.dhcp_start, relay_agent_host_sdn_row.dhcp_end] | select('none') | list | length == 0
+      tags: [always]
+
+    # A program, a template or a task of the three network roles changes the network too, with every value below as it was.
+    - name: Read the files of the network roles this release applies
+      ansible.builtin.find:
+        paths: >-
+          {{ [playbook_dir ~ '/roles/relay_agent_vnet_dns'] * (relay_agent_host_want.vnet_dns != 'off') | int
+             + [playbook_dir ~ '/roles/relay_agent_outer_filter'] * (relay_agent_host_want.outer_filter != 'off') | int
+             + [playbook_dir ~ '/roles/relay_agent_sdn_guard'] * (relay_agent_host_want.sdn_guard != 'off') | int
+             + [playbook_dir ~ '/none'] }}
+        recurse: true
+        get_checksum: true
+        checksum_algorithm: sha256
+      register: relay_agent_host_network_files
+      tags: [always]
+
+    # Everything whose change is a change to the host's network. The wrapper compares the hash of this with the
+    # one of the last applied release.
+    - name: Describe the network inputs of this release
+      ansible.builtin.set_fact:
+        relay_agent_host_network_inputs:
+          vnet_dns: "{{ relay_agent_host_want.vnet_dns }}"
+          outer_filter: "{{ relay_agent_host_want.outer_filter }}"
+          outer_drill: "{{ relay_agent_host_want.outer_drill }}"
+          # Another run is another drill, with its own notice.
+          outer_drill_run: "{{ relay_agent_host_drill_run if relay_agent_host_want.outer_drill else '' }}"
+          sdn_guard: "{{ relay_agent_host_want.sdn_guard }}"
+          zone: "{{ relay_agent_host_sdn_row.zone | default('', true) }}"
+          vnet: "{{ relay_agent_host_sdn_row.vnet | default('', true) }}"
+          sdn_apply: "{{ relay_agent_host_sdn_row.apply | default(false) | bool }}"
+          outer_table_sha256: >-
+            {{ relay_agent_host_outer_table.stat.checksum | default('')
+               if relay_agent_host_want.outer_filter == 'present' else '' }}
+          dns_gateway: "{{ relay_agent_vnet_dns_gateway | default('') }}"
+          dns_range: "{{ relay_agent_vnet_dns_range | default([]) }}"
+          dns_vmids: "{{ relay_agent_vnet_dns_vmids | default([]) }}"
+          dns_rebind_ok_domains: "{{ relay_agent_vnet_dns_rebind_ok_domains | default([]) }}"
+          dns_forward_max: "{{ relay_agent_vnet_dns_forward_max | default('') | string }}"
+          dns_unattended_mode: "{{ relay_agent_vnet_dns_unattended_mode | default('') }}"
+          dns_version: "{{ relay_agent_vnet_dns_version | default('') }}"
+          sdn_guard_window_s: "{{ relay_agent_sdn_guard_window_s | default('') | string }}"
+          sdn_deadman_sha256: >-
+            {{ relay_agent_host_sdn_deadman.stat.checksum | default('') if relay_agent_host_want.sdn_guard != 'off' else '' }}
+          # Not their tests, and no text for a reader.
+          files: >-
+            {% set found = relay_agent_host_network_files.files
+                           | rejectattr('path', 'search', '/(tests|__pycache__)/|[.]md$') | sort(attribute='path') -%}
+            {{ dict(found | map(attribute='path') | map('relpath', playbook_dir ~ '/roles')
+                    | zip(found | map(attribute='checksum'))) }}
+      tags: [always]
+
+    - name: Plan -- write what this release wants of the host's network, and end
+      when: relay_agent_host_phase == 'plan'
+      tags: [always]
+      block:
+        - name: Write the plan file
+          ansible.builtin.copy:
+            content: |
+              {{ {'network_sha256': relay_agent_host_network_inputs | to_json(sort_keys=true) | hash('sha256'),
+                  'network_idle': (relay_agent_host_want.vnet_dns == 'off'
+                                   and relay_agent_host_want.outer_filter == 'off'
+                                   and relay_agent_host_want.sdn_guard == 'off'),
+                  'stage': (relay_agent_host_want.vnet_dns == 'present'
+                            or relay_agent_host_want.outer_filter == 'present'),
+                  'network_inputs': relay_agent_host_network_inputs,
+                  'outer_filter_state': relay_agent_host_want.outer_filter,
+                  'outer_filter_tool_path': relay_agent_outer_filter_tool_path
+                                            | default('/usr/local/sbin/relay-agent-outer-filter'),
+                  'notice_minutes': relay_agent_host_notice_minutes | default(10) | int} | to_nice_json }}
+            dest: "{{ relay_agent_host_plan_file }}"
+            owner: root
+            group: root
+            mode: "0600"
+
+        - name: End the plan phase before any role runs
+          ansible.builtin.meta: end_play
+
+    # Such a release is published only with the seed off (scripts/relay_agent_guest_units.py, what_can_run). In a converge that
+    # somebody starts from another tree the seed may be `absent`, and the role below removes it: then this says nothing. With the
+    # seed `present` that role refuses the release.
+    - name: No image in this release
+      ansible.builtin.debug:
+        msg: "no image in this release: it names no relay release, and no build seed is written or removed"
+      when:
+        - relay_agent_host_phase == 'converge'
+        - inventory_hostname == relay_agent_host_identity.node
+        - relay_agent_host_want.build_seed == 'off'
+        - >-
+          (lookup('ansible.builtin.file', playbook_dir ~ '/relay-agent-vm-image-inputs.yml')
+          | from_yaml).relay_agent_vm_build.relay_artifact is none
+
+  tasks:
+    # ---- converge order -------------------------------------------------------------------------------------
+    - name: Keep the pull wrapper current
+      ansible.builtin.import_role:
+        name: relay_agent_host_pull
+      vars:
+        # the agents' VMIDs and the test VM's, which follow them directly: a destroy can end well and leave a disk
+        relay_agent_host_pull_store: >-
+          {{ {'vg': relay_agent_host_identity.storage.dedicated.vg,
+              'lower': relay_agent_host_identity.vmid.agent_band.lower | int,
+              'upper': relay_agent_host_identity.vmid.build_band.upper | int}
+             if inventory_hostname == relay_agent_host_identity.node else {} }}
+      when: relay_agent_host_phase in ['bootstrap', 'converge']
+
+    # The wrapper arms `relay-agent-outer-filter deadman` before a converge that loads, and cancels it only
+    # after its health check is green. The role itself refuses to load unarmed.
+    - name: The outer filter table
+      ansible.builtin.import_role:
+        name: relay_agent_outer_filter
+      when:
+        - relay_agent_host_phase in ['stage', 'converge']
+        - relay_agent_host_want.outer_filter != 'absent'
+
+    - name: The SDN guard
+      ansible.builtin.import_role:
+        name: relay_agent_sdn_guard
+      when:
+        - relay_agent_host_phase == 'converge'
+        - relay_agent_host_want.sdn_guard != 'absent'
+
+    # After the table and the guard: its unit needs the table's, and nothing gets an address before both are there.
+    # Its packages come in phase `stage`, before the timer is armed: a converge under the timer downloads nothing.
+    - name: DHCP and DNS for the agent VNet
+      ansible.builtin.import_role:
+        name: relay_agent_vnet_dns
+      when:
+        - relay_agent_host_phase in ['stage', 'converge']
+        - relay_agent_host_want.vnet_dns != 'absent'
+
+    - name: The deadline stop
+      ansible.builtin.import_role:
+        name: relay_agent_vm_deadline_stop
+      when:
+        - relay_agent_host_phase == 'converge'
+        - relay_agent_host_want.deadline_stop | bool
+
+    - name: The build VM's cloud-init snippet
+      ansible.builtin.import_role:
+        name: relay_agent_vm_build_seed
+      when:
+        - relay_agent_host_phase == 'converge'
+        - relay_agent_host_want.build_seed != 'absent'
+
+    # ---- teardown order: deadline stop, DNS, outer filter, seed, guard ------------------------------------
+    - name: The deadline stop, off
+      ansible.builtin.import_role:
+        name: relay_agent_vm_deadline_stop
+      when:
+        - relay_agent_host_phase == 'converge'
+        - not (relay_agent_host_want.deadline_stop | bool)
+
+    - name: The agent VNet DNS, removed
+      ansible.builtin.import_role:
+        name: relay_agent_vnet_dns
+      when:
+        - relay_agent_host_phase == 'converge'
+        - relay_agent_host_want.vnet_dns == 'absent'
+
+    - name: The outer filter table, removed
+      ansible.builtin.import_role:
+        name: relay_agent_outer_filter
+      when:
+        - relay_agent_host_phase == 'converge'
+        - relay_agent_host_want.outer_filter == 'absent'
+
+    - name: The build VM's cloud-init snippet, removed
+      ansible.builtin.import_role:
+        name: relay_agent_vm_build_seed
+      when:
+        - relay_agent_host_phase == 'converge'
+        - relay_agent_host_want.build_seed == 'absent'
+
+    - name: The SDN guard, removed
+      ansible.builtin.import_role:
+        name: relay_agent_sdn_guard
+      when:
+        - relay_agent_host_phase == 'converge'
+        - relay_agent_host_want.sdn_guard == 'absent'

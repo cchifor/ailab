@@ -27,18 +27,30 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import test_specpulse_hosted_identity as base  # noqa: E402  (a module import: its TestCases are not re-run here)
 
 ROOT = base.REPO / "kubernetes/apps/specpulse-hosted"
-LAYERS = ("identity", "identity-dump", "install", "app")
-# The standalone's build: SpecPulse main 993cb0d5, digest prefix b437c5ec (cchifor/specpulse#208, #219, #207, #196, #222
-# and #199 to #202; workspace migrations to 0038, the only new one, and identity migrations to 0002, as before).
-# The install Job keeps its original digest, 1a3ff73e (the build of specpulse commit 00da414).
-# It is force-replaced on any template edit, so a new digest would re-run the
-# one-time installer. A re-run is a new Job name (docs/runbooks/specpulse-hosted.md, "Updating the image").
+LAYERS = ("identity", "identity-dump", "registry-copy", "data", "install", "app")
+# SpecPulse main bb7d0e9c, digest prefix 81900531 (cchifor/specpulse#293 to #295: the list of the validation page
+# answers for a window with a negative size on PostgreSQL, and the standalone's `history clear` runs there; no
+# migration), the same digest as apps/specpulse-hosted-move names. Before it: main 7982e610, digest prefix 679ecf76
+# (cchifor/specpulse#265 and #274 to #279: the statements of the data layer are SQLAlchemy Core constructs). Before
+# that: main 7a9565b9, digest prefix c44c86b9 (cchifor/specpulse#266: the two secret commands work on a workspace on
+# PostgreSQL). Before that: main 40f3dcca, digest prefix b5acfd5b (cchifor/specpulse#264: three page reads in a few
+# statements each). Before that: main b35917db, digest prefix efeb57c5 (cchifor/specpulse#263: on PostgreSQL the feature
+# page shows the evidence of several open groups again). Before that: main 9688ba7b, digest prefix 586cfeb3, the release
+# that can hold a workspace on PostgreSQL (cchifor/specpulse#168). Before that: main 993cb0d5, digest prefix b437c5ec
+# (cchifor/specpulse#208, #219, #207, #196, #222 and #199 to #202; workspace migrations to 0038, the only new one, and
+# identity migrations to 0002, as before). The install Job keeps its original digest, 1a3ff73e (the build of specpulse
+# commit 00da414). It is force-replaced on any template edit, so a new digest would re-run the one-time installer. A
+# re-run is a new Job name (docs/runbooks/specpulse-hosted.md, "Updating the image").
 IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
-         "b437c5eceaacda2c870e4fb78b5edea057e810d38c38ec002a5aa27a6620a04a")
+         "81900531e1cd7015aa6fad87e55895d69e262be72ab26ad166e6e0567686b78b")
 INSTALL_IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
                  "1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542")
+WORKSPACE = "specpulse-hosted-workspace"  # a Secret of its own: a value is added to an encrypted file only with its key
 MODE_0440 = 0o440
 KEYS, INSTALL, GOOGLE = "specpulse-hosted-keys", "specpulse-hosted-install", "specpulse-hosted-google"
+# The one value that `web` and `migrate` read by reference: the id of the workspace that moves to PostgreSQL. No credential, but not written
+# out, since the repository's mirror is public.
+WORKSPACE_ID = {"name": "SP_WORKSPACE_A", "valueFrom": {"secretKeyRef": {"name": WORKSPACE, "key": "workspace-a"}}}
 MCP = "specpulse-hosted-metrics-mcp"  # 2026-12-23: the Metrics MCP keyring, the web container only
 # Exact Secret -> container mappings (Secret, key, file under /run/secrets), as the stack
 # (compose.hosted.yaml at cchifor/specpulse 00da4143) gives each role.
@@ -46,7 +58,9 @@ EXPECTED_SECRETS = {
     "install": {(KEYS, "policy", "policy"), (KEYS, "clients", "clients"), (KEYS, "provision", "provision"),
                 (INSTALL, "install", "install")},
     "web": {(KEYS, "policy", "policy"), (KEYS, "clients", "clients"), (KEYS, "root", "root"),
-            (MCP, "keyring.json", "keyring.json")},
+            (MCP, "keyring.json", "keyring.json"),
+            ("sp-data-pg-role-app", "password", "pg-password"), ("sp-data-pg-ca", "ca.crt", "pg-ca.crt")},
+    "migrate": {("sp-data-pg-app", "password", "pg-password"), ("sp-data-pg-ca", "ca.crt", "pg-ca.crt")},
     "provision": {(KEYS, "policy", "policy"), (KEYS, "clients", "clients"), (KEYS, "provision", "provision"),
                   (GOOGLE, "google_id", "google_id"), (GOOGLE, "google_secret", "google_secret")},
     "prepare": set(),
@@ -61,7 +75,7 @@ IDENTITY_INGRESS = [
     ((EDGE, EDGE_PROXY[1]), 8080),
 ]
 APP_INGRESS = [((EDGE, EDGE_PROXY[1]), 8000)]
-VIP = "192.168.0.51"
+VIP = "192.168.2.51"  # kubernetes/edge/hostnames.yaml `vip`, on the Infra VLAN since C2's edge cutover
 HOST_ALIASES = {"identity": {"auth.specpulse.ai": VIP}, "app": {"specpulse.ai": VIP, "auth.specpulse.ai": VIP}}
 PRIVATE_EXCEPT = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8",
                   "100.64.0.0/10", "0.0.0.0/8", "224.0.0.0/4", "240.0.0.0/4", "198.18.0.0/15")
@@ -71,13 +85,16 @@ PUBLIC_443 = (("cidr", "0.0.0.0/0", tuple(sorted(PRIVATE_EXCEPT))), ("TCP", 443)
 TO_EDGE = (("ns+pod", EDGE, EDGE_PROXY[1]), ("TCP", 8443))  # cluster-egress.yaml's shape
 EXPECTED_EGRESS = {
     "install": {(DNS, ("UDP", 53)), (DNS, ("TCP", 53)), (IDENTITY_POD, ("TCP", 8080))},
-    "app": {(DNS, ("UDP", 53)), (DNS, ("TCP", 53)), (IDENTITY_POD, ("TCP", 8080)), PUBLIC_443, TO_EDGE},
+    "app": {(DNS, ("UDP", 53)), (DNS, ("TCP", 53)), (IDENTITY_POD, ("TCP", 8080)), PUBLIC_443, TO_EDGE,
+            (("pod", (("cnpg.io/cluster", "sp-data-pg"),)), ("TCP", 5432))},
     "identity": {(DNS, ("UDP", 53)), (DNS, ("TCP", 53)),
                  (("pod", (("cnpg.io/cluster", "sp-identity-pg"),)), ("TCP", 5432)), PUBLIC_443, TO_EDGE},
 }
 EXPECTED_PATHS = {
     "specpulse-hosted-identity": "./kubernetes/apps/specpulse-hosted/identity",
     "specpulse-hosted-identity-dump": "./kubernetes/apps/specpulse-hosted/identity-dump",
+    "specpulse-hosted-registry-copy": "./kubernetes/apps/specpulse-hosted/registry-copy",
+    "specpulse-hosted-data": "./kubernetes/apps/specpulse-hosted/data",
     "specpulse-hosted-install": "./kubernetes/apps/specpulse-hosted/install",
     "specpulse-hosted-app": "./kubernetes/apps/specpulse-hosted/app",
 }
@@ -193,7 +210,7 @@ def secret_problems(pod_spec):
         if c.get("envFrom"):
             problems.append(f"{c['name']}: envFrom")
         for env in c.get("env", []):
-            if "valueFrom" in env:
+            if "valueFrom" in env and (c["name"] not in ("web", "migrate") or env != WORKSPACE_ID):
                 problems.append(f"{c['name']}: env {env['name']} reads a reference")
         for m in c.get("volumeMounts", []):
             if m["name"] in projected:
@@ -230,8 +247,9 @@ def flux_problems(ks, objs_by_layer):
             continue
         if spec["path"] != path:
             problems.append(f"{name}: path {spec['path']}")
-        # The dump's layer holds no SOPS file.
-        if spec.get("wait") is not True or (name != "specpulse-hosted-identity-dump"
+        # The layers of the dump, of the registry's copy and of the data server hold no SOPS file.
+        if spec.get("wait") is not True or (name not in ("specpulse-hosted-identity-dump", "specpulse-hosted-data",
+                                                         "specpulse-hosted-registry-copy")
                                             and spec["decryption"]["provider"] != "sops"):
             problems.append(f"{name}: wait/decryption")
         kind = EXPECTED_KIND.get(name)
@@ -298,6 +316,36 @@ class Phase2(unittest.TestCase):
                 self.assertTrue(reg["hosts"][key].get("cluster_access"), name)
                 self.assertFalse(reg["hosts"][key].get("cluster_dns"), name)
         self.assertNotIn("hostAliases", self.installer()["spec"]["template"]["spec"])
+
+    def test_the_clone_script_asks_the_registrys_vip_also_from_a_scratch_copy(self):
+        """scripts/specpulse-clone/run.sh: the rendered `vip` beside a checkout's script, its own copy of it elsewhere."""
+        text = (base.REPO / "scripts/specpulse-clone/run.sh").read_text(encoding="utf-8")
+        part = re.search(r"^EDGE_VIP=\S+\nedge_vip\(\) \{\n.*?^\}\n", text, re.M | re.S)
+        self.assertIsNotNone(part, "run.sh has no EDGE_VIP with edge_vip() below it")
+        self.assertIn('vip=$(edge_vip) || die', text)
+        self.assertEqual(re.findall(r'--resolve\s+(\S+)', text), ['"specpulse.ai:443:$vip"'])  # no address of its own
+
+        def ask(folder):
+            return subprocess.run(["bash", "-c", f'set -euo pipefail\nD=$1\n{part[0]}edge_vip', "-", str(folder)],
+                                  capture_output=True, text=True, check=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch, checkout = pathlib.Path(tmp, "scratch"), pathlib.Path(tmp, "checkout")
+            other, edge = checkout / "scripts/specpulse-clone", checkout / "kubernetes/edge"
+            for d in (scratch, other, edge):
+                d.mkdir(parents=True)
+            (edge / "lan-hosts.json").write_text('{"vip": "192.0.2.1"}', encoding="utf-8")  # another address: it is read
+            for d, want in ((base.REPO / "scripts/specpulse-clone", VIP), (scratch, VIP), (other, "192.0.2.1")):
+                r = ask(d)
+                self.assertEqual((r.returncode, r.stdout.strip()), (0, want), f"{d}: {r.stderr}")
+            for broken in ("", "{}", None):  # a checkout whose rendered file is empty, has no `vip`, or is not there
+                if broken is None:
+                    (edge / "lan-hosts.json").unlink()
+                else:
+                    (edge / "lan-hosts.json").write_text(broken, encoding="utf-8")
+                r = ask(other)
+                self.assertNotEqual(r.returncode, 0, repr(broken))
+                self.assertEqual(r.stdout, "", repr(broken))
 
     def test_the_edge_grants_negative_fixtures(self):
         ident = self.labels(self.find("Deployment", "identity"))
@@ -388,6 +436,8 @@ class Phase2(unittest.TestCase):
         env = mutated(lambda s: s["containers"][0].setdefault("env", []).append(
             {"name": "ROOT", "valueFrom": {"secretKeyRef": {"name": KEYS, "key": "root"}}}))
         self.assertTrue(secret_problems(env))
+        ids = mutated(lambda s: s["containers"][1].setdefault("env", []).append(WORKSPACE_ID))
+        self.assertTrue(secret_problems(ids))  # `web` and `migrate` alone
         plain = mutated(lambda s: s["volumes"].append({"name": "p", "secret": {"secretName": KEYS}}))
         self.assertTrue(secret_problems(plain))
         init = mutated(lambda s: s["initContainers"][0].setdefault("volumeMounts", []).append(
@@ -424,8 +474,10 @@ class Phase2(unittest.TestCase):
     def test_secret_ownership_and_prune_protection(self):
         names = {layer: [d["metadata"]["name"] for d in objs if d["kind"] == "Secret"]
                  for layer, objs in self.by_layer.items()}
-        self.assertEqual(names, {"identity": [INSTALL], "identity-dump": [], "install": [KEYS], "app": [GOOGLE, MCP]})
-        for name in (INSTALL, KEYS, GOOGLE, MCP):
+        self.assertEqual(names, {"identity": [INSTALL], "identity-dump": [], "registry-copy": [], "data": [],
+                                 "install": [KEYS, WORKSPACE],
+                                 "app": [GOOGLE, MCP]})
+        for name in (INSTALL, KEYS, WORKSPACE, GOOGLE, MCP):
             self.assertEqual(self.find("Secret", name)["metadata"]["annotations"][base.PRUNE], "disabled", name)
 
     # --- the pod -----------------------------------------------------------------------------------------------
@@ -433,7 +485,7 @@ class Phase2(unittest.TestCase):
         pods = self.pods()
         app = pods["app"].get("initContainers", []) + pods["app"]["containers"]
         containers = pods["install"]["containers"] + app
-        self.assertEqual(len(containers), 4)
+        self.assertEqual(len(containers), 5)
         for c in pods["install"]["containers"]:
             self.assertEqual(c["image"], INSTALL_IMAGE, c["name"])
         for c in app:

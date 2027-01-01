@@ -1,0 +1,7 @@
+# The site values as a kustomize Component: the base unit (..) and the pinned source (../source, and through it the
+# two workspace units) take them from here, so there is one copy. The ConfigMap is a local-config object: it feeds the
+# replacements of the kustomization that lists this component and is never applied.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - site-values.yaml

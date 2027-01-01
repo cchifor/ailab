@@ -1,11 +1,16 @@
 """Offline tests for scripts/relay-admin-call.py (no network): login-form parsing, redaction, the
 allowlist and argument validation. The live flow is exercised by `relay-operator.py call me`."""
+import ast
+import http.client
 import importlib.util
 import io
 import json
 import pathlib
+import re
 import sys
+import time
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 _MOD_PATH = pathlib.Path(__file__).resolve().parents[1] / "relay-admin-call.py"
@@ -440,12 +445,62 @@ class FakeRouterKnobs(FakeRouter):
         return out
 
 
-def run_main(argv, client):
+class FakeFleets:
+    """The hub's answers to the two reads of the fleets, with what they must not print beside what they may."""
+
+    def __init__(self, fleets, options, status=200):
+        self.answers, self.status, self.calls = {"/api/fleets": fleets, "/api/fleets/options": options}, status, []
+
+    def api(self, method, path, payload=None):
+        self.calls.append((method, path, payload))
+        return self.status, self.answers[path]
+
+
+class Fleets(unittest.TestCase):
+    AGENT = {"id": "a1", "name": "one", "state": "ready", "workerId": "w1", "observedAt": 5, "actions": ["fleet.stop"],
+             "principalId": "SECRETIVE", "generation": 2}
+    FLEET = {"id": "f1", "name": "trial", "state": "active", "installationId": "s1", "blockers": [], "agents": [AGENT],
+             "operationId": "SECRETIVE"}
+    OPTIONS = {"installations": [{"id": "s1", "name": "site", "available": 1, "capacity": 2, "templates": [
+        {"id": "t1", "name": "vm", "egress": "SECRETIVE", "instructionsDigest": "SECRETIVE"}]}], "buses": [{"name": "SECRETIVE"}]}
+
+    def test_each_is_one_read_and_prints_the_listed_fields(self):
+        for op, path, key in (("list-fleets", "/api/fleets", "fleets"),
+                              ("fleet-options", "/api/fleets/options", "installations")):
+            with self.subTest(op):
+                hub = FakeFleets([self.FLEET], self.OPTIONS)
+                rc, out, _ = run_main([op], hub)
+                self.assertEqual((rc, hub.calls), (0, [("GET", path, None)]))
+                self.assertNotIn("SECRETIVE", out)
+                self.assertEqual(json.loads(out)[key][0]["id"], {"fleets": "f1", "installations": "s1"}[key])
+        self.assertEqual(rac.list_fleets(FakeFleets([self.FLEET], None))[0]["agents"][0]["state"], "ready")
+        self.assertEqual(rac.fleet_options(FakeFleets(None, self.OPTIONS))[0]["templates"], [{"id": "t1", "name": "vm"}])
+
+    def test_an_answer_of_another_shape_is_no_empty_list(self):
+        for op, fleets, options in (("list-fleets", None, None), ("list-fleets", [{"id": "f1"}], None), ("list-fleets", {}, None),
+                                    ("list-fleets", [{"agents": ["x"]}], None), ("fleet-options", None, {}),
+                                    ("fleet-options", None, {"installations": [{"id": "s1"}]})):
+            with self.subTest(op, fleets=fleets, options=options):
+                self.assertEqual(run_main([op], FakeFleets(fleets, options))[0], 2)
+        # An answer with an error status is refused for its status alone: its body is of the right shape here.
+        for op in ("list-fleets", "fleet-options"):
+            with self.subTest(op, status=403):
+                self.assertEqual(run_main([op], FakeFleets([self.FLEET], self.OPTIONS, status=403))[:2], (2, ""))
+
+    def test_neither_takes_an_argument(self):
+        for op in ("list-fleets", "fleet-options"):
+            with mock.patch.object(sys, "argv", ["relay-admin-call.py", "--username", "u@x", op, "more"]), \
+                    mock.patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit):
+                rac.main()
+
+
+def run_main(argv, client, logout=None):
+    """main() with a stand-in for the client, no login, and a logout that works (or `logout`, such as the real one)."""
     out, err = io.StringIO(), io.StringIO()
     with mock.patch.object(sys, "argv", ["relay-admin-call.py", "--username", "u@x", *argv]), \
             mock.patch.object(sys, "stdin", io.StringIO("pw\n")), mock.patch.object(sys, "stdout", out), \
             mock.patch.object(sys, "stderr", err), mock.patch.object(rac, "Client", return_value=client), \
-            mock.patch.object(rac, "login"), mock.patch.object(rac, "logout", return_value=("ok", True)):
+            mock.patch.object(rac, "login"), mock.patch.object(rac, "logout", logout or (lambda c: ("ok", True))):
         rc = rac.main()
     return rc, out.getvalue(), err.getvalue()
 
@@ -1611,7 +1666,7 @@ class RemoveClusterAgent(unittest.TestCase):
 
         hub = WorkerViewRaises()
         rc, out, err = self.run_rm(hub)
-        self.assertEqual((rc, "the worker view could not be read (TimeoutError)" in err, hub.posts()), (2, True, []))
+        self.assertEqual((rc, "the worker view could not be read: TimeoutError: timed out\n" in err, hub.posts()), (2, True, []))
         self.assertIn('"state": "deleted"', out)  # the list's row is still printed
 
     def test_arguments(self):
@@ -1624,6 +1679,579 @@ class RemoveClusterAgent(unittest.TestCase):
         self.assertEqual(A.run_main("--username", "u@x", *base, "--installation", RM_INST)[0], 2)
         self.assertEqual(A.run_main("--username", "u@x", "remove-cluster-agent", RM_WORKER, "--expect-name", " ",
                                     "--installation", RM_INST, "--owner-decision", RM_DECISION)[0], 2)
+
+
+AP_HOST = "5b5b5b5b-0000-4000-8000-000000000007"
+AP_ENV_HOST = "e4e4e4e4-0000-4000-8000-000000000008"
+AP_PERSON = "c0c0c0c0-0000-4000-8000-000000000009"
+AP_NAME, AP_ACCOUNT, AP_DECISION = "dev-worker-5", "c4", "a-decision-of-these-tests"
+AP_ENDED = ("2026-12-31-dev-workers-5-6", "2027-01-01-dev-operator")  # entries that were there, and were taken out
+# Made up here, and only here: the program has no entry (ApproveDecisions).
+AP_ENTRY = {"text": "made up", "granted": True, "notAfter": "2999-01-01T00:00:00Z",
+            "hosts": ("dev-worker-5", "dev-worker-6"), "account": AP_ACCOUNT}
+AP_PATH = f"/api/connectors/{AP_HOST}/authorize"
+AP_CODE = {"kind": "code", "mintedBy": AP_PERSON, "minterName": "SECRET-MINTER", "confirmed": True}
+
+
+def in_seconds(n):
+    """A time as the hub writes one, N seconds from now."""
+    at = datetime.fromtimestamp(time.time() + n, timezone.utc)
+    return at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def waiting(meta=None, **over):
+    """A host whose access request waits, as GET /api/connectors shows it (hostColumns, hostOrigins, online, health). The
+    state, revoked, revision, owner of the lifecycle, times that are null, version, platform and scope are those of the
+    first real one (2026-12-31). The hub gives a request 24 hours."""
+    h = host(id=AP_HOST, name=AP_NAME, access_state="pending", revoked=True, revision=1, last_seen=None,
+             requested_at=in_seconds(-3600), expires_at=in_seconds(23 * 3600), decided_at=None,
+             owner_id=None, self_approved_by=None, owner_can_delete=False, owner_name=None,
+             connect_origin={"kind": "anonymous"}, capabilities=[], health=None,
+             metadata={"platform": "linux/x86_64", "version": "0.31.3", "panes": [], "scope": "account",
+                       "sockets": [""], "account": AP_ACCOUNT, "linger": True, **(meta or {})})
+    h.update(over)
+    return h
+
+
+def beside(h):
+    """A host() or env_host() with what the hub sends of every host and the other OPs do not read."""
+    return {"owner_id": None, "expires_at": None, "connect_origin": {"kind": "anonymous"}, **h}
+
+
+def without(h, field):
+    """The row without `field` (`metadata.X`: without that metadata field)."""
+    row = h["metadata"] if field.startswith("metadata.") else h
+    del row[field.rpartition(".")[2]]
+    return h
+
+
+class FakeApprovals:
+    """GET /api/connectors and POST /api/connectors/AP_HOST/authorize, nothing else. The POST approves the host when
+    `commits`; `then` changes the rows after it, as a running connector or another actor would. From call number
+    `breaks` on nothing answers any more."""
+
+    def __init__(self, hosts=None, status=200, body=None, commits=None, raises=False, read_back=None, then=None,
+                 breaks=None):
+        self.breaks = breaks
+        self.hosts = [waiting(), beside(host(id=OTHER_HOST, name="dev-worker-9", online=True)),
+                      beside(env_host(id=AP_ENV_HOST, access_state="approved", revoked=False))] if hosts is None else hosts
+        self.status, self.body, self.raises, self.read_back, self.then = status, body, raises, read_back, then
+        self.commits = (status == 200) if commits is None else commits
+        self.calls = []
+
+    def api(self, method, path, payload=None):
+        self.calls.append((method, path, payload))
+        if self.breaks is not None and len(self.calls) >= self.breaks:
+            raise TimeoutError("timed out")
+        if (method, path) == ("GET", "/api/connectors"):
+            if self.posts() and self.read_back is not None:
+                return self.read_back
+            return 200, json.loads(json.dumps(self.hosts))
+        if (method, path) == ("POST", AP_PATH):
+            if self.commits:
+                self.hosts[0].update(access_state="approved", revoked=False, revision=self.hosts[0]["revision"] + 1,
+                                     decided_at="2026-12-31T10:00:00.000Z", expires_at=None)
+            answer = self.body or (json.loads(json.dumps(self.hosts[0])) if self.status == 200 else {"error": "x"})
+            if self.then:
+                self.then(self.hosts)
+            if self.raises:
+                raise self.raises if isinstance(self.raises, Exception) else TimeoutError("timed out")
+            return self.status, answer
+        raise AssertionError(f"unexpected call {method} {path}")
+
+    def has_session(self):  # what the real logout asks first
+        return True
+
+    def posts(self):
+        return [(p, body) for m, p, body in self.calls if m == "POST" and p != "/api/auth/logout"]
+
+
+class ApproveDecisions(unittest.TestCase):
+    """The list as it is committed, without a patch: a change of what may be approved is a change of these tests."""
+
+    def test_no_decision_is_committed(self):
+        self.assertEqual(rac.APPROVE_DECISIONS, {})
+        # And for the next one: delete-host and batch-delete-hosts accept every key of the other two lists.
+        self.assertFalse(set(rac.APPROVE_DECISIONS) & {*rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS})
+
+    def test_without_a_decision_nothing_is_sent_for_any_host(self):
+        """Every way in: the entries that were there, with their hosts, the one of these tests, a decision for another
+        operation, and none. The host waits as it should, so that the decision alone is what is missing."""
+        why = "no owner decision names a host now, so this tool approves none; an administrator does it in Fleet"
+        for name in ("dev-worker-5", "dev-worker-6", "dev-operator", HOST_NAME, ""):
+            for key in (*AP_ENDED, AP_DECISION, *rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS, "", None):
+                with self.subTest(name=name, key=key):
+                    f = FakeApprovals(hosts=[waiting(name=name)])
+                    with self.assertRaises(rac.Fail) as cm:
+                        rac.approve_host(f, AP_HOST, name, 1, AP_ACCOUNT, [""], key)
+                    self.assertEqual((str(cm.exception), cm.exception.rc, f.calls),
+                                     (f"approve-host: refused, nothing sent: {why}", 2, []))
+                    if key is None:
+                        continue  # a required argument: ApproveHost.test_arguments
+                    argv = [{AP_NAME: name, AP_DECISION: key}.get(a, a) for a in ApproveHost.ARGV]
+                    rc, err = Arguments().run_main("--username", "u@x", *argv, stdin="")  # before the password and the login
+                    self.assertEqual((rc, err.endswith(f"error: approve-host: refused, nothing sent: {why}\n")), (2, True))
+
+
+class ApproveHost(unittest.TestCase):
+    ARGV = ["approve-host", AP_HOST, "--expect-name", AP_NAME, "--expect-revision", "1", "--expect-account", AP_ACCOUNT,
+            "--expect-sockets", "default", "--owner-decision", AP_DECISION]
+
+    def setUp(self):
+        self.decide()
+
+    def decide(self, leave_out=None, **over):
+        """The program with the entry of these tests, with OVER and without the field LEAVE_OUT."""
+        entry = {**AP_ENTRY, **over}
+        entry.pop(leave_out, None)
+        p = mock.patch.dict(rac.APPROVE_DECISIONS, {AP_DECISION: entry})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def approve(self, f, name=AP_NAME, revision=1, account=AP_ACCOUNT, decision=AP_DECISION, now=None):
+        return rac.approve_host(f, AP_HOST, name, revision, account, [""], decision, now)
+
+    def refused(self, f, **kw):
+        with self.assertRaises(rac.Fail) as cm:
+            self.approve(f, **kw)
+        self.assertEqual(f.posts(), [])
+        self.assertEqual(cm.exception.rc, 2)
+        return str(cm.exception)
+
+    def test_an_entry_approves_until_its_end_and_nothing_after(self):
+        self.decide(notAfter="2027-01-08T00:00:00Z")
+        end = datetime(2027, 1, 8, tzinfo=timezone.utc).timestamp()
+        with mock.patch.object(rac.time, "time", return_value=end - 1):
+            f = FakeApprovals()
+            self.assertEqual((run_main(self.ARGV, f)[0], f.posts()), (0, [(AP_PATH, {"revision": 1})]))
+        for now in (end, end + 1, end + 1e8):
+            with mock.patch.object(rac.time, "time", return_value=now):
+                f = FakeApprovals()
+                self.assertRegex(self.refused(f), "nothing sent: the owner decision ended at 2027-01-08T00:00:00Z$")
+                self.assertEqual(f.calls, [])
+                rc, err = Arguments().run_main("--username", "u@x", *self.ARGV)  # fails if it reaches the login
+                self.assertEqual((rc, "the owner decision ended at" in err), (2, True))
+
+    def test_any_other_name_is_refused_before_a_request(self):
+        for name in ("dev-worker-1", "dev-worker-7", "dev-worker-50", "Dev-Worker-5", "dev-worker-5 ", "", HOST_NAME):
+            f = FakeApprovals(hosts=[waiting(name=name)])  # everything else is as it should be
+            self.assertIn("names dev-worker-5 and dev-worker-6, not", self.refused(f, name=name), name)
+            self.assertEqual(f.calls, [], name)
+            argv = [name if a == AP_NAME else a for a in self.ARGV]
+            rc, err = Arguments().run_main("--username", "u@x", *argv)  # fails if it reaches the login
+            self.assertEqual((rc, "refused, nothing sent" in err), (2, True), name)
+        # A decision for another operation, and the entries that were there: neither approves beside an entry.
+        for key in (*rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS, *AP_ENDED):
+            f = FakeApprovals()
+            self.assertIn("unknown owner decision", self.refused(f, decision=key))
+            self.assertEqual(f.calls, [])
+            rc, err = Arguments().run_main("--username", "u@x", *[key if a == AP_DECISION else a for a in self.ARGV])
+            self.assertEqual((rc, "unknown owner decision" in err), (2, True), key)
+
+    def test_the_account_is_the_decisions(self):
+        for account in ("root", "C4", "c4 ", "", "relayuser"):
+            f = FakeApprovals(hosts=[waiting({"account": account})])  # the host has the account that is expected
+            self.assertIn("the account of these hosts is 'c4', not", self.refused(f, account=account), account)
+            self.assertEqual(f.calls, [], account)
+            argv = [account if a == AP_ACCOUNT else a for a in self.ARGV]
+            rc, err = Arguments().run_main("--username", "u@x", *argv)
+            self.assertEqual((rc, "the account of these hosts is 'c4', not" in err), (2, True), account)
+
+    def test_only_an_entry_that_is_granted_and_has_not_ended_approves(self):
+        no = "the owner decision is not recorded as granted"
+        end = "the owner decision has no notAfter that can be read"
+        for leave_out, over, why in (
+                ("granted", {}, no), *((None, {"granted": v}, no) for v in (False, None, "true", "True", 1, "yes", [True])),
+                ("notAfter", {}, end), *((None, {"notAfter": v}, end) for v in (
+                    None, "", "never", "2999-01-01", "2999-01-01T00:00:00", 32472144000, True)),
+                (None, {"notAfter": "2026-12-30T00:00:00Z"}, "the owner decision ended at 2026-12-30T00:00:00Z")):
+            with self.subTest(over or leave_out):
+                self.decide(leave_out, **over)
+                f = FakeApprovals()
+                self.assertIn(why, self.refused(f))
+                self.assertEqual(f.calls, [])
+                rc, err = Arguments().run_main("--username", "u@x", *self.ARGV)
+                self.assertEqual((rc, why in err), (2, True))
+        self.decide()  # and the entry as it should be is taken
+        self.assertEqual((run_main(self.ARGV, f)[0], len(f.posts())), (0, 1))
+
+    def test_other_hosts_with_the_name_are_shown_and_only_an_approved_one_refuses(self):
+        for state in ("blocked", "expired", "pending"):
+            f = FakeApprovals(hosts=[waiting(), beside(host(name=AP_NAME, access_state=state)),
+                                     beside(host(id=OTHER_HOST, name="x"))])
+            out = self.approve(f)
+            self.assertEqual((out["approved"], out["sameName"]), (True, [
+                {"id": HOST, "access_state": state, "online": False, "last_seen": SEEN_LONG_AGO}]))
+        self.assertEqual(self.approve(FakeApprovals())["sameName"], [])
+        for over in ({}, {"online": True}, {"revoked": True}, {"lifecycle_owner": "relay-environment"}):
+            f = FakeApprovals(hosts=[waiting(), beside(host(name=AP_NAME, **over))])  # approved, under another ID
+            self.assertEqual(self.refused(f), "approve-host: refused, nothing sent: another host with this name, "
+                                              f"{HOST}, is approved")
+        rc, out, _ = run_main(self.ARGV, f)
+        self.assertEqual((rc, json.loads(out)["sameName"][0]["access_state"], f.posts()), (2, "approved", []))
+
+    def test_the_good_way_is_one_read_one_pinned_approval_and_one_read(self):
+        for name in ("dev-worker-5", "dev-worker-6"):
+            f = FakeApprovals()
+            f.hosts[0]["name"] = name
+            out = self.approve(f, name=name)
+            self.assertEqual(f.calls, [("GET", "/api/connectors", None), ("POST", AP_PATH, {"revision": 1}),
+                                       ("GET", "/api/connectors", None)])
+            self.assertEqual((out["approved"], out["notAsWanted"], out["otherHostsUnchanged"]), (True, [], True))
+            self.assertEqual(out["otherHosts"], {"before": 2, "after": 2, "missing": [], "added": [], "changed": {}})
+            self.assertEqual((out["status"], out["body"]["access_state"], out["body"]["revision"]), (200, "approved", 2))
+            for when, state, revoked, revision in (("before", "pending", True, 1), ("after", "approved", False, 2)):
+                seen = out[when]
+                self.assertEqual((seen["name"], seen["access_state"], seen["revoked"], seen["revision"]),
+                                 (name, state, revoked, revision))
+                self.assertEqual(seen["meta"], {"version": "0.31.3", "platform": "linux/x86_64", "scope": "account",
+                                                "account": AP_ACCOUNT, "sockets": [""]})
+
+    def test_each_difference_refuses_by_itself(self):
+        no = "approve-host: refused, nothing sent: "
+        for h, why in (
+                (waiting(name="dev-worker-6"), "name is 'dev-worker-6', not 'dev-worker-5'"),
+                (waiting(revision=2), "revision is 2, not 1"),
+                (waiting(revoked=False), "revoked is False, not True"),
+                (waiting(revoked=None), "revoked is None, not True"),
+                (waiting(revoked=1), "revoked is 1, not True"),
+                (waiting(access_state="approved"), "access_state is 'approved', not 'pending'"),
+                (waiting(access_state="blocked"), "access_state is 'blocked', not 'pending'"),
+                (waiting(access_state="expired"), "access_state is 'expired', not 'pending'"),
+                (waiting(owner_id=AP_PERSON), f"owner_id is '{AP_PERSON}', not None"),
+                (waiting(lifecycle_owner="relay-environment"), "lifecycle_owner is 'relay-environment', not 'external'"),
+                (waiting(lifecycle_owner=None), "lifecycle_owner is None, not 'external'"),
+                (waiting(connect_origin=AP_CODE), "connect_origin is 'code', not {'kind': 'anonymous'}"),
+                (waiting(connect_origin=None), "connect_origin is None, not {'kind': 'anonymous'}"),
+                (waiting({"account": "root"}), "metadata.account is 'root', not 'c4'"),
+                (waiting({"account": None}), "metadata.account is None, not 'c4'"),
+                (waiting({"scope": "panes"}), "metadata.scope is 'panes', not 'account'"),
+                (waiting({"sockets": ["", "/tmp/other"]}), "metadata.sockets is '<non-scalar>', not ['']"),
+                (waiting({"sockets": ["/tmp/other"]}), "metadata.sockets is '<non-scalar>', not ['']"),
+                (waiting({"sockets": []}), "metadata.sockets is '<non-scalar>', not ['']"),
+                (waiting({"sockets": "default"}), "metadata.sockets is 'default', not ['']"),
+                *((without(waiting(), field), f"{field} is missing")
+                  for field in ("revoked", "owner_id", "connect_origin", "metadata.account", "metadata.scope",
+                                "metadata.sockets")),
+                (waiting(metadata=None), "metadata.account is missing; metadata.scope is missing; "
+                                         "metadata.sockets is missing")):
+            with self.subTest(why):
+                self.assertEqual(self.refused(FakeApprovals(hosts=[h])), no + why)
+        self.assertEqual(self.refused(FakeApprovals(hosts=[beside(host())])), no + "the hub lists no host with this ID")
+
+    def test_the_request_has_to_wait_still(self):
+        no = "approve-host: refused, nothing sent: expires_at is "
+        late = ", not a time at least 60 s from now"
+        soon = in_seconds(30)
+        for h, why in ((without(waiting(), "expires_at"), "missing"),
+                       (waiting(expires_at=None), "None" + late),
+                       (waiting(expires_at="2026-12-31T09:00:00.000Z"), "'2026-12-31T09:00:00.000Z'" + late),
+                       (waiting(expires_at=soon), f"'{soon}'{late}"),
+                       (waiting(expires_at="2999-01-01T00:00:00"), "'2999-01-01T00:00:00'" + late),  # no zone
+                       (waiting(expires_at="tomorrow"), "'tomorrow'" + late),
+                       (waiting(expires_at=32472144000000), "32472144000000" + late),
+                       (waiting(expires_at={"at": "x"}), "'<non-scalar>'" + late)):
+            with self.subTest(why):
+                f = FakeApprovals(hosts=[h])
+                self.assertEqual(self.refused(f), no + why)
+                rc, out, _ = run_main(self.ARGV, f)
+                self.assertEqual((rc, json.loads(out)["sent"], f.posts()), (2, False, []))
+        end = "2027-01-01T09:00:00.000Z"
+        for left in (0, 1, 59.5):  # a minute less than the hub gives it, for a clock that runs behind the hub's
+            self.assertIn(late, self.refused(FakeApprovals(hosts=[waiting(expires_at=end)]), now=rac.iso_epoch(end) - left))
+        self.assertTrue(self.approve(FakeApprovals(hosts=[waiting(expires_at=end)]), now=rac.iso_epoch(end) - 60)["approved"])
+
+    def test_another_row_without_the_hubs_form_refuses_before_and_is_unknown_after(self):
+        def other():
+            return beside(host(id=OTHER_HOST, name="dev-worker-9"))
+        rows = [(field, without(other(), field)) for field in ("revoked", "owner_id", "expires_at", "connect_origin")]
+        rows += [(field, {**other(), field: value}) for field, value in (
+            ("access_state", "waiting"), ("revoked", None), ("revoked", 0), ("lifecycle_owner", None), ("lifecycle_owner", "x"),
+            ("lifecycle_owner", ["external"]), ("owner_id", 5), ("owner_id", "x"), ("expires_at", "x"), ("expires_at", 5),
+            ("connect_origin", None), ("connect_origin", {}), ("connect_origin", "anonymous"), ("metadata", None), ("metadata", []))]
+        why = f"the row of host {OTHER_HOST} lacks the hub's form of "
+        rows = [(why + field, row) for field, row in rows]
+        rows += [("lacks the hub's host shape", without(other(), field)) for field in ("lifecycle_owner", "metadata", "name")]
+        for words, row in rows:
+            with self.subTest(words, row=row):
+                self.assertRegex(self.refused(FakeApprovals(hosts=[waiting(), row])), words + r"( \(.*\))?$")
+                f = FakeApprovals(hosts=[waiting(), other()], then=lambda hosts, row=row: hosts.__setitem__(1, row))
+                rc, out, err = run_main(self.ARGV, f)  # never an exception, and never a 2: it was sent
+                out = json.loads(out)
+                self.assertEqual((rc, out["sent"], out["approved"], len(f.posts())), (6, True, None, 1))
+                self.assertIn(words, out["readBackError"])
+                self.assertIn("state UNKNOWN", err)
+
+    def test_a_field_that_is_not_there_is_a_mismatch_and_no_exception(self):
+        """list_hosts_raw refuses such a row before these functions see it, and they do not count on that."""
+        want = {"name": AP_NAME, "lifecycle_owner": "external", "metadata.account": AP_ACCOUNT}
+        for field, missing in (("metadata", "metadata.account"), ("lifecycle_owner", "lifecycle_owner"), ("name", "name")):
+            row = without(waiting(), field)
+            view = rac.approval_view(row)
+            self.assertEqual(rac.approval_mismatch(row, want), [f"{missing} is missing"])
+            self.assertIsNone(view["meta"]["account"] if field == "metadata" else view[field])
+        for field in ("id", "name", "access_state", "lifecycle_owner", "metadata"):
+            rows = [waiting(), without(beside(host(id=OTHER_HOST)), field)]
+            with self.subTest(field), mock.patch.object(rac, "list_hosts_raw", return_value=rows):
+                f = FakeApprovals()
+                self.assertRegex(self.refused(f), f"lacks the hub's form of {field}$")
+                self.assertEqual(f.calls, [], "nothing was sent")
+        for field in ("name", "access_state", "revoked", "owner_id", "lifecycle_owner", "revision"):
+            null = {**beside(host()), field: None}
+            self.assertNotEqual(rac._standing(without(beside(host()), field)), rac._standing(null), field)
+
+    def test_a_request_filed_anew_after_the_read_is_not_approved(self):
+        """The hub approves the revision that was read. The connector filed again before the POST came: the hub answers 409, and the
+        new request waits, whatever its revision is. Nothing is sent for it."""
+        for revision, more in ((2, []), (3, ["revision is 3, not 2"])):  # filed anew at once, or after it had expired
+            f = FakeApprovals(status=409, body={"error": "Host changed; review its current access state"}, then=lambda hosts,
+                              revision=revision: hosts[0].update(waiting({"version": "0.31.4"}), revision=revision))
+            rc, out, err = run_main(self.ARGV, f)
+            out = json.loads(out)
+            self.assertEqual((rc, out["status"], out["approved"], f.posts()), (6, 409, False, [(AP_PATH, {"revision": 1})]))
+            self.assertEqual(out["notAsWanted"], ["the hub refused the approval", "access_state is 'pending', not 'approved'",
+                                                  "revoked is True, not False", *more])
+            self.assertEqual((out["after"]["revision"], "Do not send it again" in err), (revision, True))
+
+    def test_two_rows_or_a_malformed_list_refuse(self):
+        lists = [[waiting(), waiting()], [waiting(), waiting(name="dev-worker-6")], [waiting(), None],
+                 [waiting(), {"id": OTHER_HOST}]]
+        lists += [[without(waiting(), f)] for f in ("name", "access_state", "revision", "lifecycle_owner", "metadata")]
+        for hosts in lists:
+            self.assertIn("lacks the hub's host shape", self.refused(FakeApprovals(hosts=hosts)))
+        f = FakeApprovals()
+        f.api = lambda *a: (502, None)
+        self.assertIn("HTTP 502", self.refused(f))
+
+    def test_a_refusal_by_the_hub_is_never_an_approval(self):
+        body = {"error": "Host changed; review its current access state", "detail": "SECRET-DETAIL"}
+        for commits, seen in ((False, ["the hub refused the approval", "access_state is 'pending', not 'approved'",
+                                       "revoked is True, not False", "revision is 1, not 2"]),
+                              (True, ["the hub refused the approval"])):  # another one approved it meanwhile
+            f = FakeApprovals(status=409, body=body, commits=commits)
+            out = self.approve(f)
+            self.assertEqual((out["approved"], out["notAsWanted"], len(f.posts())), (False, seen, 1))
+            self.assertEqual(out["body"], {"error": body["error"]})
+
+    def test_without_an_answer_the_read_back_decides_and_nothing_is_sent_again(self):
+        for lost in ({"raises": True}, {"status": 502}):
+            for commits in (True, False):
+                f = FakeApprovals(commits=commits, **lost)
+                out = self.approve(f)
+                self.assertIs(out["approved"], commits)
+                self.assertEqual([c[0] for c in f.calls], ["GET", "POST", "GET"])
+                self.assertEqual(out["after"]["access_state"], "approved" if commits else "pending")
+        self.assertEqual(self.approve(FakeApprovals(raises=True))["error"], "TimeoutError: timed out")
+
+    def test_an_answer_of_200_is_not_enough(self):
+        for over in ({"access_state": "pending"}, {"access_state": "blocked"}, {"revoked": True}, {"revision": 3},
+                     {"revision": 1}, {"name": "dev-worker-6"}, {"owner_id": AP_PERSON}, {"connect_origin": AP_CODE},
+                     {"lifecycle_owner": "relay-environment"},
+                     *({"metadata": waiting(m)["metadata"]} for m in ({"account": "root"}, {"scope": "panes"},
+                                                                      {"sockets": ["", "/tmp/other"]}))):
+            out = self.approve(FakeApprovals(then=lambda rows, over=over: rows[0].update(over)))
+            self.assertEqual((out["status"], out["approved"], len(out["notAsWanted"])), (200, False, 1), over)
+        out = self.approve(FakeApprovals(then=lambda rows: rows.pop(0)))
+        self.assertEqual((out["approved"], out["after"]), (False, None))
+
+    def test_a_failed_read_back_is_unknown(self):
+        for rb in ((502, None), (200, [None]), (200, {"not": "a list"}), (200, [waiting(), waiting()])):
+            f = FakeApprovals(read_back=rb)
+            out = self.approve(f)
+            self.assertIsNone(out["approved"], rb)
+            self.assertIn("readBackError", out)
+            self.assertEqual(len(f.posts()), 1)
+
+    def test_what_a_running_connector_writes_is_no_surprise(self):
+        def run(rows):
+            rows[0].update(last_seen="2026-12-31T10:00:01.000Z", online=True, health={"sessions": 0})
+            rows[0]["metadata"].update(version="0.31.4", tmuxServers={"": {"serverPid": 1}})
+            rows[1].update(last_seen="2026-12-31T10:00:01.000Z", online=False, health={"sessions": 2},
+                           metadata={"version": "0.31.4"})
+            rows[2].update(revision=rows[2]["revision"] + 1, authority_expires_at="2026-12-31T10:15:00.000Z")
+        out = self.approve(FakeApprovals(then=run))
+        self.assertEqual((out["approved"], out["otherHostsUnchanged"]), (True, True))
+        self.assertEqual((out["after"]["online"], out["after"]["meta"]["version"]), (True, "0.31.4"))
+
+    def test_another_host_that_changed_is_reported(self):
+        for over in ({"access_state": "blocked"}, {"revoked": True}, {"name": "x"}, {"owner_id": AP_PERSON},
+                     {"revision": 5}):
+            out = self.approve(FakeApprovals(then=lambda rows, over=over: rows[1].update(over)))
+            self.assertEqual((out["approved"], out["otherHostsUnchanged"]), (True, False), over)
+            self.assertEqual(out["otherHosts"]["changed"], {OTHER_HOST: list(over)})
+        out = self.approve(FakeApprovals(then=lambda rows: rows.pop(1)))
+        self.assertEqual((out["otherHosts"]["missing"], out["otherHostsUnchanged"]), ([OTHER_HOST], False))
+        out = self.approve(FakeApprovals(then=lambda rows: rows.append(beside(host()))))
+        self.assertEqual((out["otherHosts"]["added"], out["otherHostsUnchanged"]), ([HOST], False))
+
+    def test_main_exit_codes_and_what_it_prints(self):
+        for label, f, code, words in (
+                ("the good way", FakeApprovals(), 0, ""),
+                ("no answer, approved", FakeApprovals(raises=True), 0, ""),
+                ("no answer, still pending", FakeApprovals(raises=True, commits=False), 6, "access_state is 'pending'"),
+                ("a 409", FakeApprovals(status=409), 6, "the hub refused the approval"),
+                ("a 409, approved by another", FakeApprovals(status=409, commits=True), 6, "the hub refused the approval"),
+                ("a 200, still pending", FakeApprovals(commits=False), 6, "access_state is 'pending'"),
+                ("no read-back", FakeApprovals(read_back=(502, None)), 6, "state UNKNOWN"),
+                ("another host changed", FakeApprovals(then=lambda rows: rows.pop(1)), 6, "other hosts changed"),
+                ("refused", FakeApprovals(hosts=[waiting(connect_origin=AP_CODE)]), 2, "refused, nothing sent")):
+            with self.subTest(label):
+                rc, out, err = run_main(self.ARGV, f)
+                self.assertEqual((rc, words in err, len(f.posts())), (code, True, 0 if code == 2 else 1))
+                shown = json.loads(out)
+                self.assertEqual((shown["sent"], shown["before"]["id"]), (code != 2, AP_HOST))
+                self.assertEqual("Do not send it again" in err, code == 6 and label != "another host changed")
+                for s in ("HASH-VALUE", "SECRET-MINTER"):
+                    self.assertNotIn(s, out + err)
+
+    def test_a_logout_without_an_answer_hides_nothing(self):
+        for label, f, code, words, sent in (
+                ("nothing answers after the approval", FakeApprovals(breaks=3), 6, "state UNKNOWN", 1),
+                ("only the logout breaks", FakeApprovals(breaks=4), 4, "", 1),
+                ("a refusal", FakeApprovals(hosts=[waiting(revision=2)], breaks=2), 2, "refused, nothing sent", 0)):
+            with self.subTest(label):
+                rc, out, err = run_main(self.ARGV, f, logout=rac.logout)  # the real one
+                self.assertEqual((rc, words in err, len(f.posts())), (code, True, sent))
+                self.assertIn("logout failed: TimeoutError: timed out\n", err)
+                self.assertEqual(json.loads(out)["sent"], bool(sent))
+                self.assertEqual(f.calls[-1][:2], ("POST", "/api/auth/logout"))
+
+    def named(self, said, words, step="c.api("):
+        """SAID is how the tool names an exception: WORDS, or for a type alone the type and the line of the tool that has STEP."""
+        if ":" in words:
+            return self.assertEqual(said, words)
+        place = re.fullmatch(rf"{words} \(relay-admin-call\.py:([0-9]+)\)", said)
+        self.assertIsNotNone(place, said)
+        self.assertIn(step, _MOD_PATH.read_text(encoding="utf-8").splitlines()[int(place[1]) - 1])
+
+    def test_only_a_network_failure_is_printed_with_its_words(self):
+        """Of any other exception the type and the place."""
+        for failure, words in (
+                (lambda: ValueError("OTHER-WORDS"), "ValueError"),
+                (lambda: rac.urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer")),
+                 "URLError: <urlopen error [Errno 104] Connection reset by peer>")):
+            rc, out, err = run_main(self.ARGV, FakeApprovals(raises=failure()), logout=mock.Mock(side_effect=failure()))
+            self.assertEqual((rc, json.loads(out)["approved"]), (4, True))
+            self.named(json.loads(out)["error"], words)
+            self.named(re.search(r"relay-admin-call: logout failed: (.*)\n", err)[1], words, "logout(c)")
+        self.assertEqual(rac._failure(ValueError("OTHER-WORDS")), "ValueError", "one that was never raised has no place")
+
+    def test_every_report_of_a_change_names_a_failure_the_same_way(self):
+        """The change was made and its answer is lost, or the read after it fails. The report names the exception, and keeps what
+        was there before. A lost answer has no status, and the read after it still decides; without that read nothing is said."""
+        def broken(hub, e, at):
+            """HUB, which raises E instead of the answer to the change (`sent`), or at every read after it (`read`)."""
+            api, sent = hub.api, []
+
+            def call(method, path, payload=None):
+                if sent and at == "read":
+                    raise e
+                answer = api(method, path, payload)
+                if method != "GET":
+                    sent.append(path)
+                    if at == "sent":
+                        raise e
+                return answer
+            hub.api = call
+            return hub
+        operations = {  # the hub, the call, and what the read decides when the answer is lost
+            "revoke-agent-key": (lambda: FakeClient([key()]),
+                                 lambda c: rac.revoke_key(c, KEY_ID, NAME, None, now=NOW), "revoked", True),
+            "retire-holder-observation": (FakeHolderHub, lambda c: rac.retire_observation(
+                c, CONN, HOLDER, JOURNAL, OBS_AT, "operator session", OP), "retired", False),  # it needs the answer too
+            "revoke-launch-profile": (FakeProfiles, lambda c: rac.revoke_profile(c, PROFILE, 2, "canary-pi-codex"),
+                                      "revoked", True),
+            "revoke-router-binding": (FakeRouter, lambda c: rac.revoke_binding(
+                c, BINDING, "dw1 canary codex", "canary-pi-codex", 3, CONN, OP), "accepted", True),
+            "delete-host": (FakeFleet, lambda c: rac.delete_host(c, HOST, HOST_NAME, 4, SEEN_LONG_AGO, now=NOW),
+                            "deleted", True),
+            "remove-cluster-agent": (FakeClusterHub, lambda c: rac.remove_cluster_agent(
+                c, RM_WORKER, RM_NAME, RM_INST, RM_DECISION, now=RM_NOW), "removed", True),
+            "approve-host": (FakeApprovals, self.approve, "approved", True)}
+        failures = ((lambda: ValueError("OTHER-WORDS"), "ValueError"),
+                    (lambda: http.client.BadStatusLine("OTHER-WORDS"), "BadStatusLine"),
+                    (lambda: http.client.IncompleteRead(b"abc", 5),
+                     "IncompleteRead: IncompleteRead(3 bytes read, 5 more expected)"),
+                    (lambda: TimeoutError("timed out"), "TimeoutError: timed out"),
+                    (lambda: rac.Fail("GET /api/x: HTTP 502"), "Fail: GET /api/x: HTTP 502"),
+                    (lambda: OSError("x" * 300), "OSError: " + "x" * 191))
+        for op, (hub, run, flag, decided) in operations.items():
+            for failure, words in failures:
+                with self.subTest(op, words=words[:30]):
+                    out = run(broken(hub(), failure(), "sent"))
+                    answer = out.get("delete", out)
+                    self.named(answer["error"], words)
+                    self.assertEqual((answer["status"], bool(out["before"]), out[flag]), (None, True, decided))
+                    out = run(broken(hub(), failure(), "read"))
+                    self.named(out["readBackError"], words)
+                    self.assertIn(out.get("delete", out)["status"], (200, 202))
+                    self.assertEqual((bool(out["before"]), out[flag]), (True, None))
+
+    def test_main_names_the_operation_and_the_exception(self):
+        """It ends with 1, whether the logout closed the session or not. A lost answer to enrollment-token has a hint."""
+        hint = "; the answer is lost, so a token may have been issued: a new call takes a new operation id"
+        for argv, more in ((["me"], ""), (["enrollment-token", INST], hint)):
+            for failure, words in ((lambda: ValueError("OTHER-WORDS"), "ValueError"),
+                                   (lambda: TimeoutError("timed out"), "TimeoutError: timed out")):
+                for closed in (True, False):
+                    with self.subTest(argv[0], words=words, closed=closed):
+                        c = mock.Mock()
+                        c.api.side_effect = failure()
+                        rc, out, err = run_main(argv, c, logout=lambda _: ("the logout's line", closed))
+                        self.assertEqual((rc, out, c.api.call_count), (1, "", 1))
+                        said = re.fullmatch(rf"relay-admin-call: {argv[0]}: (.*){re.escape(more)}\n"
+                                            r"relay-admin-call: the logout's line\n", err)
+                        self.assertIsNotNone(said, err)
+                        self.named(said[1], words)
+        c = mock.Mock()
+        c.api.side_effect = rac.Fail("the tool's own words")  # the client raises none today: the hint does not depend on that
+        self.assertEqual(run_main(["enrollment-token", INST], c), (2, "", f"relay-admin-call: the tool's own words{hint}\n"
+                                                                          "relay-admin-call: ok\n"))
+        c = mock.Mock()
+        c.api.return_value = 409, {"error": "x"}  # the answer is there, and main's own Fail says what it was
+        rc, out, err = run_main(["enrollment-token", INST], c)
+        self.assertEqual((rc, out, "HTTP 409, no fresh token" in err, "the answer is lost" in err), (2, "", True, False))
+        c = mock.Mock()
+        c.api.return_value = 200, object()  # the answer is there, and json cannot write it: the tool's line, not json's
+        rc, out, err = run_main(["enrollment-token", INST], c)
+        self.assertEqual((rc, out, "the answer is lost" in err), (1, "", False))
+        self.named(re.search(r"enrollment-token: (.*)\n", err)[1], "TypeError", "print(json.dumps(")
+
+    @staticmethod
+    def other_uses(source):
+        """The lines that use what an `except ... as NAME` caught for anything but `_failure(NAME)` and the parts below."""
+        parts = {"Fail": {"rc", "report"}, "urllib.error.HTTPError": {"code", "headers", "read"}}
+        found = []
+        for handler in ast.walk(ast.parse(source)):
+            if not isinstance(handler, ast.ExceptHandler) or not handler.name:
+                continue
+            own, nodes = parts.get(ast.unparse(handler.type), set()), list(ast.walk(handler))
+            fine = {id(n.value) for n in nodes if isinstance(n, ast.Attribute) and n.attr in own}
+            for n in nodes:
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.args:
+                    read = n.func.id == "getattr" and isinstance(n.args[1], ast.Constant) and n.args[1].value in own
+                    if n.func.id == "_failure" or read:
+                        fine.add(id(n.args[0]))
+            found += [source.splitlines()[n.lineno - 1].strip() for n in nodes
+                      if isinstance(n, ast.Name) and n.id == handler.name and id(n) not in fine]
+        return found
+
+    def test_no_other_place_names_an_exception(self):
+        """`_failure` is the one way. Only main prints a Fail as it is, whose words are this tool's own."""
+        self.assertEqual(self.other_uses(_MOD_PATH.read_text(encoding="utf-8")),
+                         ['print(f"relay-admin-call: {e}{lost}", file=sys.stderr)'])
+        for use in ('print(f"{exc}")', "print(str(exc))", 'print(f"{exc!r}")', "print(type(exc).__name__)", "print(exc.args)",
+                    "print(exc.code)", "print(getattr(exc, 'reason'))", "again = exc"):
+            self.assertEqual(self.other_uses(f"try:\n    pass\nexcept Exception as exc:\n    {use}\n"), [use])
+
+    def test_arguments(self):
+        def ends(argv):
+            return Arguments().run_main("--username", "u@x", *argv)[0]
+        for i in range(2, len(self.ARGV), 2):  # every pin and the decision are required
+            self.assertEqual(ends(self.ARGV[:i] + self.ARGV[i + 2:]), 2, self.ARGV[i])
+        for old, new in ((AP_HOST, "5b5b5b5b"), (AP_HOST, AP_HOST.upper()), ("1", "0"), ("1", "-1"), (AP_ACCOUNT, " "),
+                         ("default", "all"), ("default", ""), (AP_DECISION, "2026-12-20-fleet-cleanup")):
+            self.assertEqual(ends([new if a == old else a for a in self.ARGV]), 2, new)
 
 
 if __name__ == "__main__":

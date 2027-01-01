@@ -349,7 +349,7 @@ would recreate the Job and repeat the calls. The script has its own 240-second
 request deadline and 15-second cleanup timeout. Its success/failure is recorded
 in Prometheus and sanitized request/cleanup receipts in Loki under
 `{namespace="llm-router", container="canary"}`. Read Prometheus at
-`http://192.168.0.41:30090` and Loki in Grafana (`docs/runbooks/log-store.md`,
+`http://192.168.2.41:30090` and Loki in Grafana (`docs/runbooks/log-store.md`,
 "Read the logs").
 A process killed without cleanup can leave a key active for at most one day;
 revoke its `shared-route-canary-` name prefix through the admin UI if needed.
@@ -1422,10 +1422,25 @@ Each reviewer names a **logical route** in `X-Router-Route`, and the router deci
 Moving a reviewer to a subscription pool, an API pool or any other pool is a router change only: no reviewer
 config change, no converge, no restart.
 
-| Reviewer | Logical route (pointer) | Points to (2026-12-25) | Keys limited to |
+| Reviewer | Logical route (pointer) | Points to (2026-12-26) | Keys limited to |
 |---|---|---|---|
-| reviewer-codex (reviewer-2) | `reviewer-codex` | `pool-codex-api` | `key_aaf98a32f70f` (packaged), `key_4fdbe2b833fe` (legacy): `pool-codex-api`, `reviewer-codex` |
+| reviewer-codex (reviewer-2) | `reviewer-codex` | `pool-codex` (the Codex subscription seats; was `pool-codex-api` 2026-12-25..26) | `key_aaf98a32f70f` (packaged), `key_4fdbe2b833fe` (legacy): `pool-codex-api`, `reviewer-codex`, `pool-codex` |
 | reviewer-claude (reviewer-1) | `reviewer-claude` | `pool-claude` | `key_c19cc30b15eb` (packaged), `key_f856495c9b0c` (legacy): `pool-claude`, `reviewer-claude` |
+
+**2026-12-26: both reviewers on subscriptions (owner order).** `pool-codex-api`'s API accounts ran out of credit at
+19:44:29Z (`OUT_OF_BALANCE`, then 429 `CAPACITY_UNAVAILABLE` on every retry), so reviewer-codex stopped reviewing.
+The fix was two key updates and then one config write, done by 20:59Z:
+- first, the two keys got `pool-codex` added next to their routes, defaults unchanged. With the keys done
+  before the pointer moved, a 403 park was impossible;
+- then one `PUT /admin/v1/config` (`If-Match: 3080`, to revision 3081) changed only `reviewer-codex`'s `target`;
+- before that write, both models previewed eligible on all four seats.
+
+Its next requests (21:00:38Z, 21:01:02Z) completed on codex-2 and codex-3.
+
+Roll back only once `pool-codex-api`'s accounts have credit again and both models preview eligible on it. Before
+that, a rollback puts reviewer-codex back on 429 `CAPACITY_UNAVAILABLE`. The keys still list `pool-codex-api`, so
+no key changes: one `PUT /admin/v1/config` with `If-Match` set to the current revision, changing only
+`reviewer-codex`'s `target` back to `pool-codex-api`.
 
 The pointers were created at config revision 3054 (from 3053; one `PUT /admin/v1/config` that added only the
 two policies), and the four keys were then given their pointer next to the pool route they already had, with

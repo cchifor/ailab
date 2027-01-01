@@ -1,0 +1,18 @@
+# Managed by ansible (role: relay_agent_sdn_guard). docs/runbooks/relay-agent-host-pull.md (ailab), "The SDN guard".
+#
+# relay-agent-sdn-guard.path starts a watch when a file changes while the path unit runs. A change that was made before that
+# is judged here: Proxmox moves a staged /etc/network/interfaces.new in at boot, before any path unit is up. So is one that
+# came in the moment a watch ended. The watch ends at once when the files are the last-known-good.
+#
+# Ten minutes after boot and not at once: the health is red while the storage and the control plane's VM are starting.
+[Unit]
+Description=Judge an interfaces change that started no watch (relay-agent SDN guard)
+
+[Timer]
+OnBootSec=10min
+OnUnitInactiveSec=10min
+AccuracySec=30s
+Unit=relay-agent-sdn-guard.service
+
+[Install]
+WantedBy=timers.target

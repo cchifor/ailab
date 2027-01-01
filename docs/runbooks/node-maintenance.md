@@ -273,7 +273,8 @@ waits until the storage is:
 2. **writable:** `<path>/.pve-nfs-disk-gate/<node>` is written, fsync'ed and read back.
 3. **serving the disk:** the first 4 KiB of each such disk image is read, so an empty export does not pass.
 
-The wait is bounded by `pve_nfs_disk_gate_timeout_s` (600 s) across all storages. Each probe runs in a process group of
+The wait is bounded by `pve_nfs_disk_gate_timeout_s` (600 s) across all storages, counted by the host's uptime, so a
+correction of the clock during the boot does not change it. Each probe runs in a process group of
 its own: a hung one is SIGKILLed with everything it started (a `dd`, pvesm's `mount.nfs`) and never waited for, so
 only a process stuck in uninterruptible NFS I/O can outlive it. With the share up it passes in seconds. A host with nothing on these storages passes at once.
 
@@ -428,6 +429,53 @@ just thinpool --limit ai-node1                              # changed=0
 Rollback: `pve_thin_pool_zero: true` in that host's host_vars (or `lvchange --zero y pve/data`).
 Re-enabling does NOT scrub chunks provisioned while zeroing was off.
 
+## Thin-pool discards (`pve_thin_pool_discards`, `nopassdown` on all three since 2026-12-29)
+
+With `passdown` (the LVM default) the pool `pve/data` frees the chunks a guest discards and also sends
+the discards on to the NVMe drive. With `nopassdown` it frees the chunks, so the pool does not fill up,
+but nothing reaches the drive. On 2026-12-29 ai-node2's drive stopped answering during ci-runner-2's
+chunked trim, with that VM's discard stuck for more than 122 s, and the host halted. The cause is
+strongly suspected, not proven. The why and the price are in `ansible/roles/pve_base/defaults/main.yml`.
+The setting covers every source of discards on the pool (the guests' trims, `discard` mounts, deleted
+thin volumes). It does not cover the host's own root (`fstrim.timer`) or a pool that lies inside
+`pve/data` (its discards end there).
+
+The change reloads the pool's table online, as for zeroing: every guest with a disk on `local-lvm` pauses
+I/O briefly. The full `base` tag (and `just net`) applies it too. The suspend waits for the I/O in flight, so a discard
+stuck on the drive would hang `lvchange` while it holds the VG lock: run it in the day, outside every nightly trim
+window (about 22:00Z to 06:00Z), with no trim running on that host (step 0). The CP VMs' disks are on the QNAP (only their cloud-init drive is on `local-lvm`), so etcd
+should not pause, but read it anyway. One host at a time, ai-node2 first. Never while the SDN guard
+watches a change or a host-change notice stands (docs/runbooks/relay-agent-sdn.md):
+
+```bash
+# 0. Pool healthy; no other storage or network maintenance on that host; etcd 3/3 in-sync; no trim running:
+#    the drive's discard count (field 12 of /sys/block/nvme0n1/stat) does not move over 30 s. It is a large number;
+#    a reading of 2 means the local shell ate `\$12`. A flat count also fits a discard that is STUCK, so read too:
+#    the drive's in-flight count (/sys/block/nvme0n1/inflight, reads and writes) comes back to 0 0 at least once in
+#    those 30 s, and the host's kernel log has no `blocked for more than` since boot. No trim producer is due in the
+#    day (the nightly ones start 00:00-05:10Z); a guest's own hand-run fstrim is the one left, so ask before you start.
+python scripts/node-ssh.py <host-ip> "lvs -o lv_name,data_percent,metadata_percent,discards pve/data; dmsetup table pve-data-tpool"
+python scripts/node-ssh.py <host-ip> "awk '{print \$12}' /sys/block/nvme0n1/stat; sleep 30; awk '{print \$12}' /sys/block/nvme0n1/stat"
+python scripts/node-ssh.py <host-ip> "for i in \$(seq 30); do cat /sys/block/nvme0n1/inflight; sleep 1; done | sort | uniq -c; dmesg | grep -c 'blocked for more than'"
+_out/talosctl-1142.exe -n 192.168.0.41 etcd status
+# 1. Converge ONE host (from WSL, ANSIBLE_CONFIG set):
+just thinpool --limit ai-node2
+# 2. Verify: the mode, the live table, and that a second run changes nothing.
+python scripts/node-ssh.py <host-ip> "lvs --noheadings -o discards pve/data; dmsetup table pve-data-tpool"
+#    expect `nopassdown` and `no_discard_passdown` among the thin-pool line's feature args
+just thinpool --limit ai-node2                              # changed=0
+# 3. Proof that nothing reaches the drive: field 12 stays flat while a guest trims (e.g. that night's trim, or one
+#    `sudo fstrim -v /` in a runner); the pool's data_percent still falls.
+# 4. etcd 3/3 and guest latency for a few minutes, then the next host.
+```
+
+If `lvchange` refuses on the active pool, it changes nothing: stop the trims one by one instead
+(the runners' stop file, the dev-workers' trim, the agent nodes' `node-fstrim` CronJobs).
+
+Rollback: `pve_thin_pool_discards: passdown`, the same converge. The drive then gets hints for what is freed
+from then on. Chunks freed in the meantime are mapped to no volume, so no later `fstrim` reaches them: they get
+none until they are used and freed again. Going back does not make up for the time in between.
+
 ## LXC volume trim (nightly; `pve_lxc_fstrim`, ai-node3 and ai-node1)
 
 > **2026-12-08 (ADR 0044):** the LLM containers 5002 and 5003 were destroyed, and the sweep is off on ai-node2 (no
@@ -471,9 +519,10 @@ two hosts overlap (worst case: TimeoutStartSec plus TimeoutStopSec), the timeout
 the registry container is not excluded on its host.
 
 **Other trims on the same drives.** The CI runners trim inside their VMs every night
-([ci-runners.md](ci-runners.md), "Thin-pool trim"). On ai-node2 (ci-runner-10, 03:40-05:25) and ai-node1
-(ci-runner-9, 04:15-05:25, not Sundays) a runner window covers this slot; ai-node2 has no runner-free
-time between 00:00 and 05:30 at all. The sweep does not see a runner's slices; it waits while host IO
+([ci-runners.md](ci-runners.md), "Thin-pool trim"). Only ai-node3's slot meets one: ci-runner-9 (on
+ai-node3 since 2026-11-26) has a window of 04:15-05:25, not Sundays, which covers that host's 04:50-05:09
+sweep. ai-node1's runner windows end at 03:10, and ai-node2's at 03:35 since ci-runner-10 was retired
+(2026-12-27; its window was 03:40-05:25). The sweep does not see a runner's slices; it waits while host IO
 pressure is high, which a runner slice raises. After the one-time cleanup a night's work is small (what
 a container freed that day). That overlap is the same class of residual risk as the runners' own, and the
 interlock that ci-runners.md requires on its triggers would cover this sweep too.

@@ -1,0 +1,209 @@
+---
+# DRAFT (relay VM-per-agent provider, relay issue 1051, host tier). The build VM's cloud-init snippet
+# (defaults/main.yml has the why; docs/runbooks/relay-agent-host-pull.md, "The build seed").
+- name: Check the build seed settings
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_build_seed_state in ['off', 'present', 'absent']
+      - relay_agent_vm_build_seed_snippet_prefix is match('^[a-z0-9][a-z0-9-]{0,60}$')
+      - relay_agent_vm_build_seed_manage_content is boolean
+      - relay_agent_vm_build_seed_packages is iterable
+      - relay_agent_vm_build_seed_packages is not string
+      - relay_agent_vm_build_seed_packages | reject('match', '^[a-z0-9][a-z0-9+.-]+$') | list | length == 0
+      - relay_agent_vm_build_seed_inputs_path is match('^[A-Za-z0-9][A-Za-z0-9/._-]+$')
+    fail_msg: >-
+      relay_agent_vm_build_seed: need a state of off, present or absent, a plain snippet prefix, a boolean
+      manage_content, and plain package names
+    quiet: true
+  tags: [relay_agent_vm_build_seed]
+
+- name: Check that the image storage is named
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_build_seed_storage is string
+      - relay_agent_vm_build_seed_storage is match('^[A-Za-z][A-Za-z0-9_.-]{0,62}$')
+    fail_msg: >-
+      relay_agent_vm_build_seed_storage is not set on {{ inventory_hostname }}, or it is no storage id. It is the Proxmox
+      storage id of the image storage: `storage.image` of kubernetes/infra/relay-agent-identity/identity.yaml, which
+      ansible/relay-agent-host.yml reads. Correct it there, and set it nowhere else. No default, and never a guess.
+    quiet: true
+  when: relay_agent_vm_build_seed_state != 'off'
+  tags: [relay_agent_vm_build_seed]
+
+# Local to the host, as root: no API token, no network.
+- name: Read the image storage
+  ansible.builtin.command:
+    argv: [/usr/bin/pvesh, get, "/storage/{{ relay_agent_vm_build_seed_storage }}", --output-format, json]
+  register: relay_agent_vm_build_seed_storage_read
+  changed_when: false
+  check_mode: false
+  when: relay_agent_vm_build_seed_state != 'off'
+  tags: [relay_agent_vm_build_seed]
+
+- name: Require a directory storage with a path
+  ansible.builtin.assert:
+    that:
+      - (relay_agent_vm_build_seed_storage_read.stdout | from_json).type == 'dir'
+      - (relay_agent_vm_build_seed_storage_read.stdout | from_json).path is match('^/[A-Za-z0-9/._-]+$')
+    fail_msg: >-
+      Storage {{ relay_agent_vm_build_seed_storage }} on {{ inventory_hostname }} is not a directory storage
+      with a plain absolute path. Snippets need one.
+    quiet: true
+  when: relay_agent_vm_build_seed_state != 'off'
+  tags: [relay_agent_vm_build_seed]
+
+- name: Record the storage's path and content types
+  ansible.builtin.set_fact:
+    relay_agent_vm_build_seed_storage_path: "{{ (relay_agent_vm_build_seed_storage_read.stdout | from_json).path }}"
+    relay_agent_vm_build_seed_storage_content: >-
+      {{ ((relay_agent_vm_build_seed_storage_read.stdout | from_json).content | default(''))
+         .split(',') | map('trim') | reject('equalto', '') | list }}
+  when: relay_agent_vm_build_seed_state != 'off'
+  tags: [relay_agent_vm_build_seed]
+
+- name: Present -- write the build VM's user-data snippet
+  when: relay_agent_vm_build_seed_state == 'present'
+  tags: [relay_agent_vm_build_seed]
+  block:
+    - name: Check the commit of the verified release
+      ansible.builtin.assert:
+        that:
+          - relay_agent_vm_build_seed_commit is match('^[0-9a-f]{40}$')
+          - relay_agent_vm_build_seed_release is match('^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$')
+        fail_msg: >-
+          relay_agent_vm_build_seed_commit is not a full commit id, or relay_agent_vm_build_seed_release no tag name.
+          The playbook sets both from the release the pull wrapper verified; the role is not run any other way.
+        quiet: true
+
+    # The inputs are read as data and not with include_vars: nothing in them is evaluated here.
+    #
+    # They are null until somebody decides the relay release by pull request. A build from undecided inputs is
+    # refused here, on the host, before a build VM can exist. The block below the digest names the digest it was made
+    # from; CI has compared the two with the release itself, and its signature (relay-agent-guest-units.yaml).
+    - name: Refuse image inputs that are not decided
+      ansible.builtin.assert:
+        that:
+          - relay_agent_vm_build_seed_inputs.relay_agent_vm_build is mapping
+          - relay_agent_vm_build_seed_inputs.relay_agent_vm_build.relay_artifact | string is match('^sha256:[0-9a-f]{64}$')
+          - relay_agent_vm_build_seed_inputs.relay_agent_vm_relay_release is mapping
+          - relay_agent_vm_build_seed_inputs.relay_agent_vm_relay_release.version | string is match('^v[0-9]+[.][0-9]+[.][0-9]+$')
+          - relay_agent_vm_build_seed_inputs.relay_agent_vm_relay_release.commit | string is match('^[0-9a-f]{40}$')
+          - relay_agent_vm_build_seed_inputs.relay_agent_vm_relay_release.artifact == relay_agent_vm_build_seed_inputs.relay_agent_vm_build.relay_artifact
+          - relay_agent_vm_build_seed_inputs.relay_agent_vm_relay_release.rootfs | string is match('^sha256:[0-9a-f]{64}$')
+          - relay_agent_vm_build_seed_inputs.relay_agent_vm_relay_release.rootfs_bytes | string is match('^[1-9][0-9]*$')
+          - >-
+            relay_agent_vm_build_seed_inputs.relay_agent_vm_relay_release.harness is mapping
+            and relay_agent_vm_build_seed_inputs.relay_agent_vm_relay_release.harness | length > 0
+            and relay_agent_vm_build_seed_inputs.relay_agent_vm_relay_release.harness.values()
+            | reject('match', '^[0-9]+[.][0-9]+[.][0-9]+$') | list | length == 0
+          - >-
+            relay_agent_vm_build_seed_inputs.relay_agent_vm_relay_release.probe is mapping
+            and relay_agent_vm_build_seed_inputs.relay_agent_vm_relay_release.probe.path == '/opt/relay/guest/fleet-parity-probe.mjs'
+            and relay_agent_vm_build_seed_inputs.relay_agent_vm_relay_release.probe.sha256 | string is match('^sha256:[0-9a-f]{64}$')
+        fail_msg: >-
+          {{ relay_agent_vm_build_seed_inputs_file }} names no relay release, or its generated block is not the one of
+          the digest it names. The build seed is not written until a pull request decides relay_artifact.
+        quiet: true
+      vars:
+        relay_agent_vm_build_seed_inputs: "{{ lookup('ansible.builtin.file', relay_agent_vm_build_seed_inputs_file) | from_yaml }}"
+
+    - name: Read the release source of this host
+      ansible.builtin.slurp:
+        src: /etc/relay-agent-host/source.json
+      register: relay_agent_vm_build_seed_source
+      when: relay_agent_vm_build_seed_repo_url | length == 0
+
+    - name: Record where the build VM fetches ailab from
+      ansible.builtin.set_fact:
+        relay_agent_vm_build_seed_repo_url_effective: >-
+          {{ relay_agent_vm_build_seed_repo_url
+             if (relay_agent_vm_build_seed_repo_url | length > 0)
+             else (relay_agent_vm_build_seed_source.content | b64decode | from_json).mirror_url }}
+
+    - name: Require a plain https URL with no credential in it
+      ansible.builtin.assert:
+        that:
+          - relay_agent_vm_build_seed_repo_url_effective is match('^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(/[A-Za-z0-9._~/-]*)?$')
+        fail_msg: The build VM's repository URL must be https, with no user information, query or fragment.
+        quiet: true
+
+    # The wrapper is embedded as base64 of its exact bytes: no quoting, no line-ending change.
+    - name: Read the build wrapper of this release
+      ansible.builtin.slurp:
+        src: "{{ relay_agent_vm_build_seed_wrapper_source }}"
+      register: relay_agent_vm_build_seed_wrapper
+
+    - name: Refuse a storage that lacks a content type, unless the role may add it
+      ansible.builtin.assert:
+        that:
+          - >-
+            relay_agent_vm_build_seed_manage_content
+            or (['snippets', 'import'] | difference(relay_agent_vm_build_seed_storage_content) | length == 0)
+        fail_msg: >-
+          Storage {{ relay_agent_vm_build_seed_storage }} has the content types
+          {{ relay_agent_vm_build_seed_storage_content | join(',') }}; `snippets` and `import` are needed. Set
+          relay_agent_vm_build_seed_manage_content: true in this host's host_vars to let the role add them.
+        quiet: true
+
+    - name: Add the missing content types to the image storage
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/pvesm
+          - set
+          - "{{ relay_agent_vm_build_seed_storage }}"
+          - --content
+          - "{{ (relay_agent_vm_build_seed_storage_content + ['snippets', 'import']) | unique | sort | join(',') }}"
+      changed_when: true
+      when:
+        - relay_agent_vm_build_seed_manage_content
+        - "['snippets', 'import'] | difference(relay_agent_vm_build_seed_storage_content) | length > 0"
+
+    - name: Ensure the snippets directory exists
+      ansible.builtin.file:
+        path: "{{ relay_agent_vm_build_seed_storage_path }}/snippets"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Write the build VM's user-data
+      ansible.builtin.template:
+        src: user-data.yaml.j2
+        dest: >-
+          {{ relay_agent_vm_build_seed_storage_path }}/snippets/{{ relay_agent_vm_build_seed_snippet_prefix
+          }}-{{ relay_agent_vm_build_seed_release | replace('/', '-') }}.yaml
+        owner: root
+        group: root
+        mode: "0644"
+      vars:
+        relay_agent_vm_build_seed_wrapper_b64: "{{ relay_agent_vm_build_seed_wrapper.content | replace('\n', '') }}"
+
+    # The pull wrapper flushes the file systems of /etc, /usr/local and its own state before it records a release. This file is on
+    # the image storage, a file system of its own. In every converge, also when the file is written already: the flush of an
+    # earlier one can have failed. With the path, never without: a bare `sync` also waits for every network share of the host.
+    - name: Flush the build VM's user-data to the disk
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/sync
+          - -f
+          - >-
+            {{ relay_agent_vm_build_seed_storage_path }}/snippets/{{ relay_agent_vm_build_seed_snippet_prefix
+            }}-{{ relay_agent_vm_build_seed_release | replace('/', '-') }}.yaml
+      changed_when: false
+
+- name: Absent -- remove the snippets
+  when: relay_agent_vm_build_seed_state == 'absent'
+  tags: [relay_agent_vm_build_seed]
+  block:
+    - name: Find the user-data of every release
+      ansible.builtin.find:
+        paths: "{{ relay_agent_vm_build_seed_storage_path }}/snippets"
+        patterns: "{{ relay_agent_vm_build_seed_snippet_prefix }}-*.yaml"
+        file_type: file
+      register: relay_agent_vm_build_seed_written
+
+    - name: Remove the user-data of every release
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ relay_agent_vm_build_seed_written.files | map(attribute='path') | sort }}"

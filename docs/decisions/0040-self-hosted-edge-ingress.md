@@ -231,6 +231,44 @@ decision 0073 (https://git.chifor.me/cchifor/workbricks/pulls/723).
   domain with its public-suffix entry shipped. 0073 supersedes, in part and until then, Workbricks decision 0012's
   "registrable domain used for nothing else" (standard §10).
 
+## Amendment 2026-12-25: an agent tier, and the Proxmox hosts out of the LAN tier
+
+**Status of this amendment:** in force with the merge of ailab #2741 (owner approval OA3 of the relay VM-per-agent
+provider plan). The merge is the rollout, by `docs/runbooks/relay-agent-vm-edge-tier.md`.
+
+**Why.** Relay agent VMs (relay repository, `docs/plans/2026-12-25-vm-provider/plan.md`, section A5) sit on a
+Proxmox SDN VNet per host and leave it SNATed to the host's LAN address: `192.168.0.2`, `.3` or `.4`. Those
+addresses were in the LAN tier, so a guest that is root and runs code we did not write would have been served
+every tunnel-mode host. Excluding the three addresses alone would cut agents off from `relay`, `git` and `router`,
+which are tunnel-mode hosts served to the LAN tier only on the direct listener. Cloudflare is not a substitute:
+its origin timeout cuts long calls (amendment 2026-12-08).
+
+**What.** One change with two halves. The three addresses are added to `trusted_sources.exclude`. A fourth source
+tier, `agent_sources`, lists the same three addresses, and a per-host `agent_access` flag, true only on `relay`,
+`git` and `router`, admits that tier besides the LAN on the direct listener (`@not_lan_or_agent`,
+`@not_lan_or_cluster_or_agent`). The validator refuses an agent source that is not a single IPv4 address, that is
+still inside the LAN tier, or that overlaps the cluster tier or the tunnel's trusted proxies. It refuses
+`agent_access` on an `access_gated` host, a private or admin-tier host (restricted paths), a host without
+`auth: native`, a `publish: false` host and a host without `lan_dns`. The set of flagged hosts is held by
+`test_edge_render` (`AgentTier`) and, once the estate pin table
+(`kubernetes/infra/relay-agent-identity/agent-pins.yaml`) is on `main`, by `test_agent_pins` as well.
+
+**What does not change.** The tunnel listener answers as before. The admin tier, the rest of the LAN tier and the
+cluster tier are as before. The private and the Access-gated hosts refused the three addresses already. **What does:**
+because the three left the LAN tier, every other tunnel-mode host answers them with 403 where it served them, and so
+does the HTTP redirect (port 80), for every name of the registry, where it answered them 308.
+
+**Costs accepted.**
+- The Proxmox hosts themselves lose the LAN tier: a host and its agent VMs share one address. What the hosts
+  fetch through the edge is read before the rollout and each fetch is kept working or moved (the runbook). A
+  dedicated SNAT address per host would undo this cost; it is open decision O19 of that plan.
+- The three hosts skip Cloudflare's WAF and rate limits for agent traffic, as LAN and in-cluster callers already
+  do. All three authenticate every request natively.
+- The address names a host, never one agent. Nothing may ban, limit or authorize by it. Relay and the router still
+  limit by it, so a host and its agents share one budget there. That is an open item for the first agent VM (the
+  runbook, "Open for the first agent VM").
+- A direct-mode host serves every source, the agent tier included; that is what direct means.
+
 ## Amendment 2026-12-26: a policy on every answer of an App host
 
 **Why.** Workbricks rule 12, as ruled on 2026-12-26: every answer served on an App host carries a policy under which
@@ -269,3 +307,8 @@ Authelia's buffers are sized to it, so that Authelia never refuses a head the ed
 never call Authelia, a listener of their own at 1 MiB, or sizes Authelia's buffers and memory for 1 MiB. Beyond any
 cap, Go's own 431, and its 400 for a malformed request, have no policy. The tunnel listener's 404 for an App's name
 has none either. Only cloudflared reaches that listener, and it has no route for an unpublished name.
+
+## Amendment 2026-12-30: the VIP on the Infra VLAN
+
+The VIP is `192.168.2.51`, no longer `192.168.0.51`: MetalLB announces it only from a node on its own network, and the
+control planes move to Infra (`docs/runbooks/infra-zone-move.md`; `docs/runbooks/edge-ingress.md`, "Where things are").

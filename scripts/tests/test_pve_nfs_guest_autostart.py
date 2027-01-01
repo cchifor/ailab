@@ -7,6 +7,7 @@ until started by hand. 2026-11-27: the NAS was powered on after the hosts, and t
 control-plane VMs (disks on qnap-nfs) stayed stopped the same way.
 """
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -168,6 +169,53 @@ class PveNfsGuestAutostartTests(unittest.TestCase):
         self.assertEqual(run.returncode, 1)
         self.assertEqual(run.stdout.count('NOT starting it'), 5)
         self.assertEqual(self.started(), [])
+
+    # --- the budget's clock: the host's uptime, not the wall clock -----------------------------------
+    def uptime_moves(self, later):
+        """A host that is up for 100 s, and for `later` once the first source was probed."""
+        uptime = self.tmp / 'uptime'
+        uptime.write_text('100.90 1.00\n', newline='\n')
+        probe = self.tmp / 'move-the-uptime'
+        probe.write_text(f'#!/usr/bin/env bash\necho "{later} 1.00" > "$UPTIME"\ntest -d "$1"\n', newline='\n')
+        probe.chmod(0o755)
+        self.env.update(UPTIME=uptime.as_posix(), PROBE_CMD=probe.as_posix())
+
+    def test_the_wait_is_counted_by_the_uptime(self):
+        self.ct(5002, 'onboot: 1', f'mp0: {self.nfs_src().as_posix()},mp=/models')
+        self.uptime_moves('140.20')
+        run = self.run_script(wait_s=60)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('CT 5002: started (its NFS storage was ready after 40s)', run.stdout)
+
+    def test_the_budget_ends_by_the_uptime(self):
+        self.ct(5002, 'onboot: 1', f'mp0: {self.nfs_src(create=False).as_posix()},mp=/models')
+        self.uptime_moves('120.00')
+        start = time.monotonic()
+        run = self.run_script(wait_s=20)
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn('still missing after 20s; NOT starting it', run.stdout)
+
+    def test_the_wall_clock_counts_nowhere(self):
+        code = [l for l in SCRIPT.read_text(encoding='utf-8').splitlines() if not l.lstrip().startswith('#')]
+        self.assertEqual([], [l for l in code if re.search(r'\b(EPOCH)?SECONDS\b|\bEPOCHREALTIME\b|date \+%s', l)])
+
+    def test_the_recipe_can_name_one_host(self):
+        self.assertIn('\nautostart *args:\n    cd {{ansible_dir}} && ansible-playbook site.yml --tags autostart {{args}}\n',
+                      (ROOT / 'justfile').read_text(encoding='utf-8'))
+
+    def test_without_an_uptime_it_starts_nothing_and_fails_the_unit(self):
+        self.ct(5002, 'onboot: 1', f'mp0: {self.nfs_src().as_posix()},mp=/models')
+        for text in (None, '', 'soon\n'):
+            with self.subTest(text):
+                uptime = self.tmp / 'no-uptime'
+                if text is not None:
+                    uptime.write_text(text, newline='\n')
+                self.env['UPTIME'] = uptime.as_posix()
+                run = self.run_script()
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertIn('no-uptime does not say how long this host is up; NOT starting anything', run.stdout)
+                self.assertEqual(self.started(), [])
 
     def test_leaves_running_containers_alone(self):
         src = self.nfs_src()
@@ -361,7 +409,7 @@ test -d "$1"
         run = self.run_script(wait_s=6)
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
         self.assertEqual(self.started(), ['4001'])
-        # Inspect the first pass directly: elapsed SECONDS may cross a second
+        # Inspect the first pass directly: the count of whole seconds may cross a
         # boundary even when no candidate has waited out its budget.
         probes = (self.state / 'probes').read_text().splitlines()
         self.assertEqual(probes[:3], [f'{missing.as_posix()}|',

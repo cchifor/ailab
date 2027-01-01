@@ -1,0 +1,79 @@
+# THE BASE of the Relay agent VM applier: the two pairs of namespaces, one tofu-controller instance for each, what the
+# runners may reach, the CA certificates they and the credential stores trust, credential delivery and the OpenBao provision Job. NO WORKSPACE IS HERE. Reconciled by
+# clusters/ai/relay-agent-iac.yaml (wait: false). Runbook: docs/runbooks/relay-agent-applier.md; the decision:
+# docs/decisions/0052-in-cluster-pull-applier.md.
+#
+# The workspaces are two units of their own, because no reference crosses a namespace (ADR 0052) and their order is
+# therefore the order of the Flux units:
+#   relay-agent-iac (here) -> relay-agent-iac-sdn (sdn/) -> relay-agent-iac-vm (vm/)
+#
+# THE REPLACEMENTS copy site values (site/, a local-config object, never applied) into the objects that use them: the
+# Proxmox API CIDR into the runners' NetworkPolicy, the CA certificate into what the runners trust, the signing key's
+# name into the provision Job. A CIDR that is empty is refused by the API server, and Flux then applies nothing of this
+# tree.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespaces.yaml
+  - approval-admission.yaml
+  - controller-sdn.yaml
+  - controller-vm.yaml
+  - networkpolicy.yaml
+  - pve-ca.yaml
+  - openbao-ca.yaml
+  - credentials-sdn.yaml
+  - credentials-vm.yaml
+  - openbao-provision-job.yaml
+components:
+  - site
+replacements:
+  # The Proxmox API address, into the runners' NetworkPolicy of both namespaces.
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.pve_api_cidr }
+    targets:
+      - select: { kind: NetworkPolicy, name: relay-agent-iac-runner }
+        fieldPaths:
+          - spec.egress.0.to.0.ipBlock.cidr
+  # The CA of the hosts' API certificates, into what the runners of both namespaces trust.
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.pve_ca_certificate }
+    targets:
+      - select: { kind: ConfigMap, name: relay-agent-iac-pve-ca }
+        fieldPaths:
+          - data.pve-ca
+  # The signing key's name, into the OpenBao provision Job's settings, and with the Job's two other inputs into
+  # its pod template: a changed input is a changed Job, which Flux replaces at once.
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.signing_key_name }
+    targets:
+      - select: { kind: ConfigMap, name: openbao-relay-agent-iac-provision-config }
+        fieldPaths:
+          - data.RELAY_AGENT_HOST_SIGNING_KEY
+      - select: { kind: Job, name: openbao-relay-agent-iac-provision }
+        fieldPaths:
+          - spec.template.metadata.annotations.relay-agent-iac/provision-key
+  # Whether a missing state passphrase may be generated: the same two places.
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.state_may_generate }
+    targets:
+      - select: { kind: ConfigMap, name: openbao-relay-agent-iac-provision-config }
+        fieldPaths:
+          - data.RELAY_AGENT_IAC_STATE_MAY_GENERATE
+      - select: { kind: Job, name: openbao-relay-agent-iac-provision }
+        fieldPaths:
+          - spec.template.metadata.annotations.relay-agent-iac/provision-generate
+  # Until when the two logins of the bootstrap are open: the same two places, so that `closed` closes them at once.
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.bootstrap_open_until }
+    targets:
+      - select: { kind: ConfigMap, name: openbao-relay-agent-iac-provision-config }
+        fieldPaths:
+          - data.RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL
+      - select: { kind: Job, name: openbao-relay-agent-iac-provision }
+        fieldPaths:
+          - spec.template.metadata.annotations.relay-agent-iac/provision-open-until
+  - source: { kind: ConfigMap, name: openbao-relay-agent-iac-provision-config, fieldPath: data.RELAY_AGENT_IAC_PROVISION_MODE }
+    targets:
+      - select: { kind: Job, name: openbao-relay-agent-iac-provision }
+        fieldPaths:
+          - spec.template.metadata.annotations.relay-agent-iac/provision-mode
+  - source: { kind: ConfigMap, name: openbao-relay-agent-iac-provision-config, fieldPath: data.RELAY_AGENT_IAC_ABSENT_CONFIRM }
+    targets:
+      - select: { kind: Job, name: openbao-relay-agent-iac-provision }
+        fieldPaths:
+          - spec.template.metadata.annotations.relay-agent-iac/provision-confirm

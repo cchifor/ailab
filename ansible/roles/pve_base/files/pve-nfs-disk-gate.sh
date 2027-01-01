@@ -37,6 +37,7 @@ NODE="${NODE:-$(hostname)}"
 CONF_DIR="${CONF_DIR:-/etc/pve/nodes/$NODE/qemu-server}"
 STORAGE_CFG="${STORAGE_CFG:-/etc/pve/storage.cfg}"
 MOUNTINFO="${MOUNTINFO:-/proc/self/mountinfo}"
+UPTIME="${UPTIME:-/proc/uptime}"
 PVESM="${PVESM:-pvesm}"
 GATE_STORAGES="${GATE_STORAGES:-qnap-nfs}"
 GATE_FSTYPES="${GATE_FSTYPES:-nfs nfs4 cifs smb3}"
@@ -49,6 +50,11 @@ ACTIVATE_S="${ACTIVATE_S:-30}"  # one `pvesm status`: PVE's rpcinfo check alone 
 for v in WAIT_S STEP_S PROBE_S ACTIVATE_S; do
   [[ "${!v}" =~ ^[0-9]+$ ]] || { echo "pve-nfs-disk-gate: $v=${!v} is not a number of seconds; not waiting"; exit 1; }
 done
+
+# Whole seconds since this host booted: the budget's clock, which only goes forward. bash's SECONDS follows the wall
+# clock, which may be corrected while the host boots, and the wait would become longer or shorter by that much.
+up_s() { local s=""; read -r s _ < "$UPTIME"; echo "${s%%.*}"; }
+[[ "$(up_s)" =~ ^[0-9]+$ ]] || { echo "pve-nfs-disk-gate: $UPTIME does not say how long this host is up; not waiting"; exit 1; }
 
 log() { echo "pve-nfs-disk-gate: $*"; }
 # systemd reads a leading <4> on a service's output line as priority warning (SyslogLevelPrefix=yes).
@@ -116,12 +122,13 @@ read_probe() { dd if="$1" of=/dev/null bs=4096 count=1 status=none; }
 # 0 = it finished in time and succeeded. TIMED_OUT=1 when it did not finish (it was abandoned, or the budget was
 # already spent). CUT=1 when the deadline, not LIMIT, set how long it got.
 probe() {
-  local limit=$1 pid i
+  local limit=$1 pid i left
   shift
   TIMED_OUT=""
   CUT=""
-  if [ "$((deadline - SECONDS))" -lt "$limit" ]; then
-    limit=$((deadline - SECONDS))
+  left=$((deadline - $(up_s)))
+  if [ "$left" -lt "$limit" ]; then
+    limit=$left
     CUT=1
   fi
   if [ "$limit" -le 0 ]; then TIMED_OUT=1; return 1; fi
@@ -214,8 +221,8 @@ if [ "${#vms[@]}" -eq 0 ]; then
   exit 0
 fi
 
-start=$SECONDS
-# SECONDS counts whole seconds, so +1 makes the budget at least WAIT_S (and at most WAIT_S + 1).
+start=$(up_s)
+# up_s counts whole seconds, so +1 makes the budget at least WAIT_S (and at most WAIT_S + 1).
 deadline=$((start + WAIT_S + 1))
 rc=0
 for sid in $GATE_STORAGES; do
@@ -235,7 +242,7 @@ for sid in $GATE_STORAGES; do
       ;;
   esac
   spath=${spath:-/mnt/pve/$sid}
-  left=$((deadline - SECONDS))
+  left=$((deadline - $(up_s)))
   log "waiting up to $((left < WAIT_S ? left : WAIT_S))s for $sid at $spath (VM ${vms[$sid]})"
   # A check starts only with budget left. Its outcome becomes the reason, unless the budget cut it short (2) and
   # an earlier check ran to its end: a cut-off probe proves nothing, so it never replaces a real outcome.
@@ -249,15 +256,15 @@ for sid in $GATE_STORAGES; do
       break
     fi
     if [ "$st" -ne 2 ] || [ -z "$why" ]; then why=$WHY; fi
-    left=$((deadline - SECONDS))
+    left=$((deadline - $(up_s)))
     [ "$left" -gt 0 ] || break
     sleep "$((left < STEP_S ? left : STEP_S))"
-    [ "$((deadline - SECONDS))" -gt 0 ] || break
+    [ "$((deadline - $(up_s)))" -gt 0 ] || break
   done
   if [ -n "$ready" ]; then
-    log "$sid ready after $((SECONDS - start))s: mounted, writable, serving the disks of VM ${vms[$sid]}"
+    log "$sid ready after $(($(up_s) - start))s: mounted, writable, serving the disks of VM ${vms[$sid]}"
   else
-    warn "$sid not ready after $((SECONDS - start))s: $why. Handing over to pve-guests anyway: PVE refuses" \
+    warn "$sid not ready after $(($(up_s) - start))s: $why. Handing over to pve-guests anyway: PVE refuses" \
       "to start VM ${vms[$sid]} while $sid is offline. If one stays stopped, start it with 'qm start <vmid>'" \
       "once the share is back (docs/runbooks/node-maintenance.md, \"Boot-order guard\")."
     rc=1
