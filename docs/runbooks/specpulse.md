@@ -82,6 +82,109 @@ Keep backup retention and any separately saved copies intact.
    migration is merged only after a dump that ended with `DUMP_OK` after the last work that matters, and that was
    checked: "Run a dump by hand, before a release that carries a migration", below.
 
+### Deploy the first document that carries the page's data (application #299, with #296)
+
+The image (specpulse main `a08c8596`, digest prefix `509ecd82`, publish run 225370) is the release of the section
+below (main `bb7d0e9c`, digest prefix `81900531`) plus two changes, and the pin replaces that digest.
+
+- **The first document of a page carries what the UI asks for next** (#299). A first load took three requests: the
+  document, then `/api/v1/bootstrap`, then the page's read under `/api/v1/pages/`. The document now ends with two
+  inert `<template>` blocks that hold both answers, `sp-bootstrap` and `sp-projection`, so one request brings them.
+  They are made for the same request, through the same permission and redaction checks as the two reads.
+- **Where the blocks are left out, the UI sends the two reads as before.** That is so for an address with a query
+  field that is not listed for its page, for one that the redaction would change, and for a client that sends
+  `X-SpecPulse-First: plain`. A document whose page data cannot be built carries the bootstrap alone, and the log
+  has a line `The first document of <page> carries no projection: <error>`. A page that is not listed, like
+  **Plugins**, carries the bootstrap alone too. A classic document (`?legacy=1`) has no blocks and needs none. A
+  click inside the application is no first load, and works as it did.
+- **#296 changes tests alone.**
+
+No migration and no change of the schema. No new dependency, setting, environment variable or Secret key. The
+chart's manifests are the same file, so `manifests.yaml` is unchanged: only the digest and its provenance change.
+
+**No Job and no copy before the start.** `kubernetes/apps/specpulse-move` lists no Job, so the pin runs none. A
+release without a migration does not wait for a dump.
+
+The merge restarts the site (Recreate): it answers 503 until the new pod is Ready. It is not merged while an analysis
+is running.
+
+**After the merge**, every command reads only:
+
+```sh
+kubectl --context admin@ai -n specpulse get deploy specpulse -o jsonpath='{range .spec.template.spec.containers[*]}{.name} {.image}{"\n"}{end}'
+kubectl --context admin@ai -n specpulse rollout status deploy/specpulse --timeout=600s
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}'
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].status.initContainerStatuses[*]}{.name} {.restartCount}{"\n"}{end}{range .items[*].status.containerStatuses[*]}{.name} {.restartCount}{"\n"}{end}'
+logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /NotAvailable/ {n++} /" 500 / {f++} END {print "UnsupportedSQL", u+0, "NotAvailable", n+0, "status 500", f+0}'
+```
+
+1. The first says whether Flux has applied the merge: it prints `specpulse` with the digest `509ecd82...`. While it
+   still prints `81900531...`, the merge is not applied yet: that is no failed roll and no reason to go back. Wait,
+   and begin again with this command; until it prints the new digest, `rollout status` would answer for the old
+   pod, at once.
+2. `rollout status` follows the new ReplicaSet and waits through the gap in which a Recreate has no pod. It ends
+   with `deployment "specpulse" successfully rolled out`. When it ends with anything else, it is one of two lines,
+   and `kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse`
+   says which case the pod is in:
+
+   - `error: timed out waiting for the condition`: the command's own 600 seconds ran out. A pod in `Init:0/3`,
+     `Init:1/3`, `Init:2/3`, `PodInitializing` or `ContainerCreating` with 0 restarts is still starting: the same
+     `rollout status` is run once more.
+   - `error: deployment "specpulse" exceeded its progress deadline`: the Deployment's own deadline (600 seconds, the
+     default, which the chart does not change) passed without a Ready pod, and the Deployment keeps that condition.
+     `rollout status` now answers with this line at once, so it is not run again as a wait. The pod is watched in
+     its place, for at most 10 minutes more and only while it is still starting with 0 restarts:
+     `kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -w`,
+     and `kubectl --context admin@ai -n specpulse get deploy specpulse -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'`
+     prints `Available=True` and `Progressing=True NewReplicaSetAvailable` once the pod is Ready, which is the
+     success that `rollout status` would have reported.
+
+   In either case a pod in `Init:Error`, `Init:CrashLoopBackOff`, `Error`, `CrashLoopBackOff` or
+   `ImagePullBackOff`, or one that is still starting after the second wait, did not come up, and nothing below is a
+   result. Read why, each as a command of its own (the events are at the end of `describe`), then go back (below):
+
+   ```sh
+   kubectl --context admin@ai -n specpulse describe pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse
+   kubectl --context admin@ai -n specpulse logs deploy/specpulse -c migrate
+   kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse
+   kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse --previous
+   ```
+
+3. The third prints four lines, `prepare`, `migrate`, `github-token` and `specpulse` (the three init containers,
+   then the site's own), each with
+   `registry.chifor.me/specpulse/specpulse@sha256:509ecd8250305dd50303dc244668d0ad351e4799d86ce570f4a9687820bffd2d`.
+   The fourth prints the same four names, each with `0`: nothing has restarted, so the log is whole since the start.
+   Above `0` for `specpulse`, the start that failed is read first, as it is, with
+   `kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse --previous`.
+   Above `0` for an init container (`prepare`, `migrate` or `github-token`), that container failed and was started
+   again before the pod came up. With the pod Ready the roll stands, but the count is not passed over: the log of
+   the try that failed is read with `--previous` on that container
+   (`kubectl --context admin@ai -n specpulse logs deploy/specpulse -c migrate --previous`), and the log of
+   the try that passed without it. For `migrate` the try that passed has the line `database is up to date`;
+   a `migrate` that failed on this release, which has no migration, is reported to the owner of the application
+   before the site is called good.
+4. Signed in, a person opens the dashboard, **Iterations**, one feature set with its **History** and **Code** tabs,
+   **Validation**, **Runs** and **Settings**, so that the log holds requests of this start.
+5. The check of this release needs a signed-in session, from a network that the site answers, so that person makes it
+   in the browser and no command stands in for it. With the network list of the browser's developer tools open,
+   `https://specpulse.chifor.me/runs` is entered in the address bar (a click on **Runs** is no first load). The list
+   has the document `runs`, and neither `/api/v1/bootstrap` nor `/api/v1/pages/runs`. The response of that document
+   contains `id="sp-bootstrap"` and `id="sp-projection"`; the page's live elements do not, because the UI removes the
+   blocks once it has read them. When the two requests are there and the page shows its runs, the UI fell back to
+   the way it worked before: the site is good, the release does not do what it is for, and the owner of the
+   application is told. That alone is no reason to go back.
+6. Only then the fifth command: it prints `UnsupportedSQL 0 NotAvailable 0 status 500 0`. When the log cannot be
+   read it prints kubectl's error and no counts: that is no result. Asked once more, an error that stays means the
+   pod is read as in step 2, not asked again.
+
+**Going back is the revert of this pin's pull request** (`git revert` of its commit on main, as a pull request):
+that puts `sha256:81900531e1cd7015aa6fad87e55895d69e262be72ab26ad166e6e0567686b78b` back in
+`kubernetes/components/specpulse-image/kustomization.yaml` and takes this release's lines out of the comment in
+`kubernetes/apps/apps/specpulse/kustomization.yaml`, so that the digest and what the comment says of it stay in
+step. A re-pin by hand changes both files the same way. With no Job listed it runs nothing but the site's own
+Recreate. Both builds have the same schema and store the same rows, so the previous build reads everything this one
+wrote. Under the previous build a first load takes its three requests again.
+
 ### Deploy `history clear` and the validation list's window on PostgreSQL (application #294 and #295, with #293)
 
 The image (specpulse main `bb7d0e9c`, digest prefix `81900531`, publish run 222605) is the release of the section
