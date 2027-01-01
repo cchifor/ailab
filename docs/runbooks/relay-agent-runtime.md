@@ -530,6 +530,9 @@ When the hub moves first to a release that changes the agent's pod or the instal
 `AGENT` in `scripts/relay_agent_guards.py` nor `kubernetes/apps/relay-agent-runtime/installer.yaml` changes with the hub: what `check` names
 below `guard.agent`, `job` and `rights` gets a row in `DELIBERATE`. `AGENT` follows with the pin or the pair, where the installer's part asks
 for it, and `installer.yaml` with what agents run from. The row goes in the same pull request: `check` refuses one that no difference needs.
+For some paths `test_what_is_compared` in `scripts/tests/test_relay_agent_chart_contract.py` refuses such a row: the Job's `args` and its
+security context, for example, and the rights of the installer. Then the pull request that adds the row also takes the path out of that
+test's list, and the one that removes the row puts it back.
 
 CI has no access to Relay, so it compares the manifests with the file (`check`). It refuses the chart's part of another release once the hub
 has VM sites. It refuses the installer's once that is so, or once one of the rules over the VM agent refuses. Before that it prints which

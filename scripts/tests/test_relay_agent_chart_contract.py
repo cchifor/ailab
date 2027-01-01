@@ -110,12 +110,16 @@ class TheManifestsAreTheCharts(unittest.TestCase):
             with self.subTest(new=new), mock.patch.object(runtime, "text_of", lambda root, one, rel=rel, text=text.replace(old, new), real=runtime.text_of: (
                     text if one == rel else real(root, one))):
                 self.assertEqual([line.split(": ")[0] for line in tool.differences(self.chart, tool.estate(ROOT))], paths)
-        # A key that comes from somewhere else than `files`, or a member of the ConfigMap itself, is not overlooked.
-        text = runtime.text_of(ROOT, sites)
-        for more, said in (("  literals: [a=b]\n", "literals"), ("  envs: [x.env]\n", "envs"), ("  options:\n    immutable: true\n", "options.immutable")):
-            new = text.replace("  options:\n" if said.startswith("options") else "  files:\n", more + ("" if said.startswith("options") else "  files:\n"))
-            with self.subTest(more=more), self.assertRaisesRegex(tool.Problem, f"generated with `{said}`"), mock.patch.object(
-                    runtime, "text_of", lambda root, one, new=new, real=runtime.text_of: new if one == sites else real(root, one)):
+        # A key that comes from somewhere else than `files`, or a member of the ConfigMap itself, is not overlooked: nor one for all of a file.
+        for rel, old, more, said in (
+                (sites, "  files:\n", "  literals: [a=b]\n  files:\n", "literals"), (sites, "  files:\n", "  envs: [x.env]\n  files:\n", "envs"),
+                (sites, "  options:\n", "  options:\n    immutable: true\n", "options.immutable"),
+                *((f"{tree}/kustomization.yaml", "configMapGenerator:\n", "generatorOptions:\n  immutable: true\nconfigMapGenerator:\n", "options.immutable")
+                  for tree in (runtime.SITES, tool.pairing.COMPONENT, runtime.POLICY, runtime.RUNTIME))):
+            text = runtime.text_of(ROOT, rel)
+            self.assertEqual(text.count(old), 1, rel)
+            with self.subTest(rel=rel, more=more), self.assertRaisesRegex(tool.Problem, f"generated with `{said}`"), mock.patch.object(
+                    runtime, "text_of", lambda root, one, rel=rel, new=text.replace(old, more), real=runtime.text_of: new if one == rel else real(root, one)):
                 tool.estate(ROOT)
 
     def test_the_file_holds_digests_and_nothing_else_of_relay(self):
@@ -419,21 +423,63 @@ class TheChart(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(tool.Problem, "than its pod"):
                 tool.deployment_additions(whole(self.BEFORE), whole(self.after(), **change))
 
-    def test_the_charts_run_is_one_in_all_of_its_names(self):
-        def made(job="0123456789", inputs=("0123456789",), mounted="0123456789"):
-            volumes = [{"name": "tmp", "emptyDir": {}}, {"name": "site-input", "configMap": {"name": runtime.SITE_INPUT.format(mounted)}}]
-            return [*({"kind": "ConfigMap", "metadata": {"name": runtime.SITE_INPUT.format(run)}} for run in inputs),
-                    {"kind": "Job", "metadata": {"name": f"relay-vm-agent-install-{job}"}, "spec": {"template": {"spec": {"volumes": volumes}}}}]
+    INPUT, TMP = {"name": "site-input", "mountPath": tool.INPUT_AT, "readOnly": True}, {"name": "tmp", "mountPath": "/tmp"}
 
-        self.assertEqual(tool.without_run(made())["metadata"]["name"], "relay-vm-agent-install")
+    @staticmethod
+    def added(job="0123456789", inputs=("0123456789",), mounted="0123456789", mounts=(INPUT, TMP)):
+        """What the chart adds in the agent's namespace: the site input and the Job that mounts it."""
+        def meta(name):
+            return {"name": name, "namespace": "relay-vm-agent", "labels": {"a": "b"}}
+        volumes = [{"name": "tmp", "emptyDir": {}}, {"name": "site-input", "configMap": {"name": runtime.SITE_INPUT.format(mounted)}}]
+        pod = {"volumes": volumes, "containers": [{"name": "installer", "volumeMounts": list(mounts)}]}
+        return [*({"kind": "ConfigMap", "metadata": meta(runtime.SITE_INPUT.format(run)), "data": {"site.json": "{}"}} for run in inputs),
+                {"kind": "Job", "metadata": meta(f"relay-vm-agent-install-{job}"), "spec": {"template": {"metadata": {"labels": {"a": "b"}}, "spec": pod}}}]
+
+    def test_the_charts_run_is_one_in_all_of_its_names(self):
+        self.assertEqual(tool.without_run(self.added())["metadata"]["name"], "relay-vm-agent-install")
         other = "9876543210"
         for bad in ({"job": other}, {"inputs": (other,)}, {"mounted": other}, {"inputs": ()}, {"inputs": ("0123456789", other)},
                     {"job": "N", "inputs": ("N",), "mounted": "N"}):
             with self.subTest(bad=bad), self.assertRaisesRegex(tool.Problem, "they have to be one, of one run"):
-                tool.without_run(made(**bad))
+                tool.without_run(self.added(**bad))
         for name in (runtime.SITE_INPUT, runtime.KEY_SECRET):
             with self.assertRaisesRegex(tool.Problem, "ends with N already"):
                 tool.numbered({"a": name.format("N")})
+
+    def test_the_charts_installer_reads_the_input_that_it_mounts(self):
+        """The comparison leaves this one mount out, because the Job here mounts the completed input at the same place."""
+        for mounts in ((), (self.TMP,), ({**self.INPUT, "mountPath": "/etc/other"}, self.TMP), ({**self.INPUT, "subPath": "site.json"}, self.TMP),
+                       (self.INPUT, {**self.INPUT, "mountPath": "/etc/other"}), (self.INPUT, {**self.TMP, "mountPath": tool.INPUT_AT}),
+                       ({**self.TMP, "mountPath": tool.INPUT_AT}, {**self.INPUT, "mountPath": "/etc/other"})):
+            with self.subTest(mounts=mounts), self.assertRaisesRegex(tool.Problem, "reads the site input at /etc/relay-vm-agent-install, and its mounts"):
+                tool.without_run(self.added(mounts=mounts))
+
+    def test_two_objects_of_one_name_in_a_render_are_refused(self):
+        """Through the way that the render is read: later only the last of the two would be there."""
+        def hub(pod, **metadata):
+            return {"kind": "Deployment", "metadata": {"name": "relay", **metadata}, "spec": {"template": {"spec": pod}}}
+
+        agent = {"kind": "Deployment", "spec": {"template": {"spec": {"containers": [{"name": "agent", "args": ["run"], "volumeMounts": [self.TMP]}]}}}}
+        before, after, added = hub(self.BEFORE), hub(self.after()), self.added()
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory, "deploy/vm-agent/manifests/deployment.yaml")
+            path.parent.mkdir(parents=True)
+            path.write_text(yaml.safe_dump(agent), encoding="utf-8")
+
+            def read(off, on):
+                with mock.patch.multiple(tool, input_text=lambda _: "", chart_values=lambda *_: {},
+                                         run=lambda argv: yaml.safe_dump_all(on if "--values" in argv else off)):
+                    return tool.rendered_chart(pathlib.Path(directory), ROOT)
+
+            got = read([before], [after, *added])
+            self.assertEqual((got["job.name"], got["objects.ConfigMap/relay-vm-agent/" + runtime.SITE_INPUT.format("N")]),
+                             ("relay-vm-agent-install", {"data": ["site.json"]}))
+            named = [f"{d['kind']}/relay-vm-agent/{d['metadata']['name']}" for d in added]
+            for off, on, who in (*(([before], [after, *added, again], name) for again, name in zip(added, named)),
+                                 ([before], [after, hub(self.after(), namespace="relay"), *added], "Deployment/relay/relay"),
+                                 ([before, before], [after, *added], "Deployment/relay/relay")):
+                with self.subTest(who=who), self.assertRaisesRegex(tool.Problem, f"the chart makes two objects {who}$"):
+                    read(off, on)
 
     def test_an_object_of_a_new_kind_is_refused(self):
         """Nothing here would compare it, and it would be missing in this estate."""
@@ -443,6 +489,8 @@ class TheChart(unittest.TestCase):
                                                      "ConfigMap/relay/x": {"data": ["a", "b"], "immutable": True}})
         with self.assertRaisesRegex(tool.Problem, "makes a CronJob"):
             tool.specs([*made, {"kind": "CronJob", "metadata": {"name": "x"}, "spec": {}}], "relay")
+        with self.assertRaises(AttributeError):  # a list of its names is no ConfigMap, here as in `applied`
+            tool.specs([{**made[-1], "data": ["a", "b"]}], "relay")
 
     def test_the_pods_own_security_is_compared_beside_the_containers(self):
         (job,) = [d for d in yaml.safe_load_all((ROOT / tool.INSTALLER).read_text(encoding="utf-8")) if d and d["kind"] == "Job"]

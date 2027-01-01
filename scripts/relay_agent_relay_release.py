@@ -175,14 +175,17 @@ def prepare(tree, release, digest, work, image=None):
 
 def installers_part(release):
     """What a person adds to either proposal: this repository's CI cannot read Relay's."""
-    return (f"**`relay-agent-offline-check` passes only with the objects that the installer of relay {release} applies.** CI has no access to "
-            f"Relay's repository, so a person makes that part: `python3 scripts/relay_agent_chart_contract.py generate --installer <checkout of "
-            f"relay at {release}>` (docs/runbooks/relay-agent-runtime.md, \"At each Relay release\").")
+    return (f"**A person adds the comparison with the installer of relay {release} before the merge**, because CI has no access to Relay's "
+            f"repository: `python3 scripts/relay_agent_chart_contract.py generate --installer <checkout of relay at {release}>` "
+            "(docs/runbooks/relay-agent-runtime.md, \"At each Relay release\"). `relay-agent-offline-check` is red without it once the hub has VM "
+            "sites on or one of the admission rules over the VM agent refuses. Before that its log only says what to run.")
 
 
 # How what a person makes gets into it.
 BRANCH_OF_THEIRS = ("Do that on a branch of your own that starts from this one, and merge that one: this branch is the automation's, and its next run "
-                    "makes it anew without a commit of yours. Once main has the release, the automation closes this one by itself.")
+                    "makes it anew without a commit of yours. Once main has the release, the next run of the workflow relay-agent-relay-release "
+                    "closes this one. A run starts with each merge that moves the pin or the hub's image, and every hour once the hub has VM sites on. "
+                    "After any other merge, start one by hand; it takes no input.")
 
 
 def pair_body(new, digest, said):

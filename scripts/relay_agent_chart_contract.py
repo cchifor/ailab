@@ -63,6 +63,7 @@ SAMPLE_GENERATION = "00000000-0000-4000-8000-000000000001"  # not a hub's: the c
 SAMPLE_EPOCH = "1"
 SAMPLE_KEY = "k" * 43  # the form of a site's public key, and nobody's
 CHARTS_RUN = "[0-9a-f]{10}"  # the last word of the names that are another one at each run
+INPUT_AT = "/etc/relay-vm-agent-install"  # where the installer reads the site's input: `job.pod.args` has the file in it
 FROM = ("relay_commit_sha256", "relay_release")  # what each part is from: a digest of the commit, which is Relay's, and the tag
 PROGRAM = "python3 scripts/relay_agent_chart_contract.py"
 guards = runtime.guards
@@ -82,7 +83,7 @@ DELIBERATE = {
                                      "(kubernetes/components/relay-vm-site-approvals/approver.yaml)",
     "job.pod.initContainers": "the two put the hub's recovery generation into the reviewed input, which must not hold it "
                               "(kubernetes/apps/relay-agent-runtime/relay_agent_runtime_input.py)",
-    "job.pod.mounts./etc/relay-vm-agent-install": "as above: the completed input, not the reviewed one",
+    f"job.pod.mounts.{INPUT_AT}": "as above: the completed input, not the reviewed one. `without_run` holds what the chart mounts there",
     "job.pod.volumes.hub": "as above",
     "job.pod.volumes.site": "as above",
     "job.pod.volumes.scripts": "as above",
@@ -175,7 +176,7 @@ def specs(documents, namespace):
     for d in documents:
         if d["kind"] in ("Certificate", "NetworkPolicy", "ConfigMap"):
             out[f"{d['kind']}/{d['metadata'].get('namespace', namespace)}/{d['metadata']['name']}"] = d["spec"] if d["kind"] != "ConfigMap" else {
-                **{name: value for name, value in d.items() if name not in ("apiVersion", "kind", "metadata")}, "data": sorted(d["data"])}
+                **{name: value for name, value in d.items() if name not in ("apiVersion", "kind", "metadata")}, "data": sorted(d["data"].keys())}
     strange = sorted({d["kind"] for d in documents} - known - {"Certificate", "NetworkPolicy", "ConfigMap"})
     if strange:
         raise Problem(f"the chart makes a {strange[0]} for VM sites: this script does not know that")
@@ -281,15 +282,34 @@ def deployment_additions(before, after):
 
 def without_run(documents):
     """The Job among DOCUMENTS gets the name that it has here, where Flux replaces the one Job and the guards know its name. The chart makes a Job
-    for each run, with the run as the last word. It has to be the run of the one site input that is there, and that the Job mounts."""
+    for each run, with the run as the last word. It has to be the run of the one site input that is there, and that the Job mounts. Its container
+    has to have that input, whole, where it reads it: the comparison leaves this mount out, since the Job here has another volume there."""
     (job,) = [d for d in documents if d["kind"] == "Job"]
+    pod = job["spec"]["template"]["spec"]
     name, _, run_of_it = job["metadata"]["name"].rpartition("-")
     inputs = [d["metadata"]["name"] for d in documents if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith(runtime.SITE_INPUT.format(""))]
-    mounted = [v["configMap"]["name"] for v in job["spec"]["template"]["spec"]["volumes"] if v["name"] == "site-input"]
+    mounted = [v["configMap"]["name"] for v in pod["volumes"] if v["name"] == "site-input"]
     if not re.fullmatch(CHARTS_RUN, run_of_it) or not inputs == mounted == [runtime.SITE_INPUT.format(run_of_it)]:
         raise Problem(f"the chart's Job {job['metadata']['name']} mounts {mounted}, and the site inputs are {inputs}: they have to be one, of one run")
+    (installer,) = pod["containers"]
+    there = [m for m in installer.get("volumeMounts", []) if m["name"] == "site-input" or m["mountPath"] == INPUT_AT]
+    if there != [{"name": "site-input", "mountPath": INPUT_AT, "readOnly": True}]:
+        raise Problem(f"the chart's installer reads the site input at {INPUT_AT}, and its mounts of it or there are {runtime.canonical(there)}")
     job["metadata"]["name"] = name
     return job
+
+
+def by_identity(text, namespace):
+    """{(kind, namespace, name): object} of one render. NAMESPACE is what an object that states none gets. Two of one identity are refused here:
+    later only the last of them would be there, and whoever counts the objects would find one."""
+    out = {}
+    for d in yaml.safe_load_all(text):
+        if d:
+            who = (d["kind"], d["metadata"].get("namespace") or namespace, d["metadata"]["name"])
+            if who in out:
+                raise Problem(f"the chart makes two objects {'/'.join(who)}")
+            out[who] = d
+    return out
 
 
 def rendered_chart(checkout, root):
@@ -300,9 +320,8 @@ def rendered_chart(checkout, root):
         values = pathlib.Path(directory, "values.json")
         # Helm 4.1.4 drops a last line without a newline, and says nothing, when its length is a multiple of 4096.
         values.write_text(json.dumps(chart_values(root, input_text(root))) + "\n", encoding="utf-8")
-        off, on = ({(d["kind"], d["metadata"].get("namespace"), d["metadata"]["name"]): d for d in yaml.safe_load_all(text) if d}
-                   for text in (run(argv), run([*argv, "--values", str(values)])))
-    hub = ("Deployment", None, "relay")
+        off, on = (by_identity(text, namespace) for text in (run(argv), run([*argv, "--values", str(values)])))
+    hub = ("Deployment", namespace, "relay")
     parts = deployment_additions(*(documents.pop(hub) for documents in (off, on)))
     added = [d for key, d in on.items() if key not in off]
     if any(on.get(key) != d for key, d in off.items()):
@@ -328,10 +347,12 @@ def component(root, rel):
 def config_maps(root):
     """The ConfigMaps of the hub's components and of the agent's tree, by the names before kustomize adds a hash. The agent's copy of the
     signed policy is left out: it is there only while there is a policy, and scripts/relay_agent_runtime.py holds it against the hub's. A generator
-    that says more than is read here is refused, as an object of a new kind is."""
-    rows = [row for rel in (runtime.SITES, pairing.COMPONENT, runtime.POLICY, runtime.RUNTIME)
-            for row in yaml.safe_load(runtime.text_of(root, f"{rel}/kustomization.yaml"))["configMapGenerator"]]
-    strange = sorted({*(name for row in rows for name in row), *(f"options.{name}" for row in rows for name in row.get("options", {}))}
+    that says more than is read here is refused, as an object of a new kind is, and so are options that a file has for all of its generators."""
+    trees = [yaml.safe_load(runtime.text_of(root, f"{rel}/kustomization.yaml"))
+             for rel in (runtime.SITES, pairing.COMPONENT, runtime.POLICY, runtime.RUNTIME)]
+    rows = [row for tree in trees for row in tree["configMapGenerator"]]
+    options = [*(tree.get("generatorOptions") or {} for tree in trees), *(row.get("options", {}) for row in rows)]
+    strange = sorted({*(name for row in rows for name in row), *(f"options.{name}" for one in options for name in one)}
                      - {"name", "namespace", "files", "options", "options.labels", "options.disableNameSuffixHash"})
     if strange:
         raise Problem(f"a ConfigMap is generated with `{strange[0]}`: this script does not know that")
