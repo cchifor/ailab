@@ -54,9 +54,10 @@ fi
   # platform#1074 failed on EVERY attempt on BOTH personas, 66 times, and the PR could not be
   # reviewed at all. A daily no-op is cheap; two days of silent drift is not.
   ansible-playbook reviewers.yml >"$BASE/reviewers.out" 2>&1 || rc=$?
-  # The end of the run, and before it the line that a log shipper was not moved, wherever it stands (roles journal_ship
-  # and pr_reviewer): the run goes on after it and ends well, so nothing else in this log would say it.
-  grep -F "the log shipper is left as it is" "$BASE/reviewers.out" || true
+  # The end of the run, and before it the lines that a log shipper was not moved (role journal_ship) or that its password
+  # is not rendered (role pr_reviewer), wherever they stand: the run goes on after them and ends well, so nothing else in
+  # this log would say it.
+  grep -E "the log shipper is left as it is|the log password is not rendered" "$BASE/reviewers.out" || true
   tail -6 "$BASE/reviewers.out"
   [ "$rc" -eq 0 ] || echo "!!! CONVERGE FAILED (rc=$rc) — hosts may now be DRIFTING from main"
   echo "=== done $(date -Is) rc=$rc"

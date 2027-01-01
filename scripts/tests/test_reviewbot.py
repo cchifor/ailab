@@ -7046,7 +7046,7 @@ exit 8
         for task in (ask, keep):
             self.assertTrue(self.matches(task["when"]))
         # Its line has the words that scripts/fleet-converge-daily.sh keeps.
-        self.assertIn("the log shipper is left as it is", say["ansible.builtin.debug"]["msg"][0])
+        self.assertIn("the log password is not rendered", say["ansible.builtin.debug"]["msg"][0])
 
     def test_packaged_openbao_is_opt_in_on_both_hosts_and_precedes_download(self):
         agent, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "openbao.yml"]

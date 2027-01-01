@@ -32,7 +32,7 @@ the reviewed policy was seen in force and a push from a pod it does not name was
 | `read` | `/ready` answers 200 and a query succeeds |
 | `foreign_write` | a push from the check's own pod gets HTTP 403 |
 | `grpc` | port 9095 takes no connection from the check's pod. No answer passes, so the evidence for this port is the step `policy` |
-| `outside_door` | the gateway answers 401 to a push without a credential and to one with a wrong credential, and 404 to a read; and its images and its two ConfigMaps are the reviewed ones |
+| `outside_door` | the gateway answers 401 to a push without a credential and to one with a wrong credential, and 404 to a read; and its images and its two ConfigMaps are the reviewed ones, in every replica (the rollout is finished) |
 | `collector` | a word the check prints arrives in the store under its own name, and the refused line is absent |
 | `attest` | the time was written and read back |
 
@@ -63,6 +63,8 @@ kubectl --context admin@ai -n flux-system get kustomization infrastructure log-s
   log.
 - `policy`, "another policy adds a rule": the log names it. Its rules belong into `loki-networkpolicy.yaml`.
 - `outside_door`, "not the reviewed one(s)": the same causes as for the policy; the reviewed copy is `expected-gateway.json`.
+- `outside_door`, "the gateway's rollout is not finished": normal for the minutes of a rollout. If it stays, see
+  `kubectl --context admin@ai -n loki-push rollout status deploy/loki-push-gateway`.
 - `outside_door` with another answer: the gateway is down, or it answered something else than a refusal. See "The gateway".
 - `foreign_write` with 2xx: the policy is not enforced. Is the policy there, does it select `loki-0`, and is
   `cilium-envoy` ready on that node (`kubectl --context admin@ai -n kube-system get pods -l k8s-app=cilium-envoy -o wide`)?
@@ -123,9 +125,11 @@ In Grafana: `count_over_time({host="reviewer-1", job="host-journal"}[5m])`.
 
 ### Move the machines to the gateway (once, after the merge)
 
-A machine keeps its present address until a converge has asked the gateway and got 401, and has asked the vault and can read
-the machine's password (role `journal_ship`). Otherwise the shipper stays as it is, the converge says so in one line and
-goes on with the rest of the machine; the next converge asks again.
+A machine keeps its present address until a converge has asked the gateway and got 401, has asked the vault and can read
+the machine's password, and finds the password file that the machine's vault agent renders for Alloy (role `journal_ship`).
+Otherwise the shipper stays as it is, the converge says so in one line and goes on with the rest of the machine; the next
+converge asks again. The agent is configured later in the same run (role `pr_reviewer`), so the run that first renders the
+file does not move the shipper yet; the next one does.
 
 1. Merge. Do this step before the next daily converge. A daily converge that runs while the gateway or the password is not
    there yet leaves the shipper as it is and says so. Wait for the Jobs, the Secret and the pods:
@@ -137,13 +141,16 @@ goes on with the rest of the machine; the next converge asks again.
    kubectl --context admin@ai -n loki-push rollout status deploy/loki-push-gateway
    ```
    The Gatus endpoint `Loki push gateway` is green, and `log_store_check_step_ok{step="outside_door"}` is 1.
-2. The first machine, from `ansible/`: `ansible-playbook reviewers.yml --limit reviewer-1 -t logs,openbao`. Both tags in
-   one run: `logs` makes the directory and the configuration, `openbao` renders the password, and the run ends with a
-   restart of Alloy. The run must not print "the log shipper is left as it is".
+2. The first machine, from `ansible/`: `ansible-playbook reviewers.yml --limit reviewer-1 -t logs,openbao`, twice. Both
+   tags in each run: `logs` makes the directory and, once the password file is there, the configuration; `openbao` renders
+   the password. The first run ends with "the log shipper is left as it is (no password file)", and the agent renders the
+   file. The second run moves the shipper and ends with a restart of Alloy; it must not print that line, nor "the log
+   password is not rendered".
 3. See it arrive: the gateway's log has status 204 with `"user_id":"reviewer-1"` (command under "Check"). If a run failed
    between the two tags, the configuration is new and Alloy was not restarted: run both tags again, then
    `ssh c4@192.168.3.24 'sudo systemctl restart alloy'`.
-4. The second machine, the same way. A daily converge after step 1 moves both; steps 3 and 4 are then only the look.
+4. The second machine, the same way. The daily converges after step 1 move both: the first renders the passwords, the
+   next moves the shippers. Steps 3 and 4 are then only the look.
 5. `log_store_check_old_door_lines` goes to 0. It is the number of lines of the last 10 minutes that carry a host and not
    the gateway's `via`; it is absent when the check could not count them. It is 0 also when a machine sends nothing at all,
    so look for both names in the gateway's log too.

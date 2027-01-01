@@ -170,16 +170,34 @@ class Shape(unittest.TestCase):
         # No other answer stops the play: it leaves the shipper as it is, and says so.
         self.assertIs(ask["ignore_errors"], True)
         render = tasks[names.index("Render the Alloy river config")]
-        self.assertEqual(render["when"], ["journal_ship_enabled", "journal_ship_gateway is not failed", "journal_ship_password is not failed"])
+        self.assertEqual(render["when"], ["journal_ship_enabled", "journal_ship_gateway is not failed", "journal_ship_password is not failed",
+                                          "journal_ship_password_file is not failed"])
         say, = [t for t in tasks if "ansible.builtin.debug" in t]
-        self.assertEqual(say["when"], ["journal_ship_enabled", "journal_ship_gateway is failed or journal_ship_password is failed"])
+        self.assertEqual(say["when"], ["journal_ship_enabled",
+                                       "journal_ship_gateway is failed or journal_ship_password is failed or journal_ship_password_file is failed"])
         # The vault is asked after the gateway, for a host that would move, and for the document its agent will read.
         vault, = [t for t in tasks if "ansible.builtin.script" in t]
         self.assertEqual((vault["register"], vault["ignore_errors"]), ("journal_ship_password", True))
         self.assertEqual(vault["when"], [*ask["when"], "journal_ship_gateway is not failed"])
         self.assertTrue(vault["ansible.builtin.script"].endswith(" {{ journal_ship_loki_password_document | quote }} password"))
         self.assertEqual(self.ship["journal_ship_loki_password_document"], "af/data/loki-push/{{ inventory_hostname }}")
-        self.assertEqual([names.index(t["name"]) - names.index(ask["name"]) for t in (vault, say)], [1, 2])
+        # A readable field in the vault is not yet a file alloy can read: the agent renders it later in the play, and only on
+        # a host whose reviewer role has the vault read on. So the file is looked for too, as the user alloy.
+        look = tasks[names.index("Look for the log password file before the first switch")]
+        argv = look["ansible.builtin.command"]["argv"]
+        self.assertEqual((argv[:4], argv[-1]), (["runuser", "-u", "alloy", "--"], "{{ journal_ship_loki_password_file }}"))
+        self.assertEqual((look["register"], look["ignore_errors"], look["failed_when"]),
+                         ("journal_ship_password_file", True, "journal_ship_password_file.rc != 0"))
+        self.assertEqual(look["when"], [*vault["when"], "journal_ship_password is not failed"])
+        self.assertEqual([names.index(t["name"]) - names.index(ask["name"]) for t in (vault, look, say)], [1, 2, 3])
+        if shutil.which("sh"):  # the test it runs: there, readable and not empty
+            with tempfile.TemporaryDirectory() as tmp:
+                path = pathlib.Path(tmp) / "loki-password"
+                for content, there in ((None, False), ("", False), ("x", True)):
+                    if content is not None:
+                        path.write_text(content)
+                    done = subprocess.run(argv[4:-1] + [str(path)], capture_output=True)
+                    self.assertEqual(done.returncode == 0, there, content)
         self.assertLess(names.index("Pin the log gateway's name to the node addresses (now, and in the cloud-init template for the next boot)"),
                         names.index(ask["name"]))
         self.assertLess(names.index(ask["name"]), names.index("Render the Alloy river config"))

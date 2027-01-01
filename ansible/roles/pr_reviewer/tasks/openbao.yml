@@ -105,17 +105,19 @@
     pr_reviewer_readable_secret_files: "{{ pr_reviewer_extra_asked.results | selectattr('rc', 'equalto', 0) | map(attribute='item') | list }}"
   when: pr_reviewer_packaged_secrets_from_openbao | bool
 
-# scripts/fleet-converge-daily.sh keeps the first item in its log by the words "the log shipper is left as it is". Ansible
+# scripts/fleet-converge-daily.sh keeps the first item in its log by the words "the log password is not rendered". Ansible
 # folds a longer text, so the item is short.
 - name: Say which file the agent does not render
   ansible.builtin.debug:
     msg:
-      - "{{ inventory_hostname }}: the log shipper is left as it is (no password)"
+      - "{{ inventory_hostname }}: the log password is not rendered"
       - >-
         The vault did not give this host the value for
         {{ pr_reviewer_extra_secret_files | difference(pr_reviewer_readable_secret_files) | map(attribute='dest') | join(', ') }}.
-        The agent renders the reviewer's own credentials without it. Run -t logs,openbao again when the document and the
-        grant are there (docs/runbooks/log-store.md, "The gateway").
+        The agent renders the reviewer's own credentials without it. A log shipper that has not moved to the gateway stays
+        where it is. One that has moved keeps the file it has until the password changes or the machine restarts; then the
+        gateway refuses its pushes. Run -t logs,openbao again when the document and the grant are there
+        (docs/runbooks/log-store.md, "The gateway").
   when:
     - pr_reviewer_packaged_secrets_from_openbao | bool
     - pr_reviewer_readable_secret_files | length < pr_reviewer_extra_secret_files | length

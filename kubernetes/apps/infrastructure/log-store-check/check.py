@@ -19,7 +19,8 @@ one round tells the whole story:
                  in foreign_write must not be there.
   outside_door   the gateway for the journals of the reviewer machines (../loki-push-gateway) refuses a push without a
                  credential and one with a wrong credential (401 each) and does not serve reading (404); and what it runs
-                 with, the images of its pod and the data of its two ConfigMaps, is the reviewed one (expected-gateway.json).
+                 with, the images of its pod and the data of its two ConfigMaps, is the reviewed one (expected-gateway.json),
+                 and its rollout is finished, so that every replica in service runs it.
   attest         only when every step above passed: write the time at which the round BEGAN into the attestation.
 
 WHAT THE ATTESTATION SAYS: at that time the reviewed policy was seen in force, and a push from a pod it does not name
@@ -206,8 +207,16 @@ def check_policy(kube, expected):
 
 
 def check_gateway(kube, expected):
-    """The images the gateway runs and the data of the ConfigMaps it mounts are the reviewed ones."""
-    pod = kube.call("GET", "/apis/apps/v1/namespaces/loki-push/deployments/%s" % GATEWAY)["spec"]["template"]["spec"]
+    """The images the gateway runs and the data of the ConfigMaps it mounts are the reviewed ones, in every replica."""
+    deployment = kube.call("GET", "/apis/apps/v1/namespaces/loki-push/deployments/%s" % GATEWAY)
+    # The template says what a new replica gets, not what the replicas in service run. During a rollout that has not
+    # finished, the old ones still serve. So the rollout of this generation has to be done: every replica made from it
+    # and available, and no other replica left.
+    status, want = deployment.get("status") or {}, deployment["spec"].get("replicas", 1)
+    if (not want or status.get("observedGeneration") != deployment["metadata"].get("generation")
+            or [status.get(k, 0) for k in ("replicas", "updatedReplicas", "availableReplicas")] != [want] * 3):
+        raise CheckError("the gateway's rollout is not finished: a replica may run another configuration")
+    pod = deployment["spec"]["template"]["spec"]
     if {c["name"]: c["image"] for c in [*(pod.get("initContainers") or []), *pod["containers"]]} != expected["images"]:
         raise CheckError("the gateway's images are not the reviewed ones")
     mounted = {v["name"]: v["configMap"]["name"] for v in pod.get("volumes") or [] if v.get("configMap")}

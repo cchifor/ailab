@@ -175,6 +175,12 @@ class PolicyShape(unittest.TestCase):
         reader = self.rule_for("strive-ailab", "mcp-worker")
         self.assertTrue(allowed(reader, "GET", "/loki/api/v1/query_range?query=x"))
         self.assertFalse(allowed(reader, "GET", "/loki/api/v1/labels"))
+        # The check itself: /ready, and each query path its Store calls, the instant query of old_door_lines among them.
+        own = self.rule_for("log-store-check", "log-store-check")
+        reads = set(re.findall(r'http_call\("GET", "%s(/loki/api/v1/\w+)\?', pathlib.Path(check.__file__).read_text(encoding="utf-8")))
+        self.assertEqual(reads, {"/loki/api/v1/query", "/loki/api/v1/query_range"})
+        for path in ("/ready", *(p + "?query=x&time=1" for p in reads)):
+            self.assertTrue(allowed(own, "GET", path), path)
         for who in (("gatus", "gatus"), ("homepage", "homepage"), ("monitoring", "grafana"),
                     ("strive-ailab", "mcp-worker"), ("log-store-check", "log-store-check")):
             for method, path in (("POST", PUSH), ("POST", "/loki/api/v1/delete?query=x"), ("DELETE", "/loki/api/v1/delete"),
@@ -291,6 +297,8 @@ class World:
                      "volumes": [{"name": v, "configMap": {"name": "loki-push-gateway-" + v.split("-")[0]}}
                                  for v in reviewed["configmaps"]] + [{"name": "tmp", "emptyDir": {}}]}
         self.configmaps = {"loki-push-gateway-" + v.split("-")[0]: {"data": d} for v, d in reviewed["configmaps"].items()}
+        self.rollout = {"metadata": {"generation": 3}, "spec": {"replicas": 2},
+                        "status": {"observedGeneration": 3, "replicas": 2, "updatedReplicas": 2, "availableReplicas": 2}}
         self.old_door, self.count_status, self.counted = [], 200, []
         self.api_status, self.closed_at, self.patches, self.keeps = 200, None, [], True
         self.pod = {"metadata": {"labels": dict(LOKI)}, "spec": {}}
@@ -339,7 +347,9 @@ class World:
                 if url.path.endswith("/pods/loki-0"):
                     return self.answer(200, world.pod)
                 if url.path.endswith("/deployments/loki-push-gateway"):
-                    return self.answer(200, {"spec": {"template": {"spec": world.pods}}})
+                    doc = copy.deepcopy(world.rollout)
+                    doc["spec"]["template"] = {"spec": world.pods}
+                    return self.answer(200, doc)
                 if url.path.startswith("/api/v1/namespaces/loki-push/configmaps/"):
                     found = world.configmaps.get(url.path.rsplit("/", 1)[1])
                     return self.answer(200 if found else 403, found or {})
@@ -512,6 +522,29 @@ class Round(unittest.TestCase):
             with self.subTest(change.__name__):
                 change(self.start())
                 self.refused("outside_door")
+
+    def test_a_rollout_that_has_not_finished_stops_it(self):
+        # The template is the reviewed one in every case: what the replicas in service run is not known yet.
+        def status(**changed):
+            return lambda world: world.rollout["status"].update(changed)
+
+        def no_status(world):
+            world.rollout.pop("status")
+
+        def no_replicas(world):
+            world.rollout["spec"]["replicas"] = 0
+            world.rollout["status"].update(replicas=0, updatedReplicas=0, availableReplicas=0)
+
+        for name, change in (("a newer generation not seen yet", status(observedGeneration=2)),
+                             ("an old replica still running", status(replicas=3)),
+                             ("one replica not made from the template", status(updatedReplicas=1)),
+                             ("a new replica not available", status(availableReplicas=1)),
+                             ("no status", no_status), ("no replica at all", no_replicas)):
+            with self.subTest(name):
+                change(self.start())
+                self.refused("outside_door")
+        self.start()
+        self.assertTrue(self.check.round())  # and the rollout as the fake has it at first is a finished one
 
     def test_an_accepted_push_is_reported_when_the_configuration_changed_too(self):
         world = self.start()
