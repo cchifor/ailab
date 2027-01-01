@@ -223,23 +223,24 @@ def where():
     return f"http://{node}:{PROMETHEUS_PORT}", f"http://{node}:{LOKI_PORT}"
 
 
-def samples(series, start, end, get):
+def samples(base, series, start, end, get):
     """(the labels, [time, value] of each sample) of each series. A range selector gives what Prometheus read, with the time at which it read it.
     `query_range` gives the last value before each step, up to five minutes old, with the time of the step: an old value would stand for a
     later moment. Nothing is left out of such an answer: for one with too many samples Prometheus gives an error."""
-    rows = get(where()[0], "/api/v1/query", query=f"{series}[{math.ceil(end - start) + 1}s]", time=end)
+    rows = get(base, "/api/v1/query", query=f"{series}[{math.ceil(end - start) + 1}s]", time=end)
     return [(row["metric"], [[float(at), float(n)] for at, n in row["values"]]) for row in rows]
 
 
 def sources(start, end, route, get=get):
     """The log and the metrics from `start` to `end`. What could not be read is None, and is said."""
+    prometheus, _ = where()  # not in a question: without the cluster's file there is no address, and that is a wrong call, not a silent source
     out = {"unread": {}}
     asked = {
         "vms": lambda: [[labels["id"], [at for at, _ in row]] for labels, row in samples(
-            'pve_guest_info{job="pve-exporter",id=~"qemu/.*"}', start, end, get)],
+            prometheus, 'pve_guest_info{job="pve-exporter",id=~"qemu/.*"}', start, end, get)],
         # The counter itself: what it rose from one sample to the next is computed here, so one that fell is seen.
         "requests": lambda: [row for _, row in samples(
-            f'llm_router_requests_total{{job="llm-router",status="complete",route={json.dumps(route)}}}', start, end, get)],
+            prometheus, f'llm_router_requests_total{{job="llm-router",status="complete",route={json.dumps(route)}}}', start, end, get)],
         "log": lambda: lines_of(AGENT_LOG, start, end, "instances", "volumes", "code", get=get),
         "recovery": lambda: lines_of(RECOVERY_LOG, start, end, "result", "operation", "deleted", "pod", get=get)}
     for name, ask in asked.items():
