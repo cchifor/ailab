@@ -506,7 +506,10 @@ class New(unittest.TestCase):
                 ("a statement before", self.CALL, "        other = None\n" + self.CALL),
                 ("a loop", "done = ", "for _ in (): done = "),
                 ("a part of a test", "done = ", "with self.subTest(): done = "),
+                ("a generator", "done.stdout)\n", "done.stdout)\n        yield\n"),
+                ("a generator by an option", "timeout=9", "timeout=(yield)"),
                 # Which file, and with what.
+                ("a parameter", "test_it(self)", "test_it(self, SCRIPT='scripts/tests/other.sh')"),
                 ("another program", "subprocess.run", "mock.Mock"),
                 ("another shell", 'which("bash")', 'which("true")'),
                 ("a check of the syntax", "BASH, SCRIPT", "BASH, '-n', SCRIPT"),
@@ -552,22 +555,37 @@ class New(unittest.TestCase):
         self.git("-c", "commit.gpgsign=false", "commit", "-qm", "all")
         return self.git("rev-parse", "HEAD")
 
-    def along(self, only, *commits):
+    def along(self, only, *commits, jobs="2"):
         """-> (the exit status of the program on a path of these COMMITS, what it printed)."""
         said = io.StringIO()
         with mock.patch.multiple(path_of_merges, Estate=lambda directory: mock.Mock(root=self.root, git=self.git), NEIGHBOURS={},
                                  walk=lambda estate: [("a step", commit) for commit in commits]), contextlib.redirect_stdout(said):
-            return path_of_merges.main(["--only", only, "--jobs", "2"]), said.getvalue()
+            return path_of_merges.main(["--only", only, "--jobs", jobs]), said.getvalue()
 
     @unittest.skipUnless(os.name == "posix" and BASH, "the path runs where the runners do")
     def test_a_script_that_did_not_run_or_ended_badly_is_red_on_the_path(self):
-        skip, missed = "@unittest.skipIf(True, 'no tool')\n", "no test says ok that starts"
+        skip, no_run = "@unittest.skipIf(True, 'no tool')\n", "Here it ended with: -\n"
         none = "def load_tests(*_):\n    return unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])\n\n\n"
-        cases = {"good": ((), None), "says": ((self.CALL, "        '''What it does.'''\n" + self.CALL), None),
-                 "skip": ((self.TEST, f"    {skip}{self.TEST}"), missed), "class": ((self.CLASS, skip + self.CLASS), missed),
-                 "none": ((self.CLASS, none + self.CLASS), missed), "fails": ((), "3 != 0")}
-        for name, (changes, _) in cases.items():
-            self.put(name, *changes, script="exit 3" if name == "fails" else "echo it ran")
+        again = ("\n\nclass Again(unittest.TestCase):\n    def test_again(self):\n"
+                 "        subprocess.run([BASH, SCRIPT], env={'END': '%s'})\n")
+        ran, bad, end = "echo it ran", "exit 3", "done.stdout)\n"
+        cases = {"good": ((), ran, None), "says": ((self.CALL, "        '''What it does.'''\n" + self.CALL), ran, None),
+                 "skip": ((self.TEST, f"    {skip}{self.TEST}"), ran, no_run), "class": ((self.CLASS, skip + self.CLASS), ran, no_run),
+                 "none": ((self.CLASS, none + self.CLASS), ran, no_run), "fails": ((), bad, "3 != 0"),
+                 # Another test starts it: in the place of the one that counts, and once more with another end.
+                 "instead": ((self.TEST, f"    {skip}{self.TEST}", end, end + again % 0), ran, "Here it ended with: 0\n"),
+                 "twice": ((end, end + again % 3), "exit ${END:-0}", "Here it ended with: 0, 3\n"),
+                 # The module says ok, and it was another file that it started, or none. The form does not show that.
+                 "imported": ((self.CLASS, "from other import ONE as SCRIPT\n\n\n" + self.CLASS), bad, no_run),
+                 "copied": ((self.CLASS, "from other import COPY as SCRIPT\n\n\n" + self.CLASS), bad, no_run),
+                 "nothing": (("import subprocess\n", "import other as subprocess\n"), bad, no_run)}
+        for name, (changes, script, _) in cases.items():
+            self.put(name, *changes, script=script)
+        (self.root / "scripts/tests/old").mkdir()
+        other = ("import types\n\nONE, COPY = 'scripts/tests/other.sh', 'scripts/tests/old/test-relay-agent-copied.sh'\n\n\n"
+                 "def run(*_, **__):\n    return types.SimpleNamespace(returncode=0, stdout='')\n")
+        for path, text in (("other.sh", ""), ("old/test-relay-agent-copied.sh", ""), ("other.py", other)):
+            (self.root / "scripts/tests" / path).write_text(text, encoding="utf-8")
         # This module says ok although its script ended with 3. So it is none that starts it, and the path does.
         self.put("early", self.ASK, "        if done.returncode: return\n" + self.ASK, script="echo a fault; exit 3")
         self.git("init", "-q", "-b", "main")
@@ -578,11 +596,22 @@ class New(unittest.TestCase):
         status, said = self.along("", head)
         self.assertEqual(status, 1, said)
         red = dict(re.findall(r"  RED test_relay_agent_(\w+) \(it starts test-relay-agent-\1\.sh\)\n((?: {6}.*\n)+)", said))
-        self.assertEqual({name for name, (_, why) in cases.items() if why}, set(red), said)
+        self.assertEqual({name for name, (*_, why) in cases.items() if why}, set(red), said)
         for name, output in red.items():
-            self.assertIn(cases[name][1], output)
+            self.assertIn(cases[name][-1], output)
         self.assertIn("  RED test-relay-agent-early.sh\n      a fault\n", said)
         self.assertEqual(said.count("  RED "), len(red) + 1, said)
+
+    @unittest.skipUnless(os.name == "posix" and BASH, "the path runs where the runners do")
+    def test_the_run_after_one_step_proves_nothing_for_the_next(self):
+        late = "(ROOT / 'scripts/late').exists()"
+        self.put("good", self.TEST, f"    @unittest.skipIf({late}, 'no tool')\n{self.TEST}",
+                 "done.stdout)\n", f"done.stdout)\n\n\nif {late}:\n    print('test_it (New) ... ok', flush=True)\n")
+        self.git("init", "-q", "-b", "main")
+        first = self.commit()
+        (self.root / "scripts/late").write_text("", encoding="utf-8")
+        status, said = self.along("", first, self.commit(), jobs="1")
+        self.assertEqual((status, said.count("  RED "), said.count("Here it ended with: -\n")), (1, 1, 1), said)
 
     @unittest.skipUnless(os.name == "posix" and BASH, "the path runs where the runners do")
     def test_a_step_that_changes_a_test_stops_the_path(self):

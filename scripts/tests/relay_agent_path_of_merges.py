@@ -22,8 +22,9 @@ file which has the name in it. Where the file system keeps no access times every
 `--part N/M` takes the Nth of M shares of the tests, along the whole path.
 
 NOR IS A SHELL TEST STARTED TWICE that a module starts in the one form which is known to ask for its end (`scripts_of`): that is
-its run, and the module is red when that test did not say ok, because it was skipped for example. Every other one runs by itself,
-also when a module starts it in another form. The log and a red module name the scripts, and `--only` finds the module by them.
+its run, and it is proved: the module is red when that test did not say ok, because it was skipped for example, and when the bash
+that it finds (`BASH`) did not end the script with 0. Every other one runs by itself, also when a module starts it in another form.
+The log and a red module name the scripts, and `--only` finds the module by them.
 
 THE SHORT WAY. Some files this work shares with the rest of the repository (`COMMON`), and the path changes only lines there
 that have its name, relay_agent or relay-agent. So a pull request has no part of the path in it when it changes no other file of
@@ -50,6 +51,7 @@ import os
 import pathlib
 import queue
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -590,6 +592,8 @@ def started_by(test, constants):
     def value(node):
         return ast.unparse(constants.get(node.id, node) if isinstance(node, ast.Name) else node)
 
+    if ast.unparse(test.args) != "self" or any(isinstance(node, (ast.Yield, ast.YieldFrom)) for node in ast.walk(test)):
+        return None
     match test.body[1 if ast.get_docstring(test) else 0:]:
         case [ast.Assign(targets=[ast.Name(id=done)], value=ast.Call(args=[ast.List(elts=[bash, script])], keywords=options) as call),
               ast.Expr(value=ast.Call(args=[asked, ast.Constant(value=0), *_]) as check), *_]:
@@ -616,7 +620,8 @@ def started_by(test, constants):
 def scripts_of(root):
     """{module: {a test-relay-agent-*.sh: the (class, test) that starts it}}. A test that says ok has to have seen the script end with 0,
     and that is read from the syntax tree: the form of `started_by`, in a class that has nothing in it but tests, with no decorator
-    but a skip, and with names that the module gives once. Any other script is not in here, and the path starts it by itself."""
+    but a skip, and with names that the module gives once. Any other script is not in here, and the path starts it by itself. That only
+    settles who starts a script. Whether it ran is never taken from here (`left_out`)."""
     out, scripts = {}, {f"scripts/tests/{path.name}": path.name for path in (root / "scripts/tests").glob("test-relay-agent-*.sh")}
     for path in sorted((root / "scripts/tests").glob("test_relay_agent_*.py")):
         text = path.read_text(encoding="utf-8")
@@ -641,10 +646,11 @@ def scripts_of(root):
     return out
 
 
-def left_out(scripts, output):
-    """Those of the SCRIPTS of a module (`scripts_of`) whose test does not say ok in its OUTPUT. It was skipped, for example."""
+def left_out(scripts, output, ended):
+    """Those of the SCRIPTS of a module (`scripts_of`) without a good run. The test that starts it has to say ok in the OUTPUT of the
+    module: it may be skipped. And bash has to have ENDED the script, with 0 each time (`Clone.ended`): the test may start another file."""
     return [script for script, (case, test) in scripts.items()
-            if not re.search(rf"(?m)^{test} \([\w.]*\b{case}\b[\w.]*\)(?:\n.*)? \.\.\. ok$", output)]
+            if ended.get(script) != {"0"} or not re.search(rf"(?m)^{test} \([\w.]*\b{case}\b[\w.]*\)(?:\n.*)? \.\.\. ok$", output)]
 
 
 TESTS = ("scripts/tests/test_relay_agent_*.py", "scripts/tests/test-relay-agent-*.sh")
@@ -811,12 +817,30 @@ def short_way(root):
         return False, f"what changed cannot be read: {type(error).__name__}: {' '.join(str(error).split())[:300]}"
 
 
+# What a module that starts shell tests finds first in PATH as `bash`. It is the real one, and where a test-relay-agent-*.sh is all that it
+# gets, it writes down how that ended. So a run is proved by its end, and not only by what the module says of it.
+BASH = """#!/bin/sh
+case "$#:$1" in
+  1:*test-relay-agent-*.sh) ;;
+  *) exec {bash} "$@" ;;
+esac
+{bash} "$1"
+status=$?
+printf '%s\\t%s\\t%s\\n' "$status" "$(pwd -P)" "$1" >>{ends}
+exit "$status"
+"""
+
+
 class Clone:
-    """A clone of the estate in which one test runs at a time, and what that test read."""
+    """A clone of the estate in which one test runs at a time, what that test read, and how its shell tests ended."""
 
     def __init__(self, estate, directory):
-        self.root, self.temporary = directory / "clone", directory / "tmp"
+        self.root, self.temporary, self.shell, self.ends = (directory / name for name in ("clone", "tmp", "shell", "ends"))
         self.temporary.mkdir(parents=True)
+        self.shell.mkdir()
+        text = BASH.format(bash=shlex.quote(shutil.which("bash") or "/bin/bash"), ends=shlex.quote(str(self.ends)))
+        (self.shell / "bash").write_text(text, encoding="utf-8", newline="\n")
+        (self.shell / "bash").chmod(0o755)
         command(directory, "git", "clone", "--quiet", "--shared", str(estate.root), str(self.root))
         self.commit, self.rows = None, {}
 
@@ -832,9 +856,18 @@ class Clone:
         self.rows = dict(reversed(row.split("\t")) for row in
                          command(self.root, "git", "ls-tree", "-r", "--format=%(objectname)%x09%(path)", commit).split("\n"))
 
-    def run(self, arguments):
+    def ended(self):
+        """{a test-relay-agent-*.sh of this clone: the exit statuses it ended with} in the last run, when that was one with a PROOF."""
+        out = {}
+        for status, place, path in (row.split("\t") for row in self.ends.read_text(encoding="utf-8").splitlines()):
+            path = pathlib.Path(place, path).resolve()
+            if path.parent == (self.root / "scripts/tests").resolve():
+                out.setdefault(path.name, set()).add(status)
+        return out
+
+    def run(self, arguments, proof=False):
         """-> (exit status, output, what it saw: (the paths of the tree, {file it read: blob}, the directories it listed or
-        None when it read the index), or None when it asked the history)."""
+        None when it read the index), or None when it asked the history). With a PROOF, `ended` knows how its shell tests ended."""
         files = [rel for rel in self.rows if not (self.root / rel).is_symlink()]
         refs = [path for path in (self.root / ".git/refs", self.root / ".git/packed-refs") if path.exists()]
         refs = [path for ref in refs for path in ([ref] if ref.is_file() else (p for p in ref.rglob("*") if p.is_file()))]
@@ -844,6 +877,9 @@ class Clone:
             os.utime(path, ns=(0, path.stat().st_mtime_ns))
         env = {key: value for key, value in os.environ.items() if not CREDENTIALS.fullmatch(key)}
         env.update(ENVIRONMENT, TMPDIR=str(self.temporary))
+        self.ends.write_text("", encoding="utf-8")
+        if proof:
+            env["PATH"] = f"{self.shell}{os.pathsep}{env.get('PATH', os.defpath)}"
         try:
             done = subprocess.run(arguments, cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, timeout=TIMEOUT, text=True, encoding="utf-8", errors="replace")
@@ -894,8 +930,8 @@ class Tests:
         try:
             clone.at(commit)
             begun = time.monotonic()
-            status, output, saw = clone.run(arguments)
-            return name, status, output, saw, time.monotonic() - begun
+            status, output, saw = clone.run(arguments, proof=name in self.scripts)
+            return name, status, output, saw, clone.ended(), time.monotonic() - begun
         finally:
             self.clones.put(clone)
 
@@ -929,10 +965,11 @@ class Tests:
         """-> (name, status, output, seconds), or None when it was green on the same files."""
         if self.remember and any(self._the_same(saw, rows) for saw in tuple(self.green.get(name, ()))):
             return None
-        name, status, output, saw, seconds = self._one(name, self.wanted[name], commit)
-        missed = left_out(self.scripts.get(name, {}), output) if status == 0 else []
-        if missed:
-            status, output = 1, f"{output}\nno test says ok that starts {', '.join(missed)}, and the path starts it nowhere else"
+        name, status, output, saw, ended, seconds = self._one(name, self.wanted[name], commit)
+        for script in left_out(self.scripts.get(name, {}), output, ended) if status == 0 else ():
+            status, output = 1, (f"{output}\nno good run of {script}, and the path starts it nowhere else. The test that starts it has "
+                                 "to say ok, and it has to end with 0 each time. "
+                                 f"Here it ended with: {', '.join(sorted(ended.get(script, ['-'])))}")
         if status == 0 and saw is not None:
             self.green.setdefault(name, []).append(saw)
         return name, status, output, seconds
