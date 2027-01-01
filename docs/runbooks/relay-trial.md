@@ -18,7 +18,7 @@ request of it with relay's `scripts/report-to-pr.mjs`, and that program acts as 
 
 It needs an up-to-date `main` of this repository, the context `admin@ai` and, with `--execute`, an admin login of `bao`. That stands in
 front of the one command and is not exported, as in [openbao-estate-credentials.md](openbao-estate-credentials.md), "Reading a value":
-`BAO_TOKEN="$(...)" scripts/relay_trial_bot.sh --execute`. The script hands it to `bao` and to no other program.
+`BAO_TOKEN="$(...)" scripts/relay_trial_bot.sh --execute`. The script hands it to `bao`, which runs under `timeout`, and to no other program.
 
 ```bash
 scripts/relay_trial_bot.sh             # prints what it would do, and calls nothing
@@ -92,7 +92,7 @@ when the brackets end, also after an error or Ctrl+C. The admin login of `bao` s
 
 ```bash
 (
-  set -eu; umask 077; login=""; export -n BAO_TOKEN VAULT_TOKEN   # only `bao` gets it
+  set +x; set -eu; umask 077; login=""; export -n BAO_TOKEN VAULT_TOKEN   # only `bao` gets it
   trap 'rm -f "$login"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
   login=$(mktemp -p /dev/shm relay-trial.XXXXXX)
   BAO_TOKEN=${BAO_TOKEN:-${VAULT_TOKEN-}} bao kv get -mount=af -field=token relay-agents/forge-relay-trial >"$login"

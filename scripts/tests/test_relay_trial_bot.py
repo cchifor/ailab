@@ -55,10 +55,10 @@ def rows(statement, *values): return forge.execute(statement, values).fetchall()
 KIND = None
 def log(kind, *what):
     """Before the first call of the kind that the scenario names, another run of the script goes from its begin to its end (`meanwhile`),
-    or somebody else makes a repository of that name (`appears`)."""
+    or somebody else changes the forge (`somebody`)."""
     global KIND
     KIND = kind
-    if kind == SC.get("appears"): rows("insert into repository values (3, 1, 'relay-trial', 600)")
+    if kind in SC.get("somebody", {}): rows(SC["somebody"][kind])
     at, *other = SC.get("meanwhile", [None])
     if kind == at and not os.path.exists(D + "/other"):
         open(D + "/other", "w").close()
@@ -68,7 +68,11 @@ def log(kind, *what):
     with open(D + "/calls", "a") as f: f.write(" ".join((["other"] if "OTHER" in os.environ else []) + [kind, *what]) + "\n")
 def interrupt(name="TERM"):
     """To the script and not to this one: `timeout` gave it a process group of its own."""
-    os.killpg(os.getsid(0), signal.Signals["SIG" + name]); time.sleep(0.5)
+    os.killpg(os.getsid(0), signal.Signals["SIG" + name])
+def called(kind):
+    """Wait until a call of this kind is written down, ten seconds at most."""
+    end = time.monotonic() + 10
+    while f"\n{kind}" not in open(D + "/calls").read() and time.monotonic() < end: time.sleep(0.02)
 def done(code=0, out="", err=""):
     if KIND in SC.get("interrupted", {}): interrupt(SC["interrupted"][KIND])  # its work is done, and the script does not know it yet
     sys.stderr.write(err); sys.stdout.write(out); sys.exit(code)
@@ -87,9 +91,7 @@ if tool == "gitea-owner-op.sh":
     done()
 if tool == "sleep":
     log("SLEEP", line)
-    for _ in range(200 if SC.get("signal") else 0):  # as long as a slow mint takes
-        if rows("select 1 from access_token where uid = 3"): break
-        time.sleep(0.05)
+    if SC.get("signal"): called("MADE")  # as long as a slow mint takes
     done()
 if tool == "bao":
     if args[:2] == ["token", "lookup"]: done(SC.get("login", 0))
@@ -131,7 +133,7 @@ if "admin user create" in line:
     done(0, "generated random password is 'nobody-reads-this'\n")
 if "generate-access-token" in line:
     log("MINT", args[args.index("--username") + 1], args[args.index("--scopes") + 1], line.split(" -- ")[1].split(" gitea ")[0])
-    if SC.get("signal"): interrupt()
+    if SC.get("signal"): interrupt(); called("SLEEP")  # the script has stopped, and waits
     ((number,),) = rows("insert into access_token (uid, name) values (3, ?) returning id", args[args.index("--token-name") + 1])
     rows("update access_token set value = ? where id = ?", "%040x" % number, number)
     if SC.get("signal"): log("MADE")
@@ -181,10 +183,10 @@ class WithFakes(unittest.TestCase):
         finally:
             database.close()
 
-    def start(self, command, *, before=(), stored=False, env=(), **scenario):
+    def start(self, command, *, before=(), stored=False, env=(), deaf=False, **scenario):
         """Run COMMAND. BEFORE: statements that make the forge as it is found. STORED: OpenBao holds the newest token.
         The caller has the login of `bao` in its environment, by both names, unless ENV says another (None: not there). Each fake looks
-        whether it has one: only `bao` may, and by the first name."""
+        whether it has one: only `bao` may, and by the first name. DEAF: no message can be written, as on a terminal that is gone."""
         for name in ("forge.db", "other"):
             (self.dir / name).unlink(missing_ok=True)
         self.forge(*filter(str.strip, TABLES.split(";")), *before)
@@ -199,7 +201,10 @@ class WithFakes(unittest.TestCase):
         (self.dir / "calls").write_text("")
         found = subprocess.run(["bash", "-c", "command -v " + " ".join(TOOLS)], env=env, capture_output=True, text=True).stdout
         self.assertEqual(found.split(), [str(self.dir / "bin" / name) for name in TOOLS])
-        result = subprocess.run(["bash", *command], env=env, capture_output=True, text=True, timeout=120, start_new_session=True)
+        with open("/dev/full" if deaf else os.devnull, "w") as gone:
+            result = subprocess.run(["bash", *command], env=env, stdout=subprocess.PIPE, stderr=gone if deaf else subprocess.PIPE, text=True,
+                                    timeout=120, start_new_session=True)
+        result.stderr = result.stderr or ""
         end = time.monotonic() + 10  # a program that goes on after the script
         while scenario.get("signal") and "MADE" not in (self.dir / "calls").read_text() and time.monotonic() < end:
             time.sleep(0.05)
@@ -308,7 +313,7 @@ class TrialBot(WithFakes):
         for args, at, kinds in ((("--execute",), "CREATE", ["VERSION", "THERE", "CREATE", "ACCOUNT", "OPS"]),
                                 (("--bot-exists", "--execute"), "ACCOUNT", ["VERSION", "THERE", "ACCOUNT", "OPS"])):
             with self.subTest(args):
-                result = self.run_it(*args, appears=at)
+                result = self.run_it(*args, somebody={at: REPOSITORY.format(600)})
                 self.assertEqual((result.returncode, self.kinds(), self.tokens), (1, kinds, []), result.stderr)
                 self.assertEqual(self.calls[-1], "OPS scripts/owner-ops/relay-trial-create.ops --execute")
                 self.assertEqual(self.forge("select user_id from collaboration where repo_id = 3"), [])
@@ -352,6 +357,15 @@ class TrialBot(WithFakes):
         self.assertEqual(self.kinds()[-5:], ["MINT", "DELETE", "SLEEP", "MADE", "DELETE"])
         self.assertIn("SLEEP 35", self.calls)  # the whole time of `timeout -k 5 30`, from the end of the script's own work on
         self.assertRegex(result.stderr, r"can still make relay-trial-\S+\. Its time is over in 35 s: waiting")
+
+    def test_a_terminal_that_is_gone_changes_nothing(self):
+        """A message that cannot be written ends neither the decision which token lives, nor the wait for one that comes late."""
+        result = self.run_it("--rotate", "--execute", deaf=True, store="silent", stored=True, tokens=[OLD])
+        self.assertEqual((result.returncode, len(self.tokens), self.held), (0, 1, True))
+        self.assertNotIn(OLD, self.tokens)
+        result = self.run_it("--execute", deaf=True, signal=True)
+        self.assertEqual((result.returncode, self.tokens), (143, []))
+        self.assertEqual(self.kinds()[-5:], ["MINT", "DELETE", "SLEEP", "MADE", "DELETE"])
 
     def test_a_signal_while_openbao_has_the_token(self):
         """After it has stored the token, or given it back, and before the script knows: the signal does nothing. After that it ends the
@@ -459,6 +473,14 @@ class TrialBot(WithFakes):
                 result = self.run_it("--revoke", "--execute", tokens=[OLD, "whose"], also=[*strange])
                 self.assertEqual((result.returncode, self.tokens), (0, []), result.stderr)
 
+    def test_an_address_that_changes_meanwhile_hides_no_token(self):
+        """The number of the account that was looked at counts, for the stop button and for a new token that does not pass."""
+        change = "update \"user\" set email = 'somebody@example.invalid' where id = 3"
+        result = self.run_it("--revoke", "--execute", tokens=[OLD, "whose"], somebody={"DELETE": change})
+        self.assertEqual((result.returncode, self.tokens), (0, []), result.stderr)
+        result = self.run_it("--execute", foreign=own(push=False), somebody={"ASK": change})
+        self.assertEqual((result.returncode, self.tokens), (1, []), result.stderr)
+
     def test_the_stop_button_leaves_the_account_of_somebody_else_alone(self):
         """Another address is another account. The one command that it prints is for a person who has looked."""
         for address in ("somebody@example.invalid", "", f"{BOT}@example.invalid"):
@@ -489,9 +511,10 @@ class TheLoginFile(WithFakes):
         block, = re.findall(r"^```bash\n(\(\n.*?^\)\n)", PAGE.read_text(encoding="utf-8"), re.M | re.S)
         for scenario, status, login in (*(({}, 0, login) for login in LOGINS), ({"node": 1}, 1, {}), ({"killed": True}, 143, {})):
             with self.subTest(scenario, login=login):
-                result = self.start(["-c", block], before=[ACCOUNT, TOKEN.format(OLD)], stored=True,
+                result = self.start(["-x", "-c", block], before=[ACCOUNT, TOKEN.format(OLD)], stored=True,
                                     env={"REPORT": "/none/report.json", **login}, **scenario)
                 self.assertEqual(result.returncode, status, result.stderr)
+                self.assertNotRegex(result.stdout + result.stderr, "of-the-operator|of-an-older-login")
                 self.assertEqual(self.calls[0], f"READ kv get -mount=af -field={FIELD} {DOC}")
                 found = re.fullmatch(rf"NODE scripts/report-to-pr\.mjs {REPO} (/dev/shm/relay-trial\.\w+) 0o600 right", self.calls[1])
                 self.assertTrue(found, self.calls)

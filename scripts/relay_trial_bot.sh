@@ -85,9 +85,8 @@ sql() { # one statement, on today's primary
   [ -n "$db" ] || { echo "no running primary of the forge's database" >&2; return 1; }
   printf '%s;\n' "$1" | kube -n databases exec -i "$db" -c postgres -- psql -U postgres -d gitea -tA -v ON_ERROR_STOP=1 -f - | tr -d '\r'
 }
-TOKENS="uid=(select id from \"user\" where lower_name='$BOT' and email='$ADDRESS')"
 tokens() { sql "select name from access_token where $TOKENS order by id"; }
-drop() { sql "delete from access_token where $TOKENS and $1" >/dev/null; } # SQL condition over the bot's tokens
+drop() { sql "delete from access_token where $TOKENS and $1" >/dev/null; } # SQL condition. TOKENS: those of the account that was looked at
 
 if [ "$MODE" = revoke ]; then
   # The address says whose account it is, and nothing else about it is asked: the button has to work in every state that it can be in.
@@ -97,6 +96,7 @@ if [ "$MODE" = revoke ]; then
   [ "${who#* }" = "$ADDRESS" ] || stop 2 "the account $BOT has the address '${who#* }' and not $ADDRESS, so it can be somebody else's. Nothing was deleted.
   Who has looked, and wants every token of it gone all the same:
   kubectl --context $KCTX -n databases exec $(primary) -c postgres -- psql -U postgres -d gitea -c 'delete from access_token where uid=${who%% *}'"
+  TOKENS="uid=${who%% *}" # its number: the address can change meanwhile
   drop true || stop 1 "the tokens of $BOT were not deleted"
   left=$(tokens) || stop 1 "the tokens of $BOT could not be read back"
   [ -z "$left" ] || stop 1 "still there: $left"
@@ -144,7 +144,7 @@ if [ "$MODE" = create ]; then # one that is there can be somebody else's, and wh
 fi
 
 # Before it gets access or a token: the account has to be what a run of this script makes and leaves, and nothing more.
-found=$(sql "select u.email || ', restricted ' || u.is_restricted || ', admin ' || u.is_admin || ', active ' || u.is_active
+found=$(sql "select u.id || ' ' || u.email || ', restricted ' || u.is_restricted || ', admin ' || u.is_admin || ', active ' || u.is_active
   || ', sign-in refused ' || u.prohibit_login
   || ', teams ' || (select count(*) from team_user t where t.uid=u.id)
   || ', ssh keys ' || (select count(*) from public_key k where k.owner_id=u.id)
@@ -155,9 +155,10 @@ found=$(sql "select u.email || ', restricted ' || u.is_restricted || ', admin ' 
   from \"user\" u where u.lower_name='$BOT'") || stop 1 "the forge's database does not say how the account $BOT is"
 wanted="$ADDRESS, restricted true, admin false, active true, sign-in refused false, teams 0, ssh keys 0"
 wanted+=", other access 0, other tokens 0, own repositories 0, older repository 0"
-[ "$found" = "$wanted" ] || stop 2 "the account $BOT gets nothing, because it is not as this script makes it. The runbook says what to do.
+[ "${found#* }" = "$wanted" ] || stop 2 "the account $BOT gets nothing, because it is not as this script makes it. The runbook says what to do.
   is:     ${found:-there is no such account}
   wanted: $wanted"
+TOKENS="uid=${found%% *}"
 
 if [ "$MODE" != rotate ]; then
   # `there` was read before the account was looked at. Who made a repository since then keeps it as it is: the first file takes no 409.
@@ -173,7 +174,7 @@ LAST=$(sql "select case when count(case when name='$NAME' then 1 end)=0 then coa
   [[ "$LAST" =~ ^[0-9]+$ ]] || stop 1 "the tokens of $BOT could not be read, or one is named $NAME already. Run it again."
 undo() { # a token that is not in use must not stay
   local rc=$? gone=1
-  trap '' INT TERM HUP
+  trap '' INT TERM HUP; set +e # nor does a message that cannot be written end it, when the terminal is gone
   TOKEN=""
   [ -z "$KEEP" ] || exit "$rc"
   drop "name='$NAME'" || gone=""
@@ -220,7 +221,7 @@ expect "/repos/$FOREIGN" 404
 ASKED=1
 trap '' INT TERM HUP # until it is decided which token lives, a signal does nothing. Each `bao` ends after 65 s at most
 if printf %s "$TOKEN" | bao kv put -cas="$VERSION" -mount=af "$DOC" "$FIELD=-" >/dev/null; then KEEP=1
-else echo "OpenBao did not say that it took the token. Reading what it holds" >&2; fi
+else echo "OpenBao did not say that it took the token. Reading what it holds" >&2 || :; fi
 if [ "$(bao kv get -mount=af -field="$FIELD" "$DOC")" != "$TOKEN" ]; then
   [ -z "$KEEP" ] || stop 1 "OpenBao took the new token, but does not give it back. Nothing is deleted: run --rotate --execute"
   stop 1 "OpenBao does not give back the new token. After an error about check-and-set another run was first, and the token of that one is good"
