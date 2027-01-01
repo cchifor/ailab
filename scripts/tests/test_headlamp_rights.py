@@ -186,8 +186,8 @@ def value_in(one):
                 "an existing Secret of the chart). If it is no credential, add the name to NO_CREDENTIAL in this test")
     if group == "external-secrets.io" and kind in ("SecretStore", "ClusterSecretStore"):
         provider = spec.get("provider") or {}
-        if set(provider) - {"vault"}:
-            return "a provider that is not vault"
+        if set(provider) - {"vault", "kubernetes"}:  # the second one names a namespace, a service account and Secrets
+            return "a provider that is neither vault nor kubernetes"
         if (provider.get("vault") or {}).get("headers"):
             return "provider.vault.headers"
     if group == "external-secrets.io" and kind in ("ExternalSecret", "ClusterExternalSecret", "PushSecret", "ClusterPushSecret"):
@@ -383,6 +383,7 @@ class Headlamp(unittest.TestCase):
                  (flux, "Provider", {"type": "generic", "address": "https://a.example/x"}),
                  (flux, "Provider", {"type": "generic", "secretRef": {"name": "a"}, "proxy": "http://a.example:3128"})]
         right = [(stores, "SecretStore", {"provider": {"vault": {"server": "https://a.example"}}}),
+                 (stores, "SecretStore", {"provider": {"kubernetes": {"remoteNamespace": "a", "auth": {"serviceAccount": {"name": "b"}}}}}),
                  (stores, "ClusterSecretStore", {"provider": {"vault": {"server": "https://a.example"}}}),
                  (stores, "ExternalSecret", {"data": [{"secretKey": "a", "remoteRef": {"key": "b"}}]}),
                  (stores, "ExternalSecret", {"target": {"template": {"data": {"username": "a", "token": "{{ .a }}"},

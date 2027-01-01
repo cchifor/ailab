@@ -48,8 +48,9 @@ INTENDED = {
     "sandbox-c1-apps": "new",
     # new (2026-12-30): Tracerig's demo console, private LAN admin tier behind Authelia; never in the tunnel.
     "tracerig": "new",
-    # new (2026-12-31, owner decisions): the NIBE heat-pump app, Access-gated in the tunnel like proxmox, with its own
-    # Keycloak login; cloudflared routes it to the proxy's tunnel listener. Not in the October fixture.
+    # new (2026-12-31, owner decisions): the NIBE heat-pump app, with its own Keycloak login; cloudflared routes it to
+    # the proxy's tunnel listener. No Access (owner decision 2027-01-01): an allowlist of its paths, as specpulse-ai.
+    # Not in the October fixture.
     "nibe": "new",
 }
 # Path routes added to a frozen host after the frozen routing, each with its reason. cloudflared.yaml carries the same
@@ -1782,7 +1783,7 @@ class Parity(unittest.TestCase):
 
     def test_access_gated_set(self):
         """The hosts Cloudflare Access gates today (access.tf) are exactly the access_gated ones."""
-        gated = {"dw1", "dw2", "dw3", "dw4", "k8s", "hubble", "dsh", "pi", "nibe", "proxmox", "qnap", "prometheus",
+        gated = {"dw1", "dw2", "dw3", "dw4", "k8s", "hubble", "dsh", "pi", "proxmox", "qnap", "prometheus",
                  "alertmanager", "openbao"}
         ours = {n for n, h in self.reg["hosts"].items() if h["access_gated"]}
         self.assertEqual(ours, gated)
@@ -2131,12 +2132,12 @@ class Rendering(unittest.TestCase):
         # agent tier's bare 403 aside, which stands before it while that tier is open);
         # `>` (deferred, replacing) overwrites an upstream's own Cache-Control, a cacheable one included
         agents = ["\t\t\t\trespond @agent 403"] if self.reg["agent_sources"] else []
-        for hid in ("specpulse-ai", "specpulse-ai-auth"):
+        for hid in ("specpulse-ai", "specpulse-ai-auth", "nibe"):
             body = render._host_body(self.reg, hid, "direct", None)
             self.assertEqual(body[1:2 + len(agents)], [*agents, '\t\t\t\theader >Cache-Control "no-store"'], hid)
             self.assertEqual(sum("Cache-Control" in ln for ln in body), 1, hid)
         hosts = [h for h, v in self.reg["hosts"].items() if v["backend"].get("no_store")]
-        self.assertEqual(sorted(hosts), ["specpulse-ai", "specpulse-ai-auth"])
+        self.assertEqual(sorted(hosts), ["nibe", "specpulse-ai", "specpulse-ai-auth"])
         self.assertNotIn("Cache-Control", "\n".join(render._host_body(self.reg, "router", "direct", None)))
 
     def test_log_redaction(self):
@@ -2436,12 +2437,12 @@ class AgentTier(unittest.TestCase):
         self.assertGreater(refused, 300)
 
     def test_the_line_is_written_only_where_a_host_sets_headers_first(self):
-        # the three hosts of today, each site's matcher once and only where a line names it; the rest of every rendered
+        # the four hosts of today, each site's matcher once and only where a line names it; the rest of every rendered
         # file is byte for byte what it is without the tier
         reg, closed = with_agent_tier("whole"), with_agent_tier("closed")
         first = "\t\t\t\trespond @agent 403"
         with_line = {n for n in reg["hosts"] if first in render._host_body(reg, n, "direct", None)}
-        self.assertEqual(with_line, {"specpulse-ai", "specpulse-ai-auth", "sandbox-c1-apps"})
+        self.assertEqual(with_line, {"specpulse-ai", "specpulse-ai-auth", "sandbox-c1-apps", "nibe"})
         for name in reg["hosts"]:
             body, plain = (render._host_body(r, name, "direct", None) for r in (reg, closed))
             if name in with_line:
@@ -2455,14 +2456,19 @@ class AgentTier(unittest.TestCase):
             self.assertEqual(lines.count(matcher), 1, file)
             self.assertEqual("\n".join(ln for ln in lines if "@agent" not in ln),
                              "\n".join(render.render_sites(closed)[file].splitlines()), file)
-        self.assertNotIn("@agent", render.render(reg))
-        # a host of the default zone with such an option: its site gets both, once each
-        reg["hosts"]["grafana"]["backend"]["no_store"] = True
+        # the default zone's site: nibe (no_store) has the line, and the site the matcher, once each; only the direct
+        # listener's site
         text = render.render(reg)
         direct = text[text.index("https://:8443 {"):text.index("http://:8080 {")]
         self.assertEqual((direct.count(matcher + "\n"), direct.count(first + "\n"), text.count("@agent")), (1, 1, 2))
-        # ... and neither once that host serves every source, nor for a host that admits the tier
+        # a second host of that zone with such an option: its line too, the site's matcher still once
+        reg["hosts"]["grafana"]["backend"]["no_store"] = True
+        text = render.render(reg)
+        direct = text[text.index("https://:8443 {"):text.index("http://:8080 {")]
+        self.assertEqual((direct.count(matcher + "\n"), direct.count(first + "\n"), text.count("@agent")), (1, 2, 3))
+        # ... and neither once those hosts serve every source, nor for a host that admits the tier
         reg["hosts"]["grafana"]["edge"] = "direct"
+        reg["hosts"]["nibe"]["edge"] = "direct"
         reg["hosts"]["relay"]["backend"]["no_store"] = True
         self.assertNotIn("@agent", render.render(reg))
 
@@ -2473,7 +2479,7 @@ class AgentTier(unittest.TestCase):
         policy = ["header -Set-Cookie", "header -Clear-Site-Data", "header {",
                   f"+Content-Security-Policy {WORKER_POLICY}", "defer", "}",
                   f"header ?Content-Security-Policy {APP_POLICY}"]
-        own = {"specpulse-ai": no_store, "specpulse-ai-auth": no_store, "sandbox-c1-apps": policy}
+        own = {"specpulse-ai": no_store, "specpulse-ai-auth": no_store, "sandbox-c1-apps": policy, "nibe": no_store}
         site = len(render.STRIP_ALWAYS + render.STRIP_DIRECT) + 1
         for state, more in (("whole", ()), ("closed", AGENT_SOURCES)):
             reg = with_agent_tier(state)
