@@ -1155,9 +1155,9 @@ python scripts/relay-operator.py call approve-host <host-uuid> --expect-name <NA
   refuses, and so does a malformed row of any host. A refusal prints what the hub showed of the host, or which row is
   malformed. Any change of a request raises its revision, and the hub approves only the revision that was sent.
 - **One host for each name.** It also refuses when another host with this name is approved already, and says its ID. The
-  old entry of a machine that was set up anew still reads `approved`, also offline, until an administrator uses Block on
-  it in Fleet; then run the call again. Waiting, expired and blocked hosts with the name are listed under `sameName`
-  with their state and refuse nothing.
+  old entry of a machine that was set up anew still reads `approved`, also offline, until an administrator uses
+  "Revoke…" on it in Fleet; then run the call again. Waiting, expired and blocked hosts with the name are listed under
+  `sameName` with their state and refuse nothing.
 - **One approval, read back.** It sends one `POST` and never repeats it, also not without an answer. Then it lists the
   hosts again. Exit 0 only when the host reads `approved`, not revoked, at revision N+1, with everything else above but
   the expiry as before, and every other host is still listed with its name, state, owner and (outside Relay environments)
@@ -1183,8 +1183,8 @@ python scripts/relay-operator.py call approve-host <host-uuid> --expect-name <NA
   ```
 
   With `KillMode=mixed` (a connector from 0.31.3 on) the stop signals the connector alone: the tmux server and its
-  sessions go on. The host then reads offline in Fleet, and its approval stays until an administrator uses Block on it
-  there. A converge of `ansible/relay-connectors.yml` with `relay_connector_manage_service: true` starts the unit again.
+  sessions go on. The host then reads offline in Fleet, and its approval stays until an administrator uses "Revoke…" on
+  it there. A converge of `ansible/relay-connectors.yml` with `relay_connector_manage_service: true` starts the unit again.
   `delete-host` refuses every dev-worker name.
 
 **Enrollment tokens.** The reissue route answers 200 (approve answers 201). The token is in the first

@@ -64,12 +64,13 @@
         creates: /var/lib/systemd/linger/relay-connector
 
     # A process keeps the groups it was started with: the user manager, and the connector under it, still have a group that
-    # the account has lost since. The play restarts nothing for that. It fails and says what to restart.
+    # the account has lost since. The play restarts nothing for that. It fails and says what to restart. Not when the
+    # account's own groups are wrong: a restart would give the connector those. Then it prints them and ends.
     # tmux keeps its sockets in a folder of the interactive user with mode 0700.
     - name: Check as the account that it is in its own group only and has no entry there or to the tmux folder, when it is there
       ansible.builtin.shell: |
         bad=0 uid=$(id -u) gid=$(id -g)
-        [ "$(id -Gn)" = relay-connector ] || { echo "groups: $(id -Gn)"; bad=1; }
+        [ "$(id -Gn)" = relay-connector ] || { echo "groups: $(id -Gn)"; exit 1; }
         for process in /proc/[0-9]*; do
           name='' owners='' groups='' mine='' others=''
           while read -r field values; do

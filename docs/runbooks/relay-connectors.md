@@ -510,7 +510,9 @@ On every run, with `--check` too once the account is there, the play checks as t
 no other group, and that no process of the account has one. With `--check` it also fails for an entry or a group that the
 next run without it takes away. A process keeps the groups it was started with, so the user manager can still have a group
 that the play has taken from the account. The play then fails and names the process. Run `systemctl restart user@<uid of
-relay-connector>.service` as root, which restarts the connector too, and then the play again.
+relay-connector>.service` as root, which restarts the connector too, and then the play again. This advice comes only when
+the account's own groups are right. If the line `groups:` comes instead, somebody has changed the account by hand, and a
+person looks why. Restart nothing before that: a restart would give the connector those groups.
 
 In this order: the request with the play and the approval's entry is merged, the play, the enrolment, `approve-host`, what
 the host says is read back, and then the request with the pin.
@@ -519,8 +521,9 @@ the host says is read back, and then the request with the pin.
    dev-operator --check --diff`, then without `--check`. Without a pin the play only sets up the account, with its home, its
    two ACL entries and linger, and the role does nothing, so it needs no binary. The first run warns that Ansible made
    `.ansible/tmp` in the account's home; that is all right. A second run reports `changed=0`.
-2. **Then steps 1 to 4 above**, with `relay-connector` as the execution user. It has no login. Open a shell for them, from
-   a directory that the account may enter, and leave it with `exit`:
+2. **Then steps 1 to 4 above**, with `relay-connector` as the execution user, and without a connect code ("Allow" in step
+   3), because `approve-host` takes no request that came with one. The account has no login. Open a shell for the steps,
+   from a directory that the account may enter, and leave it with `exit`:
 
    ```sh
    cd /
@@ -538,12 +541,13 @@ the host says is read back, and then the request with the pin.
 4. **The pin** goes into `ansible/host_vars/dev-operator.yml` without `relay_connector_user`: the play names the account.
    The same request takes the entry out of `APPROVE_DECISIONS` again.
 
-**Back out:** as above, which keeps the identity. To take the account away too, in this order:
+**Back out:** as above, which keeps the identity. Whoever gives the enrolment up before the pin takes the entry out of
+`APPROVE_DECISIONS` as well, in a request, even when the account stays: while it is there, `approve-host` can approve a new
+request with this name and account until 2027-01-06, also after "Revoke…". To take the account away too, in this order:
 
 1. If the host was approved, revoke it in Fleet ("Revoke…"). A request that still waits is refused there with "Block…".
-2. Take the play out of `relay-connectors.yml` and, if it is still there, the entry out of `APPROVE_DECISIONS`, in one
-   request, and wait until it is merged. While the entry is there, `approve-host` can approve a new request with this name
-   and account until 2027-01-06, also after "Revoke…".
+2. Take the play out of `relay-connectors.yml`, and the entry if it is still there, in one request, and wait until it is
+   merged. The tests that hold the play and the entry go with them (`test_dev_operator_role`, `test_relay_admin_call`).
 3. As root: `setfacl -n -x u:relay-connector /home/c4 /workspace` (`-n` leaves the mask as it is), `loginctl disable-linger
    relay-connector`, `systemctl stop user@<uid of relay-connector>.service` and `userdel -r relay-connector`.
 
@@ -560,9 +564,8 @@ ansible-playbook relay-connectors.yml --limit <reviewed-worker> -e @<host-vars-f
 ansible-playbook relay-connectors.yml --limit <reviewed-worker> -e @<host-vars-file> --diff
 ```
 
-Every run of this playbook names its host with `--limit`. A run without it goes to every pinned dev-worker and to
-[the operator VM](#the-operator-vm). On the operator VM, before the enrolment, it would only set up the account earlier. The
-account has no identity then, so it connects nowhere.
+Every run of this playbook names its host with `--limit`. Without it the run goes to every pinned dev-worker and to
+[the operator VM](#the-operator-vm).
 
 Staging requires a reachable user manager and the selected connector service
 inactive/dead with no pending job. It never stops a running service for you.

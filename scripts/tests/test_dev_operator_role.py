@@ -307,8 +307,8 @@ class RelayConnector(unittest.TestCase):
             self.assertNotIn("relay_connector_user", values, "the play names the account")
 
     def test_the_play_has_these_tasks_in_this_order_and_no_other(self):
-        """Each task runs as root on the VM. So the module of each one, and every key beside it, is written out here: a
-        task more, one that is gone, another order or a condition on a task is a change of this list."""
+        """The tasks run as root on the VM, the last one as the account. So the module of each one, and every key beside it,
+        is written out here: a task more, one that is gone, another order or a condition on a task is a change of this list."""
         command, ask = "ansible.builtin.command", ["changed_when", "check_mode", "failed_when", "register"]
         self.assertEqual([sorted(set(t) - {"name"}) for t in self.tasks],
                          [["ansible.builtin.user"], ["ansible.builtin.file"], [command, *ask],
@@ -331,11 +331,14 @@ class RelayConnector(unittest.TestCase):
         self.assertEqual(acl["ansible.posix.acl"], {"path": "{{ item }}", "entity": self.ACCOUNT, "etype": "user",
                                                     "permissions": "---", "recalculate_mask": "no_mask", "state": "present"})
         self.assertEqual(acl["loop"], ["/home/{{ dev_worker_admin_user }}", "/workspace"])
-        check = self.tasks[-1]
-        self.assertEqual((check["become_user"], check["check_mode"]), (self.ACCOUNT, False))
         # Both are left out in one case only: check mode on a host without the account, which `getent` says with 2.
-        for task in (acl, check):
-            self.assertEqual(task["when"], "relay_connector_account.rc == 0 or not ansible_check_mode")
+        when = "relay_connector_account.rc == 0 or not ansible_check_mode"
+        self.assertEqual(acl["when"], when)
+        check = self.tasks[-1]
+        # A `creates` in args would leave the check out; with another person it would look at places that do not exist.
+        self.assertEqual({k: v for k, v in check.items() if k not in ("name", "ansible.builtin.shell")},
+                         {"become_user": self.ACCOUNT, "args": {"chdir": "/"}, "check_mode": False, "changed_when": False,
+                          "environment": {"person": "{{ dev_worker_admin_user }}"}, "when": when})
         ask = next(t for t in self.tasks if t.get("register") == "relay_connector_account")
         self.assertEqual({k: v for k, v in ask.items() if k not in ("name", "register")},
                          {"ansible.builtin.command": f"getent passwd {self.ACCOUNT}", "check_mode": False,
@@ -344,11 +347,9 @@ class RelayConnector(unittest.TestCase):
         for word in ("id -Gn", '"/home/$person"', "/workspace", '"/tmp/tmux-$(id -u "$person")"', '-r "$place"', '-w "$place"',
                      '-x "$place"', 'exit "$bad"'):
             self.assertIn(word, check["ansible.builtin.shell"])
-        self.assertNotIn("ignore_errors", check)
-        self.assertNotIn("failed_when", check)
 
     def test_the_check_reads_the_groups_of_running_processes_too(self):
-        """The check's own part, run on a made-up /proc: this test's user is the account, uid 1 is somebody else."""
+        """The check up to the places, run on a made-up /proc: this test's user is the account, uid 1 is somebody else."""
         script = self.tasks[-1]["ansible.builtin.shell"]
         me, own = os.getuid(), os.getgid()
         fine = {"10": ("systemd", f"{me} {me} {me} {me}", f"{own} {own} {own} {own}", ""),
@@ -358,24 +359,28 @@ class RelayConnector(unittest.TestCase):
         bad = {"20": ("systemd", f"{me} {me} {me} {me}", f"{own} {own} {own} {own}", f"990 {own}"),
                "21": ("relay-connector", f"1 {me} 1 1", f"991 {own} {own} {own}", "")}
 
-        def check(processes):
+        def check(processes, groups=self.ACCOUNT):
+            answers = f'id() {{ case "$*" in -u) echo {me} ;; -g) echo {own} ;; -Gn) echo "{groups}" ;; *) return 64 ;; esac; }}\n'
             with tempfile.TemporaryDirectory() as proc:
                 for pid, status in processes.items():
                     (Path(proc) / pid).mkdir()
                     if status:
-                        name, uids, gids, groups = status
+                        name, uids, gids, others = status
                         (Path(proc) / pid / "status").write_text(
-                            f"Name:\t{name}\nUmask:\t0077\nPid:\t{pid}\nUid:\t{uids}\nGid:\t{gids}\nFDSize:\t64\nGroups:\t{groups} \n",
+                            f"Name:\t{name}\nUmask:\t0077\nPid:\t{pid}\nUid:\t{uids}\nGid:\t{gids}\nFDSize:\t64\nGroups:\t{others} \n",
                             encoding="utf-8")
                 self.assertIn("/proc/[0-9]*;", script)
-                part = script[script.index("for process in"):script.index("for place in")].replace("/proc/", f"{proc}/")
-                run = subprocess.run(["sh", "-c", f'bad=0 uid={me} gid={own}\n{part}exit "$bad"'], capture_output=True, text=True,
+                part = script[:script.index("for place in")].replace("/proc/", f"{proc}/")
+                run = subprocess.run(["sh", "-c", f'{answers}{part}exit "$bad"'], capture_output=True, text=True,
                                      env={"PATH": os.environ["PATH"]}, timeout=60)
             return run.returncode, run.stdout.splitlines(), run.stderr
         self.assertEqual(check(fine), (0, [], ""))
         hint = f"as root, systemctl restart user@{me}.service"
         self.assertEqual(check({**fine, **bad}), (1, [f"process 20 (systemd) still has group 990: {hint}",
                                                       f"process 21 (relay-connector) still has group 991: {hint}"], ""))
+        # With the account's own groups changed by hand, a restart would give the connector those: no such advice then.
+        for groups in ("users", f"{self.ACCOUNT} extra", f"users {self.ACCOUNT}"):
+            self.assertEqual(check({**fine, **bad}, groups), (1, [f"groups: {groups}"], ""))
 
 
 class Inventory(unittest.TestCase):
