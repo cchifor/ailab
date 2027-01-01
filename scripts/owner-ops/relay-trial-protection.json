@@ -1,0 +1,15 @@
+{
+  "rule_name": "main",
+  "enable_push": false,
+  "enable_force_push": false,
+  "unprotected_file_patterns": "",
+  "enable_merge_whitelist": true,
+  "merge_whitelist_usernames": ["chifor"],
+  "merge_whitelist_teams": [],
+  "enable_bypass_allowlist": false,
+  "enable_status_check": false,
+  "required_approvals": 0,
+  "block_on_rejected_reviews": true,
+  "require_signed_commits": false,
+  "block_admin_merge_override": false
+}

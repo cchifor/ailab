@@ -1,0 +1,85 @@
+---
+# The light runner pool: act_runner slots for short jobs that need no docker and no secrets, on a runner VM
+# given over to it. The heavy gitea_runner role is off on that host (gitea_runner_enabled: false), and this
+# role converts what the heavy instance left. Each slot is its own unix user and its own systemd unit, and
+# each start registers the slot anew as an EPHEMERAL org runner that takes one job and is then deleted by
+# Gitea. The design, the trust boundary and the apply steps are in docs/runbooks/ci-runners.md, "Light pool".
+gitea_light_runner_enabled: false
+# The conversion of a heavy VM (its act_runner and docker stopped and masked, its state deleted) runs only when
+# this is true, which `just gitea-light-runners` passes, and only while the heavy act_runner has no job. Any
+# other run (a routine `just gitea-runners`) leaves a VM that is not converted yet alone. Once converted (the
+# marker exists), every run keeps the pool current without it.
+gitea_light_runner_convert: false
+gitea_light_converted_marker: /etc/gitea-light/converted
+
+gitea_light_instance_url: https://git.chifor.me
+# The only label a slot ever declares, with the host schema. A slot never carries the heavy pool's label
+# (asserted): that is what keeps heavy jobs, and the secrets of their workflows, off this pool.
+gitea_light_label: self-hosted-light
+gitea_light_heavy_label: self-hosted-hv
+
+# Six slots: a replay of 48 h of the jobs that move (635 tasks, p50 15 s, p90 54 s, max 247 s, each arriving
+# when it became ready) waits p50 7 s and p90 20 s for a slot on six, against p50 3.2 and p90 15.3 minutes for
+# a heavy slot today. Four gave p90 42 s. At most eight (asserted).
+# From the command line (`-e gitea_light_slots=1`) it arrives as a string: every use casts it with `| int`.
+gitea_light_slots: 6
+# Slot N runs as uid and gid base+N. The numbers are pinned because the egress table names them by number.
+gitea_light_uid_base: 59100
+
+# The heavy role installs this binary (the same pinned version); this role only checks it.
+gitea_light_bin: /usr/local/bin/act_runner
+gitea_light_version: "0.6.1"
+# A job that needs longer is not light: it is cancelled and should go back to the heavy pool.
+gitea_light_job_timeout: 20m
+gitea_light_fetch_interval: 2s
+# Seconds a slot waits after a failed start or run before the next (gitea-light-release). It must stay below
+# the unit's TimeoutStopSec (30 s), which bounds ExecStopPost.
+gitea_light_failure_backoff: 20
+
+# Memory. A slot's work tree, HOME and tool cache live in a tmpfs that is new at every start, and so do its /tmp,
+# /var/tmp and /dev/shm. What they hold counts against the slot's memory, so the slot cap bounds them together:
+# the work tmpfs plus about 1 GiB for processes. The slice holds all six below the VM's 20 GiB with room for the
+# OS; one job cannot take the others' memory past its own cap.
+gitea_light_tmpfs_size: 2G
+gitea_light_tmp_size: 1G
+gitea_light_var_tmp_size: 256M
+gitea_light_shm_size: 256M
+gitea_light_slot_memory_max: 3G
+gitea_light_slice_memory_high: 11G
+gitea_light_slice_memory_max: 12G
+gitea_light_slice_cpu_quota: 700%
+gitea_light_slice_tasks_max: 8192
+
+# Egress (the nft table inet gitea_light). A slot reaches the LAN and the internet through this interface
+# only, and no address of the VM itself except the DNS stub and loopback ports outside gitea_light_host_ports.
+gitea_light_uplink: "{{ ansible_default_ipv4.interface }}"
+# The runners' cache server port: refused to every slot on every address, so no light job reads or writes a
+# heavy runner's cache.
+gitea_light_cache_port: 8088
+# The ports of every service the VM itself listens on (ssh, the resolved stub, node-exporter). A slot is
+# refused these on loopback. A listener on any other port that does not belong to a slot makes the slots
+# refuse to start (gitea-light-prepare) and fails the play, so a new host service cannot become reachable.
+gitea_light_host_ports: [22, 53, 9100]
+# The probe's proof that the cache port is refused: a heavy runner whose cache server listens. The play tries
+# these in order from the host, before the conversion, and uses the first that answers; it stops if none does.
+# `-e gitea_light_probe_cache_peer=ADDRESS` names the one to use instead (it must answer too).
+gitea_light_probe_cache_peer: ""
+gitea_light_probe_cache_peers: "{{ groups['gitea_runners'] | difference([inventory_hostname]) | map('extract', hostvars) | map(attribute='ansible_host', default='') | reject('equalto', '') | list }}"
+
+# The org runner-registration token (the same SOPS file as the heavy pool: ansible/secrets/gitea-runner.sops.yaml).
+# It stays on the VM, root 0600, because every start registers anew. Minting a NEW org token invalidates it:
+# update the SOPS file and re-run the play the same day, or the slots stop registering.
+gitea_light_registration_token: "{{ gitea_runner_registration_token | default('') }}"
+
+# The heavy instance's units and paths that the conversion stops or deletes. The chunked trim timer is left
+# running: it is root maintenance of the VM's thin volume, not a job runner.
+gitea_light_heavy_service: gitea-act-runner.service
+gitea_light_heavy_timers: [gitea-runner-cleanup.timer, gitea-runner-reclaim.timer, gitea-runner-cache-verify.timer]
+gitea_light_docker_units: [docker.socket, docker.service, containerd.service]
+gitea_light_heavy_user: runner
+gitea_light_heavy_leftovers:
+  - /home/runner/act-runner/.runner
+  - /home/runner/act-runner/work
+  - /home/runner/act-runner/.cache
+  - /home/runner/.cache/act
+  - /home/runner/.docker
