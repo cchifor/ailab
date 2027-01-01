@@ -6,7 +6,7 @@ scripts/rules-lint.sh hands to promtool) and scripts/rules-lint.sh itself, which
 These tests lived in test_broker_refresh_intervals.py, which went with AgentForge on 2026-10-31
 (plans/2026-10-31-retire-agentforge-plan.md). They were never AgentForge-specific: they guard every
 rules file that remains, including the column-0-comment truncation regression. Moved verbatim.
-Stdlib-only, like every module in scripts/tests.
+Stdlib-only, but for the test that reads the folder's kustomization.yaml: that one takes PyYAML.
 
     python -m unittest discover -s scripts/tests -p "test_*.py"
 """
@@ -158,6 +158,16 @@ class RulesLintScriptRunsPromtoolOverEveryRulesFile(unittest.TestCase):
         self.assertEqual(len(re.findall(r"(?m)^  [A-Za-z0-9_-]+:\s*$", code.split("jobs:", 1)[1])), 1, "one job")
         for forbidden in ("needs:", "if:", "continue-on-error", "|| true", "matrix:"):
             self.assertNotIn(forbidden, code, forbidden)
+
+
+class FluxAppliesTheFluxUnitRules(unittest.TestCase):
+    def test_the_folders_list_has_the_rules_once_and_not_their_fixtures(self) -> None:
+        """promtool reads the rule file itself, Flux only what this list names. Read as YAML, so a comment is no entry."""
+        import yaml
+
+        listed = yaml.safe_load((MONITORING_DIR / "kustomization.yaml").read_text(encoding="utf-8"))["resources"]
+        self.assertEqual(1, listed.count("flux-unit-rules.yaml"))
+        self.assertNotIn("flux-unit-rules.test.yaml", listed)
 
 
 def assert_pr_and_main_push_triggers(case: unittest.TestCase, code: str) -> None:
