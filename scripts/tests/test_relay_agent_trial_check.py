@@ -1029,7 +1029,7 @@ class Commands(unittest.TestCase):
         self.out = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.err = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
-    def watch(self, looks, stop=False, minutes=40, during=lambda: None):
+    def watch(self, looks, stop=False, minutes=60, during=lambda: None):
         clock, looks = [T0 - 5.0], iter(looks)
 
         def one(site):
@@ -1046,7 +1046,7 @@ class Commands(unittest.TestCase):
         agent that is stopped, before "Remove"."""
         looks = [look(0, place=PAUSED), look(1), look(2, place=PAUSED), look(3), look(4, "ready"), look(5, "stopping"), look(6, "stopped"),
                  look(7, "stopped"), look(8, "stopped", id="b"), look(9, "stopped", generation=2), look(9.5, "stopped", generation=2)]
-        self.assertEqual(self.watch(looks, minutes=7), 1)
+        self.assertEqual(self.watch(looks, minutes=10), 1)
         said = self.out.getvalue().splitlines()
         told = [(len([one for one in said[:n] if not one.startswith(" ")]) - 1, line.strip()) for n, line in enumerate(said) if line.startswith(" ")]
 
@@ -1070,13 +1070,14 @@ class Commands(unittest.TestCase):
             ["agent:", state] for state in ("none", "['ready']", "['stopped']", "['stopped']", "none", "none")])
 
     def test_the_watch_looks_on_until_the_place_is_free(self):
-        """The approval is between the last look without the agent, at minute 11, and the first one with it. The agent is gone at minute 30. The watch
-        looks on for five minutes at least, and begins no look later than forty minutes after the approval."""
+        """After the agent is gone it looks on for five minutes at least. It begins no look later than an hour after its start, whenever the agent
+        came. The answer of a look that began before that counts."""
         waits = said_of_the_site(1, 0, ["fleet-limit"], ["pending-settlement"])
-        for what, free, held, code, last in (("free at once", 30, waits, 0, 36), ("free late", 44, waits, 0, 44), ("never free", 99, waits, 1, 51),
-                                             ("paused, so no word of the place", 99, PAUSED, 1, 51)):
-            looks = [*(look(n) for n in range(12)), *(look(n, "ready") for n in range(12, 30)),
-                     *(look(n, place=REMOVED if n >= free else held, fleet=True) for n in range(30, 70))]
+        for what, gone, free, held, code, last in (
+                ("free at once", 30, 30, waits, 0, 36), ("free late", 30, 44, waits, 0, 44), ("free in the last look", 30, 60, waits, 0, 60),
+                ("never free", 30, 99, waits, 1, 60), ("paused, so no word of the place", 30, 99, PAUSED, 1, 60), ("never gone", 70, 99, waits, 1, 60)):
+            looks = [*(look(n) for n in range(12)), *(look(n, "ready") for n in range(12, gone)),
+                     *(look(n, place=REMOVED if n >= free else held, fleet=True) for n in range(gone, 70))]
             with self.subTest(what):
                 self.assertEqual(self.watch(looks), code)
                 written = (self.dir / "w").read_text().splitlines()
@@ -1343,9 +1344,16 @@ class Commands(unittest.TestCase):
         (interval,) = [one["interval"] for doc in yaml.safe_load_all(monitor) if doc and doc["kind"] == "ServiceMonitor" for one in doc["spec"]["endpoints"]]
         with mock.patch.object(trial, "watch", side_effect=lambda a: (a.every, a.minutes)):
             every, minutes = trial.main(["watch", "--site", SITE, "--fleet", "trial", "--out", "x"])
-        # One clock for the whole list, from the approval on: the end of the start, the click on "Stop agent", the VM is gone, the watch ends.
-        self.assertEqual({int(n) for n in re.findall(r"(?i)\bminute (\d+)", section)}, {0, 8, 15, 25, minutes})
-        self.assertIn("**at minute 15 at the latest, whatever is missing by then**", steps[13][5])
+        # One clock for the whole list, from the approval on: the end of the start, of the wait for the task and of the clicks for the stop, and the
+        # VM is gone. The watch has a time of its own, and the approval comes early in it.
+        self.assertEqual({int(n) for n in re.findall(r"(?i)\bminute (\d+)", section)}, {0, 8, 12, 15, 25})
+        self.assertIn("No answer by minute 12", steps[11][6])
+        self.assertIn("**The last click, on the review, comes by minute 15 at the latest, whatever is missing by then**", steps[13][5])
+        self.assertEqual(minutes, 60)
+        self.assertIn("**The watch has a time of its own**: an hour from its start at the latest.", table)
+        self.assertIn("within ten minutes of the start of the watch", steps[7][5])
+        # Nobody ends it by hand once the agent is approved.
+        self.assertEqual([row[0] for row in steps if "Ctrl-C" in " ".join(row)], ["4", "5", "7", "8"])
         # Before the approval a look was read that shows no fleet, and it began after the last paused answer.
         self.assertIn("`agent: none` and `offered`", steps[7][1])
         self.assertRegex(interval, r"^\d+s$")

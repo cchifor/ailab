@@ -650,8 +650,7 @@ def offer(site):
 
 
 def watch(a, look=reading, sleep=time.sleep, now=time.time):
-    since, asked = now(), []
-    end = since + a.minutes * 60
+    end, asked = now() + a.minutes * 60, []
     # Ctrl-C ends the watch after the look. A call that runs gets it too and takes the admin back; it must not be killed.
     for number in (signal.SIGINT, signal.SIGTERM):
         signal.signal(number, lambda *_: asked.append(1))
@@ -686,11 +685,7 @@ def watch(a, look=reading, sleep=time.sleep, now=time.time):
                 ask((one, IMAGE), "No task yet, before the operator's yes. " + by_hand(IMAGE, one))
                 if state == "stopped":
                     ask((one, DISK), by_hand(DISK, one))
-            # With the agent the time begins anew, at the last look without it: the approval came after that one.
-            if mine and not there:
-                there, end = 1, since + a.minutes * 60
-            elif not there and line["fleets"] is not None:
-                since = line["fleetsFrom"]
+            there = there or bool(mine)
             # Two looks after the agent is gone, and time for Proxmox's exporter. Then it looks on until nothing holds the place any more.
             gone = gone or (now() if there and line["fleets"] is not None and not mine else 0)
             if gone and now() > gone + SETTLE_SECONDS + 5 * STEP and any(holders(site) == [] for site in line["installations"] or []):
@@ -850,7 +845,7 @@ def main(argv=None):
     w.add_argument("--site", required=True, help="the installation's id")
     w.add_argument("--fleet", required=True, help="the name the new fleet will get")
     w.add_argument("--out", required=True)
-    w.add_argument("--minutes", type=int, default=40, help="when it ends at the latest: after its start, and with an agent after the approval")
+    w.add_argument("--minutes", type=int, default=60, help="no look begins later than so many minutes after its start")
     w.add_argument("--every", type=int, default=20, help="seconds to wait after each look")
     w.add_argument("--ready-seconds", type=int, default=READY_SECONDS, help="seconds from the approval until the agent has to be ready")
     i = sub.add_parser("image")
