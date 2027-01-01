@@ -806,15 +806,214 @@ class ReadReport(unittest.TestCase):
             ("GET", "https://relay.example/x", None, {})])
 
 
-def run_main(argv, client, logout=None):
-    """main() with a stand-in for the client, no login, and a logout that works (or `logout`, such as the real one)."""
+def run_main(argv, client, logout=None, behind="", login=None):
+    """main() with a stand-in for the client, no login, and a logout that works (or `logout`, such as the real one). `behind`
+    is what follows the password on stdin."""
     out, err = io.StringIO(), io.StringIO()
     with mock.patch.object(sys, "argv", ["relay-admin-call.py", "--username", "u@x", *argv]), \
-            mock.patch.object(sys, "stdin", io.StringIO("pw\n")), mock.patch.object(sys, "stdout", out), \
+            mock.patch.object(sys, "stdin", io.StringIO("pw\n" + behind)), mock.patch.object(sys, "stdout", out), \
             mock.patch.object(sys, "stderr", err), mock.patch.object(rac, "Client", return_value=client), \
-            mock.patch.object(rac, "login"), mock.patch.object(rac, "logout", logout or (lambda c: ("ok", True))):
+            mock.patch.object(rac, "login", side_effect=login), mock.patch.object(rac, "logout", logout or (lambda c: ("ok", True))):
         rc = rac.main()
     return rc, out.getvalue(), err.getvalue()
+
+
+TASK_SITE = {"id": "51fe0000-0000-4000-8000-000000000006", "name": "site-one"}
+TASK_AGENT = {"id": "a9e70000-0000-4000-8000-000000000007", "name": "runner one", "state": "ready",
+         "principalId": "90000000-0000-4000-8000-000000000008", "busId": BUS}
+TASK_OPERATION = "0b000000-0000-4000-8000-000000000009"
+TASK_SENT = {"outcome": "sent", "busId": BUS, "threadId": THREAD, "messageId": TASK, "sentAt": "2027-01-02T09:00:00.000Z", "replayed": False}
+
+
+class TaskBus(FakeBus):
+    """The hub that a task goes to: its fleets, its word whether a message starts a turn now (`preflight`), and one message for
+    each operation id, which needs this view's opening (server/conversations/person.ts). What it refuses it says in words."""
+    WAKES = f"GET preflight?to={TASK_AGENT['principalId']}"
+
+    def __init__(self, *fleets, wakes=None, **more):
+        super().__init__(**more)
+        self.fleets = list(fleets) or [self.fleet()]
+        self.wakes, self.posted = {"recipients": [{"id": TASK_AGENT["principalId"], "wake": True, "reason": None}], "blocked": None, **(wakes or {})}, {}
+
+    @staticmethod
+    def fleet(*agents, **over):
+        return {"id": "f", "installationId": TASK_SITE["id"], "installation": TASK_SITE["name"], "vmSite": True, "state": "active",
+                "agents": list(agents) or [{**TASK_AGENT, "detail": "SECRETIVE"}], **over}
+
+    def answer(self, end, payload, view):
+        if end == "GET fleets":
+            return 200, self.fleets
+        if end.startswith("GET preflight"):
+            return 200, {"busId": BUS, "kind": "direct", "wakes": 1, **self.wakes}
+        if end != "POST messages":
+            return super().answer(end, payload, view)
+        if view not in self.open:
+            return 403, {"code": "disclosure_required", "error": "SECRETIVE words"}
+        kept = self.posted.setdefault(payload["operationId"], payload)
+        if kept != payload:
+            return 409, {"code": "operation_reused", "error": "SECRETIVE words"}
+        receipt = {"id": TASK, "threadId": THREAD, "channelId": BUS, "createdAt": TASK_SENT["sentAt"], "replayed": kept is not payload}
+        return 200, receipt
+
+    def done(self):
+        """The calls without their payloads."""
+        return [f"{method} {path.removeprefix(f'buses/{BUS}/')}" for method, path, _ in self.calls]
+
+
+class SendTask(unittest.TestCase):
+    ASKED = {"operationId": TASK_OPERATION, "agentId": TASK_AGENT["id"], "agentName": TASK_AGENT["name"], "site": TASK_SITE, "again": False,
+             "brief": "SECRETIVE brief \u00fc\n", "scope": "SECRETIVE scope", "message": "SECRETIVE message", "deadline": 1798884000000,
+             "answerTo": None}
+    CLOSING = ["DELETE disclosure", "POST messages/records"]
+    WHOLE = ["GET /api/fleets", f"GET messages/preflight?to={TASK_AGENT['principalId']}", "POST disclosure", "POST messages", *CLOSING]
+
+    def send(self, hub, logout=None, login=None, **over):
+        """(exit code, what stdout has, stderr). Nothing of the task is in either, nor a word of a refusal."""
+        rc, out, err = run_main(["send-task"], hub, logout, json.dumps({**self.ASKED, **over}) + "\n", login)
+        self.assertNotIn("SECRETIVE", out + err)
+        self.assertEqual(out.count("\n"), 1)
+        self.assertLessEqual(hub.done().count("POST messages"), 1)
+        return rc, json.loads(out), err
+
+    def test_one_task_goes_to_the_one_agent_and_the_text_is_closed_again(self):
+        hub = TaskBus()
+        rc, told, err = self.send(hub)
+        self.assertEqual((rc, told, hub.open), (0, TASK_SENT, set()), err)
+        self.assertEqual(hub.done(), self.WHOLE)
+        self.assertEqual(hub.posted, {TASK_OPERATION: {
+            "to": [TASK_AGENT["principalId"]], "intent": "instruction", "body": "SECRETIVE message", "operationId": TASK_OPERATION,
+            "task": {"brief": "SECRETIVE brief \u00fc\n", "scope": "SECRETIVE scope", "deadline": 1798884000000}}})
+        # The opening, the task and the closing are one view, which no other run has. No text is asked for.
+        self.assertEqual((hub.views[:2], len(set(hub.views[2:])), hub.calls[-1][2]["text"]), ([None, None], 1, False))
+        again = TaskBus()
+        self.send(again)
+        self.assertNotEqual(again.views[2], hub.views[2])
+        self.assertIn("send-task: closed again", err)
+        # A follow-up names the answer, and nothing else is another.
+        followed = TaskBus()
+        self.assertEqual(self.send(followed, answerTo=ANSWER)[0], 0)
+        self.assertEqual(followed.posted[TASK_OPERATION], {**hub.posted[TASK_OPERATION], "replyTo": ANSWER})
+
+    def test_any_other_agent_is_refused_before_anything_is_opened(self):
+        fleet, other = TaskBus.fleet, {**TASK_AGENT, "id": SECOND, "name": "another"}
+        for name, fleets, said in (
+                ("no fleet on the site", [fleet(installationId=SECOND)], "has 0 agents"),
+                ("a second agent", [fleet(TASK_AGENT, other)], "has 2 agents"),
+                ("a second fleet with an agent", [fleet(), fleet(other)], "has 2 agents"),
+                ("a second one that is stopped", [fleet(TASK_AGENT, {**other, "state": "stopped"})], "has 2 agents"),
+                ("another id", [fleet({**TASK_AGENT, "id": SECOND})], "the agent's id"),
+                ("another name", [fleet({**TASK_AGENT, "name": "Runner one"})], "the agent's name"),
+                ("another agent alone", [fleet(other)], "the agent's id, the agent's name"),
+                ("a site with another name", [fleet(installation="site-two")], "the site's name"),
+                ("no VM site", [{k: v for k, v in fleet().items() if k != "vmSite"}], "the kind of the site"),
+                ("a paused fleet", [fleet(state="paused")], "the fleet's state"),
+                *((f"an agent that is {state}", [fleet({**TASK_AGENT, "state": state})], "the agent's state")
+                  for state in ("pending", "starting", "running", "stopping", "stopped", "failed", "deleting", "held", None)),
+                ("no address", [fleet({**TASK_AGENT, "principalId": None})], "the agent's address"),
+                ("no bus", [fleet({**TASK_AGENT, "busId": None})], "the agent's address")):
+            for again in (False, True):
+                with self.subTest(name, again=again):
+                    hub = TaskBus(*fleets)
+                    rc, told, err = self.send(hub, again=again)
+                    self.assertEqual((rc, told, hub.done()), (2, {"outcome": "not sent"}, ["GET /api/fleets"]), err)
+                    self.assertIn("send-task: refused, nothing was opened or sent: ", err)
+                    self.assertIn(said, err)
+        for answer in ((500, {}), (200, {}), (200, [{"installationId": TASK_SITE["id"]}]), (200, [fleet(None)])):
+            hub = TaskBus(broken={"GET fleets": answer})
+            self.assertEqual((self.send(hub)[:2], len(hub.calls)), ((2, {"outcome": "not sent"}), 1))
+        # An agent of another site does not count.
+        self.assertEqual(self.send(TaskBus(fleet(other, installationId=SECOND), fleet()))[0], 0)
+
+    def test_a_first_try_needs_an_agent_that_starts_a_turn_now_and_a_repeat_does_not_ask(self):
+        row = {"id": TASK_AGENT["principalId"], "wake": True, "reason": None}
+        for name, wakes, said in (
+                ("busy", {"recipients": [{**row, "wake": False, "reason": "session-busy"}]}, "HTTP 200, session-busy"),
+                ("no word", {"recipients": [{**row, "wake": None}]}, "HTTP 200"),
+                ("blocked", {"blocked": "member_paused"}, "HTTP 200, member_paused"),
+                ("another one", {"recipients": [{**row, "id": SECOND}]}, "HTTP 200"),
+                ("two", {"recipients": [row, row]}, "HTTP 200"), ("none", {"recipients": []}, "HTTP 200")):
+            with self.subTest(name):
+                hub = TaskBus(wakes=wakes)
+                rc, told, err = self.send(hub)
+                self.assertEqual((rc, told, hub.done()), (2, {"outcome": "not sent"}, self.WHOLE[:2]), err)
+                self.assertIn(f"nothing was opened or sent: it would start no turn now: {said}\n", err)
+                self.assertEqual(self.send(TaskBus(wakes=wakes), again=True)[:2], (0, TASK_SENT))
+        for answer in ((409, {"code": "recipient_unavailable"}), (500, None), (200, {"recipients": [row]})):
+            hub = TaskBus(broken={TaskBus.WAKES: answer})
+            self.assertEqual((self.send(hub)[:2], hub.done()), ((2, {"outcome": "not sent"}), self.WHOLE[:2]))
+        hub = TaskBus()
+        self.send(hub, again=True)
+        self.assertEqual(hub.done(), [self.WHOLE[0], *self.WHOLE[2:]])
+
+    def test_what_is_said_of_the_task_is_what_is_known_and_the_text_is_closed_each_time(self):
+        gone = {"code": "x", "error": "SECRETIVE words"}
+        receipt = {"id": TASK, "threadId": THREAD}
+        for name, answer, rc, told in (
+                ("refused before Relay looks for the id", (403, {**gone, "code": "forbidden"}), 2, {"outcome": "not sent", "unused": False}),
+                ("no code", (400, {"error": "SECRETIVE words"}), 2, {"outcome": "not sent", "unused": False}),
+                ("a fault in the task", (400, {**gone, "code": "invalid_request"}), 2, {"outcome": "not sent", "unused": False}),
+                ("a gateway", (403, {"nonJson": "SECRETIVE"}), 2, {"outcome": "not sent", "unused": False}),
+                ("the id is another task's", (409, {**gone, "code": "operation_reused"}), 2, {"outcome": "not sent", "unused": False}),
+                *((code, (404 if code == "reply_unavailable" else 409, {**gone, "code": code}), 2, {"outcome": "not sent", "unused": True})
+                  for code in ("bus_off", "reply_unavailable", "member_paused", "member_removed", "recipient_unavailable",
+                               "no_recipients", "invalid_request")),
+                ("an error", (500, gone), 6, {"outcome": "unknown"}), ("a gateway's error", (504, {"nonJson": "SECRETIVE"}), 6, {"outcome": "unknown"}),
+                ("sent elsewhere", (302, None), 6, {"outcome": "unknown"}), ("no receipt", (200, None), 6, {"outcome": "unknown"}),
+                ("no ids", (200, {**receipt, "id": None}), 6, {"outcome": "unknown"}),
+                ("no thread", (200, {"id": TASK}), 6, {"outcome": "unknown"}),
+                ("no answer", TimeoutError("timed out"), 6, {"outcome": "unknown"}),
+                ("an error of another kind", ValueError("SECRETIVE words"), 6, {"outcome": "unknown"}),
+                ("sent already, and its text is gone by now", (200, {**receipt, "createdAt": None, "replayed": True, "purged": True}), 0,
+                 {**TASK_SENT, "sentAt": None, "replayed": True})):
+            with self.subTest(name):
+                hub = TaskBus(broken={"POST messages": answer})
+                got, said, err = self.send(hub)
+                self.assertEqual((got, said, hub.done(), hub.open), (rc, told, self.WHOLE, set()), err)
+                self.assertIn("send-task: closed again", err)
+
+    def test_the_same_operation_id_sends_one_task(self):
+        hub = TaskBus(broken={"POST messages": TimeoutError("timed out")}, times=1)
+        self.assertEqual(self.send(hub)[:2], (6, {"outcome": "unknown"}))
+        hub.calls.clear()
+        self.assertEqual(self.send(hub, again=True)[:2], (0, {**TASK_SENT, "replayed": True}))
+        for over in ({"brief": "another"}, {"deadline": 5}, {"answerTo": ANSWER}):
+            hub.calls.clear()
+            rc, told, err = self.send(hub, again=True, **over)
+            self.assertEqual((rc, told["outcome"], len(hub.posted)), (2, "not sent", 1))
+            self.assertIn("refused: HTTP 409, operation_reused. Relay has a message with this operation id already", err)
+
+    def test_a_text_that_is_not_opened_gets_no_task_and_one_that_is_not_closed_has_its_own_exit_code(self):
+        hub = TaskBus(broken={"POST disclosure": (403, {"code": "forbidden", "error": "SECRETIVE words"})})
+        self.assertEqual((self.send(hub)[:2], hub.posted, hub.open), ((2, {"outcome": "not sent"}), {}, set()))
+        lost, bad = TimeoutError("timed out"), (500, {"code": "internal", "error": "SECRETIVE words"})
+        for name, broken, told in (
+                ("the opening got no answer", {"POST disclosure": lost}, {"outcome": "not sent"}),
+                ("sent", {"DELETE disclosure": bad}, TASK_SENT), ("the check", {"POST records, no text": bad}, TASK_SENT),
+                ("not known", {"DELETE disclosure": bad, "POST messages": lost}, {"outcome": "unknown"}),
+                ("refused", {"DELETE disclosure": bad, "POST messages": (409, {"code": "bus_off"})}, {"outcome": "not sent", "unused": True})):
+            with self.subTest(name):
+                hub = TaskBus(broken=broken)
+                rc, said, err = self.send(hub)
+                self.assertEqual((rc, said, "POST messages" in hub.done()), (8, told, name != "the opening got no answer"), err)
+                self.assertIn(f"send-task: the opening was not confirmed closed. The task: {told['outcome']}\n", err)
+                self.assertNotIn("closed again", err)
+
+    def test_the_outcome_is_told_whatever_else_fails(self):
+        hub = TaskBus()
+        rc, told, err = self.send(hub, login=rac.Fail("keycloak login: 200, credentials rejected"))
+        self.assertEqual((rc, told, hub.calls), (2, {"outcome": "not sent"}, []), err)
+        self.assertEqual(self.send(TaskBus(), logout=lambda c: ("logout 500", False))[:2], (4, TASK_SENT))
+
+        def no_answer(c):
+            raise TimeoutError("timed out")
+        self.assertEqual(self.send(TaskBus(), logout=no_answer)[:2], (4, TASK_SENT))
+        self.assertEqual(self.send(TaskBus(broken={"GET fleets": TimeoutError("timed out")}))[:2], (1, {"outcome": "not sent"}))
+
+    def test_without_a_task_behind_the_password_nothing_is_asked(self):
+        for behind in ("", "\n"):
+            with self.subTest(behind), mock.patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit) as cm:
+                run_main(["send-task"], None, behind=behind, login=AssertionError("must not reach login"))
+            self.assertEqual(cm.exception.code, 2)
 
 
 class ReviewRound1(unittest.TestCase):

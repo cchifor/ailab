@@ -797,5 +797,368 @@ class ReadReport(ThroughCall):
         self.assertEqual((self.docker.call_count, login.call_count), (4, 1))
 
 
+class SendTask(ThroughCall):
+    """One task from a file through the real `call`, with a container that says what relay-admin-call.py would."""
+    AGENT, OPERATION, ANSWER, BUS, THREAD, MESSAGE = (c * 8 + "-0000-4000-8000-000000000001" for c in "abcdef")
+    # Relay's own example of a site's key and the id it makes of it: tests/cluster-identity.test.ts of the relay repository,
+    # at 5df90f7026754dc3757c53df934437acee59cb4c (v0.31.6).
+    KEY, SITE = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo", "00542667-fe22-45cc-b6c0-e75f92c3f61d"
+    TEXT = "SECRETIVE brief \u00fc\r\nsecond line\n"
+
+    def setUp(self):
+        import hashlib
+        super().setUp()
+        self.sha = hashlib.sha256(self.TEXT.encode()).hexdigest()
+        self.brief, self.record = self.dir / "task.md", self.dir / "trial.jsonl"
+        self.brief.write_bytes(self.TEXT.encode())
+        self.out = mock.patch.object(sys, "stdout", io.TextIOWrapper(io.BytesIO(), encoding="utf-8")).start()
+        self.git, self.approvals = [], {"version": 1, "approvals": [{"name": "site-one", "publicKey": self.KEY, "slots": 1}]}
+        ro.run.side_effect = self.main
+        self.time = mock.patch.object(ro.time, "time", return_value=1_800_000_000.5).start()
+        self.sent = {"outcome": "sent", "busId": self.BUS, "threadId": self.THREAD, "messageId": self.MESSAGE,
+                     "sentAt": "2027-01-15T08:00:01.000Z", "replayed": False}
+        self.asked, self.at_start = [], None
+        self.says(0, self.sent)
+
+    def main(self, args, *_, **__):
+        if args[0] != "git":
+            return b""
+        self.git.append(args[3:])
+        return self.json.dumps(self.approvals).encode() if "show" in args else b""
+
+    def says(self, rc, told):
+        """The container's exit code, and what it prints: an object, bytes, or an exception instead of both."""
+        def container(argv, **k):
+            password, asked, end = k["input"].decode("ascii").split("\n")
+            self.assertEqual((password, end), (CREDS["password"], ""))
+            self.assertEqual(argv[-3:], ["--username", CREDS["username"], "send-task"])
+            self.asked.append(self.json.loads(asked))
+            self.at_start = self.json.loads(self.record.read_bytes().splitlines()[-1])
+            if isinstance(told, BaseException):
+                raise told
+            return subprocess.CompletedProcess([], rc, stdout=told if isinstance(told, bytes) else self.json.dumps(told).encode() + b"\n", stderr=b"")
+        self.docker.side_effect = container
+
+    def lines(self):
+        return [self.json.loads(line) for line in self.record.read_text("ascii").splitlines()] if self.record.exists() else []
+
+    def send(self, agent=None, **over):
+        """(exit code, the line on stdout or None, stderr)."""
+        given = {"name": "runner one", "brief_file": self.brief, "scope": "the one line", "minutes": 30,
+                 "operation_id": self.OPERATION, "answer_to": None, "record": self.record, **over}
+        argv = [w for k, v in given.items() if v is not None for w in ("--" + k.replace("_", "-"), str(v))]
+        for stream in (self.out.buffer, sys.stderr):
+            stream.seek(0)
+            stream.truncate()
+        with mock.patch.object(sys, "argv", ["relay-operator.py", "send-task", agent or self.AGENT, *argv]):
+            rc = ro.main()
+        self.out.flush()
+        out, err = self.out.buffer.getvalue().decode(), sys.stderr.getvalue()
+        for text in (out, err, self.record.read_text("ascii") if self.record.exists() else ""):
+            self.assertNotIn("SECRETIVE", text)
+        return rc, self.json.loads(out) if out else None, err
+
+    def test_one_task_is_sent_and_both_its_lines_are_in_the_record(self):
+        rc, line, err = self.send()
+        self.assertEqual(rc, 0, err)
+        deadline = 1_800_000_000_500 + 30 * 60_000
+        task = {"operationId": self.OPERATION, "agentId": self.AGENT, "agentName": "runner one", "briefSha256": self.sha,
+                "briefBytes": len(self.TEXT.encode()), "scopeSha256": ro.hashlib.sha256(b"the one line").hexdigest(),
+                "minutes": 30, "answerTo": None, "deadline": deadline}
+        asked, sent = self.lines()
+        self.assertEqual(self.at_start, asked)  # it was there before the container started
+        for one in (asked, sent, line):
+            one.pop("at")
+        self.assertEqual(asked, {"what": "asked", **task})
+        receipt = {k: v for k, v in self.sent.items() if k != "outcome"}
+        self.assertEqual(sent, {"what": "sent", **task, **receipt, "exit": 0})
+        self.assertEqual(line, sent)  # stdout has the record's last line
+        (given,) = self.asked
+        self.assertEqual(given, {**task, "site": {"id": self.SITE, "name": "site-one"}, "again": False, "brief": self.TEXT,
+                                 "scope": "the one line", "message": f"the one line\n\nThe task is the attached brief: "
+                                 f"{len(self.TEXT.encode())} bytes, sha256 {self.sha}."})
+        # What a person sees before: who gets it, and which file.
+        self.assertIn(f"to runner one ({self.AGENT}), 30 minutes, operation id {self.OPERATION}\n", err)
+        self.assertIn(f"bytes, sha256 {self.sha}\n", err)
+        self.assertIn("scope: the one line\n", err)
+        # The text travels on stdin, and Docker keeps no log.
+        argv = self.docker.call_args.args[0]
+        self.assertNotIn("the one line", " ".join(argv))
+        self.assertEqual(argv[argv.index("--log-driver") + 1], "none")
+        self.assertEqual(self.revoke.call_count, 2)
+        # A second task has its own lines in the same record.
+        other = self.OPERATION.replace("b", "5")
+        self.assertEqual(self.send(operation_id=other, answer_to=self.ANSWER)[0], 0)
+        self.assertEqual([one["what"] for one in self.lines()], ["asked", "sent"] * 2)
+        self.assertEqual((self.asked[1]["answerTo"], self.lines()[3]["operationId"]), (self.ANSWER, other))
+
+    def test_the_times_in_the_record_are_utc(self):
+        import time
+        from datetime import datetime, timezone
+        tzset = getattr(time, "tzset", lambda: None)
+        self.addCleanup(tzset)  # after the variable is back
+        with mock.patch.dict(os.environ, {"TZ": "XST-5"}):
+            tzset()
+            self.assertEqual(self.send()[0], 0)
+        for one in self.lines():
+            self.assertRegex(one["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+            away = datetime.now(timezone.utc) - datetime.fromisoformat(one["at"].replace("Z", "+00:00"))
+            self.assertLess(abs(away.total_seconds()), 300)
+
+    def test_the_site_is_the_one_that_main_approves(self):
+        self.send()
+        self.assertEqual(self.git, [["fetch", "-q", "gitea", "+refs/heads/main:refs/remotes/gitea/main"],
+                                    ["show", f"refs/remotes/gitea/main:{ro.SITES}"]])
+        self.assertTrue((_MOD_PATH.parents[1] / ro.SITES).is_file())
+        row = self.approvals["approvals"][0]
+        for name, doc in (("none", []), ("two", [row, {"name": "site-two", "publicKey": "k" * 43}]), ("no name", [{**row, "name": None}]),
+                          ("an empty name", [{**row, "name": ""}]), ("no key", [{"name": "site-one"}]), ("a short key", [{**row, "publicKey": "k" * 42}]),
+                          ("no row", ["site-one"]), ("no list", None)):
+            with self.subTest(name):
+                self.approvals = {"version": 1, "approvals": doc}
+                self.refused("on main does not have exactly one approved site", operation_id=self.ANSWER)
+        self.approvals = []
+        self.refused("on main does not have exactly one approved site", operation_id=self.ANSWER)
+        for words in ("fetch", "show"):
+            with self.subTest(words):
+                def fails(args, *_, **__):
+                    if words in args:
+                        raise SystemExit("relay-operator: git ... failed (128)")
+                    return self.json.dumps({"approvals": [row]}).encode()
+                ro.run.side_effect = fails
+                self.refused("failed (128)", operation_id=self.ANSWER)
+
+    def test_the_id_of_a_site_is_the_one_that_relay_makes(self):
+        self.assertEqual(ro.installation_of(self.KEY), self.SITE)
+        other = _MOD_PATH.parent / "relay_agent_fleet_policy.py"
+        if other.exists():  # the same formula stands there for the site's own policy, and may not become another one
+            sys.path.insert(0, str(other.parent))
+            import relay_agent_fleet_policy
+            for key in (self.KEY, "k" * 43, "-_" * 21 + "A"):
+                self.assertEqual(ro.installation_of(key), relay_agent_fleet_policy.installation_of(key))
+
+    def refused(self, said, **over):
+        """Nothing is granted, no container starts, and the record stays as it is."""
+        before, calls = self.lines(), (self.docker.call_count, self.revoke.call_count)
+        rc, line, err = self.send(**over)
+        self.assertEqual((rc, line, self.lines()), (2, None, before), err)
+        self.assertEqual((self.docker.call_count, self.revoke.call_count), calls)
+        self.assertIn("send-task: refused, nothing sent: ", err)
+        self.assertIn(said, err)
+
+    def test_what_relay_would_refuse_is_refused_before_anything_is_granted(self):
+        for over in ({"agent": self.AGENT.upper()}, {"operation_id": "x"}, {"operation_id": self.OPERATION + "\n"}, {"answer_to": "../x"}):
+            with self.subTest(over):
+                self.refused("must be a lowercase UUID", **over)
+        for scope in ("", " ", "two\nlines", "two\rlines", "two\u2028lines", "a\ttab", "a\u200bjoiner", " a space", "a space ", "x" * 257, "\U0001f600" * 129):
+            with self.subTest(scope):
+                self.refused("--scope must be one line of 1 to 256 characters", scope=scope)
+        for minutes in (0, -5, 10081):
+            with self.subTest(minutes):
+                self.refused("--minutes must be 1 to 10080", minutes=minutes)
+        for text in (b"", b" \n\t", b"a\0b", b"x" * 65537):
+            with self.subTest(text[:9]):
+                self.brief.write_bytes(text)
+                self.refused("the file must have text without a NUL, and at most 65536 bytes")
+        self.brief.write_bytes(b"SECRETIVE \xff")
+        self.refused("the file is no UTF-8 at byte 10")
+        self.refused("No such file", brief_file=self.dir / "none.md")
+        self.brief.write_bytes(b"x")
+        self.refused("No such file", record=self.dir / "none" / "trial.jsonl")
+        # The limits themselves are good.
+        self.brief.write_bytes("\u00fc".encode() * 32768)
+        self.assertEqual(self.send(scope="\U0001f600" * 128, minutes=10080)[0], 0)
+        self.assertEqual(self.send(scope="x", minutes=1, operation_id=self.ANSWER)[0], 0)
+
+    def test_a_credential_is_found_by_its_line_and_its_word_is_not_told(self):
+        ids = f"{self.AGENT}.{self.BUS}"
+        bad = {"a key of Relay": (f"rwm1.{ids}.SECRETIVE", f"rmt_{ids}.SECRETIVE", "rak_SECRETIVE_0123456789", "rvl_SECRETIVE_0123456789"),
+               "a key": ("sk-SECRETIVE", "sk_SECRETIVE", "lrk_SECRETIVE"), "a login": ("Bearer SECRETIVE", "bearer  SECRETIVE"),
+               "a private key": ("-----BEGIN OTHER " + "PRIVATE KEY-----\nSECRETIVE",),
+               "a name with its value": ("token=SECRETIVE", "API_KEY : SECRETIVE", 'password: "SECRETIVE words"', "a secret:\nSECRETIVE")}
+        for what, texts in bad.items():
+            for text in texts:
+                with self.subTest(text):
+                    self.brief.write_text(f"first\n\n{text}\n", "utf-8")
+                    self.refused(f"Relay refuses the file, line 3: {what}\n")
+        self.brief.write_text("x")
+        self.refused("Relay refuses the scope, line 1: a name with its value", scope="a token: SECRETIVE")
+        self.refused("Relay refuses the scope, line 1: a name with its value", scope="a new password:")  # with what follows it
+        # What its filter leaves as it is, it takes.
+        self.brief.write_text("token: [redacted], Bearer [redacted] risk-free, rak_0123abcd, tokens = 5, a password\n", "utf-8")
+        self.assertEqual(self.send()[0], 0)
+
+    def test_a_task_that_was_sent_is_not_sent_again_and_has_its_first_receipt(self):
+        first = self.send()[1]
+        self.approvals, calls = [], (len(self.git), self.docker.call_count, self.revoke.call_count)
+        rc, line, err = self.send()
+        self.assertEqual((rc, line, len(self.lines())), (0, first, 2))
+        self.assertEqual((len(self.git), self.docker.call_count, self.revoke.call_count), calls)
+        self.assertIn("nothing is sent now", err)
+
+    def test_an_operation_id_belongs_to_one_task(self):
+        for what, told in (("sent", self.sent), ("unknown", b""), ("not sent", {"outcome": "not sent"})):
+            self.record.unlink(missing_ok=True)
+            self.brief.write_bytes(self.TEXT.encode())
+            self.says(0, told)
+            self.assertEqual(self.send()[1]["what"], what)
+            for over, said in (({"agent": self.BUS}, "agentId"), ({"name": "runner two"}, "agentName"), ({"scope": "another"}, "scopeSha256"),
+                               ({"minutes": 31}, "minutes"), ({"answer_to": self.ANSWER}, "answerTo")):
+                with self.subTest(what, over=over):
+                    self.refused(f"this operation id belongs to a task with another {said}, since ", **over)
+            self.brief.write_bytes(self.TEXT.replace("second", "fourth").encode())  # as long as before
+            self.refused("this operation id belongs to a task with another briefSha256, since ")
+        # One line is enough, as after a power cut.
+        self.record.write_bytes(self.record.read_bytes().splitlines(True)[0])
+        self.refused("this operation id belongs to a task with another briefSha256, since ")
+
+    def test_when_it_is_not_known_the_same_command_asks_again_with_the_same_deadline(self):
+        for name, rc, told in (("no answer", 6, {"outcome": "unknown"}), ("nothing said", 125, b""), ("no JSON", 0, b"SECRETIVE"),
+                               ("no object", 0, []), ("another word", 0, {"outcome": "SECRETIVE"}), ("no outcome", 0, {}),
+                               ("no ids", 0, {"outcome": "sent"}), ("an id that is none", 0, {**self.sent, "messageId": "SECRETIVE"}),
+                               ("too long", 0, subprocess.TimeoutExpired("docker", 300)), ("stopped", 0, KeyboardInterrupt())):
+            with self.subTest(name):
+                self.record.unlink(missing_ok=True)
+                self.asked.clear()
+                self.time.return_value = 1_800_000_000.5
+                self.says(rc, told)
+                rc, line, err = self.send()
+                self.assertEqual((rc, line["what"], line["exit"], [one["what"] for one in self.lines()]), (6, "unknown", 6, ["asked", "unknown"]), err)
+                (said,) = [text for text in err.splitlines() if "NOT KNOWN" in text]
+                self.assertTrue(said.endswith(f"Next: the same command again, with the SAME --operation-id {self.OPERATION}. It cannot send the task twice"))
+                # Long after the deadline too: it is a part of what Relay compares.
+                self.time.return_value += 10 ** 6
+                self.says(0, {**self.sent, "replayed": True})
+                rc, line, err = self.send()
+                self.assertEqual((rc, line["what"], line["replayed"]), (0, "sent", True), err)
+                first, second = self.asked
+                self.assertEqual(second, {**first, "again": True})
+        # A record that ends with `asked`, as after a power cut, says the same.
+        self.asked.clear()
+        self.record.write_text("\n".join(self.record.read_text().splitlines()[:1]) + "\n")
+        self.assertEqual(self.send()[0], 0)
+        self.assertEqual(self.asked, [second])
+
+    def test_a_task_that_was_not_sent_can_be_sent_with_the_same_id(self):
+        self.says(2, {"outcome": "not sent", "unused": False})
+        rc, line, err = self.send()
+        self.assertEqual((rc, line["what"], [one["what"] for one in self.lines()]), (2, "not sent", ["asked", "not sent"]), err)
+        self.assertNotIn("unused", line)
+        self.time.return_value += 3600
+        self.says(0, self.sent)
+        self.assertEqual(self.send()[0], 0)
+        first, second = self.asked
+        self.assertEqual(second, {**first, "deadline": first["deadline"] + 3_600_000})  # a first try once more
+
+    def test_a_refusal_says_nothing_of_an_earlier_try_unless_relay_has_looked_for_it(self):
+        self.says(6, {"outcome": "unknown"})
+        self.send()
+        for rc, told in ((2, {"outcome": "not sent"}), (2, {"outcome": "not sent", "unused": False}), (1, {"outcome": "not sent"})):
+            self.says(rc, told)
+            rc, line, err = self.send()
+            self.assertEqual((rc, line["what"], self.lines()[-1]["what"]), (6, "unknown", "unknown"), err)
+            self.assertIn("NOT KNOWN", err)
+        self.says(2, {"outcome": "not sent", "unused": True})
+        self.assertEqual((self.send()[0], self.lines()[-1]["what"]), (2, "not sent"))
+
+    def test_the_exit_code_tells_what_is_not_closed_and_the_line_the_outcome(self):
+        unknown, refused = {"outcome": "unknown"}, {"outcome": "not sent"}
+        for told, what in ((self.sent, "sent"), (unknown, "unknown"), (refused, "not sent")):
+            for inside, gone, rc in ((8, True, 8), (8, False, 3), (0, False, 3)):
+                with self.subTest(what, inside=inside, gone=gone):
+                    self.record.unlink(missing_ok=True)
+                    self.says(inside, told)
+                    self.revoke.side_effect = [ro.REVOKED, ro.REVOKED if gone else "1 memberships, 0 sessions"]
+                    got, line, err = self.send()
+                    self.assertEqual((got, line["what"], line["exit"], self.lines()[-1]["exit"]), (rc, what, rc, rc), err)
+        self.revoke.side_effect = None
+        self.says(4, self.sent)
+        self.assertEqual(self.send(operation_id=self.ANSWER)[0], 4)
+
+    def test_nothing_was_sent_when_no_container_started(self):
+        ros = ro._session_module()
+        ros.lease_acquire.side_effect = ros.LeaseLost("held")
+        rc, line, err = self.send()
+        self.assertEqual((rc, line["what"], line["exit"], self.lines()), (7, "not sent", 7, []), err)
+        ros.lease_acquire.side_effect = None
+        ro.grant.side_effect = SystemExit("kubectl exec failed")
+        rc, line, err = self.send()
+        self.assertEqual((rc, line["what"], self.lines(), self.docker.call_count), (2, "not sent", [], 0), err)
+        ro.grant.side_effect = None
+        # Nor when its line cannot be written.
+        with mock.patch.object(ro, "_noted", side_effect=OSError("disk full")):
+            rc, line, err = self.send()
+        self.assertEqual((rc, line["what"], self.lines(), self.docker.call_count), (2, "not sent", [], 0), err)
+        self.assertEqual(self.revoke.call_count, 4)
+
+    def test_an_outcome_without_its_line_asks_for_the_same_command_again(self):
+        real, calls = ro._noted, []
+
+        def once(path, line):
+            calls.append(line["what"])
+            if len(calls) == 2:
+                raise OSError("disk full")
+            real(path, line)
+        with mock.patch.object(ro, "_noted", side_effect=once):
+            rc, line, err = self.send()
+        self.assertEqual((rc, line["what"], line["exit"], calls), (6, "sent", 6, ["asked", "sent"]))
+        self.assertIn(f"{self.record} has no line of the outcome (OSError): run the same command again\n", err)
+        self.says(0, {**self.sent, "replayed": True})
+        self.assertEqual((self.send()[0], [one["what"] for one in self.lines()], self.asked[1]["again"]), (0, ["asked", "asked", "sent"], True))
+
+    def test_the_rest_of_a_line_after_a_crash_ends_nothing_and_hides_nothing(self):
+        import hashlib
+        self.record.write_bytes(b'{"what": "a line of another tool"}\n[]\n{"what": "as')
+        rc, _, err = self.send()
+        self.assertEqual(rc, 0, err)
+        self.assertIn(f"line 3 of {self.record} cannot be read, and is left out\n", err)
+        raw = self.record.read_bytes()
+        self.assertTrue(raw.startswith(b'{"what": "a line of another tool"}\n[]\n{"what": "as\n{"at": '))
+        self.assertEqual(raw.count(b"\n"), 5)
+        self.assertEqual(self.send()[2].count("nothing is sent now"), 1)
+        self.assertEqual(hashlib.sha256(raw).digest(), hashlib.sha256(self.record.read_bytes()).digest())
+
+    def test_call_does_not_start_it(self):
+        for op in (["send-task"], ["--", "send-task"], ["--", "--relay", "https://relay.example", "send-task"]):
+            with self.subTest(op), mock.patch.object(sys, "argv", ["relay-operator.py", "call", *op]), self.assertRaises(SystemExit):
+                ro.main()
+        self.assertEqual((self.docker.call_count, self.revoke.call_count), (0, 0))
+
+    def test_the_two_programs_fit(self):
+        """The real relay-admin-call.py in the container's place, with a hub that has the one agent."""
+        spec = importlib.util.spec_from_file_location("relay_admin_call_inside", _MOD_PATH.parent / "relay-admin-call.py")
+        inside = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(inside)
+        to, posted = self.BUS.replace("d", "9"), []
+
+        class Hub:
+            def api(_, method, path, payload=None, headers=None):
+                if path == "/api/fleets":
+                    return 200, [{"installationId": self.SITE, "installation": "site-one", "vmSite": True, "state": "active", "agents": [
+                        {"id": self.AGENT, "name": "runner one", "state": "ready", "principalId": to, "busId": self.BUS}]}]
+                if "preflight" in path:
+                    return 200, {"recipients": [{"id": to, "wake": True, "reason": None}], "blocked": None}
+                if path.endswith("/messages"):
+                    posted.append(payload)
+                    return 200, {"id": self.MESSAGE, "threadId": self.THREAD, "createdAt": "2027-01-15T08:00:01.000Z", "replayed": False}
+                return 200, {"text": method == "POST" and path.endswith("/disclosure")}
+        mock.patch.object(inside, "login").start()
+        mock.patch.object(inside, "logout", return_value=("ok", True)).start()
+        mock.patch.object(inside, "Client", return_value=Hub()).start()
+
+        def container(argv, **k):
+            out = io.StringIO()
+            with mock.patch.object(sys, "argv", argv[argv.index("-I") + 1:]), mock.patch.object(sys, "stdout", out), \
+                    mock.patch.object(sys, "stdin", io.StringIO(k["input"].decode())):
+                rc = inside.main()
+            return subprocess.CompletedProcess([], rc, stdout=out.getvalue().encode(), stderr=b"")
+        self.docker.side_effect = container
+        rc, line, err = self.send(answer_to=self.ANSWER)
+        self.assertEqual((rc, line["what"], line["busId"], line["threadId"], line["messageId"]), (0, "sent", self.BUS, self.THREAD, self.MESSAGE), err)
+        self.assertEqual((posted[0]["to"], posted[0]["replyTo"], posted[0]["task"]["brief"]), ([to], self.ANSWER, self.TEXT))
+        self.assertEqual(self.send(operation_id=self.THREAD, agent=self.BUS)[0], 2)  # not the site's agent
+        self.assertEqual(len(posted), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

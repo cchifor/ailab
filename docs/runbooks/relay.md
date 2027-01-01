@@ -1101,8 +1101,8 @@ account with **no Relay membership at rest**:
    `remove-cluster-agent WORKER --expect-name NAME --installation ID --owner-decision KEY` (see below),
    `approve-host ID --expect-name NAME --expect-revision N --expect-account ACCOUNT --expect-sockets default
    --owner-decision KEY` (see below), the only approval there is, and none without an owner decision. There is no
-   grant, no policy, no delegation, no key creation and no key reveal. `read-report` is not called this way: it has a
-   command of its own (see below), because its text belongs into a file;
+   grant, no policy, no delegation, no key creation and no key reveal. `read-report` and `send-task` are not called
+   this way: each has a command of its own (see below), because their texts belong into files;
 4. `POST /api/auth/logout` with `Origin` (without it the 403 would leave the session alive for 8 h),
    then `/api/auth/me` must answer 401;
 5. in a `finally` that already covers the grant (`member.js` can commit and still report a transport
@@ -1231,6 +1231,47 @@ directory). Put it outside of every repository, and delete it when the pull requ
 any failure, also when it asks for `--message`, it empties its own file, wherever it was moved, and leaves it: take a new
 name for the next try, and delete the empty file. If the tool itself is killed or its terminal is closed, the file can
 still hold the report. Delete it.
+
+**Giving an agent a task.** This sends one task, or one follow-up, to an agent in a VM. It orders, approves, stops and
+deletes nothing: **the owner's page in Relay stays the only place for ordering, approving and deleting an agent.**
+
+```bash
+python scripts/relay-operator.py send-task <agent-uuid> --name <agent's name> --brief-file <file> \
+  --scope "<the task in one line>" --minutes <1 to 10080> --operation-id <new uuid> --record <a file of the trial's record>
+```
+
+The whole task stands in the file: UTF-8, at most 65536 bytes. Read it first. The tool prints the file's size and SHA-256
+and the scope, and sends the agent the scope with that sum, and the file as the attached brief. Relay refuses a text with
+something like a credential in it. The tool finds that before anything is granted, and names the line. `--minutes` has Relay's
+limits: a deadline in the future, and at most seven days away. `call list-fleets` has the agent's id and name.
+
+Only one agent can get it. The site is the one that the owner approved: the only entry of
+`kubernetes/components/relay-vm-site-approvals/approvals.json` on main, which the tool fetches from the remote `gitea`. With no
+entry, or with two, it refuses. Relay must say that the site has exactly one agent, that it is ready, and that its id and its
+name are the two on the command line. A first try also needs Relay's word that a message starts a turn now. Otherwise nothing
+is opened and nothing is sent. Then it is one `call`, with its grant and its revoke: the tool opens the text of that agent's
+bus, because Relay lets nobody write on a bus without it, sends the task once, and closes the text as `read-report` does.
+
+A follow-up is a task of its own, with a new file and a new operation id, and `--answer-to <uuid>`: the `messageId` of the
+agent's answer that `read-report` printed.
+
+Each task has one operation id for good. `--record` gets a line with `asked` before the send and one with the outcome after
+it: the time, the agent, the sum of the file, the operation id, the deadline and the ids of Relay's receipt. No text is in it.
+The last line is printed too; its `busId` and `threadId` are what `read-report` needs. The same operation id with another
+file, agent, scope, time or answer is refused.
+
+| Exit code | What it means | What to do |
+| --- | --- | --- |
+| 0 | Sent. When the record has it as sent already, nothing is sent and this is the first receipt | Wait for the answer |
+| 2 | Refused. Nothing was sent | Do what the line says. The same command can run again with the same operation id; another file, scope or time needs a new one |
+| 6 | It is not known whether it was sent | Run the same command again, **with the same operation id**. Relay gives the first receipt, or takes the task for the first time |
+| 8 | The message text was not confirmed closed. The printed line has the outcome of the task | Nothing for the text: the revoke took the access away, and the opening ends after its ten minutes |
+| 3 | The membership was not confirmed gone. The printed line has the outcome of the task | `python scripts/relay-operator.py revoke`, now |
+
+Any other code is that of `call`, and the printed line has the outcome of the task then too. With 7, when a session or the
+reaper holds the identity, nothing was sent.
+
+Relay records the opening and the message in Activity, under the automation's name. Docker keeps no log of the container.
 
 **Revoking an unused agent (bus) key.** This is the console's Revoke (`DELETE /api/agent-keys/:id`,
 admin only). It closes the key's session and keeps its identity for history. Revoking removes

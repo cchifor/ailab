@@ -17,6 +17,10 @@
     python scripts/relay-operator.py read-report BUS THREAD [--message ID] --out NEW_FILE
                                      # one agent's answer with its report into NEW_FILE, as one JSON object. It opens
                                      # message text on that bus for two reads and closes it again (relay-admin-call.py)
+    python scripts/relay-operator.py send-task AGENT_ID --name NAME --brief-file FILE --scope TEXT --minutes N
+                                     --operation-id ID [--answer-to MESSAGE_ID] --record FILE
+                                     # one task to the only agent of the VM site that the owner approved. The same command
+                                     # again sends nothing twice: it gets the first receipt. Exit codes: see send_task
 
 `call` OPs are relay-admin-call.py's allowlist (me, list-installations, get-installation ID, list-fleets, fleet-options,
 enrollment-token ID [--ttl S], list-agent-keys [--match TEXT], revoke-agent-key ID --expect-name NAME
@@ -55,6 +59,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 CTX = ["kubectl", "--context", "admin@ai"]
@@ -266,13 +271,14 @@ class _SafeStream:
         return getattr(self.inner, name)
 
 
-def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=False) -> int:
+def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=False, behind=None) -> int:
     """One allowlisted call. Its stdout goes to `sink` (a binary stream) when given, else to stdout. `pending` (a
     batch's held-signal check) is asked once this call's own handlers are in place: a signal held before that
     point stops the call before the Lease, the grant or the admin call (rc 130). A signal deferred during the
     cleanup does not change the call's rc (the work finished); `on_deferred(n)` tells a batch, which then stops.
     `report` is for `read_report` alone: relay-admin-call.py reads no message text without the variable that it sets in
-    the container. What a person typed stands behind the image, as arguments of that program, and sets none."""
+    the container. What a person typed stands behind the image, as arguments of that program, and sets none. `behind` is for
+    `send_task` alone: asked once, at the moment the container starts, for what follows the password on its stdin."""
     ros, o = ops()
     holder = "call-" + secrets.token_hex(6)
     container = "relay-admin-" + holder
@@ -316,7 +322,7 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
                                     *(["-e", "RELAY_OPERATOR_READ_REPORT=1"] if report else []),
                                     "-v", f"{tool}:/tool:ro", IMAGE, "python3", "-I", "/tool/relay-admin-call.py",
                                     "--username", username, *op_args],
-                                   input=(pw + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   input=(pw + "\n").encode() + (behind() if behind else b""), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    timeout=CALL_DOCKER_TIMEOUT_S)
             except subprocess.TimeoutExpired:
                 raise SystemExit(f"the admin call exceeded {CALL_DOCKER_TIMEOUT_S}s")
@@ -627,6 +633,177 @@ def read_report(bus: str, thread: str, message: str | None, out_path: str) -> in
             os.close(held)
 
 
+# Relay's own limits for a task (v0.31.6: packages/contracts/fleet-messages.ts; server/conversations/attachments.ts).
+BRIEF_BYTES, SCOPE_CHARS, TASK_MINUTES = 65536, 256, 7 * 24 * 60
+# What Relay takes for a credential (v0.31.6: server/agent-sessions/redact-context.ts). It refuses a task that has one and does
+# not say where. Each has what it is, its pattern, and what stays of it before the word `[redacted]`.
+CREDENTIALS = (
+    ("a key of Relay", r"(?a:\b)(?:rwm1\.|rmt_)[a-f0-9-]{36}\.[a-f0-9-]{36}\.[A-Za-z0-9_-]+", ""),
+    ("a key of Relay", r"(?a:\b)(?:ra[kp]|rvl)_[A-Za-z0-9_.-]{20,}", ""),
+    ("a key", r"(?a:\b)(?:lrk_|sk-|sk_)[A-Za-z0-9_-]+", ""),
+    ("a private key", r"-----BEGIN [^-]*PRIVATE KEY-----", ""),
+    ("a login", r"(?i)(?a:\b)Bearer\s+[^\s\"']+", "Bearer "),
+    ("a name with its value", r"(?i)(?a:\b)((?:api[_-]?key|token|password|secret)\s*[:=]\s*)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s,;]+)", r"\1"),
+)
+SITES = "kubernetes/components/relay-vm-site-approvals/approvals.json"
+
+
+def installation_of(public_key: str) -> str:
+    """The id that Relay gives a site, from its public key alone (packages/infrastructure-protocol/cluster-pairing.ts,
+    `clusterInstallationId`)."""
+    return str(uuid.UUID(bytes=hashlib.sha256(b"relay.cluster/v1/installation-id\0" + public_key.encode("ascii")).digest()[:16], version=4))
+
+
+def approved_site() -> dict:
+    """The one VM site that the owner approved: what main has now, and not what lies in this checkout. An entry of that file is
+    the owner's approval (docs/runbooks/relay-agent-automation.md)."""
+    main = "refs/remotes/gitea/main"
+    run(["git", "-C", str(REPO), "fetch", "-q", "gitea", f"+refs/heads/main:{main}"])
+    doc = json.loads(run(["git", "-C", str(REPO), "show", f"{main}:{SITES}"]))
+    rows = doc.get("approvals") if isinstance(doc, dict) else None
+    row = rows[0] if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else {}
+    name, key = row.get("name"), row.get("publicKey")
+    if not (isinstance(name, str) and name and isinstance(key, str) and re.fullmatch("[A-Za-z0-9_-]{43}", key)):
+        raise ValueError(f"{SITES} on main does not have exactly one approved site")
+    return {"id": installation_of(key), "name": name}
+
+
+def credentials_in(text: str) -> list[str]:
+    """Where Relay would take something for a credential: the line and what it is, never the words."""
+    return [f"line {text.count(chr(10), 0, m.start()) + 1}: {what}" for what, pattern, stays in CREDENTIALS
+            for m in re.finditer(pattern, text) if m.expand(stays + "[redacted]") != m[0]]
+
+
+def _task(a) -> tuple[dict, dict]:
+    """(what the record has of this task, its texts), or ValueError. Everything that Relay would refuse is found here, before
+    anything is granted or opened."""
+    raw = Path(a.brief_file).read_bytes()
+    try:
+        brief = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"the file is no UTF-8 at byte {e.start}") from None
+    sha = hashlib.sha256(raw).hexdigest()
+    message = f"{a.scope}\n\nThe task is the attached brief: {len(raw)} bytes, sha256 {sha}."
+    wrong = [f"{option} must be a lowercase UUID" for option, v in (
+        ("AGENT_ID", a.agent), ("--operation-id", a.operation_id), ("--answer-to", a.answer_to))
+        if v is not None and not re.fullmatch(UUID, v)]
+    if not brief.strip() or "\0" in brief or len(raw) > BRIEF_BYTES:
+        wrong.append(f"the file must have text without a NUL, and at most {BRIEF_BYTES} bytes: it has {len(raw)}")
+    if not (a.scope.strip() == a.scope != "" and a.scope.isprintable() and len(a.scope.encode("utf-16-le")) <= 2 * SCOPE_CHARS):
+        wrong.append(f"--scope must be one line of 1 to {SCOPE_CHARS} characters, without a space at its ends")
+    if not 1 <= a.minutes <= TASK_MINUTES:
+        wrong.append(f"--minutes must be 1 to {TASK_MINUTES}")
+    # The scope with what follows it in the message: there Relay would change the text, and not say so.
+    wrong += [f"Relay refuses the {where}, {at}" for where, text in (("file", brief), ("scope", message)) for at in credentials_in(text)]
+    if wrong:
+        raise ValueError("; ".join(wrong))
+    return ({"operationId": a.operation_id, "agentId": a.agent, "agentName": a.name, "briefSha256": sha, "briefBytes": len(raw),
+             "scopeSha256": hashlib.sha256(a.scope.encode("utf-8")).hexdigest(), "minutes": a.minutes, "answerTo": a.answer_to},
+            {"brief": brief, "scope": a.scope, "message": message})
+
+
+def _tries(path: str, task: dict) -> list[dict]:
+    """What the record has of this operation id. It stands for one task for good: ValueError when that was another one."""
+    with open(path, "a+b") as file:  # so nothing is granted where no line can be written
+        file.seek(0)
+        lines = file.read().decode("utf-8", "replace").splitlines()
+    tries = []
+    for n, line in enumerate(lines, 1):
+        try:
+            row = json.loads(line)
+        except ValueError:  # such as the rest of a line after a crash. Relay holds the operation id to one task as well
+            print(f"relay-operator: send-task: line {n} of {path} cannot be read, and is left out", file=sys.stderr)
+            continue
+        if isinstance(row, dict) and row.get("operationId") == task["operationId"]:
+            tries.append(row)
+    other = sorted({k for row in tries for k in task if row.get(k) != task[k]})
+    if other:
+        raise ValueError(f"this operation id belongs to a task with another {', '.join(other)}, since {tries[0].get('at')}")
+    return tries
+
+
+def _noted(path: str, line: dict) -> None:
+    with open(path, "a+b") as file:
+        if file.seek(0, os.SEEK_END):
+            file.seek(-1, os.SEEK_END)
+        torn = file.read(1) not in (b"", b"\n")  # a crash left a line without its end
+        file.write(b"\n" * torn + json.dumps(line).encode("ascii") + b"\n")
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def _told(raw: bytes) -> dict:
+    """What relay-admin-call.py said of the task. Anything else than one of its answers says nothing."""
+    try:
+        told = json.loads(raw)
+    except ValueError:
+        return {}
+    ids = ("busId", "threadId", "messageId")
+    if not isinstance(told, dict) or told.get("outcome") not in ("sent", "not sent") or (
+            told["outcome"] == "sent" and not all(re.fullmatch(UUID, str(told.get(k))) for k in ids)):
+        return {}
+    return told
+
+
+def send_task(a) -> int:
+    """One task from a file to the only agent of the VM site that the owner approved, as one `call`. The record gets a line
+    `asked` before the container starts and the outcome after it: ids, sums and times, no text. The outcome's line is what
+    stdout has as well. Exit codes: 0 sent, now or by an earlier try; 2 refused, and nothing was sent; 6 it is not known
+    whether it was sent; 8 the message text was not confirmed closed. Any other is that of `call`, such as 3 for a membership
+    that is not confirmed gone, and the line has the outcome then."""
+    try:
+        task, texts = _task(a)
+        print(f"relay-operator: send-task: to {a.name} ({a.agent}), {a.minutes} minutes, operation id {a.operation_id}\n"
+              f"relay-operator: send-task: file {a.brief_file}: {task['briefBytes']} bytes, sha256 {task['briefSha256']}\n"
+              f"relay-operator: send-task: scope: {a.scope}", file=sys.stderr)
+        tries = _tries(a.record, task)
+        sent = next((row for row in tries if row.get("what") == "sent"), None)
+        if sent is not None:
+            print("relay-operator: send-task: sent already; this is the first receipt, and nothing is sent now", file=sys.stderr)
+            print(json.dumps(sent), flush=True)
+            return 0
+        site = approved_site()
+    except (SystemExit, OSError, ValueError) as e:
+        print(f"relay-operator: send-task: refused, nothing sent: {e}", file=sys.stderr)
+        return 2
+    # A try without a known end: Relay may have the task, under this operation id and with this deadline.
+    again = bool(tries) and tries[-1].get("what") != "not sent"
+    task["deadline"] = tries[-1].get("deadline") if again else None
+    asked = False
+
+    def line(what, **more):
+        return {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "what": what, **task, **more}
+
+    def behind() -> bytes:  # the container starts next
+        nonlocal asked
+        task["deadline"] = task["deadline"] or int(time.time() * 1000) + a.minutes * 60_000
+        _noted(a.record, line("asked"))
+        asked = True
+        return json.dumps({**task, **texts, "site": site, "again": again}).encode("ascii") + b"\n"
+
+    buf = io.BytesIO()
+    rc = call(["send-task"], sink=buf, behind=behind)
+    told = _told(buf.getvalue()) if asked else {"outcome": "not sent"}
+    what = told.pop("outcome", "unknown")
+    unused = told.pop("unused", False)
+    if what == "not sent" and again and unused is not True:
+        what = "unknown"  # this try sent nothing, which says nothing of the earlier one
+    if what != "sent" and rc not in (3, 7, 8):
+        rc = 2 if what == "not sent" else 6
+    done = line(what, **told, exit=rc)
+    try:
+        if asked:
+            _noted(a.record, done)
+    except OSError as e:
+        print(f"relay-operator: send-task: {a.record} has no line of the outcome ({type(e).__name__}): run the same command again", file=sys.stderr)
+        rc = done["exit"] = rc or 6
+    if what == "unknown":
+        print(f"relay-operator: send-task: NOT KNOWN whether the task was sent. Next: the same command again, with the SAME "
+              f"--operation-id {a.operation_id}. It cannot send the task twice", file=sys.stderr)
+    print(json.dumps(done), flush=True)
+    return rc
+
+
 def session(a) -> int:
     ros, o = ops()
     subprocess.run(["git", "-C", str(REPO), "fetch", "-q", "gitea", "main"], timeout=60, check=False)
@@ -668,6 +845,16 @@ def main() -> int:
     rr.add_argument("bus"); rr.add_argument("thread")
     rr.add_argument("--message", help="the answer, when the thread has more than one")
     rr.add_argument("--out", required=True, help="a NEW file for the answer and its report")
+    st = sub.add_parser("send-task")
+    st.add_argument("agent", help="the agent's id, as `call list-fleets` prints it")
+    st.add_argument("--name", required=True, help="the agent's name, exactly")
+    st.add_argument("--brief-file", required=True, help=f"the whole task: a UTF-8 file of at most {BRIEF_BYTES} bytes. Read it before")
+    st.add_argument("--scope", required=True, help=f"the task in one line, at most {SCOPE_CHARS} characters. It is printed")
+    st.add_argument("--minutes", required=True, type=int, help=f"the time for the task, 1 to {TASK_MINUTES}: Relay takes a "
+                    "deadline in the future, and at most seven days away")
+    st.add_argument("--operation-id", required=True, help="a new lowercase UUID for each task, and the same one for a repeat")
+    st.add_argument("--answer-to", help="the id of the agent's answer, for a follow-up in the same conversation")
+    st.add_argument("--record", required=True, help="the file that gets the lines of each send: ids, sums and times, no text")
     a = p.parse_args()
     if a.cmd == "provision":
         provision(a.rotate)
@@ -681,13 +868,17 @@ def main() -> int:
     if a.cmd == "call":
         if not a.op:
             p.error("call needs an OP")
-        # A word before anything is granted, and not what holds: relay-admin-call.py refuses it without `report` of `call`.
-        # Behind an option the word is that option's value, as in `list-hosts --match read-report`; else the operation.
-        if any(w == "read-report" and not re.fullmatch("--[a-z][a-z-]*", before) for before, w in zip(["", *a.op], a.op)):
-            p.error("read-report has its own command, which writes the text into a file and not to the terminal")
+        # A word before anything is granted, and not what holds: relay-admin-call.py refuses them without `report` or `behind`
+        # of `call`. Behind an option the word is that option's value, as in `list-hosts --match read-report`; else the operation.
+        own = {"read-report": "writes the text into a file and not to the terminal", "send-task": "checks the task and keeps the record"}
+        for before, w in zip(["", *a.op], a.op):
+            if w in own and not re.fullmatch("--[a-z][a-z-]*", before):
+                p.error(f"{w} has its own command, which {own[w]}")
         return call(a.op)
     if a.cmd == "read-report":
         return read_report(a.bus, a.thread, a.message, a.out)
+    if a.cmd == "send-task":
+        return send_task(a)
     subject = creds()["subject"]
     if a.cmd == "revoke":
         rc = cleanup(subject, subject.rsplit("|", 1)[1], 0)
