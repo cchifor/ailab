@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
 from unittest import mock
 
 import yaml
@@ -1732,25 +1733,31 @@ class RunTwo(unittest.TestCase):
         return json.dumps({"ts": "2026-12-29T01:00:00.000Z", "event": event, "operationId": operation, **more}).encode() + b"\n"
 
     @staticmethod
-    def pod(name="relay-vm-agent-aaaaa", uid="u-1", phase="Running", **more):
-        return {"metadata": {"name": name, "uid": uid, **more}, "status": {"phase": phase}}
+    def pod(name="relay-vm-agent-aaaaa", uid="u-1", phase="Running", labels=None, **more):
+        return {"metadata": {"name": name, "uid": uid, "labels": labels or {"app.kubernetes.io/name": "relay-vm-agent"}, **more}, "status": {"phase": phase}}
 
     def run_it(self, follow, now=(), pods=None, delete=202, limit=30, first=()):
         """FOLLOW: the lines of each opened log, in their order. NOW: the lines that a read of the whole log finds. FIRST: what the first of
         these reads get instead, each a status or an exception. -> (exit, what it printed, the requests). `self.printed` is what it had
-        printed when the deletion was asked for."""
+        printed when the deletion was asked for. The Job's own pod runs in the same namespace, and a list leaves out what was not asked for."""
         asked, seconds, follow, first = [], iter(range(10 ** 6)), [list(lines) for lines in follow], list(first)
-        pods = [self.pod()] if pods is None else pods
+        own = self.pod("relay-vm-agent-recovery-bbbbb", "u-0", labels=of(TheJobOfRunTwo.REL, "Job")["spec"]["template"]["metadata"]["labels"])
+        pods = [own, *([self.pod()] if pods is None else pods)]
 
         def api(method, path, body=None):
             asked.append((method, path, body))
+            self.assertRegex(path, r"^/api/v1/namespaces/relay-vm-agent/pods(\?|/(?!relay-vm-agent-recovery)[a-z-]+($|/log\?))")
             if method == "DELETE":
                 self.printed = [json.loads(row) for row in out.getvalue().splitlines()]
                 if isinstance(delete, BaseException):
                     raise delete
                 return delete, self.Log()
+            self.assertEqual(method, "GET")
             if "/log?" not in path:
-                return 200, self.Log(body=json.dumps({"items": pods}).encode())
+                query = urllib.parse.parse_qs(path.partition("?")[2], strict_parsing=True)
+                wanted = dict(row.split("=") for selector in query.pop("labelSelector", []) for row in selector.split(","))
+                self.assertEqual(query, {})
+                return 200, self.Log(body=json.dumps({"items": [pod for pod in pods if wanted.items() <= pod["metadata"]["labels"].items()]}).encode())
             if path.endswith("&follow=true"):
                 return 200, self.Log(*(follow.pop(0) if follow else ()))
             if first:

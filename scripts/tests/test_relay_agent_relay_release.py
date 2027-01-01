@@ -8,7 +8,7 @@ Held:
   * the newest signed release is proposed, with everything that follows from its digest and nothing that runs;
   * a release that nobody signed yet waits, and does not hide a signed one; a check that did not run is a failed run;
   * a tag that names the artifact of another release is refused, and so is a release that does not fit the image role;
-  * a release without a VM agent is proposed as one, and once more when its agent is there;
+  * a release without a VM agent is proposed as one;
   * a release whose guest is the one of the VM image that stands is proposed as a pair with it, and builds nothing;
   * a pull request that a person closed is not opened again, and a registry without its releases closes none;
   * no release older than the pinned one, and none newer than the hub while VM sites are on;
@@ -76,14 +76,17 @@ class Proposal(Case):
     def suites(self, tree):
         self.trees.append(yaml.safe_load((tree / units.INPUTS).read_text(encoding="utf-8"))[units.RELEASE_KEY]["version"])
 
-    def publish(self, version, signed=True, agent=True, **over):
+    def publish(self, version, signed=True, agent=True, listed=False, **over):
+        # Whether it has a VM agent is main's to say (the signing contract), and not the registry's. LISTED: that has the two images all the same.
+        made.contract(self.root / units.SIGNER, tuple(map(int, version.removeprefix("v").split(".")[:2])), agent)
+        self.commit()
         manifest, config, tar = made.make(version=version, **over)
         answers = self.server.answers
         tags = json.loads(answers.get("tags/list", (200, b'{"tags": []}'))[1])["tags"] + [f"{version}-{len(answers) + 1}"]
         answers.update({"manifests/" + made.digest(manifest): (200, manifest), "manifests/" + tags[-1]: (200, manifest),
                         "blobs/" + made.digest(config): (200, config), "blobs/" + made.digest(tar): (200, tar),
                         "tags/list": (200, json.dumps({"tags": tags}).encode())})
-        for name, digest in zip(units.AGENT_IMAGES, (AGENT, INSTALLER) if agent else ()):
+        for name, digest in zip(units.AGENT_IMAGES, (AGENT, INSTALLER) if agent or listed else ()):
             tag = f"source-{made.COMMIT}-0"
             index = {"manifests": [{"digest": digest, "platform": {"os": "linux", "architecture": "amd64"}}]}
             answers[f"{name}/tags/list"] = (200, json.dumps({"tags": [tag]}).encode())
@@ -123,7 +126,7 @@ class Proposal(Case):
         self.assertEqual([row["name"] for row in pull["labels"]], ["no-automerge"])
         for word in ("v0.31.0", digest, "/opt/relay/bin/relay-connector", "does not change what agents run from"):
             self.assertIn(word, pull["title"] + pull["body"])
-        for word in ("CI stays red here until a person has read", "`scripts/tests/test_relay_agent_network_rows.py`", f"\ncommit: {made.COMMIT}\n",
+        for word in ("`script-tests` passes only after a person has read", "`scripts/tests/test_relay_agent_network_rows.py`", f"\ncommit: {made.COMMIT}\n",
                      "on a branch of your own that starts from this one", "its next run makes it anew without a commit of yours"):
             self.assertIn(word, pull["body"], "what a new guest asks of a person")
         changed = self.git("diff", "--name-only", "main", f"origin/{tool.BRANCH}").splitlines()
@@ -177,8 +180,8 @@ class Proposal(Case):
                 self.assertEqual(len(self.forge.pulls), 1)
                 self.assertIn(f"a tag of relay {tag.split('-')[0]} in the registry names the signed guest artifact of relay v0.30.0", out)
 
-    def test_a_release_without_a_vm_agent_says_so_and_comes_again_with_it(self):
-        digest = self.publish("v0.30.0", agent=False)
+    def test_a_release_without_a_vm_agent_says_so(self):
+        self.publish("v0.30.0", agent=False, listed=True)  # signed images of its commit, which the signing contract does not know
         code, out = self.run_it()
         self.assertEqual((code, self.forge.open_branches()), (0, [tool.BRANCH]), out)
         text = self.forge.pulls[1]["body"]
@@ -187,14 +190,10 @@ class Proposal(Case):
         self.merge()
         self.assertIn("main pins relay v0.30.0", self.run_it()[1])
         self.assertEqual(self.forge.open_branches(), [], "and it is not looked at again")
-        self.publish("v0.30.0")
+        self.publish("v0.30.0")  # the signing contract names one for it now, and that change did not bring its values
         code, out = self.run_it()
-        self.assertEqual((code, self.forge.open_branches()), (0, [tool.BRANCH]), out)
-        self.assertIn("of its installer", self.forge.pulls[2]["body"])
-        self.assertIn(digest, self.forge.pulls[2]["body"])
-        self.merge()
-        self.assertEqual(runtime.pinned_release(self.root)["agent_image"].split("@")[1], AGENT)
-        self.assertIn("main pins relay v0.30.0", self.run_it()[1])
+        self.assertEqual((code, self.forge.open_branches()), (1, []), out)
+        self.assertIn("has no value of relay v0.30.0, and that release has a VM agent: the job relay-agent-site-render", out)
 
     def built(self, **over):
         """Main pins v0.30.0, which has no VM agent, and the cluster reports the finished image of it. -> the report."""
@@ -241,7 +240,10 @@ class Proposal(Case):
                 self.assertIn(word, pull["body"])
             self.assertNotIn("test_relay_agent_network_rows", pull["body"], "the guest stays, and the probe with it")
             changed = set(self.git("diff", "--name-only", "main", f"origin/{tool.BRANCH}").splitlines())
-            self.assertLessEqual({units.PAIR, runtime.GUEST_RELEASE, runtime.RELEASE, runtime.RELEASE_PART, tool.review.guards.GUARDS}, changed)
+            self.assertLessEqual({units.PAIR, runtime.GUEST_RELEASE, runtime.RELEASE, runtime.RELEASE_PART}, changed)
+            guards = runtime.guards
+            self.assertLessEqual({guards.GUARDS, guards.AGENT_GUARDS}, changed, "both admit the new installer, by its digest")
+            self.assertIn(INSTALLER, self.git("show", f"origin/{tool.BRANCH}:{guards.AGENT_GUARDS}"))
             self.assertFalse(changed & {units.INPUTS, units.JOBS}, "the pin stays, so nothing is built")
             self.merge()
             runs = runtime.release_of(self.root)
@@ -267,6 +269,8 @@ class Proposal(Case):
         report = self.built()
         self.publish("v0.31.0")
         for broken, said in ((tool.review.report_api.Problem("no answer"), "no answer"), ({**report, "image": {"state": None}}, "does not say what the VM image is"),
+                             ({key: value for key, value in report.items() if key != "built_image"}, "and does not name it"),
+                             ({**report, "built_image": None}, "Nothing is proposed until the report has `built_image`"),
                              ({**report, "updated_at": "2026-01-02T11:58:00Z"}, "is of 2026-01-02T11:58:00Z")):
             with self.subTest(said=said), self.reported(broken):
                 code, out = self.run_it()

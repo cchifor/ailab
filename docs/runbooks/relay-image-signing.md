@@ -131,7 +131,10 @@ agree the set and its order with the console owner, then change, in one PR:
    (`test_driver_and_signer_agree_on_the_repositories` keeps them equal);
 3. if it adds a repository, `relay-signer`'s list in `ansible/roles/registry_zot/defaults/main.yml`, which is the
    union of every line's set (the zot tests read it from the signer). Deploy it with `just registry` before
-   signing: an access-control change reloads zot in place.
+   signing: an access-control change reloads zot in place;
+4. if the line gets the VM agent while `ansible/relay-agent-vm-image-inputs.yml` pins a release of it, that release's
+   values in `vm-guest-release.json`: `relay_agent_runtime.py check` refuses the change without them, and the job
+   `relay-agent-site-render` prints them on that pull request.
 
 Nothing else holds a copy: the e2e test (`request()` and its push fixture) and the zot tests read
 `SIGNED_REPOS_BY_LINE` from the planner, and `HostToDriverTest` checks that the request the host builds for each line

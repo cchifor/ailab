@@ -27,10 +27,11 @@ relay release").
 THE VM IMAGE STAYS WHEN IT CAN. When the cluster reports a finished image of the pinned release, and the newer release has the same turn
 driver and the same harness versions in the guest, the pin stays where it is. The proposal then names the PAIR (vm-agent-pair.yaml) and has
 the newer agent run from the image that stands, all in one merge: no build, no plan. In that case the cluster's report is read, and a
-report that cannot be read fails the run, because the other proposal costs a new image.
+report that cannot be read, or that has the finished template without its name, fails the run, because the other proposal costs a new image.
 
-A RELEASE WITHOUT A VM AGENT is good for the image and for the gates, so it is proposed, and the text says what it lacks. When its agent
-is published later, it is proposed once more with it.
+A RELEASE WITHOUT A VM AGENT is good for the image and for the gates, so it is proposed, and the text says what it lacks. Which release has
+one is in the signing contract (scripts/relay-image-sign.py). A change that gives the pinned release one there brings its values itself: the
+job relay-agent-site-render prints them on that pull request.
 
 A PULL REQUEST THAT SOMEBODY CLOSED IS AN ANSWER: the same digest is not proposed again. Whoever wants it after all opens it again, or
 deletes its branch.
@@ -66,16 +67,10 @@ def number(release):
     return runtime.number(release.removeprefix("v"))
 
 
-def came_later(pinned):
-    """Whether the registry has a VM agent now of the pinned release, which had none when it was pinned."""
-    return pinned["agent_image"] is None and any(tag.startswith(f"source-{pinned['relay.commit']}-") for tag in units.tags(units.AGENT_IMAGES[0]))
-
-
 def candidates(root, proposed):
     """([(release, tag)] to look at, the newest first, None), or ([], why there is none). PROPOSED: whether a pull request is open."""
     limit = runtime.hub_version(root) if runtime.switches(root)["hub"] else None
-    pinned, runs = runtime.pinned_release(root), units.published()
-    have = pinned["relay.version"]
+    have, runs = runtime.pinned_release(root)["relay.version"], units.published()
     if not runs:
         if have is not None or proposed:
             raise Problem(f"the registry lists no Relay release, and {f'main pins {have}' if have else 'one is proposed'}: nothing is changed")
@@ -83,8 +78,7 @@ def candidates(root, proposed):
     allowed = [run for run in runs if limit is None or number(run[0]) <= limit]
     if not allowed:
         return [], "the registry has no Relay release with a guest artifact that is not newer than the hub"
-    later = have is not None and came_later(pinned)
-    newer = [run for run in allowed if have is None or number(run[0]) > number(have) or later and run[0] == have]
+    newer = [run for run in allowed if have is None or number(run[0]) > number(have)]
     return newer[:LOOK], None if newer else f"main pins relay {have}, and the newest it may pin is {allowed[0][0]}"
 
 
@@ -106,8 +100,13 @@ def finished_image(root, where=None, now=None):
     review.check_report(report, now or datetime.datetime.now(datetime.timezone.utc))
     if (report.get("image") or {}).get("state") is None:
         raise Problem("the cluster does not say what the VM image is, so whether another release needs a new one is not known")
+    if review.stands(root, report):
+        return None
     image = review.image_of(report)
-    return None if image is None or review.stands(root, report) else image
+    if image is None:
+        raise Problem("the cluster reports the finished template of what main pins and does not name it, so whether it can stay is not known. "
+                      "Nothing is proposed until the report has `built_image`")
+    return image
 
 
 def keep(tree, older, work, image):
@@ -198,7 +197,7 @@ def body(release, digest, shown, agent):
            "release and commit, with a key of docs/keys/. What the release says of a VM site was printed by its own installer." if agent else
            "**This release has no VM agent.** The signature of the guest artifact was verified for this release and commit, with a key of "
            "docs/keys/. It is good for the image and for the gates R0 and R1, and no agent can run from it."), "",
-        "**CI stays red here until a person has read the parity probe's three lists of targets at this release's commit** (named below; "
+        "**`script-tests` passes only after a person has read the parity probe's three lists of targets at this release's commit** (named below; "
         "docs/runbooks/relay-agent-jobs.md, \"The network rows\"). That commit, and a list that changed, go into "
         "`scripts/tests/test_relay_agent_network_rows.py`. Do that on a branch of your own that starts from this one, and merge that "
         "one: this branch is the automation's, and its next run makes it anew without a commit of yours. Once main has the release, the "

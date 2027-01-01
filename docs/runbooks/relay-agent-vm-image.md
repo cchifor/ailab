@@ -674,7 +674,8 @@ repository variable `RELAY_AGENT_VM_UBUNTU_IMAGE` holds that image by digest, an
 1. Owner: the rows of [Proposed values](#proposed-values-not-decisions), the uid and gid first.
 2. Operator: the repository variable of [CI](#ci), set on 2026-12-31. The first run there, the plan's success measure for S17a and
    S17b, passed on 2026-12-30.
-3. Owner: merge the pull request `relay-agent/relay-release` ([The relay release](#the-relay-release)).
+3. Operator: a branch from the pull request `relay-agent/relay-release`, with the commit of the parity probe that was read; the owner merges
+   that one ([The relay release](#the-relay-release)). Only when the proposal keeps the image that stands does the owner merge it as it is.
 4. Nothing for the hub's address or a site id: the image has neither. The hub's CA is `hub.ca_file` of `site.yaml`.
 5. Nothing for the cache disk: the first version has none. For a template with one, see
    [The cache disk is optional, and off](#the-cache-disk-is-optional-and-off).

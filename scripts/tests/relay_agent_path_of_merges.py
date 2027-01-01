@@ -550,14 +550,27 @@ def policy_text(estate, epoch):
     return made.policy(epoch, installations=sites)
 
 
+def the_hubs_program(command, **_):
+    """In the place of the hub's image: what its program writes for the one site of this estate."""
+    work = pathlib.Path(command[command.index("--volume") + 1].removesuffix(":/work"))
+    entry = {**json.loads((work / "request.json").read_bytes()), "approvedBy": command[-2]}
+    (work / "approvals.json").write_bytes(runtime.pretty({"version": 1, "approvals": [entry]}).encode("utf-8"))
+    return subprocess.CompletedProcess(command, 0, '{"event":"proposed"}\n', "")
+
+
 def site_approved(key, epoch):
-    """What the pull request relay-agent/site-approval holds: the entry, beside it what the site was, and the policy to be signed."""
+    """The automation proposes the entry, and beside it what the site was, as relay-agent/site-approval. A person starts from that and adds the
+    policy to be signed, which names what follows from the key. The owner merges the two as one."""
     def change(estate):
-        entry = {**runtime.entry_of(runtime.documents(estate.root)[2]), "publicKey": key * 43,
-                 "approvedBy": runtime.pairing.approver(estate.root)}
-        estate.write(runtime.pairing.APPROVALS, runtime.pretty({"version": 1, "approvals": [entry]}))
+        request = {**runtime.entry_of(runtime.documents(estate.root)[2]), "publicKey": key * 43}
+        try:
+            _, late = runtime.pairing.propose_into(estate.root, request, runtime.pairing.approver(estate.root), the_hubs_program)
+        except runtime.pairing.Problem as error:
+            raise Stuck(f"the automation does not propose the site: {error}") from None
+        if len(late) != (epoch > 1):
+            raise Stuck(f"before policy {epoch} is there the proposal says that this is missing: {late}")
         estate.write(runtime.REQUEST, runtime.pretty(json.loads(policy_text(estate, epoch))["policy"]))
-        wrong = runtime.pairing.record(estate.root)
+        wrong = runtime.request_of_another_site(estate.root)
         if wrong:
             raise Stuck("; ".join(wrong))
     return change
