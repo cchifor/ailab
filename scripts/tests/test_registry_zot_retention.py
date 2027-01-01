@@ -1087,7 +1087,7 @@ class RegistryZotStriveCiPushAccessTest(unittest.TestCase):
 
 # Scoped push users merged with `password_optional: true` before the operator adds their SOPS keys. The change
 # that adds the keys drops the flags and empties this tuple (test_an_optional_user_has_no_key_yet enforces it).
-_AWAITING_SOPS_KEY = ("tracerig-ci", "nibe-ci")
+_AWAITING_SOPS_KEY = ()
 
 
 def _ansible_bool(value):

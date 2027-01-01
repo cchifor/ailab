@@ -82,17 +82,14 @@ registry_zot_scoped_push_users:
   - user: "specpulse-ci"
     repositories: "specpulse/**"
   # cchifor/tracerig .gitea/workflows/publish.yml: pushes tracerig/console (`sha-<commit>`, plus the version on a
-  # v* tag) from main or a v* tag on main. password_optional until the operator adds its SOPS key; the change
-  # that adds the key drops the flag.
+  # v* tag) from main or a v* tag on main. Its SOPS key came in the change after the entry (ailab#3051).
   - user: "tracerig-ci"
     repositories: "tracerig/**"
-    password_optional: true
   # cchifor/nibe .github/workflows/build.yml (Gitea Actions runs .github/workflows when there is no
   # .gitea/workflows): pushes nibe/nibe (`sha-<commit>`, plus the tag name on a v* tag). The heat-pump app,
-  # owner-approved for ailab. password_optional until the operator adds its SOPS key, as above.
+  # owner-approved for ailab. Its SOPS key came in the change after the entry, as above.
   - user: "nibe-ci"
     repositories: "nibe/**"
-    password_optional: true
   # The operator's Relay release image SIGNER (docs/runbooks/relay-image-signing.md): pushes cosign
   # signatures (`sha256-<digest>.sig` tags) next to the signed images, by the operator's hand, and
   # nothing else. A LIST of exact repositories, not relay/**: the hub image and future Relay repos are
