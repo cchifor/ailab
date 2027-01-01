@@ -1101,9 +1101,9 @@ started is still running when the next job begins. For a slot:
   but waited 25-27 minutes. It has no secret and no docker. It uses the job token (contents: write,
   pull-requests: write, on ailab) to post its review status, so it is the one trusted job among PR jobs. It
   opens no listener, which should be confirmed once with `sudo ss -xlp; sudo ss -ltnp` during one of its runs.
-  The routing line is in relay's file, so relay makes it:
-  `runs-on: ${{ vars.LIGHT_RUNNER_LABEL || vars.RUNNER_LABEL || 'self-hosted-hv' }}`, with the ailab repo
-  variable `LIGHT_RUNNER_LABEL=self-hosted-light`.
+  It runs here while the ailab repo variable `PLAN_REVIEW_RUNNER_LABEL` is `self-hosted-light`, and on the
+  heavy runners without it. No other job reads that variable. Delete it before this VM goes back to the heavy
+  pool.
 - **Not moving:** platform's orphaned-push-guard (a forge token secret) and eval-evidence trusted-evidence
   (pull_request_target, two secrets). None of ailab's own short jobs moves either: each runs a docker image.
 
@@ -1131,7 +1131,8 @@ started is still running when the next job begins. For a slot:
 6. Delete the heavy `ci-runner-2` runner row in Gitea. It is offline, and its token is gone from the VM.
 7. Switch: on cchifor/platform set the repo variable `STATIC_RUNNER_LABEL=self-hosted-light` (Settings,
    Actions, Variables). The org variable stays `self-hosted-hv` for every other repo.
-8. relay: its one-line change and the ailab repo variable above, when relay wants it.
+8. relay: set the ailab repo variable above, then dispatch `relay-agent-plan-review`. If an older run of it is
+   still queued, cancel that one: it keeps its old label, and newer runs wait behind it.
 
 **Rollback.** Delete the platform repo variable, and the jobs go back to the org's `self-hosted-hv` at
 once. To give the VM back to the heavy pool:
