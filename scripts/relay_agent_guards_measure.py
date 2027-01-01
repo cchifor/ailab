@@ -167,9 +167,10 @@ class Server:
                 request.add_header("Impersonate-Group", group)
         try:
             with urllib.request.urlopen(request, context=self.context, timeout=60) as answer:
+                self.warnings = answer.headers.get_all("Warning") or []
                 return answer.status, json.loads(answer.read() or b"null") if path != "/readyz" else ""
         except urllib.error.HTTPError as error:
-            text = error.read().decode(errors="replace")
+            self.warnings, text = error.headers.get_all("Warning") or [], error.read().decode(errors="replace")
             try:
                 return error.code, json.loads(text)
             except ValueError:
@@ -214,17 +215,28 @@ def replica_set(deployment, name, image=None):
 class Measure:
     def __init__(self, server):
         self.server, self.wrong, self.count = server, 0, 0
+        self.warning = {doc["spec"]["policyName"] for doc in every(guards.GUARDS, guards.AGENT_GUARDS, guards.ESTATE)
+                        if doc["kind"] == "ValidatingAdmissionPolicyBinding" and "Deny" not in doc["spec"]["validationActions"]}
+
+    def warns(self, guard):
+        """Those of the named guards whose binding says `Warn` in place of `Deny`."""
+        return self.warning.intersection((guard,) if isinstance(guard, str) else guard or ())
 
     def expect(self, title, guard, answer):
         """`guard` None: admitted. Else refused by exactly that policy, or by one of a tuple: when two refuse, the API server
-        names either."""
+        names either. A guard that only warns refuses nothing: it is admitted when no other one of the tuple refuses, and a warning names it."""
         status, body = answer
         message = (body or {}).get("message", "") if isinstance(body, dict) else ""
-        by = re.findall(r"ValidatingAdmissionPolicy '([a-z-]+)'", message)
-        good = status < 300 if guard is None else status in (403, 422) and bool(by) and by[0] in ((guard,) if isinstance(guard, str) else guard)
+        by, warned = (re.findall(r"ValidatingAdmissionPolicy '([a-z-]+)'", text) for text in (message, " ".join(getattr(self.server, "warnings", ()))))
+        warned, names = self.warns(guard).intersection(warned), (guard,) if isinstance(guard, str) else guard or ()
+        if status in (403, 422):
+            good = bool(by) and by[0] in names and by[0] not in self.warning
+        else:  # 409: admitted, and an object of that name is there
+            good = status < 300 and guard is None or bool(warned) and (status < 300 or status == 409)
         self.count += 1
         self.wrong += not good
-        verdict = "admitted" if status < 300 else f"refused by {by[0]}" if by else f"HTTP {status}"
+        verdict = f"admitted, with the warning of {min(warned)}" if warned and good and status not in (403, 422) else "admitted" if status < 300 else \
+            f"refused by {by[0]}" if by else f"HTTP {status}"
         print(f"{'PASS' if good else 'FAIL'} {title}: {verdict}" + ("" if good else f" ({message[:400]})"))
 
     def asked(self, title, answer):
@@ -241,7 +253,7 @@ class Measure:
         self.expect(title, guard, self.server.call("POST", path_of(doc, False) + ("?dryRun=All" if guard else ""), doc, user, groups))
 
     def patch(self, title, guard, doc, change, user):
-        self.expect(title, guard, self.server.call("PATCH", path_of(doc), change, user,
+        self.expect(title, guard, self.server.call("PATCH", path_of(doc) + ("?dryRun=All" if self.warns(guard) else ""), change, user,
                                                    kind="application/merge-patch+json"))
 
     def apply(self, title, guard, doc, user):

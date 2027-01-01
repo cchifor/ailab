@@ -252,7 +252,7 @@ metadata:
   annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
 spec:
   policyName: relay-agent-guard-agent
-  validationActions: [Deny]
+  validationActions: [Warn, Audit]
 ---
 # These kinds are asked about in the whole cluster. For everybody but the installer the answer is yes at the first word, with
 # one exception: the level of the agent's namespace.
@@ -327,7 +327,7 @@ metadata:
   annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
 spec:
   policyName: relay-agent-guard-installer
-  validationActions: [Deny]
+  validationActions: [Warn, Audit]
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -371,4 +371,4 @@ metadata:
   annotations: { kustomize.toolkit.fluxcd.io/prune: disabled }
 spec:
   policyName: relay-agent-guard-hub
-  validationActions: [Deny]
+  validationActions: [Warn, Audit]

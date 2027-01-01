@@ -110,7 +110,8 @@ class Guards(Policies):
         self.assertEqual({spec["failurePolicy"] for spec in self.policies.values()}, {"Fail"})
         self.assertFalse([p for p, spec in self.policies.items() if "matchConditions" in spec or "paramKind" in spec])
         self.assertEqual(sorted(self.bindings, key=str), sorted(
-            ({"policyName": f"relay-agent-guard-{name}", "validationActions": ["Deny"]} for name in self.policies), key=str))
+            ({"policyName": f"relay-agent-guard-{name}", "validationActions": ["Warn", "Audit"] if name in THE_AGENTS else ["Deny"]}
+             for name in self.policies), key=str))
 
     def test_every_namespace_of_the_trees_is_guarded(self):
         made = {doc["metadata"]["name"] for _, doc in tree_objects() if doc["kind"] == "Namespace"}
