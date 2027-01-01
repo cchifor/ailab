@@ -3,13 +3,17 @@
 pods (the edge proxy only, as defence in depth: the app has its own Keycloak login), where its pods may go (Keycloak
 through Cloudflare; the heat pump, which no other namespace may reach), how the edge publishes it (Access, then the
 proxy's tunnel listener), its Keycloak realm (staged until its client secret exists), what its Flux units apply (a
-suspended source pinned to one commit), which nodes its pods run on (the three the heat-pump firewall admits), and
-that no pod in nibe holds an API token or runs as the Helm applier (the admission guards' CEL, evaluated).
+suspended source pinned to one commit), which nodes its pods run on (the three the heat-pump firewall admits), that
+no pod in nibe holds an API token or runs as the Helm applier, and the namespace's fence: who writes what in nibe, the
+HelmRelease to the letter, no exec, foreign binding, token, ExternalSecret or NetworkPolicy (the admission guards'
+CEL, evaluated).
 
     python3 -m unittest scripts.tests.test_nibe_manifests
 
 The live proof of the ingress limit is scripts/edge/nibe-ingress-check.sh, after deploy.
 """
+import copy
+import functools
 import json
 import re
 import unittest
@@ -420,12 +424,36 @@ class FluxUnit(unittest.TestCase):
 
 # --- The CEL of the nibe ValidatingAdmissionPolicies, evaluated -------------------------------------------------------
 # The harness has no CEL library, so this interprets the subset the policies are written in, from the policy file
-# itself: has(), size(), the all/exists macros, field selection, ! && || == != ?:, string, int and bool literals and
-# parentheses.
-# Anything else raises, so a policy that outgrows the subset fails here rather than passing untested. A missing field
-# raises too: in the API server that is an evaluation error, and with failurePolicy Fail the request is refused.
-_CEL_TOKEN = re.compile(r"\s*(?:(?P<str>'[^'\\]*')|(?P<num>\d+)|(?P<id>[A-Za-z_]\w*)|(?P<op>&&|\|\||==|!=|[!?:.(),]))")
-_CEL_LEVELS = (("||",), ("&&",), ("==", "!="))
+# itself: has(), size(), dyn(), startsWith(), the all/exists macros, field selection and indexing, list and map
+# literals, ! && || == != in ?:, string, int and bool literals and parentheses. Where CEL differs from Python, CEL's
+# rule is kept: && and || are commutative over errors (false && error is false), == across types is false, not an
+# error, and a list or map literal must be homogeneous, because the API server compiles with
+# cel.HomogeneousAggregateLiterals (dyn() makes an entry dyn). Anything else raises ValueError, at parse time where it
+# can, so a policy that outgrows the subset fails here rather than passing untested. A missing field raises KeyError:
+# in the API server that is an evaluation error, and with failurePolicy Fail the request is refused.
+_CEL_TOKEN = re.compile(
+    r"\s*(?:(?P<str>'[^'\\]*')|(?P<num>\d+)|(?P<id>[A-Za-z_]\w*)|(?P<op>&&|\|\||==|!=|[!?:.(),\[\]{}]))")
+_CEL_LEVELS = (("||",), ("&&",), ("==", "!=", "in"))
+_CEL_FUNCTIONS = {"has", "size", "dyn"}
+_CEL_METHODS = {"all", "exists", "startsWith"}
+_CEL_ERRORS = (KeyError, TypeError, IndexError)
+
+
+def _static_type(node):
+    """The type CEL's checker gives a literal. Everything else is dyn here, as `object` is in admission."""
+    if node[0] == "lit":
+        return {bool: "bool", int: "int", str: "string"}[type(node[1])]
+    if node[0] == "list":
+        return f"list({_static_type(node[1][0]) if node[1] else '?'})"
+    if node[0] == "map":
+        k, v = node[1][0] if node[1] else (None, None)
+        return f"map({_static_type(k) if k else '?'}, {_static_type(v) if v else '?'})"
+    return "dyn"
+
+
+def _homogeneous(what, types):
+    if len(set(types)) > 1:
+        raise ValueError(f"a CEL {what} literal mixes {sorted(set(types))}: the API server does not compile it")
 
 
 class _Cel:
@@ -446,6 +474,8 @@ class _Cel:
         return self.toks[self.i][1] if self.i < len(self.toks) else None
 
     def take(self, want=None):
+        if self.i == len(self.toks):
+            raise ValueError("CEL ends too soon")
         kind, val = self.toks[self.i]
         if want is not None and val != want:
             raise ValueError(f"expected {want!r}, got {val!r}")
@@ -474,22 +504,30 @@ class _Cel:
             self.take()
             return ("!", self.unary())
         node = self.primary()
-        while self.peek() == ".":
-            self.take()
+        while self.peek() in (".", "["):
+            if self.take()[1] == "[":
+                node = ("[]", node, self.ternary())
+                self.take("]")
+                continue
             kind, name = self.take()
             if kind != "id":
                 raise ValueError(f"field name expected, got {name!r}")
-            node = ("call", name, node, self.args()) if self.peek() == "(" else (".", node, name)
+            if self.peek() != "(":
+                node = (".", node, name)
+            elif name in _CEL_METHODS:
+                self.take("(")
+                node = ("call", name, node, self.items(")"))
+            else:
+                raise ValueError(f"CEL outside the subset: .{name}()")
         return node
 
-    def args(self):
-        self.take("(")
+    def items(self, close):
         out = []
-        while self.peek() != ")":
+        while self.peek() != close:
             out.append(self.ternary())
             if self.peek() == ",":
                 self.take(",")
-        self.take(")")
+        self.take(close)
         return out
 
     def primary(self):
@@ -498,14 +536,36 @@ class _Cel:
             node = self.ternary()
             self.take(")")
             return node
+        if val == "[":
+            items = self.items("]")
+            _homogeneous("list", [_static_type(n) for n in items])
+            return ("list", items)
+        if val == "{":
+            entries = []
+            while self.peek() != "}":
+                key = self.ternary()
+                self.take(":")
+                entries.append((key, self.ternary()))
+                if self.peek() == ",":
+                    self.take(",")
+            self.take("}")
+            _homogeneous("map key", [_static_type(k) for k, _ in entries])
+            _homogeneous("map value", [_static_type(v) for _, v in entries])
+            return ("map", entries)
         if kind == "str":
             return ("lit", val[1:-1])
         if kind == "num":
             return ("lit", int(val))
         if val in ("true", "false"):
             return ("lit", val == "true")
-        if kind == "id":
-            return ("call", val, None, self.args()) if self.peek() == "(" else ("id", val)
+        if kind == "id" and self.peek() != "(":
+            return ("id", val)
+        if kind == "id" and val in _CEL_FUNCTIONS:
+            self.take("(")
+            args = self.items(")")
+            if len(args) != 1 or (val == "has" and args[0][0] != "."):
+                raise ValueError(f"CEL outside the subset: {val}() with {args!r}")
+            return ("call", val, None, args)
         raise ValueError(f"CEL outside the subset: {val!r}")
 
 
@@ -515,58 +575,118 @@ def _truth(v):
     return v
 
 
+def _eq(a, b):
+    """CEL's == on dyn values: another type is unequal, not an error, and a bool is not an int."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_eq(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_eq(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _decide(decisive, thunks):
+    """&&, ||, all() and exists(): as in CEL, one decisive value wins over any error; else the first error stands."""
+    err = None
+    for thunk in thunks:
+        try:
+            if _truth(thunk()) is decisive:
+                return decisive
+        except _CEL_ERRORS as e:
+            err = err or e
+    if err is not None:
+        raise err
+    return not decisive
+
+
 def cel(node, env):
     op = node[0]
     if op == "lit":
         return node[1]
+    if op == "list":
+        return [cel(n, env) for n in node[1]]
+    if op == "map":
+        return {cel(k, env): cel(v, env) for k, v in node[1]}
     if op == "id":
         return env[node[1]]
     if op == ".":
-        return cel(node[1], env)[node[2]]  # KeyError: no such key, an evaluation error
+        base = cel(node[1], env)
+        if not isinstance(base, dict):
+            raise TypeError(f".{node[2]} on {base!r}")
+        return base[node[2]]  # KeyError: no such key, an evaluation error
+    if op == "[]":
+        base, key = cel(node[1], env), cel(node[2], env)
+        if isinstance(base, list) and type(key) is int and key >= 0:
+            return base[key]  # IndexError past the end
+        if isinstance(base, dict):
+            return base[key]
+        raise TypeError(f"{base!r}[{key!r}]")
     if op == "!":
         return not _truth(cel(node[1], env))
-    if op == "&&":
-        return _truth(cel(node[1], env)) and _truth(cel(node[2], env))
-    if op == "||":
-        return _truth(cel(node[1], env)) or _truth(cel(node[2], env))
+    if op in ("&&", "||"):
+        return _decide(op == "||", (lambda n=n: cel(n, env) for n in node[1:]))
     if op in ("==", "!="):
-        a, b = cel(node[1], env), cel(node[2], env)
-        if type(a) is not type(b):
-            raise TypeError(f"no such overload: {a!r} {op} {b!r}")
-        return (a == b) == (op == "==")
+        return _eq(cel(node[1], env), cel(node[2], env)) == (op == "==")
+    if op == "in":
+        item, within = cel(node[1], env), cel(node[2], env)
+        if not isinstance(within, (list, dict)):
+            raise TypeError(f"in {within!r}")
+        return any(_eq(item, x) for x in within)
     if op == "?:":
         return cel(node[2] if _truth(cel(node[1], env)) else node[3], env)
     name, target, args = node[1], node[2], node[3]
-    if name == "has" and target is None and len(args) == 1 and args[0][0] == ".":
+    if name == "has":
         base = cel(args[0][1], env)
         if not isinstance(base, dict):
             raise TypeError(f"has() on {base!r}")
         return args[0][2] in base
-    if name == "size" and target is None and len(args) == 1:
-        return len(cel(args[0], env))
-    if name in ("all", "exists") and target is not None and len(args) == 2 and args[0][0] == "id":
+    if name == "size":
+        v = cel(args[0], env)
+        if not isinstance(v, (str, list, dict)):
+            raise TypeError(f"size() of {v!r}")
+        return len(v)
+    if name == "dyn":
+        return cel(args[0], env)
+    if name == "startsWith" and len(args) == 1:
+        s, prefix = cel(target, env), cel(args[0], env)
+        if not (isinstance(s, str) and isinstance(prefix, str)):
+            raise TypeError(f"{s!r}.startsWith({prefix!r})")
+        return s.startswith(prefix)
+    if name in ("all", "exists") and len(args) == 2 and args[0][0] == "id":
         items = cel(target, env)
-        if not isinstance(items, list):
+        if not isinstance(items, (list, dict)):
             raise TypeError(f"{name}() on {items!r}")
-        results = (_truth(cel(args[1], {**env, args[0][1]: x})) for x in items)
-        return all(results) if name == "all" else any(results)
+        var, body = args[0][1], args[1]
+        return _decide(name == "exists", (lambda x=x: cel(body, {**env, var: x}) for x in list(items)))
     raise ValueError(f"CEL outside the subset: {name}()")
 
 
-def refusals(policy, obj):
-    """The messages of the validations `obj` fails under `policy`: [] means admitted."""
-    spec, env = policy["spec"], {"object": obj}
-    try:
-        env["variables"] = {}
-        for v in spec.get("variables") or []:
-            env["variables"][v["name"]] = cel(_Cel(v["expression"]).tree, env)
-    except (KeyError, TypeError) as err:
-        return [f"variable: {err!r}"]
+class _Variables(dict):
+    """variables.<name>, evaluated when first read, as in the API server: an error counts only where it is read."""
+
+    def __init__(self, exprs, env):
+        super().__init__()
+        self.exprs, self.env = exprs, env
+
+    def __missing__(self, name):
+        if name not in self.exprs:
+            raise ValueError(f"no variable {name!r}: the API server does not compile it")
+        self[name] = cel(_Cel(self.exprs[name]).tree, self.env)
+        return self[name]
+
+
+def refusals(policy, obj, request=None, old=None):
+    """The messages of the validations `obj` fails under `policy`: [] means admitted. `request` and `old` are what
+    admission calls `request` and `oldObject`."""
+    spec = policy["spec"]
+    env = {"object": obj, "oldObject": old, "request": request or {}}
+    env["variables"] = _Variables({v["name"]: v["expression"] for v in spec.get("variables") or []}, env)
     out = []
     for v in spec["validations"]:
         try:
             ok = cel(_Cel(v["expression"]).tree, env)
-        except (KeyError, TypeError):
+        except _CEL_ERRORS:
             ok = False
         if ok is not True:
             out.append(v["message"])
@@ -575,19 +695,34 @@ def refusals(policy, obj):
 
 GUARDS = OPS / "admission-guards.yaml"
 # cchifor/nibe 4ebb12a1 (#2's head), `helm template` with both values files and this repo's inline values: what
-# admission reads of the chart's only pod template. Its ServiceAccount `nibe` also sets
-# automountServiceAccountToken: false.
+# admission reads of the chart's only pod template and of its NetworkPolicy. HAND COPIES: the PR that moves
+# GitRepository nibe's ref.commit renders the chart at the new commit (helm template nibe deploy/helm/nibe -f
+# values.yaml -f values/ailab.yaml -f <the HelmRelease's inline values>) and brings both up to date in the same change;
+# until it does, the tests below prove the old chart. Its ServiceAccount `nibe` also sets automountServiceAccountToken:
+# false.
 CHART_POD = {
     "serviceAccountName": "nibe", "automountServiceAccountToken": False,
     "nodeSelector": {"ailab.io/agent-pool": "true"},
-    "containers": [{"name": "nibe", "image": "registry.chifor.me/nibe/nibe:v0.1.0"}],
+    "containers": [{"name": "nibe", "image": "registry.chifor.me/nibe/nibe:v0.1.0",
+                    "envFrom": [{"secretRef": {"name": "nibe-auth"}}]}],
     "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "nibe-data"}}, {"name": "tmp", "emptyDir": {}}],
+}
+CHART_NETPOL = {
+    "podSelector": {"matchLabels": {"app.kubernetes.io/name": "nibe", "app.kubernetes.io/instance": "nibe"}},
+    "policyTypes": ["Ingress", "Egress"],
+    "ingress": [{"from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "edge"}},
+                           "podSelector": {"matchLabels": {"app.kubernetes.io/name": "edge-proxy"}}}],
+                 "ports": [{"protocol": "TCP", "port": 8000}]}],
+    "egress": [{"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                        "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+                "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
+               {"to": [{"ipBlock": {"cidr": "192.168.30.250/32"}}], "ports": [{"protocol": "TCP", "port": 8443}]}],
 }
 
 
-def workload(kind, pod_spec):
+def workload(kind, pod_spec, name="x"):
     """`kind` holding `pod_spec` where that kind keeps its pods' spec."""
-    meta = {"name": "x", "namespace": "nibe"}
+    meta = {"name": name, "namespace": "nibe"}
     if kind == "Pod":
         return {"apiVersion": "v1", "kind": kind, "metadata": meta, "spec": pod_spec}
     template = {"spec": {"template": {"metadata": {}, "spec": pod_spec}}}
@@ -608,15 +743,25 @@ class WorkloadIdentity(unittest.TestCase):
         self.secrets = one(GUARDS, "ValidatingAdmissionPolicy", "nibe-no-token-secrets")
 
     def test_the_evaluator(self):
-        env = {"object": {"a": "x", "l": [{"b": 1}, {}]}}
+        env = {"object": {"a": "x", "l": [{"b": 1}, {}], "m": {"k": "v"}}}
         for src, want in (("has(object.a) && object.a == 'x'", True), ("!has(object.z) || object.z == 'x'", True),
                           ("object.l.all(v, !has(v.b) || v.b == 1)", True), ("object.l.exists(v, has(v.c))", False),
-                          ("size(object.l) == 2 ? object.a != 'x' : true", False)):
+                          ("size(object.l) == 2 ? object.a != 'x' : true", False),
+                          # CEL, not Python: errors lose to a decisive value, and other types are unequal
+                          ("object.z == 'x' && false", False), ("object.z == 'x' || true", True),
+                          ("object.l.all(v, v.b == 2)", False), ("object.a == 1", False), ("object.l[0].b == 1", True),
+                          ("'k' in object.m && 'x' in ['x', 'y'] && !('v' in object.m)", True),
+                          ("object.a.startsWith('x') && object.m == {'k': 'v'}", True),
+                          ("object.m.all(k, k == 'k')", True), ("{'a': dyn(1), 'b': dyn('x')} == {'a': 1}", False)):
             self.assertIs(cel(_Cel(src).tree, env), want, src)
-        with self.assertRaises(KeyError):
-            cel(_Cel("object.z == 'x'").tree, env)
-        with self.assertRaises(ValueError):
-            cel(_Cel("object.l.exists_one(v, true)").tree, env)
+        for src, err in (("object.z == 'x'", KeyError), ("object.l[2] == 1", IndexError),
+                         ("object.z == 'x' && true", KeyError), ("object.a.startsWith(1)", TypeError)):
+            with self.assertRaises(err, msg=src):
+                cel(_Cel(src).tree, env)
+        for src in ("object.l.exists_one(v, true)", "object.a.endsWith('x')", "matches(object.a, 'x')",
+                    "['a', 1] == object.l", "{'a': 'x', 'b': ['y']} == object.m", "object.a < 'b'"):
+            with self.assertRaises(ValueError, msg=src):
+                _Cel(src)
 
     def test_both_policies_hold_every_writer_in_nibe(self):
         rules = {(g, r) for rule in self.pods["spec"]["matchConstraints"]["resourceRules"]
@@ -682,6 +827,375 @@ class WorkloadIdentity(unittest.TestCase):
                 self.assertFalse(verbs & writes, rule)
             if "serviceaccounts" in res and verbs & (writes - {"create"}):
                 self.assertEqual((res, rule.get("resourceNames")), ({"serviceaccounts"}, ["nibe"]), rule)
+
+
+# --- The namespace's fence (ADR 0052, condition 7): who writes what in nibe -------------------------------------------
+FLUX = "system:serviceaccount:flux-system:kustomize-controller"
+HELM = "system:serviceaccount:flux-system:helm-controller"
+CHART = "system:serviceaccount:nibe:nibe-helm"  # helm-controller, impersonating the applier: what the chart renders
+KCM = "system:serviceaccount:kube-system:"  # the controllers of kube-controller-manager, one account each
+KUBELET = ("system:node:talos-agent-node-1", ("system:nodes", "system:authenticated"))
+RESOURCE = {"Pod": ("", "pods"), "Deployment": ("apps", "deployments"), "ReplicaSet": ("apps", "replicasets"),
+            "Secret": ("", "secrets"), "ServiceAccount": ("", "serviceaccounts"), "Service": ("", "services"),
+            "PersistentVolumeClaim": ("", "persistentvolumeclaims"), "ResourceQuota": ("", "resourcequotas"),
+            "LimitRange": ("", "limitranges"), "Role": ("rbac.authorization.k8s.io", "roles"),
+            "RoleBinding": ("rbac.authorization.k8s.io", "rolebindings"),
+            "NetworkPolicy": ("networking.k8s.io", "networkpolicies"),
+            "CiliumNetworkPolicy": ("cilium.io", "ciliumnetworkpolicies"),
+            "HelmRelease": ("helm.toolkit.fluxcd.io", "helmreleases"),
+            "TokenRequest": ("", "serviceaccounts/token")}
+# Every resource a rule here may name: all namespaced. A namespaceSelector never skips a cluster-scoped resource, so a
+# rule on one would hold the whole cluster.
+NAMESPACED = {"pods", "pods/exec", "pods/attach", "pods/portforward", "pods/proxy", "pods/ephemeralcontainers",
+              "services", "services/proxy", "secrets", "serviceaccounts", "serviceaccounts/token",
+              "replicationcontrollers", "deployments", "replicasets", "statefulsets", "daemonsets", "jobs", "cronjobs",
+              "roles", "rolebindings", "networkpolicies", "ciliumnetworkpolicies", "helmreleases", "externalsecrets",
+              "secretstores", "pushsecrets"}
+FENCES = {"nibe-helmrelease-scope", "nibe-service-exposure", "nibe-workload-identity", "nibe-no-token-secrets",
+          "nibe-fence-never", "nibe-fence-workloads", "nibe-fence-objects", "nibe-fence-tokens"}
+
+
+@functools.lru_cache(maxsize=None)
+def _policies():
+    return tuple(d for d in docs(GUARDS) if d["kind"] == "ValidatingAdmissionPolicy")
+
+
+def thing(kind, name, **fields):
+    return {"kind": kind, "metadata": {"name": name, "namespace": "nibe"}, **copy.deepcopy(fields)}
+
+
+def from_unit(obj, unit):
+    """`obj` as kustomize-controller applies it for Flux's unit `unit`: with the two labels it writes."""
+    obj = copy.deepcopy(obj)
+    obj["metadata"].setdefault("labels", {}).update(
+        {"kustomize.toolkit.fluxcd.io/name": unit, "kustomize.toolkit.fluxcd.io/namespace": "flux-system"})
+    return obj
+
+
+def verdicts(obj, user, op="CREATE", old=None, resource=None, name=None, groups=()):
+    """{policy: its refusals} for each policy of admission-guards.yaml that matches the request and refuses it. {} is
+    admitted."""
+    group, res = resource or RESOURCE[obj["kind"]]
+    request = {"operation": op, "namespace": "nibe", "name": obj["metadata"]["name"] if name is None else name,
+               "userInfo": {"username": user, "groups": list(groups)},
+               "resource": {"group": group, "version": "v1", "resource": res.partition("/")[0]},
+               "subResource": res.partition("/")[2]}
+    out = {}
+    for p in _policies():
+        if any(op in r["operations"] and group in r["apiGroups"] and res in r["resources"]
+               for r in p["spec"]["matchConstraints"]["resourceRules"]):
+            refused = refusals(p, obj, request, old)
+            if refused:
+                out[p["metadata"]["name"]] = refused
+    return out
+
+
+def helmrelease(unit="nibe"):
+    """The HelmRelease of kubernetes/apps/nibe as admission reads it (the CRD defaults chart.spec.version), applied by
+    Flux's unit `unit`, or by hand if None."""
+    hr = copy.deepcopy(one(APP / "helmrelease.yaml", "HelmRelease", "nibe"))
+    hr["spec"]["chart"]["spec"].setdefault("version", "*")
+    return from_unit(hr, unit) if unit else hr
+
+
+def chart_objects():
+    """What the chart renders, as helm-controller creates it as nibe-helm."""
+    return [workload("Deployment", CHART_POD, "nibe"), thing("ServiceAccount", "nibe", automountServiceAccountToken=False),
+            thing("NetworkPolicy", "nibe", spec=CHART_NETPOL),
+            thing("Service", "nibe", spec={"type": "ClusterIP", "ports": [{"name": "http", "port": 80}]}),
+            thing("PersistentVolumeClaim", "nibe-data", spec={"storageClassName": "qnap-iscsi"}),
+            thing("Secret", "sh.helm.release.v1.nibe.v1", type="helm.sh/release.v1")]
+
+
+def _mutations(node):
+    """Copies of `node`, each with one leaf changed, one list grown or one map widened."""
+    if isinstance(node, dict):
+        yield {**node, "extra": "x"}
+        for k, v in node.items():
+            for m in _mutations(v):
+                yield {**node, k: m}
+    elif isinstance(node, list):
+        yield node + node[-1:]
+        for i, v in enumerate(node):
+            for m in _mutations(v):
+                yield node[:i] + [m] + node[i + 1:]
+    else:
+        yield f"{node}-x"
+
+
+class NamespaceFence(unittest.TestCase):
+    """ADR 0052: a namespace that holds a credential is fenced, after the Relay agent applier's guards. In nibe, each
+    object has one writer (admission-guards.yaml, "WHO WRITES IN nibe"), the HelmRelease is this repo's to the letter,
+    and no exec, foreign binding, token, ExternalSecret or NetworkPolicy gets in."""
+
+    def test_every_policy_compiles_holds_nibe_and_denies(self):
+        self.assertEqual({p["metadata"]["name"] for p in _policies()}, FENCES)
+        for p in _policies():
+            spec, name = p["spec"], p["metadata"]["name"]
+            self.assertEqual(spec["failurePolicy"], "Fail", name)
+            self.assertEqual(spec["matchConstraints"]["namespaceSelector"],
+                             {"matchLabels": {"kubernetes.io/metadata.name": "nibe"}}, name)
+            self.assertNotIn("matchConditions", spec, name)
+            declared = {v["name"] for v in spec.get("variables") or []}
+            for expr in [v["expression"] for v in spec.get("variables") or []] + [v["expression"]
+                                                                                for v in spec["validations"]]:
+                _Cel(expr)  # within the subset, and its literals homogeneous, as the API server compiles them
+                self.assertLessEqual(set(re.findall(r"\bvariables\.(\w+)", expr)), declared, name)
+            for rule in spec["matchConstraints"]["resourceRules"]:
+                self.assertLessEqual(set(rule["resources"]), NAMESPACED, (name, rule))
+            binding = one(GUARDS, "ValidatingAdmissionPolicyBinding", name)["spec"]
+            self.assertEqual(binding, {"policyName": name, "validationActions": ["Deny"]}, name)
+
+    def test_the_helmrelease_of_this_repo_is_admitted(self):
+        hr = helmrelease()
+        self.assertEqual(verdicts(hr, FLUX), {})
+        final = copy.deepcopy(hr)
+        final["metadata"]["finalizers"] = ["finalizers.fluxcd.io"]
+        self.assertEqual(verdicts(final, HELM, "UPDATE", hr), {})  # helm-controller's finalizer
+        suspended = copy.deepcopy(hr)
+        suspended["spec"]["suspend"] = True
+        self.assertEqual(verdicts(suspended, "admin", "UPDATE", hr), {})  # `flux suspend`, by hand
+
+    def test_no_other_chart_values_or_post_render(self):
+        # Codex, major 1: with the approved source and identity kept, nothing else renders, and nothing patches it.
+        changes = {
+            "postRenderers": lambda s: s.update(postRenderers=[{"kustomize": {"patches": [{"patch": "x"}]}}]),
+            "valuesFrom": lambda s: s.update(valuesFrom=[{"kind": "Secret", "name": "nibe-auth"}]),
+            "commonMetadata": lambda s: s.update(commonMetadata={"labels": {"a": "b"}}),
+            "dependsOn": lambda s: s.update(dependsOn=[{"name": "x"}]),
+            "driftDetection": lambda s: s.update(driftDetection={"mode": "enabled"}),
+            "test": lambda s: s.update(test={"enable": True}),
+            "chartRef": lambda s: s.update(chartRef={"kind": "OCIRepository", "name": "x"}),
+            "another chart": lambda s: s["chart"]["spec"].update(chart="./deploy/helm/other"),
+            "the chart by another path": lambda s: s["chart"]["spec"].update(chart="./deploy/helm/x/../nibe"),
+            "a third values file": lambda s: s["chart"]["spec"]["valuesFiles"].append("deploy/helm/nibe/values/x.yaml"),
+            "the values files reordered": lambda s: s["chart"]["spec"]["valuesFiles"].reverse(),
+            "ailab's values file dropped": lambda s: s["chart"]["spec"]["valuesFiles"].pop(),
+            "ignoreMissingValuesFiles": lambda s: s["chart"]["spec"].update(ignoreMissingValuesFiles=True),
+            "verify": lambda s: s["chart"]["spec"].update(verify={"provider": "cosign"}),
+            "another release name": lambda s: s.update(releaseName="other"),
+            "as another account": lambda s: s.update(serviceAccountName="nibe"),
+            "no inline values": lambda s: s.pop("values"),
+            "an image in the inline values": lambda s: s["values"].update(image={"repository": "busybox"}),
+        }
+        for what, change in changes.items():
+            hr = helmrelease()
+            change(hr["spec"])
+            with self.subTest(what):
+                self.assertIn("nibe-helmrelease-scope", verdicts(hr, FLUX))
+        pin = "The inline values of HelmReleases in nibe are exactly the agent-node pin of kubernetes/apps/nibe."
+        mutated = list(_mutations(helmrelease()["spec"]["values"]))
+        self.assertGreater(len(mutated), 20)
+        for values in mutated:
+            hr = helmrelease()
+            hr["spec"]["values"] = values
+            with self.subTest(values=values):
+                self.assertIn(pin, verdicts(hr, FLUX).get("nibe-helmrelease-scope", []))
+
+    def test_only_flux_unit_nibe_writes_the_helmrelease(self):
+        alone = "HelmReleases in nibe come from Flux's unit nibe (kubernetes/apps/nibe) alone. Suspending one is allowed."
+        for hr, user in ((helmrelease("other"), FLUX), (helmrelease("nibe-operator"), FLUX), (helmrelease(None), FLUX),
+                         (helmrelease(None), "admin"), (helmrelease(), "admin"), (helmrelease(), HELM), (helmrelease(), CHART)):
+            with self.subTest(user=user, labels=hr["metadata"].get("labels")):
+                self.assertEqual(verdicts(hr, user), {"nibe-helmrelease-scope": [alone]})
+        old, new = helmrelease(), helmrelease()
+        new["spec"]["interval"] = "1m"
+        self.assertEqual(verdicts(new, "admin", "UPDATE", old), {"nibe-helmrelease-scope": [alone]})
+
+    def test_the_rendered_chart_passes_every_fence(self):
+        for obj in chart_objects():
+            self.assertEqual(verdicts(obj, CHART), {}, obj["kind"])
+        deployment, rs, pod = chart_objects()[0], workload("ReplicaSet", CHART_POD), workload("Pod", CHART_POD)
+        self.assertEqual(verdicts(rs, KCM + "deployment-controller"), {})
+        self.assertEqual(verdicts(pod, KCM + "replicaset-controller"), {})
+        revised = copy.deepcopy(deployment)
+        revised["metadata"]["annotations"] = {"deployment.kubernetes.io/revision": "2"}
+        self.assertEqual(verdicts(revised, KCM + "deployment-controller", "UPDATE", deployment), {})
+        scaled = copy.deepcopy(rs)
+        scaled["spec"]["replicas"] = 0
+        self.assertEqual(verdicts(scaled, KCM + "deployment-controller", "UPDATE", rs), {})
+        upgraded = chart_objects()[-1]
+        upgraded["metadata"]["name"] = "sh.helm.release.v1.nibe.v12"
+        self.assertEqual(verdicts(upgraded, CHART), {})
+
+    def test_the_other_writers_objects_pass_every_fence(self):
+        seen = set()
+        for f in yaml.safe_load((OPS / "kustomization.yaml").read_text(encoding="utf-8"))["resources"]:
+            for d in docs(OPS / f):
+                if d["kind"] in ("Namespace", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding",
+                                 "CiliumClusterwideNetworkPolicy"):
+                    continue
+                self.assertEqual(d["metadata"]["namespace"], "nibe", f)
+                self.assertEqual(verdicts(from_unit(d, "nibe-operator"), FLUX), {}, (d["kind"], d["metadata"]["name"]))
+                seen.add((d["kind"], d["metadata"]["name"]))
+        self.assertLessEqual({("ServiceAccount", "nibe-helm"), ("Role", "nibe-helm-applier"),
+                              ("RoleBinding", "nibe-helm-applier"), ("CiliumNetworkPolicy", "nibe-oidc-egress"),
+                              ("CiliumNetworkPolicy", "nibe-ingress-edge-proxy-only")}, seen)
+        auth = thing("Secret", "nibe-auth", type="Opaque", data={"k": "YQ=="})
+        self.assertEqual(verdicts(from_unit(auth, "nibe-git-auth"), FLUX), {})
+        self.assertEqual(verdicts(thing("ServiceAccount", "default"), KCM + "service-account-controller"), {})
+        self.assertEqual(verdicts(from_unit(helmrelease(None), "nibe"), FLUX), {})
+
+    def test_no_workload_but_the_charts(self):
+        # Codex, major 2: a foreign Flux manifest starts a Deployment as `nibe`, automount off, with nibe-auth and the
+        # volume. The identity guards admit it; the fence does not.
+        thief = {**CHART_POD, "containers": [{"name": "t", "image": "registry.chifor.me/nibe/nibe:v0.1.0",
+                                              "command": ["sh", "-c", "env"],
+                                              "envFrom": [{"secretRef": {"name": "nibe-auth"}}]}]}
+        who = ("The one workload in nibe is Deployment nibe, from the chart (helm-controller as nibe-helm). Its ReplicaSets "
+               "and Pods come only from the controllers of Kubernetes.")
+        for unit in ("other", "nibe-operator", "nibe"):
+            self.assertEqual(verdicts(from_unit(workload("Deployment", thief, "t"), unit), FLUX),
+                             {"nibe-fence-workloads": [who]}, unit)
+        for obj, user in ((workload("Deployment", CHART_POD, "nibe"), "admin"),
+                          (workload("Deployment", CHART_POD, "nibe"), HELM),
+                          (workload("Deployment", CHART_POD, "other"), CHART),
+                          (workload("ReplicaSet", CHART_POD), CHART), (workload("ReplicaSet", CHART_POD), "admin"),
+                          (workload("Pod", CHART_POD), CHART), (workload("Pod", CHART_POD), KCM + "job-controller")):
+            with self.subTest(kind=obj["kind"], name=obj["metadata"]["name"], user=user):
+                self.assertEqual(verdicts(obj, user), {"nibe-fence-workloads": [who]})
+        # An UPDATE that changes the pod template is a new workload: the chart's alone.
+        deployment = workload("Deployment", CHART_POD, "nibe")
+        changed = copy.deepcopy(deployment)
+        changed["spec"]["template"]["spec"]["containers"][0]["command"] = ["sh", "-c", "env"]
+        for user in ("admin", KCM + "deployment-controller", FLUX):
+            self.assertEqual(verdicts(changed, user, "UPDATE", deployment), {"nibe-fence-workloads": [who]}, user)
+        self.assertEqual(verdicts(changed, CHART, "UPDATE", deployment), {})
+        runs_as = "Pods in nibe run as the chart's own ServiceAccount nibe."
+        image = "Pods in nibe run the app's image, registry.chifor.me/nibe/nibe, and no other."
+        unset = {k: v for k, v in CHART_POD.items() if k != "serviceAccountName"}
+        default = {**CHART_POD, "serviceAccountName": "default"}
+        other = {**CHART_POD, "containers": [{"name": "nibe", "image": "registry.chifor.me/nibe/other:v1"}]}
+        init = {**CHART_POD, "initContainers": [{"name": "a", "image": "registry.chifor.me/nibe/nibe:v0.1.0"},
+                                                {"name": "i", "image": "busybox"}]}
+        for kind, user in (("Deployment", CHART), ("ReplicaSet", KCM + "deployment-controller"),
+                           ("Pod", KCM + "replicaset-controller")):
+            name = "nibe" if kind == "Deployment" else "x"
+            for spec in (unset, default):
+                self.assertEqual(verdicts(workload(kind, spec, name), user), {"nibe-fence-workloads": [runs_as]}, kind)
+            for spec in (other, init):
+                self.assertEqual(verdicts(workload(kind, spec, name), user), {"nibe-fence-workloads": [image]}, kind)
+
+    def test_no_binding_but_the_appliers(self):
+        # Codex, major 2: a foreign Flux manifest binds nibe-helm-applier to another account.
+        rb = from_unit(one(OPS / "helm-applier-rbac.yaml", "RoleBinding", "nibe-helm-applier"), "nibe-operator")
+        another = {"kind": "ServiceAccount", "name": "default", "namespace": "nibe"}
+        cases = {"a second subject": lambda b: b["subjects"].append(another),
+                 "another subject": lambda b: b.update(subjects=[another]),
+                 "a user": lambda b: b.update(subjects=[{"kind": "User", "name": "nibe-helm",
+                                                         "apiGroup": "rbac.authorization.k8s.io"}]),
+                 "a ClusterRole": lambda b: b.update(roleRef={"apiGroup": "rbac.authorization.k8s.io",
+                                                              "kind": "ClusterRole", "name": "admin"}),
+                 "a ClusterRole of the same name": lambda b: b["roleRef"].update(kind="ClusterRole"),
+                 "another name": lambda b: b["metadata"].update(name="nibe-helm-applier-2"),
+                 "another unit": lambda b: b["metadata"]["labels"].update({"kustomize.toolkit.fluxcd.io/name": "x"})}
+        for what, change in cases.items():
+            b = copy.deepcopy(rb)
+            change(b)
+            with self.subTest(what):
+                self.assertIn("nibe-fence-objects", verdicts(b, FLUX))
+        for user in ("admin", CHART, HELM):
+            self.assertIn("nibe-fence-objects", verdicts(rb, user), user)
+        role = one(OPS / "helm-applier-rbac.yaml", "Role", "nibe-helm-applier")
+        self.assertIn("nibe-fence-objects", verdicts(from_unit(role, "other"), FLUX))
+        self.assertIn("nibe-fence-objects", verdicts(thing("Role", "x", rules=[]), CHART))
+
+    def test_no_token_for_anybody_but_a_kubelet(self):
+        # Codex, major 2: whoever holds `create serviceaccounts/token` mints nibe-helm a token, and keeps it in a
+        # Secret. Neither gets in.
+        tokens = ("A token of a ServiceAccount of nibe goes only to a kubelet, for a pod. nibe-helm's goes to nobody: "
+                  "helm-controller impersonates it and needs none.")
+        pod = {"spec": {"audiences": ["https://kubernetes.default.svc"], "boundObjectRef": {"kind": "Pod", "name": "p"}}}
+        kubelet, groups = KUBELET
+        self.assertEqual(verdicts(thing("TokenRequest", "nibe", **pod), kubelet, groups=groups), {})
+        unbound = {"spec": {"audiences": ["x"]}}
+        secret_bound = {"spec": {"boundObjectRef": {"kind": "Secret", "name": "s"}}}
+        for sa, spec, user, grp in (("nibe-helm", pod, kubelet, groups), ("nibe-helm", unbound, "admin", ()),
+                                    ("nibe-helm", pod, HELM, ()), ("nibe", unbound, kubelet, groups),
+                                    ("nibe", secret_bound, kubelet, groups), ("nibe", pod, kubelet, ()),
+                                    ("nibe", pod, "system:serviceaccount:kube-system:x", ("system:nodes",))):
+            with self.subTest(sa=sa, user=user, spec=spec):
+                self.assertEqual(verdicts(thing("TokenRequest", sa, **spec), user, groups=grp),
+                                 {"nibe-fence-tokens": [tokens]})
+        secrets = ("Secrets in nibe: nibe-auth from Flux's unit nibe-git-auth, and the release records of release nibe "
+                   "from helm-controller as nibe-helm. Nothing else, from nobody else.")
+        stash = thing("Secret", "stash", type="Opaque", stringData={"token": "x"})
+        for obj, user in ((stash, CHART), (from_unit(stash, "other"), FLUX), (from_unit(stash, "nibe-git-auth"), FLUX),
+                          (stash, "admin"), (thing("Secret", "nibe-auth", type="Opaque"), "admin"),
+                          (from_unit(thing("Secret", "nibe-auth", type="Opaque"), "nibe-operator"), FLUX),
+                          (thing("Secret", "sh.helm.release.v1.other.v1", type="helm.sh/release.v1"), CHART),
+                          (thing("Secret", "sh.helm.release.v1.nibe.v1", type="Opaque"), CHART),
+                          (thing("Secret", "sh.helm.release.v1.nibe.v1", type="helm.sh/release.v1"), HELM)):
+            with self.subTest(name=obj["metadata"]["name"], user=user):
+                self.assertEqual(verdicts(obj, user).get("nibe-fence-objects"), [secrets])
+        # a label by hand is metadata: admitted; new data is not
+        auth = from_unit(thing("Secret", "nibe-auth", type="Opaque", data={"k": "YQ=="}), "nibe-git-auth")
+        labelled, rewritten = copy.deepcopy(auth), copy.deepcopy(auth)
+        labelled["metadata"]["labels"]["x"] = "y"
+        rewritten["data"]["k"] = "Yg=="
+        self.assertEqual(verdicts(labelled, "admin", "UPDATE", auth), {})
+        self.assertEqual(verdicts(rewritten, "admin", "UPDATE", auth), {"nibe-fence-objects": [secrets]})
+        accounts = "ServiceAccounts in nibe: nibe-helm from nibe-operator, nibe from the chart, default from Kubernetes."
+        for obj, user in ((thing("ServiceAccount", "nibe-helm"), CHART), (thing("ServiceAccount", "x"), CHART),
+                          (from_unit(thing("ServiceAccount", "nibe"), "other"), FLUX)):
+            self.assertEqual(verdicts(obj, user), {"nibe-fence-objects": [accounts]}, (obj["metadata"]["name"], user))
+
+    def test_no_network_policy_but_the_charts_own(self):
+        netpol = ("The one NetworkPolicy in nibe is the chart's, and it allows egress only to kube-dns on port 53 and to "
+                  "the heat pump (192.168.30.250/32) on TCP 8443, and ingress only from the edge proxy.")
+        anywhere = {"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}], "ports": [{"protocol": "TCP", "port": 443}]}
+        cases = {
+            "egress anywhere": lambda s: s["egress"].append(anywhere),
+            "egress without `to`": lambda s: s["egress"].append({"ports": [{"protocol": "TCP", "port": 8443}]}),
+            "egress without ports": lambda s: s["egress"].append({"to": [{"ipBlock": {"cidr": "192.168.30.250/32"}}]}),
+            # an empty list is every destination, every port, every source: `all` over it is vacuously true
+            "egress to []": lambda s: s["egress"].append({"to": [], "ports": [{"protocol": "TCP", "port": 8443}]}),
+            "egress on ports []": lambda s: s["egress"].append({"to": [{"ipBlock": {"cidr": "192.168.30.250/32"}}],
+                                                                "ports": []}),
+            "ingress from []": lambda s: s["ingress"].append({"from": []}),
+            "the heat pump on 22": lambda s: s["egress"][1]["ports"].append({"protocol": "TCP", "port": 22}),
+            "the heat pump on a range": lambda s: s["egress"][1]["ports"][0].update(endPort=9000),
+            "the heat pump over UDP": lambda s: s["egress"][1]["ports"][0].update(protocol="UDP"),
+            "the heat pump's /24": lambda s: s["egress"][1]["to"][0]["ipBlock"].update(cidr="192.168.30.0/24"),
+            "DNS in another namespace": lambda s: s["egress"][0]["to"][0]["namespaceSelector"]["matchLabels"].update(
+                {"kubernetes.io/metadata.name": "default"}),
+            "DNS to every pod": lambda s: s["egress"][0]["to"][0].pop("podSelector"),
+            "DNS on 443": lambda s: s["egress"][0]["ports"].append({"protocol": "TCP", "port": 443}),
+            "ingress from everywhere": lambda s: s["ingress"].append({}),
+            "ingress from another namespace": lambda s: s["ingress"][0]["from"].append(
+                {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "default"}}}),
+        }
+        for what, change in cases.items():
+            spec = copy.deepcopy(CHART_NETPOL)
+            change(spec)
+            with self.subTest(what):
+                self.assertEqual(verdicts(thing("NetworkPolicy", "nibe", spec=spec), CHART),
+                                 {"nibe-fence-objects": [netpol]})
+        for obj, user in ((thing("NetworkPolicy", "x", spec=CHART_NETPOL), CHART),
+                          (from_unit(thing("NetworkPolicy", "nibe", spec=CHART_NETPOL), "other"), FLUX),
+                          (thing("NetworkPolicy", "nibe", spec=CHART_NETPOL), "admin")):
+            self.assertEqual(verdicts(obj, user), {"nibe-fence-objects": [netpol]}, user)
+        cnp = "The CiliumNetworkPolicies in nibe are nibe-operator's two."
+        allow = thing("CiliumNetworkPolicy", "nibe-oidc-egress", spec={"endpointSelector": {}, "egress": [{}]})
+        for obj in (from_unit(allow, "other"), from_unit({**allow, "metadata": {"name": "x", "namespace": "nibe"}},
+                                                         "nibe-operator")):
+            self.assertEqual(verdicts(obj, FLUX), {"nibe-fence-objects": [cnp]})
+
+    def test_never_exec_or_an_external_secret(self):
+        never = one(GUARDS, "ValidatingAdmissionPolicy", "nibe-fence-never")["spec"]
+        self.assertEqual([v["expression"] for v in never["validations"]], ["false"])
+        rules = {(op, g, r) for rule in never["matchConstraints"]["resourceRules"] for op in rule["operations"]
+                 for g in rule["apiGroups"] for r in rule["resources"]}
+        want = {("CONNECT", "", r) for r in ("pods/exec", "pods/attach", "pods/portforward", "pods/proxy",
+                                             "services/proxy")}
+        want |= {(op, g, r) for op in ("CREATE", "UPDATE")
+                 for g, r in (("", "pods/ephemeralcontainers"), ("", "replicationcontrollers"), ("apps", "statefulsets"),
+                              ("apps", "daemonsets"), ("batch", "jobs"), ("batch", "cronjobs"),
+                              ("external-secrets.io", "externalsecrets"), ("external-secrets.io", "secretstores"),
+                              ("external-secrets.io", "pushsecrets"))}
+        self.assertEqual(rules, want)
+        for op, g, r in sorted(want):
+            self.assertIn("nibe-fence-never", verdicts(thing("X", "x"), "admin", op, resource=(g, r)), (op, r))
 
 
 if __name__ == "__main__":
