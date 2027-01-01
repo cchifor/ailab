@@ -15,6 +15,7 @@ import ast
 import concurrent.futures
 import contextlib
 import io
+import json
 import os
 import re
 import shutil
@@ -122,8 +123,10 @@ class Workflows(unittest.TestCase):
         for job in doc["jobs"].values():
             for part in (job, *job["steps"]):
                 self.assertFalse({"if", "needs", "continue-on-error"} & set(part), part.get("name"))
-            checkouts = [step.get("with") for step in job["steps"] if "checkout" in step.get("uses", "")]
-            self.assertEqual(checkouts, [{"fetch-depth": 0}], "one checkout, and no `ref` or `repository` that makes it another commit")
+            # As text, because False == 0.
+            uses = [(step.get("uses", "").partition("@")[0].lower(), json.dumps(step.get("with"))) for step in job["steps"]]
+            self.assertEqual([one for one in uses if "checkout" in one[0]], [("actions/checkout", '{"fetch-depth": 0}')],
+                             "one checkout, and no `ref` or `repository` that makes it another commit")
 
     def test_the_path_of_merges_is_tested_whole_when_a_file_of_it_changes(self):
         jobs = self.doc[PATH_OF_MERGES]["jobs"].values()
