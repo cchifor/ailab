@@ -22,28 +22,31 @@ controller:
   # 6c:63:f8:14:9c:b3, the MAC the switches see at 192.168.1.152 (USW Pro 24 PoE port 22).
   cert_sha256: 6911f85d6446aab15bca2d143339aeb6b4c6957b7619fc657d6bb402c36ebe66
 
-# Home: a place for the VIP (hostnames.yaml `vip`), and the network whose DHCP range the reconciler sets. It
-# keeps the VIP out of that range, and refuses an apply that would put it back in.
+# Home: a place for the VIPs (hostnames.yaml `vip` and `apps_vip`), and the network whose DHCP range the reconciler
+# sets. It keeps both VIPs out of that range, and refuses an apply that would put either back in.
 lan:
   network_name: Home
   network_id: c7406446-259e-48df-9f99-06a0d833fe8a # re-IDed by the controller after 2026-10-27 (was 6584469af81ca8458f9a6af1); UniFi now answers UUIDs
   subnet: 192.168.0.1/23
-  dhcp_start: 192.168.0.57 # .2-.56 are lab statics (.51 = the edge VIP, .52 = relay-worker-1, .54-.56 = cloud2 CI runners, owner 2026-12-21; .53 = a free lab static, verified 2026-12-25 after the mxchip lease moved into the pool); was .53 (applied 2026-11-08, plan 1255431b5b8215b942fc)
+  dhcp_start: 192.168.0.57 # .2-.56 are lab statics (.51 = the edge VIP, .52 = relay-worker-1, .54-.56 = cloud2 CI runners, owner 2026-12-21; .53 = reserved since 2027-01-01, the host number of the edge Apps VIP on Infra (hostnames.yaml apps_vip); verified free 2026-12-25 after the mxchip lease moved into the pool); was .53 (applied 2026-11-08, plan 1255431b5b8215b942fc)
   dhcp_stop: 192.168.1.254
 
-# The one other network the VIP may live in, in lan.subnet's form: the gateway's address/prefix. A VIP in
-# neither is refused, and so is the gateway's own, the network's or the broadcast address. It is no place for
-# a guest record, nor a guest network one for the VIP: a network that overlaps lan.subnet or an entry of
-# local_dns.guest_networks is refused here. The network itself and its DHCP range are not the reconciler's. It
-# reads the range from the controller: one that covers the VIP is an error and is changed there first, one
-# that could not be checked is a WARN line of the plan.
+# The one other network the VIPs may live in, in lan.subnet's form: the gateway's address/prefix. A VIP (the edge
+# VIP or the Apps VIP) in neither is refused, and so is the gateway's own, the network's or the broadcast address.
+# It is no place for a guest record, nor a guest network one for a VIP: a network that overlaps lan.subnet or an
+# entry of local_dns.guest_networks is refused here. The network itself and its DHCP range are not the
+# reconciler's. It reads the range from the controller: one that covers a VIP is an error and is changed there
+# first, one that could not be checked is a WARN line of the plan. The Apps VIP also stays out of the range the
+# controller stores there while DHCP is off (Infra stores .101-.254 and serves none): no static goes in it.
 vip_network: 192.168.2.1/24 # Infra, VLAN 2 (docs/network-plan.md, docs/runbooks/infra-zone-move.md)
 
 # WAN TCP 443 -> the VIP. Created only once the VIP answers (the reconciler checks it), and only while
-# `enabled`; false removes it. The gateway must keep the WAN client's source address (no SNAT) and
-# loop LAN clients back (NAT loopback): verified when the forward is first applied, and recorded on
-# the PR that enabled it. Apply it only while the proxy's metrics are bounded (no per_host): from the
-# WAN, per-host labels would record any Host a scanner sends (docs/runbooks/edge-ingress.md).
+# `enabled`; false removes it. Its target is the registry's `vip`, never the Apps VIP: every plan stops while
+# any forward on the controller, ours or not, enabled or not, targets the Apps VIP (the Apps are LAN only). The
+# gateway must keep the WAN client's source address (no SNAT) and loop LAN clients back (NAT loopback):
+# verified when the forward is first applied, and recorded on the PR that enabled it. Apply it only while the
+# proxy's metrics are bounded (no per_host): from the WAN, per-host labels would record any Host a scanner sends
+# (docs/runbooks/edge-ingress.md).
 port_forward:
   enabled: true # P6 (ADR 0040): gateway.py creates the forward only after the canary gate passes
   name: ailab-edge-https
@@ -53,22 +56,24 @@ port_forward:
   proto: tcp
 
 # Local records on the gateway's resolver, so clients on it reach the proxy directly in every mode: per
-# registry host with `lan_dns: true` a CNAME to vip_name, and vip_name's one A record (the VIP). Not an A
+# registry host with `lan_dns: true` a CNAME to vip_name, and vip_name's one A record (the VIP); for an App host
+# (a name under sandbox.chifor.me) a CNAME to apps_vip_name instead, and its one A record (the Apps VIP). Not an A
 # record per host: the resolver forwards AAAA for such a name upstream, and a dual-stack client then got
 # Cloudflare's IPv6 (2026-10-27). A CNAME to an A-only name under the resolver's own .lan domain answers
 # AAAA with no data (tested on the live UXG).
 local_dns:
   ttl: 60
   vip_name: edge-vip.lan
-  # Guest records: plain A records at a guest's own address, NOT the VIP (owner 2026-12-29: short names for the
+  apps_vip_name: edge-apps-vip.lan
+  # Guest records: plain A records at a guest's own address, NOT a VIP (owner 2026-12-29: short names for the
   # dev-worker VMs and the operator VM, `ssh c4@dw1`). Under .lan, the resolver's local domain: a client with the
   # DNS suffix `lan` (the owner's workstation alone; never the network's DHCP domain) asks for dw1 as dw1.lan.
   # Windows sends no bare name to DNS without a suffix, and a bare-keyed record does not answer under .lan
   # (measured 2026-12-29). Owned like the records above (gateway-state.yaml), with the same collision, adopt and
   # forget rules. A name is one label under .lan, never a bare label (a DHCP client's name answers bare, and the
-  # collision check cannot see those), a lan_dns host's name or vip_name (the plan refuses), so dw1.lan never
-  # shadows the public dw1.chifor.me. An address is a host in Home (lan.subnet) or a guest_networks network, never
-  # the gateway's own. THE ONE PLACE each record's address is written: a renumber (the dev-workers' move to
+  # collision check cannot see those), a lan_dns host's name, vip_name or apps_vip_name (the plan refuses), so
+  # dw1.lan never shadows the public dw1.chifor.me. An address is a host in Home (lan.subnet) or a guest_networks
+  # network, never the gateway's own. THE ONE PLACE each record's address is written: a renumber (the dev-workers' move to
   # 192.168.3.N) changes it here, in the same change as the guest's own edits (docs/runbooks/edge-ingress.md, "Guest
   # records"). Addresses: docs/network-plan.md.
   # The networks a guest record may point into besides Home, in lan.subnet's form: the gateway's address/prefix.

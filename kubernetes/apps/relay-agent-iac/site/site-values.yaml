@@ -42,7 +42,7 @@ data:
   # workspaces plan from (source.yaml). An approval never moves it. NOT a module variable. Empty until the
   # Proxmox API of the site is decided; the one value that is not refused in the cluster while empty
   # (source.yaml says what refuses it instead).
-  plan_commit: "bf1a46fc58ed6c3508552f9a6703cb3a63e16657"
+  plan_commit: "37993e5efb360e52b429b02221d82755da4207bb"
   # site.yaml release.signing_key: the transit key of the host-tier releases. For the OpenBao
   # provision Job, which refuses an empty name; not a module variable.
   signing_key_name: "relay-agent-host-release"
@@ -100,6 +100,6 @@ data:
   # site.yaml test_vm.workspace_disk_gb
   workspace_disk_gb: "20"
   # site.yaml template.protection
-  protection: "true"
+  protection: "false"
   # site.yaml test_vm.enabled
-  test_vm_enabled: "true"
+  test_vm_enabled: "false"

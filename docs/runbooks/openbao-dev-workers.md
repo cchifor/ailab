@@ -1137,9 +1137,10 @@ printed.
    `kubectl --context admin@ai -n openbao logs job/openbao-devworker-provision | tail -1` shows
    `devworker provision complete`, and `bao policy read dev-operator` (breakglass token inline) is the one
    `path "af/data/operator-hosts/dev-operator"` line.
-2. Mint a new `workstation-bot` token for the VM, with the same four scopes as `ws-20261007`
-   (`write:repository`, `write:issue`, `read:organization`, `read:user`), into the 0600 file
-   `"$MINT/gitea-pat"`. A token of its own can be revoked without touching the workstation's.
+2. Mint a new `workstation-bot` token for the VM, with the same four scopes as the workstation's token (the
+   `workstation-bot` row of `owner-credentials.md` names it): `write:repository`, `write:issue`,
+   `read:organization`, `read:user`. It goes into the 0600 file `"$MINT/gitea-pat"`. A token of its own can be
+   revoked without touching the workstation's.
 
    **2b. The VM's LLM-router key.** Make it the way the dev workers' keys are made (dev-workers.md, "Rotate a
    worker's key", step 1): `POST /admin/v1/keys` with the name, routes and default route recorded above and

@@ -1,0 +1,101 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# gitea-light-prepare N: runs as root, outside slot N's sandbox (ExecStartPre=+), before every start of the slot.
+# It checks what the slot's boundary rests on, then registers the slot anew as an EPHEMERAL org runner.
+# Gitea hands an ephemeral runner one task and refuses its token once that task is done (services/actions
+# PickTask, models/actions UpdateTask), so the .runner a job can read is worth nothing after its own job.
+# A failure exits non-zero at once; gitea-light-release (ExecStopPost) then waits before the unit restarts.
+#
+# gitea-light-prepare listeners [-]: only the listener check of step 4, on `ss -Hlntue` (or on stdin with "-").
+# The play runs it before the probes; it prints what it refuses and exits 1.
+set -euo pipefail
+umask 077
+
+# The ports the egress table refuses the slots on loopback (the nft set host_ports).
+allowed=" {{ gitea_light_host_ports | join(' ') }} "
+
+# stdin: `ss -Hlntue` lines (netid, state, queues, then the local address in field 5, and with -e the socket's
+# cgroup). Prints every listener a slot could reach that is on a port outside the list, and fails if there is one.
+# A slot reaches the VM's own addresses through loopback only (the table refuses every other local address),
+# so a listener counts when it is bound to a wildcard or loopback address with no interface other than lo.
+# A slot's own listener (a job's test server) is skipped: slot units run in gitea-light.slice, which systemd
+# places under gitea.slice.
+check_listeners() {
+	awk '{c="-"; for (i=1;i<=NF;i++) if ($i ~ /^cgroup:/) c=$i; print $5, c}' | {
+		bad=0
+		while read -r local_addr cgroup_field; do
+			[ -n "$local_addr" ] || continue
+			case "$cgroup_field" in cgroup:/gitea.slice/gitea-light.slice/*) continue ;; esac
+			port="${local_addr##*:}"
+			host="${local_addr%:*}"
+			addr="${host%%\%*}"
+			scope=""
+			case "$host" in *%*) scope="${host#*%}" ;; esac
+			case "$scope" in '' | lo) ;; *) continue ;; esac
+			case "$addr" in 0.0.0.0 | '*' | '[::]' | 127.* | '[::1]' | '[::ffff:127.'*) ;; *) continue ;; esac
+			case "$allowed" in *" $port "*) ;; *) echo "$local_addr ($cgroup_field)"; bad=1 ;; esac
+		done
+		exit "$bad"
+	}
+}
+
+if [ "${1:-}" = listeners ]; then
+	if [ "${2:-}" = - ]; then found=$(check_listeners) && rc=0 || rc=$?
+	else found=$(ss -Hlntue | check_listeners) && rc=0 || rc=$?; fi
+	if [ "$rc" -eq 0 ]; then
+		echo "gitea-light-prepare: every listener a slot can reach is on a port the egress table refuses"
+		exit 0
+	fi
+	printf 'gitea-light-prepare: a slot could reach these host listeners, on ports outside gitea_light_host_ports:\n%s\n' "$found" >&2
+	exit 1
+fi
+
+n="${1:-}"
+case "$n" in '' | *[!0-9]*) echo "gitea-light-prepare: slot number expected, got '$n'" >&2; exit 2 ;; esac
+dir="/var/lib/gitea-light/$n"
+cfg="/etc/gitea-light/slot-$n.yaml"
+user="gitea-light-$n"
+uid=$(( {{ gitea_light_uid_base }} + n ))
+fail() {
+	echo "gitea-light-prepare $n: $*; this slot does not start" >&2
+	exit 1
+}
+
+# 1. The egress table is loaded, and this slot's uid is in it. A flushed ruleset, or a table written for a
+#    smaller pool, would leave the slot unfiltered: no table or no uid, no slot.
+nft list table inet gitea_light >/dev/null 2>&1 || fail "the egress table inet gitea_light is not loaded"
+nft get element inet gitea_light light_uids "{ $uid }" >/dev/null 2>&1 || fail "uid $uid is not in the egress table's light_uids"
+[ "$(id -u "$user" 2>/dev/null)" = "$uid" ] || fail "$user is not uid $uid"
+# 2. ptrace stays restricted to descendants (or stricter): a job cannot read act_runner's memory, and with it
+#    the task's secrets.
+scope=$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo 0)
+[ "$scope" -ge 1 ] || fail "kernel.yama.ptrace_scope is $scope, not 1 or more"
+# 3. The slot's config is root's and read-only to the slot (its labels are what Declare sends).
+[ "$(stat -c '%u %a' "$cfg" 2>/dev/null)" = "0 644" ] || fail "$cfg is not root-owned 0644"
+[ "$(stat -c '%u %g %a' "$dir" 2>/dev/null)" = "0 $(id -g "$user") 750" ] || fail "$dir is not root:$user 0750"
+# 4. Nothing a slot can reach listens on a port the egress table does not refuse, unless it belongs to a slot.
+#    The table refuses the known host ports on loopback; a new host service would be reachable.
+found=$(ss -Hlntue | check_listeners) || fail "a slot could reach host listeners on ports outside gitea_light_host_ports: $(echo $found)"
+
+# 5. A new registration. The token file is root 0600; the token is in this one command's argv for a second,
+#    invisible to the slots (ProtectProc=invisible). Nothing it prints is kept: it carries no token, but a
+#    fixed message is enough.
+rm -f -- "$dir/.runner"
+token=$(cat /etc/gitea-light/registration)
+[ -n "$token" ] || fail "/etc/gitea-light/registration is empty"
+name="$(hostname -s)-light-$n-$(date -u +%Y%m%d%H%M%S)"
+if ! (cd "$dir" && {{ gitea_light_bin }} register --no-interactive --ephemeral \
+	--instance "{{ gitea_light_instance_url }}" --token "$token" --name "$name" \
+	--labels "{{ gitea_light_label }}:host" -c "$cfg" >/dev/null 2>&1); then
+	unset token
+	fail "act_runner register did not succeed (is the org registration token in the SOPS file current?)"
+fi
+unset token
+[ -s "$dir/.runner" ] || fail "act_runner register wrote no $dir/.runner"
+grep -q '"ephemeral": *true' "$dir/.runner" || fail "the registration is not ephemeral"
+# The daemon rewrites .runner only when its labels differ from the config's (act_runner v0.6.1 daemon.go,
+# `!slices.Equal(reg.Labels, ls.ToStrings())`). register stored the config's label string as it is, and that
+# string is in the parsed form ("<name>:host"), so the daemon never writes here: the file can stay read-only.
+chown "$user:$user" "$dir/.runner"
+chmod 0400 "$dir/.runner"
+echo "gitea-light-prepare $n: registered $name (ephemeral, label {{ gitea_light_label }})"
