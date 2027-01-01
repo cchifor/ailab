@@ -46,6 +46,7 @@ scripts/tests/test_relay_agent_automation_index.py compares PATH with the list o
 import argparse
 import ast
 import concurrent.futures
+import contextlib
 import datetime
 import fnmatch
 import importlib
@@ -1023,6 +1024,20 @@ class Tests:
                         "is read only once, on the last commit")
         found = [{name: concurrent.futures.Future() for name in self.wanted} for _ in commits]
 
+        def hand_out(name, groups):
+            """Each of these GROUPS of steps to the pool. When it refuses one, for want of a thread, the steps of this one and of all
+            behind it get the error: nobody else would end the wait for them."""
+            for position, (number, *others) in enumerate(groups):
+                try:
+                    self.pool.submit(one, name, number, others)
+                except Exception as error:  # noqa: BLE001 - whoever waits for these futures gets it
+                    for left in (step for group in groups[position:] for step in group):
+                        # The pool puts a group into its queue before it asks for the thread. So another place may run this one all the
+                        # same, and who comes second finds the future done.
+                        with contextlib.suppress(concurrent.futures.InvalidStateError):
+                            found[left][name].set_exception(error)
+                    return
+
         def one(name, number, others=()):
             """The test after step NUMBER, and then the OTHERS of its group, whatever its end was. A red run saves none of them: each runs
             by itself, so the log shows whether a fault is there after every step or came once. Nothing in the pool waits for another."""
@@ -1030,8 +1045,7 @@ class Tests:
                 found[number][name].set_result(self._unless_seen(name, commits[number], rows[number]))
             except Exception as error:  # noqa: BLE001 - whoever waits for this future gets it
                 found[number][name].set_exception(error)
-            for other in others:
-                self.pool.submit(one, name, other)
+            hand_out(name, [[other] for other in others])
 
         def first(name):
             one(name, 0)
@@ -1040,8 +1054,7 @@ class Tests:
             except Exception as error:  # noqa: BLE001 - only the order is lost: `one` asks the same for each step, and hands the error on
                 print(f"path-of-merges: no groups for {name}: {type(error).__name__}: {error}", flush=True)
                 groups = [[number] for number in range(1, len(rows))]
-            for number, *others in groups:
-                self.pool.submit(one, name, number, others)
+            hand_out(name, groups)
 
         for name in self.wanted:
             self.pool.submit(first, name)

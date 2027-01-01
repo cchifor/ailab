@@ -20,8 +20,10 @@ run on the scratch tree, so this test never starts the repository's own suites a
 
     python3 -m unittest scripts.tests.test_relay_agent_automation_index -v
 """
+import concurrent.futures
 import contextlib
 import io
+import itertools
 import os
 import re
 import shutil
@@ -616,6 +618,44 @@ class Case(unittest.TestCase):
     def test_an_error_of_the_program_ends_it(self):
         with mock.patch.object(path_of_merges.Tests, "_the_same", side_effect=OSError("no such blob")), self.assertRaises(OSError):
             self.along("further", *self.steps)
+
+    def no_thread(self, at, how):
+        """The pool refuses one task, the one with the number AT. In CPython a task is in the queue before the pool asks the system for a
+        thread. So it may still run later ("queued"), or has even run by then in another place ("ran"). After the pool's end it is
+        "lost"."""
+        submit, tasks = concurrent.futures.ThreadPoolExecutor.submit, itertools.count(1)
+
+        def refuses(pool, task, *arguments):
+            refused = next(tasks) == at
+            if not refused or how == "queued":
+                submit(pool, task, *arguments)
+            elif how == "ran":
+                task(*arguments)
+            if refused:
+                raise RuntimeError("can't start new thread")
+
+        return mock.patch.object(concurrent.futures.ThreadPoolExecutor, "submit", refuses)
+
+    def test_nobody_waits_for_a_step_that_the_pool_does_not_take(self):
+        """One place, so the order is the same each time: task 1 is the first step, 2 and 3 begin the two groups (the steps 1 to 3, and the
+        steps 4 and 5), and 4 to 6 are what is left of them (the steps 2, 3 and 5)."""
+        name, estate = "test_relay_agent_plain", mock.Mock(root=self.root, git=self.git)
+        with mock.patch.object(path_of_merges, "NEIGHBOURS", {}):
+            wanted = {name: path_of_merges.suite(self.root)[name]}
+        for case, (at, how, without) in enumerate((
+                (2, "lost", {1, 2, 3, 4, 5}), (3, "queued", {4, 5}), (3, "ran", {5}), (4, "lost", {2, 3}), (4, "queued", {2, 3}),
+                (4, "ran", {3}), (5, "queued", {3}), (6, "lost", {5}))):
+            tests = path_of_merges.Tests(estate, self.starts / f"case-{case}", 1, wanted)
+            with self.no_thread(at, how):
+                found = [step[name] for step in tests.along(self.steps)]
+                self.assertEqual(concurrent.futures.wait(found, 30).not_done, set(), (at, how, "somebody would wait for ever"))
+                tests.pool.shutdown()
+            self.assertEqual({number for number, step in enumerate(found) if step.exception()}, without, (at, how))
+        with self.no_thread(3, "lost"), self.assertRaisesRegex(RuntimeError, "can't start new thread"):
+            self.along("plain", *self.steps, jobs="1")
+        # The first tasks come from the program itself. There the error ends it at once.
+        with self.no_thread(1, "lost"), self.assertRaisesRegex(RuntimeError, "can't start new thread"):
+            self.along("plain", *self.steps, jobs="1")
 
 
 class ShellTestsOfThePath(SmallPath):
