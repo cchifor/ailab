@@ -345,6 +345,16 @@ class FluxUnit(unittest.TestCase):
         self.assertEqual(src["ref"]["branch"], "main")
         self.assertRegex(src["ref"]["commit"], r"^[0-9a-f]{40}$")
 
+    def test_the_chart_copies_are_of_the_pinned_commit(self):
+        # The render step of every ref.commit bump: the fence tests below prove the chart as CHART_POD and CHART_NETPOL
+        # copy it, so a bump that does not re-render (and update CHART_RENDERED_AT) fails here.
+        self.assertEqual(one(CLUSTER / "nibe.yaml", "GitRepository", "nibe")["spec"]["ref"]["commit"], CHART_RENDERED_AT)
+        self.assertEqual(CHART_POD["serviceAccountName"], "nibe")
+        self.assertRegex(CHART_POD["containers"][0]["image"], r"^registry\.chifor\.me/nibe/nibe@sha256:[0-9a-f]{64}$")
+        values = one(APP / "helmrelease.yaml", "HelmRelease", "nibe")["spec"]["values"]
+        for field in ("nodeSelector", "affinity", "tolerations"):  # the inline values reach the render
+            self.assertEqual(CHART_POD[field], values[field], field)
+
     def test_the_pods_run_only_where_the_firewall_admits(self):
         # Networking's rule to the heat pump admits only the three agent nodes (heat-pump-egress.yaml), so the app's
         # pods are pinned there, by this repo: inline values, which Helm merges over the app's values files.
@@ -694,30 +704,78 @@ def refusals(policy, obj, request=None, old=None):
 
 
 GUARDS = OPS / "admission-guards.yaml"
-# cchifor/nibe 4ebb12a1 (#2's head), `helm template` with both values files and this repo's inline values: what
-# admission reads of the chart's only pod template and of its NetworkPolicy. HAND COPIES: the PR that moves
-# GitRepository nibe's ref.commit renders the chart at the new commit (helm template nibe deploy/helm/nibe -f
-# values.yaml -f values/ailab.yaml -f <the HelmRelease's inline values>) and brings both up to date in the same change;
-# until it does, the tests below prove the old chart. Its ServiceAccount `nibe` also sets automountServiceAccountToken:
-# false.
-CHART_POD = {
-    "serviceAccountName": "nibe", "automountServiceAccountToken": False,
-    "nodeSelector": {"ailab.io/agent-pool": "true"},
-    "containers": [{"name": "nibe", "image": "registry.chifor.me/nibe/nibe:v0.1.0",
-                    "envFrom": [{"secretRef": {"name": "nibe-auth"}}]}],
-    "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "nibe-data"}}, {"name": "tmp", "emptyDir": {}}],
-}
-CHART_NETPOL = {
-    "podSelector": {"matchLabels": {"app.kubernetes.io/name": "nibe", "app.kubernetes.io/instance": "nibe"}},
-    "policyTypes": ["Ingress", "Egress"],
-    "ingress": [{"from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "edge"}},
-                           "podSelector": {"matchLabels": {"app.kubernetes.io/name": "edge-proxy"}}}],
-                 "ports": [{"protocol": "TCP", "port": 8000}]}],
-    "egress": [{"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
-                        "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
-                "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
-               {"to": [{"ipBlock": {"cidr": "192.168.30.250/32"}}], "ports": [{"protocol": "TCP", "port": 8443}]}],
-}
+# The chart as cchifor/nibe 5558f3a5 renders it (main, the merge of #3, after #2): `helm template nibe
+# deploy/helm/nibe -f deploy/helm/nibe/values.yaml -f deploy/helm/nibe/values/ailab.yaml -f <the HelmRelease's inline
+# values>`, alpine/helm 3.19.0. CHART_POD is the Deployment's pod spec and CHART_NETPOL the NetworkPolicy's spec, both
+# in full, as admission reads them. They are COPIES of that render: the PR that moves GitRepository nibe's ref.commit
+# renders the chart at the new commit, replaces both, and sets CHART_RENDERED_AT, which
+# FluxUnit.test_the_chart_copies_are_of_the_pinned_commit holds to ref.commit. The chart's ServiceAccount `nibe` also
+# sets automountServiceAccountToken: false.
+CHART_RENDERED_AT = "5558f3a5767b2e82a9b5940ca08e2572fb4e63e4"
+CHART_POD = {"serviceAccountName": "nibe",
+             "automountServiceAccountToken": False,
+             "securityContext": {"fsGroup": 1000,
+                                 "fsGroupChangePolicy": "OnRootMismatch",
+                                 "seccompProfile": {"type": "RuntimeDefault"}},
+             "containers": [{"name": "nibe",
+                             "image": "registry.chifor.me/nibe/nibe@sha256:"
+                                      "b0139e6e6b878694fa1596f617cd958b8e2d5bda237393a7a4cd7cc43cfda805",
+                             "imagePullPolicy": "IfNotPresent",
+                             "ports": [{"name": "http", "containerPort": 8000, "protocol": "TCP"}],
+                             "env": [{"name": "NIBE_ENV", "value": "production"},
+                                     {"name": "NIBE_DATA_DIR", "value": "/data"},
+                                     {"name": "NIBE_FRONTEND_DIST", "value": "/app/frontend/dist"},
+                                     {"name": "NIBE_ALLOW_WRITES", "value": "false"},
+                                     {"name": "NIBE_WRITE_RATE_LIMIT_PER_MIN", "value": "10"},
+                                     {"name": "NIBE_DEVICE_ID", "value": "0"},
+                                     {"name": "NIBE_POLL_INTERVAL_SEC", "value": "5"},
+                                     {"name": "NIBE_CONFIRM_SAFETY_ACTIONS", "value": "true"},
+                                     {"name": "NIBE_THEME", "value": "light"},
+                                     {"name": "NIBE_LANGUAGE", "value": "en"},
+                                     {"name": "NIBE_AUTH_MODE", "value": "keycloak"},
+                                     {"name": "NIBE_OIDC_ISSUER", "value": "https://id.chifor.me/realms/nibe"},
+                                     {"name": "NIBE_OIDC_CLIENT_ID", "value": "nibe"},
+                                     {"name": "NIBE_OIDC_VERIFY_SSL", "value": "true"},
+                                     {"name": "NIBE_APP_BASE_URL", "value": "https://nibe.chifor.me"}],
+                             "envFrom": [{"secretRef": {"name": "nibe-auth", "optional": False}}],
+                             "securityContext": {"allowPrivilegeEscalation": False,
+                                                 "capabilities": {"drop": ["ALL"]},
+                                                 "readOnlyRootFilesystem": True,
+                                                 "runAsGroup": 1000,
+                                                 "runAsNonRoot": True,
+                                                 "runAsUser": 1000},
+                             "volumeMounts": [{"name": "data", "mountPath": "/data"},
+                                              {"name": "tmp", "mountPath": "/tmp"}],
+                             "resources": {"limits": {"cpu": "500m", "memory": "512Mi"},
+                                           "requests": {"cpu": "50m", "memory": "128Mi"}},
+                             "livenessProbe": {"httpGet": {"path": "/api/health", "port": "http"},
+                                               "initialDelaySeconds": 15,
+                                               "periodSeconds": 30,
+                                               "timeoutSeconds": 5,
+                                               "failureThreshold": 3},
+                             "readinessProbe": {"httpGet": {"path": "/api/health", "port": "http"},
+                                                "initialDelaySeconds": 5,
+                                                "periodSeconds": 10,
+                                                "timeoutSeconds": 5,
+                                                "failureThreshold": 3}}],
+             "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "nibe-data"}},
+                         {"name": "tmp", "emptyDir": {}}],
+             "nodeSelector": {"ailab.io/agent-pool": "true"},
+             "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+                 {"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In",
+                                        "values": ["talos-agent-node-1", "talos-agent-node-2", "talos-agent-node-3"]}]}]}}},
+             "tolerations": [{"effect": "NoSchedule", "key": "dedicated", "operator": "Equal", "value": "agent"}]}
+CHART_NETPOL = {"podSelector": {"matchLabels": {"app.kubernetes.io/name": "nibe",
+                                                "app.kubernetes.io/instance": "nibe"}},
+                "policyTypes": ["Ingress", "Egress"],
+                "ingress": [{"from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "edge"}},
+                                       "podSelector": {"matchLabels": {"app.kubernetes.io/name": "edge-proxy"}}}],
+                             "ports": [{"protocol": "TCP", "port": 8000}]}],
+                "egress": [{"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                                    "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+                            "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
+                           {"to": [{"ipBlock": {"cidr": "192.168.30.250/32"}}],
+                            "ports": [{"protocol": "TCP", "port": 8443}]}]}
 
 
 def workload(kind, pod_spec, name="x"):

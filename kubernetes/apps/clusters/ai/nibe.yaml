@@ -7,18 +7,20 @@
 #
 # BOTH OBJECTS ARE SUSPENDED until (1) nibe-git-auth has applied the deploy key and the app's auth Secret, and realm
 # nibe is imported (apps/keycloak/kustomization.yaml), and (2) the app's blocking changes from its review are merged in
-# cchifor/nibe. Activation = one reviewed PR that drops `suspend: true` from the GitRepository AND the Kustomization and
-# sets the GitRepository's ref.commit to the reviewed merge commit on the app's main.
+# cchifor/nibe. ref.commit already names a commit of the app's main, the merge of #3 (after #2). Activation = one
+# reviewed PR that drops `suspend: true` from the GitRepository AND the Kustomization.
 #
 # EVERY APP VERSION COMES THROUGH A PR HERE: the GitRepository follows a pinned commit, not the app's branch. This app is
 # the one workload allowed to reach the heat pump (infrastructure/nibe-operator/heat-pump-egress.yaml), so a new commit
-# on cchifor/nibe changes nothing in the cluster until a PR here moves ref.commit to it. That PR's review renders the
-# chart with both values files and this repo's inline values (apps/nibe/helmrelease.yaml) and checks that the
-# Deployment still carries the agent-node pin.
+# on cchifor/nibe changes nothing in the cluster until a PR here moves ref.commit to it. That PR renders the chart at
+# the new commit with both values files and this repo's inline values (apps/nibe/helmrelease.yaml), checks that the
+# Deployment still carries the agent-node pin, and brings the render's copies in scripts/tests/test_nibe_manifests.py
+# (CHART_POD, CHART_NETPOL, CHART_RENDERED_AT) up to date: the namespace's admission fence holds the chart to them.
 #
 # THE BOUNDARY: helm-controller renders the app's chart as nibe/nibe-helm (infrastructure/nibe-operator/
 # helm-applier-rbac.yaml), a Role in `nibe` alone, never as itself (cluster-admin). Admission (admission-guards.yaml)
-# holds every HelmRelease in nibe to that account, to this GitRepository's chart and to the namespace, whoever writes it.
+# holds every HelmRelease in nibe to Flux's unit nibe, that account, this GitRepository's chart, its two values files and
+# the inline values, and fences what anybody may write in the namespace (ADR 0052).
 # Everything cluster-scoped or security-relevant (the Namespace with Pod Security `restricted`, quotas, the applier's
 # Role, the ingress limit to the edge proxy, the egress to id.chifor.me, the heat-pump egress deny for every other
 # namespace) is in THIS repo. The app's auth Secret comes from nibe-git-auth (SOPS), and the owner enters the heat
@@ -33,11 +35,12 @@ spec:
   interval: 5m
   url: ssh://git@gitea-ssh.gitea.svc.cluster.local:2222/cchifor/nibe.git
   ref:
-    # With both fields set, a commit that is not on `main` cannot be fetched: merged main only. Today the commit is main's
-    # head, the merge of cchifor/nibe #1, which has no deploy/ tree: a placeholder that cannot deploy anything. The
-    # activation PR moves it to the merge commit of cchifor/nibe #2 (the reviewed chart), and later PRs bump it.
+    # With both fields set, a commit that is not on `main` cannot be fetched: merged main only. The commit is the merge of
+    # cchifor/nibe #3 (after #2, the reviewed chart): values/ailab.yaml pins the image by digest,
+    # registry.chifor.me/nibe/nibe@sha256:b0139e6e... (v0.1.0). It stays suspended until activation. Every later app
+    # version bumps it, with the render step: scripts/tests/test_nibe_manifests.py CHART_RENDERED_AT must name it.
     branch: main
-    commit: 90ef805193c477d70b6773a965a691fabf03e204
+    commit: 5558f3a5767b2e82a9b5940ca08e2572fb4e63e4
   secretRef:
     name: nibe-deploy-key
   # Ship only what the cluster consumes: the chart and its values files, under deploy/helm/. spec.ignore REPLACES
