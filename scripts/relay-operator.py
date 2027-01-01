@@ -271,14 +271,16 @@ class _SafeStream:
         return getattr(self.inner, name)
 
 
-def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=False, behind=None) -> int:
+def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=False, behind=None, on_standing=None) -> int:
     """One allowlisted call. Its stdout goes to `sink` (a binary stream) when given, else to stdout. `pending` (a
     batch's held-signal check) is asked once this call's own handlers are in place: a signal held before that
     point stops the call before the Lease, the grant or the admin call (rc 130). A signal deferred during the
     cleanup does not change the call's rc (the work finished); `on_deferred(n)` tells a batch, which then stops.
     `report` is for `read_report` alone: relay-admin-call.py reads no message text without the variable that it sets in
     the container. What a person typed stands behind the image, as arguments of that program, and sets none. `behind` is for
-    `send_task` alone: asked once, at the moment the container starts, for what follows the password on its stdin."""
+    `send_task` alone: asked once, at the moment the container starts, for what follows the password on its stdin.
+    `on_standing()` tells it that this call did not revoke, because its Lease was not confirmed: the rc is 7 then, as it is
+    for a Lease that was not free at the start and for one whose release failed."""
     ros, o = ops()
     holder = "call-" + secrets.token_hex(6)
     container = "relay-admin-" + holder
@@ -360,6 +362,8 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
                           if owned is False else "unknown") + "); not revoking: run `relay-operator.py revoke` "
                           "once the Lease is free (the reaper also clears it)", file=sys.stderr)
                     rc = rc if rc == 3 else 7
+                    if on_standing is not None:
+                        on_standing()
             # 3. the Lease
             try:
                 if ros.lease_release(o, holder) is not True:
@@ -658,6 +662,9 @@ def approved_site() -> dict:
     """The one VM site that the owner approved: what main has now, and not what lies in this checkout. An entry of that file is
     the owner's approval (docs/runbooks/relay-agent-automation.md)."""
     main = "refs/remotes/gitea/main"
+    if b"gitea" not in run(["git", "-C", str(REPO), "remote"]).split():
+        raise ValueError("this clone has no remote named gitea, the name of the forge for these tools; a clone made from the forge calls it "
+                         "origin. Once: git remote add gitea, with the address that `git remote get-url origin` prints")
     run(["git", "-C", str(REPO), "fetch", "-q", "gitea", f"+refs/heads/main:{main}"])
     doc = json.loads(run(["git", "-C", str(REPO), "show", f"{main}:{SITES}"]))
     rows = doc.get("approvals") if isinstance(doc, dict) else None
@@ -687,6 +694,8 @@ def _task(a) -> tuple[dict, dict]:
     wrong = [f"{option} must be a lowercase UUID" for option, v in (
         ("AGENT_ID", a.agent), ("--operation-id", a.operation_id), ("--answer-to", a.answer_to))
         if v is not None and not re.fullmatch(UUID, v)]
+    if os.path.exists(a.record) and os.path.samefile(a.record, a.brief_file):
+        wrong.append("--record is the file of the task itself")
     if not brief.strip() or "\0" in brief or len(raw) > BRIEF_BYTES:
         wrong.append(f"the file must have text without a NUL, and at most {BRIEF_BYTES} bytes: it has {len(raw)}")
     if not (a.scope.strip() == a.scope != "" and a.scope.isprintable() and len(a.scope.encode("utf-16-le")) <= 2 * SCOPE_CHARS):
@@ -749,8 +758,9 @@ def send_task(a) -> int:
     """One task from a file to the only agent of the VM site that the owner approved, as one `call`. The record gets a line
     `asked` before the container starts and the outcome after it: ids, sums and times, no text. The outcome's line is what
     stdout has as well. Exit codes: 0 sent, now or by an earlier try; 2 refused, and nothing was sent; 6 it is not known
-    whether it was sent; 8 the message text was not confirmed closed. Any other is that of `call`, such as 3 for a membership
-    that is not confirmed gone, and the line has the outcome then."""
+    whether it was sent; 8 the message text was not confirmed closed; 3, before every other, the membership is not confirmed
+    gone. Any other is that of `call`: with 7 the Lease could not be taken at the start and this try sent nothing, or only its
+    release failed. With 3, 7 and 8 the line has the outcome."""
     try:
         task, texts = _task(a)
         print(f"relay-operator: send-task: to {a.name} ({a.agent}), {a.minutes} minutes, operation id {a.operation_id}\n"
@@ -759,7 +769,8 @@ def send_task(a) -> int:
         tries = _tries(a.record, task)
         sent = next((row for row in tries if row.get("what") == "sent"), None)
         if sent is not None:
-            print("relay-operator: send-task: sent already; this is the first receipt, and nothing is sent now", file=sys.stderr)
+            print(f"relay-operator: send-task: sent already, by a try that ended with exit code {sent.get('exit')}; this is its receipt, "
+                  "and nothing is sent now", file=sys.stderr)
             print(json.dumps(sent), flush=True)
             return 0
         site = approved_site()
@@ -781,8 +792,10 @@ def send_task(a) -> int:
         asked = True
         return json.dumps({**task, **texts, "site": site, "again": again}).encode("ascii") + b"\n"
 
-    buf = io.BytesIO()
-    rc = call(["send-task"], sink=buf, behind=behind)
+    buf, standing = io.BytesIO(), []
+    rc = call(["send-task"], sink=buf, behind=behind, on_standing=lambda: standing.append(True))
+    if standing:
+        rc = 3  # not the 7 of `call`, which also stands for a try without any membership
     told = _told(buf.getvalue()) if asked else {"outcome": "not sent"}
     what = told.pop("outcome", "unknown")
     unused = told.pop("unused", False)

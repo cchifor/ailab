@@ -1266,10 +1266,20 @@ file, agent, scope, time or answer is refused.
 | 2 | Refused. Nothing was sent | Do what the line says. The same command can run again with the same operation id; another file, scope or time needs a new one |
 | 6 | It is not known whether it was sent | Run the same command again, **with the same operation id**. Relay gives the first receipt, or takes the task for the first time |
 | 8 | The message text was not confirmed closed. The printed line has the outcome of the task | Nothing for the text: the revoke took the access away, and the opening ends after its ten minutes |
-| 3 | The membership was not confirmed gone. The printed line has the outcome of the task | `python scripts/relay-operator.py revoke`, now |
+| 3 | The membership is not confirmed gone: the revoke failed, or the tool did not revoke because it could not confirm its Lease. This code comes before every other. The printed line has the outcome of the task | Do what the tool says: `python scripts/relay-operator.py revoke`, now or once the Lease is free. `revoke` does not look at the Lease, so too early it takes the membership of another run away. `status` must say `0 memberships, 0 sessions` afterwards |
+| 7 | The Lease was not free at the start, or could not be taken, and this try granted and sent nothing. Or only the release of the Lease failed, and the membership is gone. The printed line has the outcome of the task | `sent`: wait for the answer. Otherwise run the same command again later, with the same operation id |
 
-Any other code is that of `call`, and the printed line has the outcome of the task then too. With 7, when a session or the
-reaper holds the identity, nothing was sent.
+Any other code is that of `call`, and the printed line has the outcome of the task then too.
+
+- **After a 3 or an 8 with the outcome `sent`** the same command ends with 0, because the task is sent. That says nothing of the
+  membership: what the 3 asked for is still to be done.
+- **If the agent is gone after a 6**, a repeat cannot settle it and ends with 6 again. Look in Relay whether the task is there.
+- **If the tool itself is killed** there is no revoke, and the reaper takes the membership away once the Lease has run out, about
+  half an hour after the start ([relay-operator-reaper.md](relay-operator-reaper.md)). Then run the same command again. Before
+  that it can end with 7.
+
+`--record` cannot be the file of the task. A clone of this repository that calls the forge's remote `origin` needs the name `gitea`
+as well, once: `git remote add gitea "$(git remote get-url origin)"`.
 
 Relay records the opening and the message in Activity, under the automation's name. Docker keeps no log of the container.
 

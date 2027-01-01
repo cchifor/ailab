@@ -812,7 +812,7 @@ class SendTask(ThroughCall):
         self.brief, self.record = self.dir / "task.md", self.dir / "trial.jsonl"
         self.brief.write_bytes(self.TEXT.encode())
         self.out = mock.patch.object(sys, "stdout", io.TextIOWrapper(io.BytesIO(), encoding="utf-8")).start()
-        self.git, self.approvals = [], {"version": 1, "approvals": [{"name": "site-one", "publicKey": self.KEY, "slots": 1}]}
+        self.git, self.remotes, self.approvals = [], b"gitea\norigin\n", {"version": 1, "approvals": [{"name": "site-one", "publicKey": self.KEY, "slots": 1}]}
         ro.run.side_effect = self.main
         self.time = mock.patch.object(ro.time, "time", return_value=1_800_000_000.5).start()
         self.sent = {"outcome": "sent", "busId": self.BUS, "threadId": self.THREAD, "messageId": self.MESSAGE,
@@ -824,7 +824,7 @@ class SendTask(ThroughCall):
         if args[0] != "git":
             return b""
         self.git.append(args[3:])
-        return self.json.dumps(self.approvals).encode() if "show" in args else b""
+        return self.remotes if "remote" in args else self.json.dumps(self.approvals).encode() if "show" in args else b""
 
     def says(self, rc, told):
         """The container's exit code, and what it prints: an object, bytes, or an exception instead of both."""
@@ -907,7 +907,7 @@ class SendTask(ThroughCall):
 
     def test_the_site_is_the_one_that_main_approves(self):
         self.send()
-        self.assertEqual(self.git, [["fetch", "-q", "gitea", "+refs/heads/main:refs/remotes/gitea/main"],
+        self.assertEqual(self.git, [["remote"], ["fetch", "-q", "gitea", "+refs/heads/main:refs/remotes/gitea/main"],
                                     ["show", f"refs/remotes/gitea/main:{ro.SITES}"]])
         self.assertTrue((_MOD_PATH.parents[1] / ro.SITES).is_file())
         row = self.approvals["approvals"][0]
@@ -924,9 +924,15 @@ class SendTask(ThroughCall):
                 def fails(args, *_, **__):
                     if words in args:
                         raise SystemExit("relay-operator: git ... failed (128)")
-                    return self.json.dumps({"approvals": [row]}).encode()
+                    return self.remotes if "remote" in args else self.json.dumps({"approvals": [row]}).encode()
                 ro.run.side_effect = fails
                 self.refused("failed (128)", operation_id=self.ANSWER)
+
+    def test_a_clone_without_the_remote_is_told_which_one_and_its_other_name(self):
+        for self.remotes in (b"origin\n", b"", b"gitea-old\nmy-gitea\n"):
+            with self.subTest(self.remotes):
+                self.refused("this clone has no remote named gitea, the name of the forge for these tools; a clone made from the forge calls it origin.")
+        self.assertEqual(self.git, [["remote"]] * 3)  # no other one is asked
 
     def test_the_id_of_a_site_is_the_one_that_relay_makes(self):
         self.assertEqual(ro.installation_of(self.KEY), self.SITE)
@@ -965,6 +971,12 @@ class SendTask(ThroughCall):
         self.refused("No such file", brief_file=self.dir / "none.md")
         self.brief.write_bytes(b"x")
         self.refused("No such file", record=self.dir / "none" / "trial.jsonl")
+        # The record would be written into the task. By another name too.
+        os.link(self.brief, self.dir / "other-name.md")
+        for record in (self.brief, self.dir / "other-name.md"):
+            with self.subTest(record.name):
+                self.refused("--record is the file of the task itself", record=record)
+                self.assertEqual(self.brief.read_bytes(), b"x")
         # The limits themselves are good.
         self.brief.write_bytes("\u00fc".encode() * 32768)
         self.assertEqual(self.send(scope="\U0001f600" * 128, minutes=10080)[0], 0)
@@ -1074,6 +1086,50 @@ class SendTask(ThroughCall):
         self.revoke.side_effect = None
         self.says(4, self.sent)
         self.assertEqual(self.send(operation_id=self.ANSWER)[0], 4)
+
+    def test_a_membership_that_was_left_standing_is_a_3_whatever_became_of_the_task(self):
+        ros = ro._session_module()
+        for told, what in ((self.sent, "sent"), ({"outcome": "unknown"}, "unknown"), ({"outcome": "not sent"}, "not sent")):
+            for owned in (False, None):  # another run has the Lease, or the API did not say
+                for inside in (0, 2, 6, 8):
+                    with self.subTest(what, owned=owned, inside=inside):
+                        self.record.unlink(missing_ok=True)
+                        self.revoke.reset_mock()
+                        ros.lease_secure.return_value = owned
+                        self.says(inside, told)
+                        got, line, err = self.send()
+                        self.assertEqual((got, line["what"], line["exit"], self.lines()[-1]["exit"]), (3, what, 3, 3), err)
+                        self.assertEqual(self.revoke.call_count, 1)  # the one before the grant
+                        self.assertIn("not revoking: run `relay-operator.py revoke` once the Lease is free", err)
+        # Before the container too: the grant may have gone through.
+        ro.grant.side_effect = SystemExit("kubectl exec failed")
+        rc, line, err = self.send(operation_id=self.ANSWER)
+        self.assertEqual((rc, line["what"], line["exit"]), (3, "not sent", 3), err)
+        ro.grant.side_effect = None
+        # The code of `call` itself is what it was.
+        self.docker.side_effect = None
+        self.docker.return_value = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+        self.assertEqual(ro.call(["me"]), 7)
+
+    def test_a_lease_that_was_not_released_says_nothing_of_the_membership(self):
+        for name, released in (("not ours any more", {"return_value": False}), ("an error", {"side_effect": SystemExit("timed out")})):
+            self.release.configure_mock(**{"side_effect": None, **released})
+            for inside, told, rc in ((0, self.sent, 7), (8, self.sent, 8), (6, {"outcome": "unknown"}, 6), (2, {"outcome": "not sent"}, 2)):
+                with self.subTest(name, inside=inside):
+                    self.record.unlink(missing_ok=True)
+                    self.revoke.reset_mock()
+                    self.says(inside, told)
+                    got, line, err = self.send()
+                    self.assertEqual((got, line["what"], line["exit"]), (rc, told["outcome"], rc), err)
+                    self.assertEqual(self.revoke.call_count, 2)
+                    self.assertIn("relay-operator: revoked (0 memberships, 0 sessions)\n", err)
+
+    def test_the_receipt_of_an_earlier_try_says_how_that_one_ended(self):
+        self.revoke.side_effect = [ro.REVOKED, "1 memberships, 0 sessions"]
+        first = self.send()[1]
+        rc, line, err = self.send()
+        self.assertEqual((rc, line, line["exit"]), (0, first, 3))
+        self.assertIn("sent already, by a try that ended with exit code 3; this is its receipt, and nothing is sent now\n", err)
 
     def test_nothing_was_sent_when_no_container_started(self):
         ros = ro._session_module()
