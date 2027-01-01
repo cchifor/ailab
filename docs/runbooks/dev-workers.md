@@ -3795,7 +3795,7 @@ hand. Order of diagnosis:
 
 1. **Grafana first, SSH second.** The "PR Reviewers" row on the AI Lab Fleet dashboard has a
    *Reviewer Errors* panel reading both hosts' journals out of Loki (roles/journal_ship ->
-   monitoring/loki-lan.yaml), and a *Reviewer Activity* panel with every posted review and merge.
+   infrastructure/loki-push-gateway, `docs/runbooks/log-store.md`), and a *Reviewer Activity* panel with every posted review and merge.
    In Explore, for the packaged reviewer:
    `{job="host-journal", unit="reviewer.service"} |~ "(?i)(review[.]failed|error|warning)"`, and add
    `|= "1074"` to follow one PR (`unit="reviewbot.service"` for the legacy service's history).

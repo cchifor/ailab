@@ -1,0 +1,14 @@
+# RUN 2 ONLY, AND OFF: ../kustomization.yaml lists this component in the pull request that starts the run, and no longer after it
+# (docs/runbooks/relay-agent-runtime.md, "Run 2"). `python3 scripts/relay_agent_runtime.py check` says whether it is on.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - recovery.yaml
+configMapGenerator:
+  - name: relay-vm-agent-recovery-scripts
+    namespace: relay-vm-agent
+    files:
+      - relay_agent_recovery.py
+    options:
+      labels:
+        app.kubernetes.io/part-of: relay

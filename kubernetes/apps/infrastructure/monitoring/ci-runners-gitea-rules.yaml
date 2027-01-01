@@ -21,7 +21,7 @@
 # alive but its Gitea reads fail, and a frozen value must neither raise these alerts nor clear them;
 # CIRunnerStatusStale says the data is old instead. Two bounds, because one evaluation where the gate is
 # empty restarts an alert's `for:` clock: under 5 minutes for the alerts that fire within 30 minutes, and
-# under 30 minutes for the slow ones (paused 2h, duplicate 1h, orphan 24h), so a Gitea blip of a few
+# under 30 minutes for the slow ones (paused past a deadline, duplicate 1h, orphan 24h), so a Gitea blip of a few
 # minutes does not reset a day-long clock. A watchdog pod roll leaves no gap at all: the inputs are read
 # through last_over_time(...[5m]), and the age through last_over_time(...[30m]), which bridge the
 # minute between the old pod's staleness markers and the new pod's first observation (review of #2800).
@@ -31,11 +31,12 @@
 # CLOUD RUNNERS POWERED OFF (ADR 0032): cloud-power can power the cloudlab cluster off, on its Auto OFF
 # schedule or on request, and PAUSES the cloud-ci runners (disabled) before it does. That schedule is
 # state, not a fixed clock: Auto OFF has been disabled since 2026-12-21 (ConfigMap cloud-power-state,
-# auto.off.enabled), so the cloud runners now stay up at night. No rule here reads a clock or a night
-# window; each keys on what is actually up, so none can fire on a planned OFF, whenever it happens:
+# auto.off.enabled), so the cloud runners now stay up at night. No rule here reads a time of day or a
+# night window; each keys on what is actually up, so none can fire on a planned OFF, whenever it happens:
 #   - offline / not registered: need the VM's node_exporter UP, which a powered-off host is not;
 #   - idle with work queued, stuck job, unmonitored: need the runner ONLINE in Gitea;
-#   - paused with work queued: needs the VM up, and gives the release after a wake 2h;
+#   - paused past its deadline: needs the VM up for 30 minutes (cloud-power resumes a paused cloud runner
+#     once it has gone offline, so it wakes unpaused);
 #   - jobs nobody can take / pool down: the 24/7 ci-runner pool carries every label the cloud pool does
 #     (self-hosted-hv, workbricks-pr), so a cluster OFF leaves nothing unschedulable.
 # A real failure is still caught: a cloud runner whose VM is up but whose daemon is not polling is
@@ -48,6 +49,14 @@
 # silently missing, and makes CIRunnerQuarantinedOnline fire if one comes back without the list
 # changing. Lifting a quarantine = delete its entry here in the same change that re-adds the address
 # to the Endpoints list.
+#
+# PAUSE DEADLINES (2027-01-01): a runner paused in Gitea takes no job, and a pause is meant to end. Every
+# pause has a resume deadline (ci_runner:pause_deadline_timestamp_seconds): 4 hours after the watchdog
+# first saw it (ci_rerun_watchdog_runner_disabled_since_timestamp_seconds, which it keeps across restarts),
+# or, for a runner kept paused on purpose with its VM running, the review date recorded for it in
+# ci_runner:pause_review_timestamp_seconds below, with the reason. Past the deadline CIRunnerPausedPastDeadline
+# is a warning on the phone, and a critical 4 hours later. Recording a pause = add its entry here; ending
+# it = resume the runner and delete the entry in one change (CIRunnerPauseRecordUnused catches an entry left).
 #
 # Fixtures: ci-runners-gitea-rules.test.yaml (promtool, run by scripts/rules-lint.sh).
 apiVersion: monitoring.coreos.com/v1
@@ -88,6 +97,30 @@ spec:
         # retired on 2026-12-27: VM 6109 destroyed, Gitea registration id 93 deleted.
         - record: ci_runner:quarantined
           expr: vector(1) == 0
+        # Deliberate pauses (see the header): the date by which each is to be reviewed, in unix seconds. One
+        # label_replace pair per runner, joined with `or`, as the quarantine list. An entry looks like:
+        #   label_replace(label_replace(vector(<unix seconds>), "runner", "<runner>", "", ""), "reason", "<why, who decided>", "", "")
+        # ci-runner-9: review 2027-01-15 09:00 UTC (1800003600).
+        - record: ci_runner:pause_review_timestamp_seconds
+          expr: >-
+            label_replace(
+              label_replace(vector(1800003600), "runner", "ci-runner-9", "", ""),
+              "reason", "ai-node3 runs hot, kept paused by owner decision", "", ""
+            )
+        # When each paused runner must be running again: its review date while it has an entry above
+        # (deadline="recorded"), otherwise 4 hours after the watchdog first saw the pause (deadline="default").
+        # Only a paused runner has a pause start, so only a paused runner has a deadline.
+        - record: ci_runner:pause_deadline_timestamp_seconds
+          expr: >-
+            (
+              label_replace(max by (runner) (ci_runner:pause_review_timestamp_seconds), "deadline", "recorded", "", "")
+                and on (runner) max by (runner) (last_over_time(ci_rerun_watchdog_runner_disabled_since_timestamp_seconds[5m]))
+            )
+            or on (runner)
+            label_replace(
+              max by (runner) (last_over_time(ci_rerun_watchdog_runner_disabled_since_timestamp_seconds[5m])) + 14400,
+              "deadline", "default", "", ""
+            )
         # Seconds since the watchdog last completed a runner observation: the freshness gate (see the
         # header). Absent when it has published none for 30 minutes, which closes every gate.
         - record: ci_runner:gitea_status_age_seconds
@@ -198,27 +231,67 @@ spec:
               the 4h30m job timeout plus 15 minutes, so act_runner did not stop it and the runner takes no
               other work. Cancel the job in Gitea, then check `journalctl -u gitea-act-runner` on the VM.
 
-        # Paused in Gitea while its VM runs and work it could take waits. cloud-power pauses the cloud runners
-        # before an OFF and releases them after the wake; a pause that outlasts the VM being up by 2h is a
-        # stuck release, or an operator pause nobody lifted. A deliberate pause with the VM left
-        # running needs a silence, or the runner on ci_runner:quarantined with its VM stopped.
-        - alert: CIRunnerPausedWhileJobsQueued
+        # Paused in Gitea past its resume deadline (see the header), with its VM up and no job of its own
+        # running: a pause nobody lifted, or a release that did not happen. It takes no job meanwhile. A paused
+        # runner still finishing a job (a drain) waits until the job ends; a job past the timeout is
+        # CIRunnerJobStuck's. for: 30m also covers a wake: the clock starts when the VM is up. The warning is
+        # named in the phone routes (kube-prometheus-stack.yaml). The critical, 4 hours past the deadline, has
+        # the same name, so while it fires the inhibit rule mutes this name's warnings (kube-prometheus-stack.yaml).
+        - alert: CIRunnerPausedPastDeadline
           expr: >-
             (
-              max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_disabled[5m])) == 1
-                and on (runner, runner_id) max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_eligible_queued_jobs[5m])) > 0
+              (time() - ci_runner:pause_deadline_timestamp_seconds) > 0
+                and on (runner) (max by (runner) (last_over_time(ci_rerun_watchdog_runner_disabled[5m])) == 1)
+                and on (runner) (max by (runner) (last_over_time(ci_rerun_watchdog_runner_running_jobs[5m])) == 0)
+                and on (runner) label_replace(up{job=~"ci-runner-node|ci-runner-cloud"} == 1, "runner", "$1", "nodename", "(.+)")
             )
-            and on (runner) label_replace(up{job=~"ci-runner-node|ci-runner-cloud"} == 1, "runner", "$1", "nodename", "(.+)")
             and on () (ci_runner:gitea_status_age_seconds < 1800)
-          for: 2h
+          for: 30m
           labels: { severity: warning }
           annotations:
-            summary: "CI runner {{ $labels.runner }} is paused in Gitea while jobs it can run wait"
+            summary: "CI runner {{ $labels.runner }} has been paused in Gitea {{ $value | humanizeDuration }} past its resume deadline"
             description: >-
-              {{ $labels.runner }} (id {{ $labels.runner_id }}) is disabled in Gitea, its VM is up, and queued
-              jobs it could take have waited through 2 hours of it. For a cloud-ci runner, check the cloud-power
-              phase (`kubectl --context admin@ai -n cloud-power logs deploy/cloud-power`); otherwise resume it
-              in Gitea (Site/Org settings, Actions, Runners) or quarantine it properly.
+              {{ $labels.runner }} is paused in Gitea, its VM is up, it runs no job, and its {{ $labels.deadline }}
+              resume deadline has passed (default: 4 hours after the pause began; recorded: the review date in
+              ci_runner:pause_review_timestamp_seconds). Resume it in Gitea (Org settings, Actions, Runners). A
+              deliberate pause gets an entry with the reason and a review date in ci-runners-gitea-rules.yaml. For
+              a cloud-ci runner, read `kubectl --context admin@ai -n cloud-power logs deploy/cloud-power` first.
+        - alert: CIRunnerPausedPastDeadline
+          expr: >-
+            (
+              (time() - ci_runner:pause_deadline_timestamp_seconds) > 14400
+                and on (runner) (max by (runner) (last_over_time(ci_rerun_watchdog_runner_disabled[5m])) == 1)
+                and on (runner) (max by (runner) (last_over_time(ci_rerun_watchdog_runner_running_jobs[5m])) == 0)
+                and on (runner) label_replace(up{job=~"ci-runner-node|ci-runner-cloud"} == 1, "runner", "$1", "nodename", "(.+)")
+            )
+            and on () (ci_runner:gitea_status_age_seconds < 1800)
+          for: 30m
+          labels: { severity: critical }
+          annotations:
+            summary: "CI runner {{ $labels.runner }} is still paused in Gitea {{ $value | humanizeDuration }} past its resume deadline"
+            description: >-
+              {{ $labels.runner }} is paused in Gitea, its VM is up, it runs no job, and its {{ $labels.deadline }}
+              resume deadline passed more than 4 hours ago. Resume it in Gitea (Org settings, Actions, Runners),
+              or record the pause with the reason and a review date in ci-runners-gitea-rules.yaml.
+
+        # An entry on the deliberate-pause list for a runner that is not paused: it was resumed and the entry
+        # stayed, or the entry names no runner. An entry also sets the deadline of that runner's next pause,
+        # so it goes with the resume. 6h, so a short resume does not fire.
+        - alert: CIRunnerPauseRecordUnused
+          expr: >-
+            (
+              max by (runner, reason) (ci_runner:pause_review_timestamp_seconds)
+                unless on (runner) (max by (runner) (last_over_time(ci_rerun_watchdog_runner_disabled[5m])) == 1)
+            )
+            and on () (ci_runner:gitea_status_age_seconds < 1800)
+          for: 6h
+          labels: { severity: warning }
+          annotations:
+            summary: "The deliberate-pause entry for {{ $labels.runner }} is not in use"
+            description: >-
+              ci_runner:pause_review_timestamp_seconds has an entry for {{ $labels.runner }} ({{ $labels.reason }}),
+              but no org runner of that name is paused in Gitea. Delete the entry in ci-runners-gitea-rules.yaml,
+              or correct the runner name.
 
         # Two Gitea rows under one name: a rebuilt runner registered anew and the old row stayed. The
         # preflight (scripts/check-ci-runners.py) fails closed on it, and the watchdog's loss correlation

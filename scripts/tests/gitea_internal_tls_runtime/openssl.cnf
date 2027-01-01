@@ -1,0 +1,19 @@
+# The extensions of pki.sh: a CA and server certificates that a strict verifier (Python 3.13's default) accepts.
+[req]
+distinguished_name = dn
+prompt = no
+
+[dn]
+
+[v3_ca]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+
+[v3_leaf]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = ${ENV::SAN}
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid

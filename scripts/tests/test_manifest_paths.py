@@ -82,6 +82,8 @@ EXPECTED_LOCAL_PATHS = frozenset(
         "./kubernetes/apps/infrastructure/platform-access",
         # 2026-12-27 — verifies who may write to Loki and renews the attestation the platform mounts.
         "./kubernetes/apps/infrastructure/log-store-check",
+        # 2026-12-27 — the gateway for the reviewer machines' journals (needs External Secrets).
+        "./kubernetes/apps/infrastructure/loki-push-gateway",
         # 2026-10-05 — the harness service's strive-pg role + database (ESO password + bootstrap Job).
         "./kubernetes/apps/infrastructure/strive-pg-harness",
         # 2026-10-06 — the S2S Phase 4 probe Job (TokenRequest RBAC + an additive gatekeeper netpol).
@@ -123,19 +125,20 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # added here; RETIRED 2026-11-22 with its Flux Kustomization, ailab #1753 comment 136889.)
         # 2026-12-25 — the Relay agent VM provider's in-cluster applier (relay issue 1051): one instance of the
         # ADR 0052 controller per credential namespace with its credential delivery, the two workspace units, the
-        # image-build, probe, gate and notice Jobs, the host-release signer with its read-only report, and the collector of
-        # the site's pairing requests
+        # image-build, probe, gate and notice Jobs, the host-release signer with its read-only report, the collector of
+        # the site's pairing requests, and the VM agent with its installer
         # (docs/runbooks/relay-agent-automation.md). All ship suspended. Added deliberately. The teardown overlays
         # ./kubernetes/apps/relay-agent-iac/teardown/{sdn,vm} are in TEARDOWN_LOCAL_PATHS below: one takes the place of the
         # unit's own path when a teardown names it.
-        "./kubernetes/apps/relay-agent-guards",  # who may run and write what in the namespaces of the five below
+        "./kubernetes/apps/relay-agent-guards",  # who may run and write what in the namespaces of those below
         "./kubernetes/apps/relay-agent-iac",
         "./kubernetes/apps/relay-agent-iac/sdn",
         "./kubernetes/apps/relay-agent-iac/vm",
         "./kubernetes/apps/relay-agent-jobs",
         "./kubernetes/apps/relay-agent-pairing",
         "./kubernetes/apps/relay-agent-release",
-        "./kubernetes/apps/relay-agent-source",  # the verified source of the six above and of the guards
+        "./kubernetes/apps/relay-agent-runtime",
+        "./kubernetes/apps/relay-agent-source",  # the verified source of the seven above and of the guards
         "./kubernetes/apps/platform-bootstrap",
         "./kubernetes/apps/muse-stream-bootstrap",
         "./kubernetes/apps/cloudlab-bootstrap",

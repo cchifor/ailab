@@ -1,0 +1,21 @@
+# loki-push-gateway (infrastructure/loki-push-gateway): takes the journals of the reviewer machines for Loki.
+# DEDICATED Kustomization, wait:false: its ExternalSecret is Ready only after the provision Job in ns openbao has created
+# the passwords, and nothing else may wait for that. No decryption: the credentials come from OpenBao.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: loki-push-gateway
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: infrastructure # monitoring/loki-networkpolicy.yaml, which has the rule for the gateway
+    - name: external-secrets # its CRDs (SecretStore, ExternalSecret); cert-manager comes before it
+  interval: 10m
+  retryInterval: 1m
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/infrastructure/loki-push-gateway
+  prune: true
+  wait: false
