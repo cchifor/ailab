@@ -508,8 +508,8 @@ data:
     }
     version="${sig#vault:v}"
     version="${version%%:*}"
-    case "$version" in '' | *[!0-9]*) version=none ;; esac
-    [ "$sig" = "vault:v$version:${sig##*:}" ] && [ "$(bytes_of "${sig##*:}")" = 64 ] || {
+    case "$version" in 0* | *[!0-9]* | ??????????*) version='' ;; esac # from 1, nine digits at most: as the signer reads it
+    [ -n "$version" ] && [ "$sig" = "vault:v$version:${sig##*:}" ] && [ "$(bytes_of "${sig##*:}")" = 64 ] || {
       echo "REFUSING: a signature of $FLEET_KEY is not vault:v<version>: and 64 bytes in base64: ${#sig} characters that" >&2
       echo "begin with '$(printf '%.10s' "$sig")', $(bytes_of "${sig##*:}") bytes behind the last colon. The signer could not read it." >&2
       exit 1
@@ -787,7 +787,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/provision-script: "2e7185033472"
+        checksum/provision-script: "4ec53739dd52"
         relay-agent-iac/provision-key: ""
         relay-agent-iac/provision-key-previous: ""
         relay-agent-iac/provision-mode: ""
