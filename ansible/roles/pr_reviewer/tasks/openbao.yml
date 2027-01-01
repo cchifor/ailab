@@ -86,6 +86,42 @@
       {{ 'OpenBao agent (reviewer credentials)' if pr_reviewer_packaged_secrets_from_openbao | bool
          else 'OpenBao agent (reviewer codex credential)' }}
 
+# The agent exits when it cannot render one of its files, and renders none of the others then. A file that is not the
+# reviewer's therefore gets into its configuration only when the vault gives the value. Asked in every converge, after the
+# install above, so it also holds on a new host and on one whose agent is down for that reason.
+- name: Ask the vault for each file that is not the reviewer's own
+  ansible.builtin.script: "{{ role_path }}/../openbao_agent/files/can-read-field.sh {{ ('af/data/' ~ item.kv_prefix ~ '/' ~ inventory_hostname) | quote }} {{ item.field | quote }}"
+  environment:
+    BAO_ADDR: "{{ openbao_agent_addr }}"
+  loop: "{{ pr_reviewer_extra_secret_files }}"
+  register: pr_reviewer_extra_asked
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: pr_reviewer_packaged_secrets_from_openbao | bool
+
+- name: Keep the files the vault gives this host
+  ansible.builtin.set_fact:
+    pr_reviewer_readable_secret_files: "{{ pr_reviewer_extra_asked.results | selectattr('rc', 'equalto', 0) | map(attribute='item') | list }}"
+  when: pr_reviewer_packaged_secrets_from_openbao | bool
+
+# scripts/fleet-converge-daily.sh keeps the first item in its log by the words "the log password is not rendered". Ansible
+# folds a longer text, so the item is short.
+- name: Say which file the agent does not render
+  ansible.builtin.debug:
+    msg:
+      - "{{ inventory_hostname }}: the log password is not rendered"
+      - >-
+        The vault did not give this host the value for
+        {{ pr_reviewer_extra_secret_files | difference(pr_reviewer_readable_secret_files) | map(attribute='dest') | join(', ') }}.
+        The agent renders the reviewer's own credentials without it. A log shipper that has not moved to the gateway stays
+        where it is. One that has moved keeps the file it has until the password changes or the machine restarts; then the
+        gateway refuses its pushes. Run -t logs,openbao again when the document and the grant are there
+        (docs/runbooks/log-store.md, "The gateway").
+  when:
+    - pr_reviewer_packaged_secrets_from_openbao | bool
+    - pr_reviewer_readable_secret_files | length < pr_reviewer_extra_secret_files | length
+
 # The combined import precedes legacy.yml, which is skipped altogether in
 # packaged mode and under -t openbao. Router seats need no sudo user, so the
 # single-seat login owner may also be absent from pr_reviewer_seats_effective.
@@ -183,6 +219,12 @@
         [ -f "$f" ] && [ ! -L "$f" ] || { echo "$f missing or not a regular file" >&2; exit 1; }
         [ -s "$f" ] || { echo "$f empty" >&2; exit 1; }
         [ "$(stat -c '%a %U' "$f")" = "600 root" ] || { echo "$f requires mode 0600 and owner root" >&2; exit 1; }
+        {% endfor %}
+        {% for file in pr_reviewer_readable_secret_files %}
+        f={{ file.dest | quote }}
+        [ -s "$f" ] && [ ! -L "$f" ] || { echo "$f missing, empty or not a regular file" >&2; exit 1; }
+        [ "$(stat -c '%a %U' "$f")" = {{ ('600 ' ~ file.owner) | quote }} ] || { echo "$f requires mode 0600 and its reader as owner" >&2; exit 1; }
+        runuser -u {{ file.owner | quote }} -- test -r "$f" || { echo "$f is not readable by its owner (closed directory?)" >&2; exit 1; }
         {% endfor %}
         {% endif %}
         {% if pr_reviewer_render_codex_login | bool %}

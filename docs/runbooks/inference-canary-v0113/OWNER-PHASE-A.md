@@ -574,6 +574,6 @@ opaque replay bytes remain unobserved. Generic backend errors are not proof of a
 configuration fence. Any failed, blocked or unexercised step prevents a phase-A
 pass and the overall plan remains incomplete.
 
-Offline checks run through `python -m unittest scripts.tests.test_pi_owner_phase_a`
+Offline checks run through `python -m unittest scripts.tests.test_pi_owner_phase_a scripts.tests.test_pi_owner_phase_a_proxy`
 or `node --test docs/runbooks/inference-canary-v0113/owner-phase-a.test.cjs`.
 They use injected fetch/time and never contact Relay, a provider or the host.

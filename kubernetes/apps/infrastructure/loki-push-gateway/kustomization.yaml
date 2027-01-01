@@ -1,0 +1,22 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The gateway for the reviewer machines' journals (deployment.yaml has the picture). Reconciled by the
+# DEDICATED clusters/ai/loki-push-gateway.yaml: it needs External Secrets, which the infrastructure layer comes before.
+# Sender side: ansible/roles/journal_ship. Vault side: security/openbao/loki-push-provision-job.yaml.
+resources:
+  - namespace.yaml
+  - certificate.yaml # loki.lan.chifor.me, from ailab-ca
+  - secrets.yaml # the senders' names and bcrypt hashes, from OpenBao af/loki-push/<host>
+  - networkpolicy.yaml
+  - rbac.yaml # log-store-check compares the two ConfigMaps and the images with their reviewed copy
+  - deployment.yaml # Caddy + Alloy, the PDB, the two Services
+  - servicemonitor.yaml
+  - loki-push-gateway-rules.yaml # + .test.yaml fixture, run by scripts/rules-lint.sh
+
+configMapGenerator: # hash-named: an edit rolls the pods
+  - name: loki-push-gateway-caddy
+    namespace: loki-push
+    files: [Caddyfile, reloader.sh]
+  - name: loki-push-gateway-alloy
+    namespace: loki-push
+    files: [config.alloy]

@@ -65,4 +65,17 @@ EOH
   error_on_missing_key = true
 }
 {% endfor %}
+{% for file in pr_reviewer_readable_secret_files %}
+template {
+  contents = <<EOH
+{{ '{{' }} with secret "af/data/{{ file.kv_prefix }}/{{ inventory_hostname }}" }}{{ '{{' }} .Data.data.{{ file.field }} }}{{ '{{' }} end -}}
+EOH
+  destination          = "{{ file.dest }}"
+  create_dest_dirs     = true
+  perms                = "0600"
+  command              = "chown {{ file.owner }}:{{ file.owner }} {{ file.dest }}"
+  backup               = false
+  error_on_missing_key = true
+}
+{% endfor %}
 {% endif %}

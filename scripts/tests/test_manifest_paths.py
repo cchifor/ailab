@@ -82,6 +82,8 @@ EXPECTED_LOCAL_PATHS = frozenset(
         "./kubernetes/apps/infrastructure/platform-access",
         # 2026-12-27 — verifies who may write to Loki and renews the attestation the platform mounts.
         "./kubernetes/apps/infrastructure/log-store-check",
+        # 2026-12-27 — the gateway for the reviewer machines' journals (needs External Secrets).
+        "./kubernetes/apps/infrastructure/loki-push-gateway",
         # 2026-10-05 — the harness service's strive-pg role + database (ESO password + bootstrap Job).
         "./kubernetes/apps/infrastructure/strive-pg-harness",
         # 2026-10-06 — the S2S Phase 4 probe Job (TokenRequest RBAC + an additive gatekeeper netpol).

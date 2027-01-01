@@ -82,6 +82,20 @@ locals {
   # reviewed digest. All null while none is pinned, and then there is no download and no disk.
   relay_release = yamldecode(file("${path.module}/../../../ansible/relay-agent-vm-image-inputs.yml")).relay_agent_vm_relay_release
   relay_rootfs  = local.relay_release.rootfs == null ? {} : { (trimprefix(local.relay_release.rootfs, "sha256:")) = local.relay_release }
+  relay_pinned  = keys(local.relay_rootfs)
+
+  # THE APPLIER MAY NOT DELETE A FILE OF THE IMAGE STORAGE. So the files of former releases stay there, some 20 MB each, and they
+  # stay in the state: a digest that is not named any more would be planned for deletion, and that apply fails each time. WHOEVER
+  # MOVES THE PIN ADDS THE DIGEST THAT IT LEAVES, in the same pull request, and nobody takes one out. A pin that goes back finds
+  # its file in the state. scripts/tests/test_relay_agent_tofu_modules.py is red while one that main has pinned is missing.
+  # Each of them is a download like the pinned one. A digest that main pinned and nobody applied is loaded once: one file more in
+  # that plan, and nothing else. An estate built from scratch loads them all, so THE REGISTRY HAS TO KEEP THESE BLOBS; it deletes
+  # nothing below relay/** (docs/runbooks/registry-cache.md). Another storage or node would replace them, and that plan deletes. How
+  # one of them is given up without a delete: docs/runbooks/relay-agent-vm-image.md, "How the release reaches the build VM".
+  former_rootfs = [
+    "ccd658f8af4e6d5285cee3aef3fbfba9bdf54f5566504cec12148583dc0021bc", # v0.30.0
+  ]
+  relay_files = distinct(concat(local.relay_pinned, local.former_rootfs))
 
   # What a rebuild is keyed on. Also written into the build VM's description, so that the image-build Job can
   # tell which inputs the VM it finds was created for (image_inputs_marker in
@@ -164,7 +178,8 @@ data "proxmox_sdn_vnet" "agent" {
   }
 }
 
-# The cloud image, downloaded by the node itself (POST /nodes/{node}/storage/{storage}/download-url).
+# The cloud image, downloaded by the node itself (POST /nodes/{node}/storage/{storage}/download-url). ANOTHER IMAGE WOULD REPLACE THIS
+# FILE, and the applier may not delete the old one: before image_sha256 moves, this resource has to keep its files as `relay_files` does.
 resource "proxmox_download_file" "ubuntu_cloud" {
   # A VM disk's import_from needs the source as `import` content, not `iso`.
   content_type = "import"
@@ -193,9 +208,9 @@ resource "proxmox_download_file" "ubuntu_cloud" {
 
 # The relay release's root filesystem, a plain tar: the blob that the signed manifest names, by its digest. `.raw` is the
 # extension Proxmox takes for `import` content that has no disk format; the digest in the name makes another release
-# another file, and the old one goes when the pin moves.
+# another file, and the old one stays when the pin moves (`former_rootfs` above).
 resource "proxmox_download_file" "relay_release" {
-  for_each = local.relay_rootfs
+  for_each = toset(local.relay_files)
 
   content_type = "import"
   datastore_id = var.image_datastore_id
@@ -307,11 +322,11 @@ resource "proxmox_virtual_environment_vm" "build" {
   # The guest reads it before the first install and takes nothing but this form; what it used is in its result, and the Job
   # makes no template when that is another one. The serial is gone with the disk. Proxmox takes 20 characters, a time has 16.
   dynamic "disk" {
-    for_each = proxmox_download_file.relay_release
+    for_each = local.relay_pinned # the pinned release alone, and none of the former ones
 
     content {
       datastore_id = var.vm_datastore_id
-      import_from  = disk.value.id
+      import_from  = proxmox_download_file.relay_release[disk.value].id
       interface    = "scsi3"
       serial       = var.apt_snapshot == "none" ? null : var.apt_snapshot
       size         = ceil(local.relay_release.rootfs_bytes / pow(1024, 3))

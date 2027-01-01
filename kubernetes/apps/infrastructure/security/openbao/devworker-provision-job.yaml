@@ -111,7 +111,8 @@ data:
 
     # The two reviewer VMs (inventory/hosts.yml, group reviewers; ansible/reviewers.yml). Same
     # AppRole shape as a dev worker, but the policy is the codex projection read plus the host's OWN
-    # packaged-reviewer document and NOTHING else: a reviewer has no `cred`, and must not see the rest
+    # packaged-reviewer document, the password it sends its logs with (af/loki-push/<host>, created by
+    # loki-push-provision-job.yaml, field password), and NOTHING else: a reviewer has no `cred`, and must not see the rest
     # of the dev-workers KV (gitea PAT, hypervisor key) or the other reviewer's document.
     # af/reviewers/<host> holds gitea_pat, webhook_secret and router_key for the packaged reviewer
     # (roles/pr_reviewer, pr_reviewer_packaged_secrets_from_openbao); the operator writes it, this
@@ -122,6 +123,7 @@ data:
       bao policy write "$host" - <<EOF
     ${CODEX_AUTH_GRANT}
     path "af/data/reviewers/${host}" { capabilities = ["read"] }
+    path "af/data/loki-push/${host}" { capabilities = ["read"] }
     EOF
       # KMS rule (2026-12-19): a periodic token's lifetime is capped. token_max_ttl does NOT cap a
       # periodic token in OpenBao; token_explicit_max_ttl does. At the cap the bao agent re-authenticates

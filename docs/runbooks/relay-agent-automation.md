@@ -108,12 +108,15 @@ python3 scripts/relay_agent_site.py show      # print the values and where each 
 
 Nobody has to run `render`. On a pull request the job `relay-agent-site-render` of
 `.gitea/workflows/relay-agent-site-render.yaml` does. **When a generated file is stale the job ends red on purpose, and
-the patch is in its log:** one patch with all of them. Whoever holds the branch saves the log, applies the patch at the top of
+the patch is in its log:** one patch with all of them, packed. Whoever holds the branch saves the log, applies the patch at the top of
 the branch, commits and pushes, so the copies are reviewed in the same diff as their source:
 
 ```bash
-sed -nE 's/^[0-9-]+T[0-9:.]+Z //; /^----- BEGIN PATCH/,/^----- END PATCH/{//!p}' job.log | git apply --index
+python3 scripts/relay_agent_site.py patch job.log | git apply --index
 ```
+
+The job names the number of rows and the sum of the patch. When the log has lost a row, the command says `NOT WHOLE` and gives nothing, so
+nothing is applied. Then the job runs again.
 
 The job can only read, and pushes nothing. So no head changes under an approval, a held pull request keeps its label, and
 the checks start by themselves with that push. The patch also has the provider lock files of the modules, the outer-filter table

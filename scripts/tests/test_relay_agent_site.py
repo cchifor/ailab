@@ -14,6 +14,8 @@ Held here:
   * nothing is written while a source has a problem.
 """
 import datetime
+import gzip
+import hashlib
 import json
 import pathlib
 import re
@@ -775,6 +777,28 @@ class Controllers(Tree):
         self.reviewed()
         site.render(self.root, FakeGit())
         self.assertEqual(site.stale(self.root, FakeGit()), ([], []))
+
+
+class ThePatch(unittest.TestCase):
+    """What CI's job prints when a file is stale. test_relay_agent_ci_workflows.py runs its own step and the command of the runbook."""
+
+    def test_it_comes_out_of_the_log_whole_or_not_at_all(self):
+        patch = "".join(f"+{hashlib.sha256(bytes([number])).hexdigest()}\n" for number in range(99)).encode("ascii")
+        packed = gzip.compress(patch).hex()
+        rows = [packed[at:at + 160] for at in range(0, len(packed), 160)]
+        begin = f"----- BEGIN PATCH: {len(rows)} rows, sha256 {hashlib.sha256(patch).hexdigest()} -----"
+        whole = ["a line of the step", begin, *rows, "----- END PATCH -----", "Cleaning", "Job failed"]
+        self.assertEqual(site.patch_of("\n".join(whole)), patch)
+        self.assertEqual(site.patch_of("\r\n".join(f"2027-01-01T18:32:30.7410547Z {line}" for line in whole)), patch)
+        self.assertEqual(site.patch_of("\n".join([*whole[:4], "  a line of the runner", *whole[4:-3]])), patch, "the sum decides, not the last line")
+        for what, lines, said in (
+                ("the last row", whole[:len(rows) + 1], f"{len(rows) - 1} of {len(rows)} rows"), ("a row", whole[:3] + whole[4:], "NOT WHOLE"),
+                ("the order", [*whole[:2], rows[1], rows[0], *whole[4:]], "NOT WHOLE"), ("every row", whole[:2], f"0 of {len(rows)} rows"),
+                ("a word", [*whole[:2], rows[0][:9] + "***" + rows[0][11:], *whole[3:]], "NOT WHOLE"),
+                ("the sum", [whole[0], begin.replace(begin[-20:], "0" * 14 + " -----"), *whole[2:]], "NOT WHOLE"),
+                ("no patch", ["a line of the step"], "0 lines that begin a patch"), ("two", whole + whole, "2 lines that begin a patch")):
+            with self.subTest(what=what), self.assertRaisesRegex(site.Problem, said):
+                site.patch_of("\n".join(lines))
 
 
 @unittest.skipUnless(GIT, "git is not installed")
