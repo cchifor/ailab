@@ -127,7 +127,8 @@ The Job `relay-vm-agent-install` runs Relay's own installer image. In this order
 6. with the policy: applies the agent's certificate and the hub's ConfigMap of the site (`relay-vm-site-binding`, in the hub's
    namespace), and then the agent.
 
-Waiting is exit 3, and exit 4 says that another run stored the site's state in between. Neither is a failure: the next pod goes on. It
+It waits with its pod running, up to six days for each thing. Exit 3 says that one of them was still missing then, and exit 4 that
+another run stored the site's state in between. Neither is a failure: the next pod goes on. The Job
 gives up after seven days, or after six failures; `docs/runbooks/vm-agent.md` of the relay repository explains each code. A new
 image, input or policy makes another Job by itself, with an input ConfigMap of its own. To run the same one again, raise `agent_site.run`.
 
@@ -154,7 +155,7 @@ switches [the signer of the policy](#who-signs-the-policy) on.
 | B | **What agents run from**: `relay-agent/vm-image`, with the VM image that was built from the hub's release. When the image that stands is of an older one, `relay-agent/relay-release` comes before it. With the same guest that one is enough, by [the pair](#an-agent-that-is-newer-than-its-image); otherwise it has a new image built | The automation. For a new pin or a pair the operator makes a branch from its proposal and adds [the installer's part](#at-each-relay-release) | A, and a finished VM image | A revert, while C is off. It is alone because a machine writes its digests from what the registry and the cluster say |
 | C | **R2 on** (switches 1, 2 and 3), with the policy key, [the statement](#no-token-limit) and [the owner's limits](#what-the-policy-says) | The operator, with [three commands](#merge-c-r2-on) | A and B; [the signer runs](#merge-c-r2-on); the R1 gate passed; the line `auth/kubernetes/role/af-app-relay-vm-agent written` in the log of the provision Job ([switch 2](#switch-2-the-agents-side)), which nothing here can see | One revert, until D is merged. Afterwards [switch by switch](#going-back) |
 | D | **`relay-agent/site-approval`**: the site, and the policy for it, not signed yet | The automation, from what the site asks for | C has run, and the site's key is there | A revert, before E. The site then has no policy, and no agent. It still asks, so the automation opens D again. When the signer took the epoch in between, the new one has the next: an epoch stands for one policy |
-| E | **`relay-agent/fleet-policy`**: the signed policy (switch 4), and [run 2](#run-2) on | The automation, from the signature that the cluster reports | D, the signature, and that nobody works with the hub | [Going back](#going-back), row 4 |
+| E | **`relay-agent/fleet-policy`**: the signed policy (switch 4), and [run 2](#run-2) on | The automation, from the signature that the cluster reports | D, and the line that [the hub has approved the site](#switch-3-pairing); the signature; [run 2](#run-2) ready to begin; and that nobody works with the hub | [Going back](#going-back), row 4 |
 
 **Why D cannot be part of C:** the approval names a key that the site makes after C. **Why E cannot be part of D:** the signature is over
 what the owner has merged, and its merge is a rollout of the hub, whose moment is chosen. `check` compares the two, so E adds nothing to
@@ -246,10 +247,11 @@ here but in switch 3.
 `auth/kubernetes/role/af-app-relay-vm-agent written`. A change of its script or of one of its inputs starts that Job at once, and without one
 it runs about once a day. Without the login the ExternalSecret below is not Ready and tries again; nothing else breaks.
 
-**It is right when** ExternalSecret `relay-vm-agent-proxmox-token` is Ready, the Job's pod has ended with exit 3 after the
-line `pairing_pending`, and ConfigMap `relay-vm-site-approval-request` is there. If the init container says `refused`, it says why: a missing Role means
-that switch 1 has not reached the cluster. When both switches come with one merge, that can be so for some minutes, and the Job tries
-again for about ten. **A Job that has failed does not start again by itself**: raise `agent_site.run` by a pull request. If the API server
+**It is right when** ExternalSecret `relay-vm-agent-proxmox-token` is Ready, the installer's log has the line
+`approval_request_published`, and the cluster's report has the request as `/v1/site-approval-request.json`. The pod runs on and waits for
+merge D. **Nobody waits for its end**: `pairing_pending` and exit 3 come only when its six days are over. If the init container says
+`refused`, it says why: a missing Role means that switch 1 has not reached the cluster. When both switches come with one merge, that can
+be so for some minutes, and the Job tries again for about ten. **A Job that has failed does not start again by itself**: raise `agent_site.run` by a pull request. If the API server
 refused an object, the message names the guard ([What it cannot do](#what-may-run-in-the-namespace)).
 
 ### Switch 3: pairing
@@ -260,11 +262,13 @@ automation opens the pull request `relay-agent/site-approval`. The tool has comp
 the site input before, and proposes nothing that differs. The merge is the approval. What was approved stands in
 `approved-input.json` beside it. **A change of a row there without a new key in `approvals.json` is never merged.**
 
-If it is merged and nothing happens, **the hub's log** says why, and the installer's does not: it goes on with
-`pairing_pending`. The line is `VM site not approved from the approvals file`, with a reason that Relay's runbook `vm-agent.md`
-explains. `vm_site_release_unavailable` means that the hub refuses the site file of switch 1.
+If it is merged and nothing happens, **the hub's log** says why, and the installer's does not: it goes on waiting, with a new
+`pairing_requested` about every 15 minutes. The hub's line is `VM site not approved from the approvals file`, with a reason that
+Relay's runbook `vm-agent.md` explains. `vm_site_release_unavailable` means that the hub refuses the site file of switch 1.
 
-**It is right when** the installer's log says `fleet_policy_pending`, with the tenant and the installation. The container
+**It is right when** the installer's log says `fleet_policy_pending`, with the tenant and the installation that the merged policy names. It
+comes at once after the hub's approval, and it is the sign for that. The signer and the automation do not ask the hub, so the
+signature and the pull request of merge E can be there earlier. The container
 `vm-binding-link` still says `vm_binding_absent`: what it links comes with the policy.
 
 ### Switch 4: the policy
@@ -273,6 +277,9 @@ explains. `vm_site_release_unavailable` means that the hub refuses the site file
 brings that in the pull request `relay-agent/fleet-policy`, the first time together with the component and [run 2](#run-2), and always with the
 epoch, the copy for the agent and a new run of the installer. `check` verifies the signature with `policy-public-key.pub`, and refuses a
 policy that says anything else than the merged request of its epoch. **Merging it rolls the hub.**
+
+**Before the merge** the line `fleet_policy_pending` of switch 3 is there with the right tenant and installation, and the first time run 2
+is ready to begin. [Its Job](#run-2) listens for six hours from this merge on, and takes the first `destroy_sent` that it sees.
 
 **It is right when** the container `vm-binding-link` says `vm_binding_linked` with the installation of switch 3, Deployment
 `relay-vm-agent` is ready, the Job is complete, and the hub shows the site as connected.
@@ -287,6 +294,7 @@ workflow that proposes the approval.
 | The tenant | The hub's manifests |
 | The installation | The site's key in the approval |
 | The template, the inference, the runtime image, the token limit | `vm seed` of the hub's own image, which reads the site file and the Router's connections, without a network and without a secret |
+| How the agent runs (`profile`) | `PROFILE` of `scripts/relay_agent_fleet_policy.py`: Relay's one name for an agent in a VM, which `vm seed` does not print. Where it is looked up at each release of the hub is written there |
 | The owner's id, the longest life, the length of a turn, the starts, the replacements, the buses | `agent_policy` of `kubernetes/infra/relay-agent-identity/site.yaml` |
 | The dates | The first day is the day on which the automation makes the file, from 00:00 UTC; the length is in the same section. An open pull request keeps its first day while nothing else would be different and more than half of the time is left |
 | The epoch | One more than the highest in Git and than the last one that [the signer took](#who-signs-the-policy), which the cluster's report says (0 before the first). Without that answer no policy is proposed, and the workflow is red and says so |
@@ -395,6 +403,9 @@ says for which `operation`, and the hub's record says the rest.
 
 **Off**: the line is a comment again, with the next pull request after the run. Flux then removes the Job, its account and its
 rights. The Job has ended by itself before, so this can ride on another change. A second run needs both pull requests again.
+
+**Once the record of the run is kept, delete its empty fleet in the product ("Delete fleet"), before the trial's first project or a second
+run**: the policy allows one fleet, and removing the agent leaves it.
 
 **What it may do**: list and delete the pods of `relay-vm-agent` and read their logs. No Secret, no other namespace, and of the
 network only the Kubernetes API. The guards know its one container, and nothing else can run with its account.

@@ -155,7 +155,7 @@ class Compose(Clone):
                 "allowNewBus": True, "maxBuses": 20, "busIds": [],
                 "templates": [{"templateId": "22222222-2222-4222-8222-222222222222", "templateDigest": "a" * 64, "inferenceDigest": "b" * 64,
                                "runtimeImage": "registry.example.invalid/relay/worker@sha256:" + "c" * 64, "tokenLimit": 1000000000,
-                               "profile": "pi-managed-v1"}]}]})
+                               "profile": "devvm-standard-v1"}]}]})
         (command,) = self.ran
         image = pairing.hub(self.root)[0]
         self.assertEqual(command[command.index("--network") + 1], "none")

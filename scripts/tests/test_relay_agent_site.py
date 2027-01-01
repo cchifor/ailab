@@ -447,6 +447,7 @@ class RelayFiles(Tree):
     def test_the_committed_site_input_is_of_this_estate(self):
         told = json.loads((ROOT / site.RELAY_SITE).read_text(encoding="utf-8"))
         self.assertEqual("templateDisks" in told["proxmox"], site.cache_disk(ROOT))
+        self.assertEqual(told["site"]["workspace"], {"sizeGiB": 10}, "the guest reads it whole first, and the site's approval holds it")
         for file in ("rbac.yaml", "networkpolicy.yaml"):
             text = (ROOT / "kubernetes/apps/relay-agent-pairing" / file).read_text(encoding="utf-8")
             if "relay-vm-agent" in text:

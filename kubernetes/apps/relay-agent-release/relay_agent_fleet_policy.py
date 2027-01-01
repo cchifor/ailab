@@ -32,7 +32,10 @@ SCHEMA = "relay.standard-fleets/v1"
 PLACEHOLDER = "OPERATOR-FILLS"
 NO_KEY = "OWNER-FILLS"  # how the file of the public half begins while there is none
 NO_LIMIT = 1_000_000_000  # Relay's number for "no token limit": the one that `vm seed` prints for a site with a local model only
-PROFILE = "pi-managed-v1"
+#: How an agent in a VM runs, in Relay's words. The name is from packages/contracts/fleet-inference.ts there, which has one for a VM. `vm seed`
+#: does not print it, and Relay takes a policy with the name of another kind of agent too: then the site is connected and offers nothing to
+#: start. So look it up there at each release of the hub: no check here sees that it was renamed.
+PROFILE = "devvm-standard-v1"
 MAX_EPOCH = 10**15
 MAX_DAYS, MAX_RUN_ON_DAYS = 31, 7  # from the first to the last start, and from there to the end of the last agent
 

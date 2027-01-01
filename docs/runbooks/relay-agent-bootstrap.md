@@ -525,12 +525,13 @@ name. To change it, tear the store down (no guest may be left) and run `identity
 | | Template | Test VM | Agent VM | Together |
 | --- | --- | --- | --- | --- |
 | R0: the template and the test VM, and one more VM of its size, which the preflight counts | 40 | 40 + 20 | 40 + 20 | 160 |
-| R2: the test VM is gone | 40 | | 40 + 40 | 120 |
-| An agent VM while the test VM is there | 40 | 40 + 20 | 40 + 40 | 180: too much |
+| R1: the gate's two VMs and its disk of 4 GiB; the test VM is gone | 40 | | 40 + 40 + 4 | 124 |
+| The same while the test VM is there | 40 | 40 + 20 | 40 + 40 + 4 | 184: too much |
+| R2: one agent | 40 | | 40 + 10 | 90 |
 
-So the test VM goes (`test_vm.enabled: false`, applied) before the first agent VM comes, and before the gate of R1
-([its stops](relay-agent-jobs.md#before-a-run-of-the-gate)). The gate makes two VMs and a disk of 4 GiB beside the template, at full
-size 124 GiB together. Its first step, `read` of relay's gate program (`scripts/vm-provider-gate.ts`), refuses with less than 84 GiB
+So the test VM goes (`test_vm.enabled: false`, applied) before the gate of R1
+([its stops](relay-agent-jobs.md#before-a-run-of-the-gate)), and with it before the first agent VM, which comes after that gate. The first
+step of the gate, `read` of relay's gate program (`scripts/vm-provider-gate.ts`), refuses with less than 84 GiB
 free, which is two root disks of 40 and that disk. No VM is made before it.
 
 ### What relay's provider asks of the host

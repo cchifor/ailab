@@ -57,7 +57,7 @@
     },
     "enrolment": "delivered-secret",
     "workspace": {
-      "sizeGiB": 40
+      "sizeGiB": 10
     }
   },
   "proxmox": {

@@ -129,9 +129,11 @@ relay:
   gate_holders_from: 9194
   # VMIDs of one agent slot. Two: the VM of the next generation can be made while the last one is still being removed.
   slot_width: 2
-  # The workspace disk of an agent VM in GiB (40 in the `default` profile). The template and one agent VM of this size fit
-  # into the store (identity.yaml, storage.dedicated) once the test VM is gone; with the test VM they do not, at full size.
-  workspace_disk_gb: 40
+  # The workspace disk of an agent VM in GiB. The guest reads a new one whole before it reports, so the size decides how long the
+  # first start takes: Relay's release plan asks for 10 for the first runs. Only what is below /workspace is on it; Docker's data is on the
+  # root disk. The approval of a site holds the size, so another one is a new pairing (`agent_site.attempt`). The template and one
+  # agent VM of this size fit into the store (identity.yaml, storage.dedicated).
+  workspace_disk_gb: 10
   # The site id that is written into every VM of the gate. No real site has it, and the gate deletes what bears it.
   gate_site_id: 330f5bde-125b-45f4-a28d-9b47b8e9d254
 agent_site:

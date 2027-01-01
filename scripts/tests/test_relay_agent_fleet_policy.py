@@ -221,6 +221,7 @@ class ThePolicy(unittest.TestCase):
                 (site, "extendedLifetime", True, "has extendedLifetime"), (site, "capacity", 2, "has capacity"), (site, "turnSenders", ["x"], "has turnSenders"),
                 (site, "ownerId", "somebody", "ownerId must be an id"), (site, "templates", [], "one template"),
                 (template, "tokenLimit", 999999999, "stands for no token limit"), (template, "profile", "standard-v1", "profile must be"),
+                (template, "profile", "pi-managed-v1", "profile must be devvm-standard-v1"),  # a name of Relay's too, and no VM's
                 (template, "runtimeImage", "registry.example.invalid/relay/worker:latest", "an image by its digest"),
                 (template, "templateDigest", "A" * 64, "a digest"), (template, "standard", {}, "has standard")):
             with self.subTest(member=member, value=value):
