@@ -176,17 +176,19 @@ naming this one. Two readers with one name need an entry each, as
   loses the passphrase, and the last copy is the rendered Secret in `tofu-controller-proof`.
 - **`openbao-relay-agent-iac-provision`** (`kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml`, ADR 0052) — owns
   the policies and k8s-auth roles of the Relay agent VM applier (`af-app-relay-agent-iac-sdn`, `af-app-relay-agent-iac-vm`,
-  `af-app-relay-agent-vm-gate`), those of the host release's signer (`relay-agent-host-signer`) with its transit key, those of
-  the signer of the agents' policy (`relay-agent-policy-signer`) with its transit key `relay-fleet-policy`, the
-  policies `relay-agent-iac-bootstrap` and `relay-agent-release-key-read` (their two logins only for the hours of the
-  bootstrap: `bootstrap_login.open_until` of `kubernetes/infra/relay-agent-identity/site.yaml` opens them, and the first run of
-  the Job after that time takes them away), and the two state passphrases under `af/relay-agent-iac/`. Breakglass token,
-  `optional: false`. It runs since its Flux unit was switched on (`docs/runbooks/relay-agent-applier.md`, "First install, in
-  order", step 3). Once it has run, a wipe loses three things that it does not make again:
+  `af-app-relay-agent-vm-gate`), those with which the VM agent reads its provider token (`af-app-relay-vm-agent`), those of the
+  host release's signer (`relay-agent-host-signer`) with its transit key, those of the signer of the agents' policy
+  (`relay-agent-policy-signer`) with its transit key `relay-fleet-policy`, the policies `relay-agent-iac-bootstrap`
+  and `relay-agent-release-key-read` (their two logins only for the hours of the bootstrap: `bootstrap_login.open_until`
+  of `kubernetes/infra/relay-agent-identity/site.yaml` opens them, and the first run of the Job after that time takes
+  them away), and the two state passphrases under `af/relay-agent-iac/`. Breakglass token, `optional: false`. It runs
+  since its Flux unit was switched on (`docs/runbooks/relay-agent-applier.md`, "First install, in order", step 3). Once it
+  has run, a wipe loses three things that it does not bring back:
   the two passphrases (it generates none once generation is closed; the last copies are the rendered Secrets
   `relay-agent-iac-state-encryption` in `relay-agent-sdn` and `relay-agent-vm`, and the raft snapshot), the two signing keys
-  (they cannot be exported, so only a raft snapshot has them; else a new one comes with a pull request that pins its public
-  half), and the Proxmox tokens (the owner bootstrap runs again). `docs/runbooks/relay-agent-applier.md`.
+  (they cannot be exported, so only a raft snapshot has them. Without one the Job makes new keys of the same names by itself, as
+  soon as the mounts are there; the public half of each comes into Git later, with a reviewed pull request), and the
+  Proxmox tokens (the owner bootstrap runs again). `docs/runbooks/relay-agent-applier.md`.
 - **`openbao-workbricks-c1-provision`** (same directory, `workbricks-c1-provision-job.yaml`) — enables the `transit/`
   mount, and owns five transit keys and six policies with their k8s-auth roles for the Workbricks cell and its release
   namespace.

@@ -147,7 +147,7 @@ check_vault() {
   done
   j="$(bao read -format=json transit/keys/$FLEET_KEY | flat)"
   for want in '"type":"ed25519"' '"exportable":false' '"allow_plaintext_backup":false' '"deletion_allowed":false' '"imported_key":false' \
-    '"latest_version":1[,}]'; do
+    '"auto_rotate_period":0[,}]' '"latest_version":1[,}]'; do
     echo "$j" | grep -q "$want" || fail "the key of the agents' policy: want $want"
   done
   short_login $FLEET relay-agent-release openbao-relay-fleet-policy 2
@@ -242,8 +242,8 @@ AUD=relay-agent-bootstrap
 no_login "namespace not authorized" $BOOT $BOOT relay-agent-vm
 sa_login $BOOT $BOOT || { cat /tmp/login.err >&2; fail "the bootstrap's own account did not log in"; }
 WHO="the bootstrap login"
-look="$(bao token lookup -format=json "$T" | flat)"
-echo "$look" | grep -q '"orphan":true' && echo "$look" | grep -q "\"policies\":\[\"$BOOT\"\]" && echo "$look" | grep -q '"explicit_max_ttl":600[,}]' || fail "it is not orphan, with that policy alone and an end after ten minutes: $look"
+look="$(bao token lookup -format=json -accessor "$ACCESSOR" | flat)" # by its accessor: no token is in an argument or in a message
+echo "$look" | grep -q '"orphan":true' && echo "$look" | grep -q "\"policies\":\[\"$BOOT\"\]" && echo "$look" | grep -q '"explicit_max_ttl":600[,}]' || fail "it is not orphan, with that policy alone and an end after ten minutes"
 ttl="$(echo "$look" | sed -n 's/.*"ttl":\([0-9]*\).*/\1/p')"
 [ "$ttl" -le 600 ] && [ "$ttl" -gt 500 ] || fail "$WHO lives $ttl seconds, not ten minutes"
 denied "renew itself" bao write -f auth/token/renew-self
@@ -289,8 +289,8 @@ denied "allow the key's deletion" bao write transit/keys/$KEY/config deletion_al
 # The login that each Proxmox host makes: one policy, ten minutes, one request.
 sa_login $READER $READER || { cat /tmp/login.err >&2; fail "the account that reads the release key did not log in"; }
 WHO="the login that reads the release key"
-look="$(bao token lookup -format=json "$T" | flat)"
-echo "$look" | grep -q '"orphan":true' && echo "$look" | grep -q "\"policies\":\[\"$READER\"\]" && echo "$look" | grep -q '"num_uses":1[,}]' || fail "$WHO is not orphan, with that policy alone and one use: $look"
+look="$(bao token lookup -format=json -accessor "$ACCESSOR" | flat)"
+echo "$look" | grep -q '"orphan":true' && echo "$look" | grep -q "\"policies\":\[\"$READER\"\]" && echo "$look" | grep -q '"num_uses":1[,}]' || fail "$WHO is not orphan, with that policy alone and one use"
 ttl="$(echo "$look" | sed -n 's/.*"ttl":\([0-9]*\).*/\1/p')"
 [ "$ttl" -le 600 ] && [ "$ttl" -gt 500 ] || fail "$WHO lives $ttl seconds, not ten minutes"
 may "read the public key" bao read transit/keys/$KEY
@@ -313,8 +313,8 @@ no_login "namespace not authorized" $FLEET $FLEET relay-agent-vm
 sa_login $FLEET $FLEET relay-agent-release || { cat /tmp/login.err >&2; fail "the policy signer's own account did not log in"; }
 AUD=relay-agent-bootstrap
 WHO="the login that signs the policy"
-look="$(bao token lookup -format=json "$T" | flat)"
-echo "$look" | grep -q '"orphan":true' && echo "$look" | grep -q "\"policies\":\[\"$FLEET\"\]" && echo "$look" | grep -q '"num_uses":2[,}]' || fail "$WHO is not orphan, with that policy alone and two uses: $look"
+look="$(bao token lookup -format=json -accessor "$ACCESSOR" | flat)"
+echo "$look" | grep -q '"orphan":true' && echo "$look" | grep -q "\"policies\":\[\"$FLEET\"\]" && echo "$look" | grep -q '"num_uses":2[,}]' || fail "$WHO is not orphan, with that policy alone and two uses"
 # The bytes of a policy, as the signer sends them: the schema, a zero byte, the policy.
 BYTES="$(printf 'relay.standard-fleets/v1\000{"schema":"relay.standard-fleets/v1"}' | base64 | tr -d '\n')"
 half="$(BAO_TOKEN="$T" bao read -format=json transit/keys/$FLEET_KEY | flat | sed -n 's/.*"public_key":"\([^"]*\)".*/\1/p')"

@@ -21,7 +21,8 @@
 #      ServiceAccount and one namespace, no login of the bootstrap and no token role, the two keys, one passphrase per namespace created once,
 #      NO Proxmox token document; the passphrase is in no argv and in no output.
 #   3. second run: everything re-asserted; the key and the passphrase unchanged.
-#   4. role drift (a second ServiceAccount, a namespace selector, a second policy) is cleared by the next run.
+#   4. role drift (a second ServiceAccount, a namespace selector, a second policy) is cleared by the next run. A server that
+#      refuses the policy signer's role makes the Job red.
 #   5. a policy changed by hand: REFUSED before anything is rewritten; the bootstrap is closed all the same.
 #   5b. the outgoing form of the bootstrap's policy: known, and this commit's written. One with a line more is REFUSED, and so
 #      is that form under another policy's name. Only present mode is asked: absent mode ends before the guard and compares no
@@ -236,6 +237,7 @@ elif cmd == "write":
                 "allow_plaintext_backup": pairs.get("allow_plaintext_backup") == "true",
                 "deletion_allowed": False,
                 "imported_key": False,
+                "auto_rotate_period": seconds(pairs.get("auto_rotate_period", "0")),
                 "public_key": secrets.token_hex(8),
             }
             if pairs.get("type") == "ed25519":  # 32 bytes in base64
@@ -604,7 +606,14 @@ json.dump(s, open(p, "w", encoding="utf-8", newline="\n"), indent=1, sort_keys=T
 PY
 present || { cat "$work/run.$N" >&2; fail "drift run"; }
 check_roles
-echo "4: role drift (ServiceAccount, namespace, selector, policy) -> cleared"
+# The policy signer's role, which the server refuses to write or does not give back: the Job ends red there, and goes no further.
+for refuses in write "read -format=json"; do
+  fresh_vault
+  if STUB_BAO_FAIL="$refuses auth/kubernetes/role/relay-agent-policy-signer" present; then fail "4: a login of the policy signer that is not written must make the Job red"; fi
+  expect "auth/kubernetes/role/relay-agent-policy-signer is not the login that is written here; aborting"
+  [ "$(state 'sorted(s["kv"])')" = "['estate/registry']" ] || fail "4: the run went on after it"
+done
+echo "4: role drift (ServiceAccount, namespace, selector, policy) -> cleared; a role of the policy signer that is refused -> red"
 
 # ---- 5. a policy changed by hand -------------------------------------------------------------------------
 "$PY" - "$STUB_BAO_STATE" <<'PY'
@@ -675,14 +684,15 @@ if present; then fail "an exportable key must be refused"; fi
 expect "REFUSING: transit key $KEYNAME exists with settings other than"
 unchanged_since "$before" 6
 # The key of the agents' policy, with one setting that is not the reviewed one: the refusal names it, and the key gets no write.
-for setting in type exportable allow_plaintext_backup deletion_allowed imported_key; do
+for setting in type exportable allow_plaintext_backup deletion_allowed imported_key auto_rotate_period; do
   fresh_vault
   "$PY" - "$STUB_BAO_STATE" "$setting" <<'PY'
 import json, sys
 p, setting = sys.argv[1:3]
 s = json.load(open(p, encoding="utf-8"))
-key = {"type": "ed25519", "exportable": False, "allow_plaintext_backup": False, "deletion_allowed": False, "imported_key": False, "public_key": "x"}
-key[setting] = "ecdsa-p256" if setting == "type" else True
+key = {"type": "ed25519", "exportable": False, "allow_plaintext_backup": False, "deletion_allowed": False, "imported_key": False,
+       "auto_rotate_period": 0, "public_key": "x"}
+key[setting] = {"type": "ecdsa-p256", "auto_rotate_period": 2592000}.get(setting, True)
 s["transit_keys"]["relay-fleet-policy"] = key
 json.dump(s, open(p, "w", encoding="utf-8", newline="\n"), indent=1, sort_keys=True)
 PY
@@ -710,6 +720,16 @@ form_refused "is not 32 bytes in base64: 26 characters" "-----BEGIN-PUBLIC-KEY--
 expect "'-----BEGIN', none bytes"
 form_refused "a signature of relay-fleet-policy is not vault:v<version>: and 64 bytes" "vault:v1:$(b64 63)" STUB_BAO_SIGNATURE="vault:v1:$(b64 63)"
 expect "begin with 'vault:v1:A', 63 bytes"
+# Values from which a decoder can get the right number of bytes, and which are no base64 of them: a space inside, one more `=` at the end, and a
+# last character with a bit that belongs to no byte.
+malformed() { case "$1" in space) sed 's/^A/A /' ;; more) sed 's/$/=/' ;; bit) sed 's/A\(=*\)$/B\1/' ;; esac; }
+for what in space more bit; do
+  half="$(b64 32 | malformed $what)" sig="vault:v1:$(b64 64 | malformed $what)"
+  form_refused "the public half of relay-fleet-policy is not 32 bytes in base64: ${#half} characters" "$half" STUB_BAO_HALF="$half"
+  expect "', none bytes"
+  form_refused "a signature of relay-fleet-policy is not vault:v<version>: and 64 bytes" "$sig" STUB_BAO_SIGNATURE="$sig"
+  expect "', none bytes behind the last colon"
+done
 for prefix in bao:v1: vault:v: vault:v1:v2: vault:1: "" vault:vnone: vault:v0: vault:v01: vault:v1234567890:; do
   form_refused "a signature of relay-fleet-policy is not vault:v<version>: and 64 bytes" "$prefix$(b64 64)" STUB_BAO_SIGNATURE="$prefix$(b64 64)"
 done
