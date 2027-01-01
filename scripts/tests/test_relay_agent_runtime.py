@@ -39,7 +39,7 @@ RECOVERY = f"{tool.RUNTIME}/recovery"
 WRITTEN = sorted(path.relative_to(ROOT).as_posix() for rel in (*COMPONENTS, tool.RUNTIME, RECOVERY) for path in (ROOT / rel).iterdir()
                  if path.is_file() and path.relative_to(ROOT).as_posix() not in (tool.SITE_FILE, tool.GENERATED, tool.ALERT)) + [
     tool.UNIT, "scripts/relay_agent_runtime.py",
-    "scripts/relay-agent-chart-contract.json", "docs/runbooks/relay-agent-runtime.md"]
+    "scripts/relay_agent_chart_contract.py", "scripts/relay-agent-chart-contract.json", "docs/runbooks/relay-agent-runtime.md"]
 GENERATION = "3f0c2a52-6d0e-4c1b-9a53-0d6a0a8f3a11"
 ENCRYPTED = json.dumps({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "relay-vm-site-approver", "namespace": "relay"}, "stringData": {
     pairing.SUBJECT_KEY: "ENC[AES256_GCM,data:eA==,iv:eA==,tag:eA==,type:str]"}, "sops": {"mac": "ENC[x]"}})  # what `approver` leaves
@@ -1356,6 +1356,7 @@ class AnApproval(unittest.TestCase):
         self.assertEqual(found.pop(guards), [tool.guards.ended("relay-vm-agent-installation-key").removeprefix(prefix), "[0-9a-f]{12}$"],
                          "who mounts it, as the program writes it, and the guard on the Secret")
         self.assertEqual(found.pop("scripts/relay_agent_runtime.py"), ["{}"], "the one place that makes it")
+        self.assertEqual(found.pop("scripts/relay_agent_chart_contract.py"), [")(?:unset|[0-9a-f]{12})(?![0-9a-z-])"])
         self.assertEqual(found.pop(f"{tool.RUNTIME}/installer.yaml"), ["unset"], "kustomization.yaml writes the name over it")
         measured = found.pop("scripts/relay_agent_guards_measure.py")
         self.assertEqual([bool(name.fullmatch(prefix + after)) for after in measured], [True, True, False], "two that pass and one that must not")

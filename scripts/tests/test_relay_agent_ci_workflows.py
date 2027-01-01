@@ -889,14 +889,39 @@ class ShortWay(unittest.TestCase):
                 self.assertFalse(short, why)
                 self.assertTrue(why.startswith(said), why)
 
+    def test_a_new_image_of_the_hub_and_a_new_name_at_the_edge_are_short(self):
+        """The two files as they are in this tree. Each release of the hub changes the first one, and the path has a long way for nothing if
+        that counts as this work's."""
+        hub, names = path_of_merges.runtime.pairing.HUB, "kubernetes/edge/hostnames.yaml"
+        real = {rel: (ROOT / rel).read_text(encoding="utf-8") for rel in (hub, names)}
+        self.on_main(real)
+        pinned, count = re.subn(r"(chifor\.me/release: relay-)\S+|(relay/control-plane@sha256:)[0-9a-f]{64}",
+                                lambda match: match[1] + "99.0.0-release-1" if match[1] else match[2] + "0" * 64, real[hub])
+        self.assertEqual(count, 4, "the release, and the image of the hub and of its two init containers")
+        self.assertEqual(self.way({hub: pinned}), (True, f"only {hub} changed, {self.UNNAMED}"))
+        added = real[names].replace("\nhosts:\n", "\nhosts:\n  another:\n    exposure: private\n", 1)
+        self.assertNotEqual(added, real[names])
+        self.assertEqual(self.way({names: added}), (True, f"only {names} changed, {self.UNNAMED}"))
+        # What this work has or gets there is tested whole, like everywhere.
+        line = "  - 192.0.2.2/32  # the VNet of relay-agent-vm"
+        self.assertNamed({names: real[names].replace("\nagent_sources:\n", f"\nagent_sources:\n{line}\n", 1)}, names, "+" + line)
+        for name, ours in (("RELAY_AGENT_GIT_DIR", False), ("relay-agent-archives", False), ("RELAY_AGENT_ARCHIVE_TENANT_MAX_BYTES", False),
+                           ("RELAY_AGENT_COMMUNICATION", False), ("relay-agent-control-plane", False), ("relay-agent-controller-rules", True),
+                           ("relay_agent_gitea_key", True), ("relay-agent-guards", True), ("relay-agent", True)):
+            with self.subTest(name=name):
+                self.assertEqual(bool(path_of_merges.OURS.search(name)), ours)
+
     def test_the_offline_check_tests_the_tree_as_it_is_for_the_same_change(self):
         # Another one here is a decision: a change of it is then tested after one merge of the path and no other.
+        hub, names = "kubernetes/apps/apps/relay/relay.yaml", "kubernetes/edge/hostnames.yaml"
         self.assertEqual(path_of_merges.COMMON, ("ansible/host_vars/ai-node*.yml", "ansible/roles/pr_reviewer/defaults/main.yml",
-                                                 "ansible/site.yml", "inventory/hosts.yml", "justfile"))
-        for name in ("relay-agent-offline-check", PATH_OF_MERGES):
+                                                 "ansible/site.yml", "inventory/hosts.yml", "justfile", hub, names))
+        # What is generated from the hub's file and from the names at the edge is looked at for each change of them.
+        for name, files in (("relay-agent-offline-check", path_of_merges.COMMON), (PATH_OF_MERGES, path_of_merges.COMMON),
+                            ("relay-agent-site-render", (hub, names))):
             events = yaml.safe_load((WORKFLOWS / f"{name}.yaml").read_text(encoding="utf-8"))[True]
             for event in ("pull_request", "push"):
-                self.assertLessEqual(set(path_of_merges.COMMON), set(events[event]["paths"]), (name, event))
+                self.assertLessEqual(set(files), set(events[event]["paths"]), (name, event))
 
     def test_each_part_runs_its_own_tests_and_says_what_it_leaves_out(self):
         """The parts decide each for itself, and main can move between two of them. So none hands its tests to another."""

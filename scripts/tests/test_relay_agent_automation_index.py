@@ -238,7 +238,7 @@ class Index(unittest.TestCase):
         # The complete list the design gives. A row that goes missing is a human act nobody is told about.
         listed = " ".join(acts).lower()
         for word in ("openbao logins of the bootstrap", "fingerprint", "public key", "pin the release key", "release tag", "sdn plan",
-                     "template plan", "pool plan", "clear an approval", "plan commit", "vmid", "vnet", "image input",
+                     "template plan", "pool plan", "clear an approval", "plan commit", "vmid", "vnet", "next image built",
                      "site value", "ca certificate", "host roles", "new run", "protect", "oa3", "abandon",
                      "orphan", "rotation", "teardown", "passphrases are recoverable", "flux unit", "heat", "public facts",
                      "allow the drill", "end the drill"):
@@ -279,7 +279,7 @@ class Index(unittest.TestCase):
     def test_every_act_has_its_place_in_the_order_and_no_other_one_is_named(self):
         known = {row[0] for row in table_rows(section(self.text, "Human acts"))}
         rows = table_rows(section(self.text, "The acts in order"))
-        self.assertEqual([str(number) for number in range(1, len(rows) - 1)] + ["any time", "R2"], [row[0] for row in rows])
+        self.assertEqual([str(number) for number in range(1, len(rows))] + ["any time"], [row[0] for row in rows])
         placed = {number for row in rows for number in row[2].split(", ")}
         self.assertEqual(known - {"8"}, placed)
         self.assertIn("act 8", section(self.text, "The acts in order"))

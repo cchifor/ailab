@@ -650,6 +650,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/relay_agent_approval.py
     - scripts/relay_agent_bootstrap_lib.py
     - scripts/relay_agent_built.py
+    - scripts/relay_agent_chart_contract.py
     - scripts/relay_agent_final_cut.py
     - scripts/relay_agent_firewall.py
     - scripts/relay_agent_forge.py
@@ -691,8 +692,10 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/tests/test_agent_pins.py
     - scripts/tests/test_registry_zot_retention.py   # the applier's test reads the registry's rules with it
     - scripts/tests/test_relay_agent_403_proof.py
+    - scripts/tests/test-relay-vm-sites-render.sh
     - scripts/tests/test_relay_agent_applier_upstream.py
     - scripts/tests/test_relay_agent_automation_index.py
+    - scripts/tests/test_relay_agent_chart_contract.py
     - scripts/tests/test_relay_agent_ci_workflows.py
     - scripts/tests/test_relay_agent_final_cut.py
     - scripts/tests/test_relay_agent_firewall.py

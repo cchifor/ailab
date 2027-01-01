@@ -347,6 +347,16 @@ jobs:
           set -euo pipefail
           bash scripts/tests/test-relay-researcher-hub-render.sh
 
+      # The Relay hub's VM site and its agent (docs/runbooks/relay-agent-runtime.md), which no Flux path includes yet:
+      # rendered onto the live Relay Deployment under manifest-lint's pinned kustomize, they change only variables, mounts,
+      # volumes and one container, and validate by its kubeconform. The comparison with Relay's chart is
+      # scripts/relay_agent_chart_contract.py, run by relay-agent-offline-check.yaml.
+      - name: Relay VM site render
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/tests/test-relay-vm-sites-render.sh
+
       # The Relay researcher internal TLS terminators (kubernetes/apps/relay-internal-tls, owner decision
       # G3): the staged tree rendered under manifest-lint's pinned kustomize and validated by its
       # kubeconform, then both committed Caddyfiles run under the pinned Caddy with the Pods' security
