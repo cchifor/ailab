@@ -321,11 +321,11 @@ resource "proxmox_virtual_environment_vm" "build" {
   # The guest reads it before the first install and takes nothing but this form; what it used is in its result, and the Job
   # makes no template when that is another one. The serial is gone with the disk. Proxmox takes 20 characters, a time has 16.
   dynamic "disk" {
-    for_each = local.relay_rootfs # the pinned release alone, and none of the former ones
+    for_each = keys(local.relay_rootfs) # the pinned release alone, and none of the former ones
 
     content {
       datastore_id = var.vm_datastore_id
-      import_from  = proxmox_download_file.relay_release[disk.key].id
+      import_from  = proxmox_download_file.relay_release[disk.value].id
       interface    = "scsi3"
       serial       = var.apt_snapshot == "none" ? null : var.apt_snapshot
       size         = ceil(local.relay_release.rootfs_bytes / pow(1024, 3))

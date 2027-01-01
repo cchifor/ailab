@@ -513,7 +513,7 @@ class TemplateModule(unittest.TestCase):
         self.assertIn('interface    = "scsi2"', cache)
         self.assertNotIn('"scsi1"', self.vm)
         # The relay release is attached the way the cloud image is, for the build.
-        for line in ("for_each = local.relay_rootfs", "import_from  = proxmox_download_file.relay_release[disk.key].id",
+        for line in ("for_each = keys(local.relay_rootfs)", "import_from  = proxmox_download_file.relay_release[disk.value].id",
                      'interface    = "scsi3"', "datastore_id = var.vm_datastore_id"):
             self.assertIn(line, release)
         # The time of the snapshot archive goes in with it, as its serial, and with no other disk. Without a time there is no serial.
@@ -537,7 +537,7 @@ class TemplateModule(unittest.TestCase):
         # It is one file for each digest: an instance has no value but its key, and nothing else of the module reads one of them.
         self.assertNotIn("each.value", release)
         every = "\n".join(uncommented(read(path)) for path in tf_files(TEMPLATE))
-        self.assertEqual(re.findall(r"proxmox_download_file\.relay_release\b([^\n]*)", every), ["[disk.key].id"])
+        self.assertEqual(re.findall(r"proxmox_download_file\.relay_release\b([^\n]*)", every), ["[disk.value].id"])
 
     def former_block(self, text):
         found = re.search(r"^  former_rootfs = \[\n(.*?)^  \]$", text, re.S | re.M)
