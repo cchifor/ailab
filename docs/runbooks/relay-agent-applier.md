@@ -133,10 +133,12 @@ a pod in the same namespace. So `kubernetes/apps/relay-agent-guards/vm-agent.yam
 what the installer makes in the cluster, and for the hub's namespace. They say object by object what that one writer may write.
 Together they hold:
 
-- the agent's Deployment: its name and the account of that name, the released digest, argument, mounts, Secrets and label. No
-  variable, no hook, no second container. A volume is a Secret, a ConfigMap, an empty directory or the one with the token;
-- the installer's own pod likewise. Its token goes to Relay's installer image alone, and not to the script of this estate that
-  runs beside it;
+- the agent's Deployment: its name and the account of that name, the released digest, argument, mounts and label. No variable, no
+  hook, no second container. Each volume shows the ConfigMap, the Secret or the token that is known for it, by kind and name, and
+  each mount shows the whole volume;
+- the pods of the installer and of run 2 likewise, and each of their containers has its own image. The installer's token goes to
+  Relay's installer image alone, and not to the script of this estate that runs beside it;
+- the agent's Service: for the agent's pod, inside the cluster;
 - each ConfigMap and Secret of the namespace from its one writer. The scripts, the site input and the signed policy come only
   from Flux, the Proxmox token only from External Secrets, the site's keys only from the installer, and `kube-root-ca.crt` only
   from the controller of Kubernetes that publishes it;
@@ -177,7 +179,7 @@ The limits of these rules are recorded with the owner and the operator.
 
 **Measured** on 2027-01-01 against the API server of the cluster's version (v1.35.9), started alone on a workstation with
 `scripts/relay_agent_guards_measure.py`: every object of the five trees and every known writer was admitted, and every
-case above was refused by the guard that is meant for it, or warned of by one of those three (1170 answers, none of them not
+case above was refused by the guard that is meant for it, or warned of by one of those three (1179 answers, none of them not
 as expected).
 `.gitea/workflows/relay-agent-guards.yaml` repeats it on a change. The rules on live parts were also run once, on 2026-12-26,
 with the real controller manager of that version, kustomize-controller v1.8.5, helm-controller v1.5.5, Flux's committed

@@ -77,9 +77,10 @@ metadata:
   annotations:
     kustomize.toolkit.fluxcd.io/force: "enabled" # a Job cannot be changed, only replaced
 spec:
-  # One pod, one deletion: a pod that ended is not started again. No ttlSecondsAfterFinished: Flux would make a Job that is gone
-  # again, and a second one would wait for a second delete.
+  # One pod, one deletion: a pod that ended is not started again, and one that is replaced has ended completely before. No
+  # ttlSecondsAfterFinished: Flux would make a Job that is gone again, and a second one would wait for a second delete.
   backoffLimit: 0
+  podReplacementPolicy: Failed
   activeDeadlineSeconds: 21900 # LIMIT of the script and five minutes
   template:
     metadata:

@@ -114,10 +114,12 @@ def too_late(api, log, operation, sleep):
 
 
 def replace(api, name, uid, log, lines, operation, sleep, over):
-    """The one deletion, unless the time is OVER by now: the log is read again before it. -> what the record says of it."""
-    if too_late(api, log, operation, sleep) or over():
+    """The one deletion, unless the time is OVER by then: the log is read again before it. -> what the record says of it."""
+    if too_late(api, log, operation, sleep):
         return {"result": "missed", "deleted": False}
     emit("deleting", pod=name, uid=uid, operation=operation)
+    if over():  # asked last, because the line takes its time too
+        return {"result": "missed", "deleted": False}
     try:
         status, _ = api("DELETE", f"{PODS}/{name}", {"apiVersion": "v1", "kind": "DeleteOptions", "gracePeriodSeconds": 1,
                                                      "preconditions": {"uid": uid}})

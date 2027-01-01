@@ -113,6 +113,8 @@ class Guards(Policies):
         self.assertEqual(self.count, 2 * len(self.policies))
         self.assertEqual({spec["failurePolicy"] for spec in self.policies.values()}, {"Fail"})
         self.assertFalse([p for p, spec in self.policies.items() if "matchConditions" in spec or "paramKind" in spec])
+        # The three of the VM agent say `Warn`, whatever else is there. The request that brings their `Deny` changes this line, after the
+        # objects that the measurement types were compared with those that the installer of the release renders by itself.
         self.assertEqual(sorted(self.bindings, key=str), sorted(
             ({"policyName": f"relay-agent-guard-{name}", "validationActions": ["Warn", "Audit"] if name in THE_AGENTS else ["Deny"]}
              for name in self.policies), key=str))
@@ -329,14 +331,6 @@ class TheAgent(Policies):
         if warn:
             self.assertIs(units()["relay-agent-runtime"]["spec"].get("suspend"), True, f"these refuse nothing yet: {', '.join(warn)}")
 
-    def test_none_of_them_refuses_before_it_was_asked_about_the_installers_own_objects(self):
-        """The measurement asks about objects that are typed from Relay's source. Before a rule here says `Deny`, they are compared with those
-        that the installer of the release renders by itself."""
-        if "installer" not in json.loads(read(guards.CONTRACT)):
-            mine = {f"relay-agent-guard-{name}" for name in THE_AGENTS}
-            self.assertEqual([spec["policyName"] for spec in self.bindings if spec["policyName"] in mine and "Deny" in spec["validationActions"]],
-                             [], f"{guards.CONTRACT} has no member `installer`")
-
     def test_the_agents_ways_out_are_the_sites(self):
         """Each of the six policies of Relay's bundle has its own, and two of them have none."""
         def ways(given):
@@ -395,8 +389,9 @@ class TheEndOfRunTwo(unittest.TestCase):
 
     LIMIT = 10
 
-    def run_it(self, line, read_again):
-        """The line comes at second LINE, and the whole log has been read once more at second READ_AGAIN. -> (the record, the deletions)"""
+    def run_it(self, line, read_again, written=0):
+        """The line comes at second LINE, and the whole log has been read once more at second READ_AGAIN. WRITTEN: how long the line `deleting`
+        takes. -> (the record, the deletions)"""
         now, deletions = [0], []
 
         class Answer:
@@ -419,14 +414,23 @@ class TheEndOfRunTwo(unittest.TestCase):
             return 200, Answer(line if path.endswith("&follow=true") else read_again, json.dumps({
                 "event": "destroy_sent", "operationId": "op-1"}).encode() + b"\n")
 
-        with contextlib.redirect_stdout(io.StringIO()):
-            record = recovery.watch(api, self.LIMIT, lambda: now[0], lambda seconds: now.__setitem__(0, now[0] + seconds))
+        def passes(seconds):
+            now[0] += seconds
+
+        with mock.patch.object(recovery, "emit", lambda event, **_: passes(written if event == "deleting" else 0)):
+            record = recovery.watch(api, self.LIMIT, lambda: now[0], passes)
         return record["result"], record["deleted"], deletions
+
+    def test_a_second_pod_waits_for_the_end_of_the_first(self):
+        job, = [doc for doc in yaml.safe_load_all(read(guards.AGENT_JOBS[1])) if doc["kind"] == "Job"]
+        self.assertEqual([job["spec"][key] for key in ("backoffLimit", "podReplacementPolicy")], [0, "Failed"])
 
     def test_nothing_is_deleted_after_the_end(self):
         self.assertEqual(self.run_it(5, 6), ("hit", True, [6]))
         self.assertEqual(self.run_it(self.LIMIT, self.LIMIT), ("no line", False, []), "the line came at the end, in a log that was opened before it")
         self.assertEqual(self.run_it(self.LIMIT - 1, self.LIMIT), ("missed", False, []), "the time was over while the log was read again")
+        self.assertEqual(self.run_it(5, 6, 1), ("hit", True, [7]))
+        self.assertEqual(self.run_it(5, 6, self.LIMIT - 6), ("missed", False, []), "the time was over while the line `deleting` was written")
 
 
 class Admission(unittest.TestCase):
@@ -582,6 +586,16 @@ class Measured(unittest.TestCase):
             probe.warning, probe.server.warnings = {warns}, warnings
             with contextlib.redirect_stdout(io.StringIO()) as said:
                 probe.expect("a write", (refuses, warns), answer)
+            self.assertEqual(probe.wrong, wrong, said.getvalue())
+
+    def test_a_name_that_is_taken_is_admitted_and_a_conflict_is_not(self):
+        import relay_agent_guards_measure as measure
+        rule = "relay-agent-guard-agent"
+        for reason, wrong in (("AlreadyExists", 0), ("Conflict", 1)):
+            probe = measure.Measure(self.Server())
+            probe.warning, probe.server.warnings = {rule}, [f"299 - \"Validation failed for ValidatingAdmissionPolicy '{rule}'\""]
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                probe.expect("a write", rule, (409, {"reason": reason}))
             self.assertEqual(probe.wrong, wrong, said.getvalue())
 
     def test_a_warning_counts_from_each_answer_of_a_case(self):

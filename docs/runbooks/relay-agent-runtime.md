@@ -291,6 +291,10 @@ the line away and another one brings it back. `check` refuses the line before sw
 **While the line is on, nothing changes the Job**: no merge touches `kubernetes/apps/relay-agent-runtime/recovery/` or the digest of its
 image. Any change there starts the Job again, and it would delete the agent's pod a second time.
 
+Kubernetes can start the pod of a Job a second time, here only when the first one has ended completely (`podReplacementPolicy: Failed`).
+A second one reads the log from its own start on and waits for another `destroy_sent`. Run 2 removes one VM, the deletion names one pod
+by its uid, and Relay accepts a replacement at any moment. So no record is kept of what the first one did.
+
 The Job `relay-vm-agent-recovery` then follows the log of the agent's pod. Its line `following` names the pod: **click "Stop" in the
 product only when it is there.** When the agent logs `destroy_sent`, the Job writes the line `deleting` with the pod and the `operation`,
 and deletes exactly that pod, by its uid, once, with a grace of one second. The agent's Deployment starts the replacement. The Job ends

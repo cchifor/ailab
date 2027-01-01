@@ -235,15 +235,16 @@ class Measure:
         named = {guard} if isinstance(guard, str) else set(guard or ())
         message = (body or {}).get("message", "") if isinstance(body, dict) else ""
         by, heard = re.findall(r"ValidatingAdmissionPolicy '([a-z-]+)'", message), self.heard() | set(before)
+        there = status == 409 and body.get("reason") == "AlreadyExists"  # admitted, and an object of that name is there
         if status in (403, 422):
             good = bool(by) and by[0] in named - self.warning and heard >= named & self.warning
         elif guard is None:
             good = status < 300 and not heard
-        else:  # 409: admitted, and an object of that name is there
-            good = named <= self.warning and heard >= named and (status < 300 or status == 409)
+        else:
+            good = named <= self.warning and heard >= named and (status < 300 or there)
         self.count += 1
         self.wrong += not good
-        verdict = f"refused by {by[0]}" if by else "admitted" if status < 300 or status == 409 and heard else f"HTTP {status}"
+        verdict = f"refused by {by[0]}" if by else "admitted" if status < 300 or there and heard else f"HTTP {status}"
         verdict += f", with the warning of {min(heard)}" if heard else ""
         print(f"{'PASS' if good else 'FAIL'} {title}: {verdict}" + ("" if good else f" ({message[:400]})"))
 
@@ -727,7 +728,8 @@ def cases(m, trees, units):
 
 def agent_objects():
     """What Relay's installer applies, in the order in which it does. Typed from v0.31.5: deploy/vm-agent/manifests/, and what
-    scripts/vm-agent-site-bundle.ts and vm-agent-install.ts make of it. The addresses are the site's. guards.CONTRACT will say whether it is right."""
+    scripts/vm-agent-site-bundle.ts and vm-agent-install.ts make of it. The addresses are the site's. Before a rule of vm-agent.yaml says `Deny`,
+    they are compared with what the installer renders by itself."""
     named = {"app.kubernetes.io/name": AGENT, "app.kubernetes.io/part-of": "relay"}
     who = [{"kind": "ServiceAccount", "name": AGENT, "namespace": AGENT}]
     uid, control = f"relay-vm-agent-{AGENT}-cluster-uid", "relay-89abcdef-control"
@@ -888,6 +890,7 @@ def agent_cases(m, trees, last):
             "a ConfigMap over its program": {"volumeMounts": [*mounts, {"name": "config", "mountPath": "/app/dist"}]},
             "a variable for its runtime": {"env": [{"name": "NODE_OPTIONS", "value": "--require=/etc/relay-vm-agent/x.js"}]},
             "a hook": {"lifecycle": {"postStart": {"exec": {"command": ["sh"]}}}},
+            "one file of a volume": {"volumeMounts": [{**mounts[0], "subPath": "x"}, *mounts[1:]]},
             "a probe that runs a program": {"readinessProbe": {"tcpSocket": None, "exec": {"command": ["sh"]}}},
             "another directory to start in": {"workingDir": "/etc/relay-vm-agent"}}.items():
         m.create(f"the installer gives the agent {title}", AGENTS, agent(AGENT, container=change), INSTALLER)
@@ -905,7 +908,11 @@ def agent_cases(m, trees, last):
     instead = whole(deployment, job, "Always")
     instead["spec"]["selector"]["matchLabels"] = {"app.kubernetes.io/name": guards.INSTALL_JOB}
     m.create("the installer runs its own pod, whole, in the agent's Deployment", AGENTS, instead, INSTALLER)
-    volumes = [v for v in template["spec"]["volumes"] if v["name"] != "config"]
+
+    def shown(pod, name, **source):
+        """The volumes of POD, and the one of this NAME shows something else."""
+        return {"volumes": [{"name": name, **source} if v["name"] == name else v for v in pod["volumes"]]}
+
     for title, source in {
             "a Secret": {"secret": {"secretName": "x"}}, "a projected Secret": {"projected": {"sources": [{"secret": {"name": "x"}}]}},
             "a token": {"projected": {"sources": [{"serviceAccountToken": {"path": "config.json"}}]}},
@@ -913,7 +920,12 @@ def agent_cases(m, trees, last):
             "a claim": {"persistentVolumeClaim": {"claimName": "x"}}, "a claim of its own": {"ephemeral": {"volumeClaimTemplate": {"spec": {
                 "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Mi"}}}}}}}.items():
         m.create(f"the installer puts {title} in the place of the agent's configuration", AGENTS,
-                 agent(AGENT, {"volumes": [*volumes, {"name": "config", **source}]}), INSTALLER)
+                 agent(AGENT, shown(template["spec"], "config", **source)), INSTALLER)
+    token, parts = {"name": "relay-vm-agent-proxmox-token"}, template["spec"]["volumes"][1]["projected"]["sources"]
+    for title, name, source in (("a ConfigMap of its own in the place of the signed policy", "fleet-policy", {"configMap": {"name": "relay-vm-agent-proxmox-ca"}}),
+                                ("the Proxmox token in the place of a key", "liveness-key", {"secret": {"secretName": token["name"]}}),
+                                ("a Secret beside the token", "kubernetes", {"projected": {"sources": [*parts, {"secret": token}]}})):
+        m.create(f"the installer puts {title}", AGENTS, agent(AGENT, shown(template["spec"], name, **source)), INSTALLER)
     relabelled = agent(AGENT)
     relabelled["spec"]["selector"]["matchLabels"] = relabelled["spec"]["template"]["metadata"]["labels"] = {"app.kubernetes.io/name": guards.INSTALL_JOB}
     m.create("the installer gives the agent its own label", AGENTS, relabelled, INSTALLER)
@@ -935,9 +947,12 @@ def agent_cases(m, trees, last):
     m.create("the account's token for the estate's script", AGENTS, install(None, {"volumeMounts": [
         *job["spec"]["template"]["spec"]["initContainers"][1]["volumeMounts"],
         {"name": "kubernetes", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount"}]}, 1), KUSTOMIZE)
-    m.create("the same token in a volume that this script reads", AGENTS, install({"volumes": [
-        {"name": "hub", "projected": {"sources": [{"serviceAccountToken": {"path": "configmap.json"}}]}} if v["name"] == "hub" else v
-        for v in job["spec"]["template"]["spec"]["volumes"]]}), KUSTOMIZE)
+    m.create("the same token in a volume that this script reads", AGENTS, install(shown(
+        job["spec"]["template"]["spec"], "hub", projected={"sources": [{"serviceAccountToken": {"path": "configmap.json"}}]})), KUSTOMIZE)
+    m.create("the scripts of run 2 in the place of its own", AGENTS, install(shown(
+        job["spec"]["template"]["spec"], "scripts", configMap={"name": "relay-vm-agent-recovery-scripts-k7t2f9hm5c"})), KUSTOMIZE)
+    m.create("the image of this script where the token is", AGENTS, install(None, {
+        "image": job["spec"]["template"]["spec"]["initContainers"][1]["image"]}), KUSTOMIZE)
     m.create("Flux runs the agent's pod, whole, in the installer's Job", AGENTS, labelled(
         whole(changed(job, {"spec": {"podFailurePolicy": None}}), deployment, "Never"), unit), KUSTOMIZE)
     m.create("another script in the init container", AGENTS, install(None, {"command": ["python3", "/tmp/x.py"]}, 1), KUSTOMIZE)
@@ -946,7 +961,7 @@ def agent_cases(m, trees, last):
     m.create("the installer makes a Job", (WORKLOADS, AGENTS), changed(job, {"metadata": {"name": "x"}}), INSTALLER)
 
     # Run 2: its component is in the tree on that day only, and the guards know it before.
-    of_the_run = every(guards.AGENT_JOBS[1])
+    of_the_run = guards.objects(read, guards.AGENT_JOBS[1:])
     recovery = of_the_run[-1]
     pod = pod_from(recovery["spec"]["template"], AGENT, "recovery-x")
     m.create("the installer makes the Job of run 2", (WORKLOADS, AGENTS), recovery, INSTALLER)
@@ -996,7 +1011,7 @@ def agent_cases(m, trees, last):
             "the way to pods": [{**rule, "to": [peer, {"podSelector": {}}]}],
             "another port": [{**rule, "ports": [{**port, "port": port["port"] + 1}]}], "every port": [{"to": [peer]}],
             "a range of ports": [{**rule, "ports": [{**port, "endPort": port["port"] + 1}]}],
-            "a second port": [{**rule, "ports": [port, {**port, "port": 22}]}],
+            "a second port": [{**rule, "ports": [port, {**port, "port": 22}]}], "a port by name": [{**rule, "ports": [{**port, "port": "https"}]}],
             "another protocol": [{**rule, "ports": [{**port, "protocol": "UDP"}]}]}.items():
         m.patch(f"the installer writes {title} into the agent's policy for Proxmox", AGENTS, proxmox, {"spec": {"egress": egress}}, INSTALLER)
     # What one policy opens stays open, whichever it is and whatever the others say.
@@ -1006,6 +1021,9 @@ def agent_cases(m, trees, last):
             for title, more in {"every way": [{}], "the way to Proxmox": [rule], "the way to every address": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]}]}.items():
                 m.patch(f"the installer writes {title} into {name}", AGENTS, policy, {"spec": {"egress": [*own, *more]}}, INSTALLER)
         m.patch(f"the installer applies {name} again", None, policy, {"metadata": {"labels": {"x": "y"}}, "spec": policy["spec"]}, INSTALLER)
+    planes = made["NetworkPolicy", AGENT, "relay-vm-agent-egress-kubernetes-api"]
+    m.patch("the installer writes the control planes in another order", AGENTS, planes, {"spec": {"egress": [
+        {**way, "to": way["to"][::-1]} for way in planes["spec"]["egress"]]}}, INSTALLER)
     entry = made["NetworkPolicy", AGENT, "relay-vm-agent-ingress-hub"]
     (way_in,) = entry["spec"]["ingress"]
     (hub,) = way_in["from"]
@@ -1020,7 +1038,9 @@ def agent_cases(m, trees, last):
     m.create("the installer brings another network policy", AGENTS, obj("NetworkPolicy", AGENT, "x", NETWORK, spec=proxmox["spec"]), INSTALLER)
     m.patch("the installer changes the policy of its own way out", AGENTS, found["NetworkPolicy", "relay-vm-agent-edge"],
             {"spec": {"egress": [{}]}}, INSTALLER)
-    m.patch("the installer publishes the agent on a node's address", AGENTS, made["Service", AGENT, AGENT], {"spec": {"type": "NodePort"}}, INSTALLER)
+    for title, spec in (("publishes the agent on a node's address", {"type": "NodePort"}),
+                        ("leads the agent's Service to its own pod", {"selector": {"app.kubernetes.io/name": guards.INSTALL_JOB}})):
+        m.patch(f"the installer {title}", AGENTS, made["Service", AGENT, AGENT], {"spec": spec}, INSTALLER)
     server = made["Certificate", AGENT, "relay-vm-agent-fleet-tls"]
     client, = every("kubernetes/components/relay-vm-sites/client-certificate.yaml")
     m.create("Flux brings the hub's certificate as a client of the agent", None, labelled(client, "apps"), KUSTOMIZE)

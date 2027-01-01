@@ -6,21 +6,22 @@
 # namespaces, which Kubernetes cannot tie to a name. So each object that it may write is named here:
 #
 #   agent       in relay-vm-agent: one writer for each object, by name; the agent's pod, the installer's and that of run 2, each
-#               with the account of its own name and with the containers, commands and mounts that are known; the Secrets in the
-#               agent's pod alone, and the token of an account in the one volume that is known for it; the label that the network
-#               policies select by on nothing else; the agent's ways out, each to the addresses and the port that are known, and
-#               its one way in, from the hub's namespace.
+#               with the account of its own name and with the containers, images, commands and mounts that are known; each of its
+#               volumes from the ConfigMap, the Secret or the token that is known for it; the label that the network policies
+#               select by on nothing else; the agent's ways out, each to the addresses and the port that are known, and its one
+#               way in, from the hub's namespace.
 #   installer   in the cluster: the namespace keeps its level `restricted`, whoever writes it. The installer makes no namespace
 #               but one that is named and labelled as a control namespace, in it no binding but the agent's, and no right but the
 #               agent's to read the cluster's id.
 #   hub         in the hub's namespace: the installer writes the ConfigMap of the site, and neither another one nor a certificate.
 #
-# What is in the agent's configuration and in the CAs it trusts is the installer's. Its image is pinned, signed, and of the same
-# release as the agent.
+# What the installer writes into its own ConfigMaps (the agent's configuration, the CAs it trusts, the request for an approval, the
+# state of the installation) and into the rest of the agent's pod and account is the installer's. Its image is pinned, signed, and
+# of the same release as the agent.
 #
 # THE THREE WARN FOR NOW, and refuse nothing: their bindings say `Warn` and `Audit`. They get `Deny` after the objects that the
 # measurement asks about were compared with those that the installer of the release renders by itself, and before the unit
-# relay-agent-runtime is switched on (scripts/tests/test_relay_agent_guards.py, `TheAgent`, holds both).
+# relay-agent-runtime is switched on. Until then scripts/tests/test_relay_agent_guards.py holds both as they are.
 #
 # THE BLOCK between BEGIN and END is generated (scripts/relay_agent_site.py render): the pods of the two Jobs from their manifests,
 # the agent's from scripts/relay_agent_guards.py, which scripts/relay_agent_chart_contract.py compares with the Relay release, and
@@ -71,7 +72,38 @@ spec:
           'relay-vm-agent-install': ['recovery-generation', 'site-input', 'installer'],
           'relay-vm-agent-recovery': ['recovery']
         }
-    # What each runs, and where it mounts what. A number in `args` is the policy's epoch: any.
+    # What each volume of such a pod shows, a projected one part by part. A name is a pattern.
+    - name: sources
+      expression: >-
+        {
+          'relay-vm-agent': [
+            'config configMap relay-vm-agent-config-[a-z0-9]{10}',
+            'enrollment-token secret relay-vm-agent-enrollment-token',
+            'fleet-policy configMap relay-vm-agent-fleet-policy',
+            'fleet-tls secret relay-vm-agent-fleet-tls',
+            'hub-client-ca configMap relay-vm-agent-hub-client-ca',
+            'installation-key secret relay-vm-agent-installation-key-[0-9a-f]{12}',
+            'kubernetes serviceAccountToken, configMap kube-root-ca[.]crt',
+            'liveness-key secret relay-vm-agent-liveness-key',
+            'proxmox-ca configMap relay-vm-agent-proxmox-ca',
+            'proxmox-token secret relay-vm-agent-proxmox-token',
+            'tmp emptyDir'
+          ],
+          'relay-vm-agent-install': [
+            'hub emptyDir',
+            'kubernetes serviceAccountToken, configMap kube-root-ca[.]crt, downwardAPI',
+            'scripts configMap relay-vm-agent-runtime-scripts-[a-z0-9]{10}',
+            'site emptyDir',
+            'site-input configMap relay-vm-agent-site-input-[0-9a-f]{12}',
+            'tmp emptyDir'
+          ],
+          'relay-vm-agent-recovery': [
+            'kubernetes serviceAccountToken, configMap kube-root-ca[.]crt',
+            'scripts configMap relay-vm-agent-recovery-scripts-[a-z0-9]{10}'
+          ]
+        }
+    # What each container runs, and where it mounts what. A number in `args` is the policy's epoch: any. The agent's image is
+    # held in guards.yaml alone, where that of the release before may come back.
     - name: shapes
       expression: >-
         {
@@ -93,6 +125,7 @@ spec:
             ]
           },
           'recovery-generation': {
+            'image': ['registry.invalid/relay-vm-agent-install:unset'],
             'command': ['sh', '-euc'],
             'args': ['exec kubectl --namespace relay get configmap relay-recovery-generation --output json >/hub/configmap.json'],
             'mounts': [
@@ -101,6 +134,7 @@ spec:
             ]
           },
           'site-input': {
+            'image': ['mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170'],
             'command': ['python3', '-u', '-B', '/scripts/relay_agent_runtime_input.py'],
             'args': ['/reviewed/site.json', '/hub/configmap.json', '/site/site.json'],
             'mounts': [
@@ -111,6 +145,7 @@ spec:
             ]
           },
           'installer': {
+            'image': ['registry.invalid/relay-vm-agent-install:unset'],
             'command': ['node', 'dist/scripts/vm-agent-install.js'],
             'args': ['run', '/etc/relay-vm-agent-install/site.json', ''],
             'mounts': [
@@ -120,6 +155,7 @@ spec:
             ]
           },
           'recovery': {
+            'image': ['mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170'],
             'command': ['python3', '-u', '-B', '/scripts/relay_agent_recovery.py'],
             'args': [],
             'mounts': [
@@ -171,12 +207,15 @@ spec:
       expression: "has(variables.pod.serviceAccountName) ? variables.pod.serviceAccountName : 'default'"
     - name: containers
       expression: "(has(variables.pod.initContainers) ? variables.pod.initContainers : []) + variables.pod.containers"
-    - name: secrets
+    # A volume has one source, and so has each part of a projected one. What is `?` here is a driver, a claim or a file of the node.
+    - name: volumes
       expression: >-
-        (has(variables.pod.volumes) ? variables.pod.volumes : []).map(v,
-          (has(v.secret) ? [has(v.secret.secretName) ? v.secret.secretName : '?'] : []) +
-          (has(v.projected) && has(v.projected.sources) ?
-            v.projected.sources.filter(s, has(s.secret)).map(s, has(s.secret.name) ? s.secret.name : '?') : []))
+        (has(variables.pod.volumes) ? variables.pod.volumes : []).map(v, v.name + ' ' +
+          (has(v.projected) ? dyn(v.projected.sources) : dyn([v])).map(s,
+            has(s.configMap) ? 'configMap ' + s.configMap.name :
+            has(s.secret) ? 'secret ' + (has(s.secret.secretName) ? s.secret.secretName : s.secret.name) :
+            has(s.emptyDir) ? 'emptyDir' : has(s.downwardAPI) ? 'downwardAPI' :
+            has(s.serviceAccountToken) ? 'serviceAccountToken' : '?').join(', '))
   validations:
     - expression: >-
         variables.same || variables.what in ['pods', 'replicasets'] ||
@@ -222,10 +261,12 @@ spec:
         !variables.runs || variables.same || (variables.account in variables.order &&
         variables.containers.map(c, c.name) == variables.order[variables.account] &&
         variables.containers.all(c,
+          (!('image' in variables.shapes[c.name]) || [c.image] == variables.shapes[c.name].image) &&
           (has(c.command) ? c.command : []) == variables.shapes[c.name].command &&
           (has(c.args) ? c.args : []).map(a, a.matches('^[0-9]+$') ? '' : a) == variables.shapes[c.name].args &&
-          (has(c.volumeMounts) ? c.volumeMounts : []).all(m, m.name + ' ' + m.mountPath in variables.shapes[c.name].mounts)))
-      message: "Not the known containers of this pod, with their commands and mounts."
+          (has(c.volumeMounts) ? c.volumeMounts : []).all(m, m.name + ' ' + m.mountPath in variables.shapes[c.name].mounts &&
+            !has(m.subPath) && !has(m.subPathExpr))))
+      message: "Not the known containers of this pod, with their images, commands and mounts."
     - expression: >-
         !variables.runs || variables.same || variables.containers.all(c,
           !has(c.env) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.workingDir) && !has(c.livenessProbe) &&
@@ -233,18 +274,12 @@ spec:
       message: "No variable, hook or probe of its own: each can run something else in a pod that holds a credential."
     - expression: >-
         !variables.runs || variables.same || (has(variables.pod.automountServiceAccountToken) &&
-        !variables.pod.automountServiceAccountToken &&
-        variables.secrets.all(names, names.all(n, variables.account == 'relay-vm-agent' &&
-          (n.matches('^relay-vm-agent-installation-key-[0-9a-f]{12}$') || n in ['relay-vm-agent-proxmox-token',
-            'relay-vm-agent-liveness-key', 'relay-vm-agent-enrollment-token', 'relay-vm-agent-fleet-tls']))))
-      message: "Only the agent's own pod mounts a Secret here, and no container gets a token that it does not name."
-    # A volume has one source, and so has each part of a projected one. What is not here is a driver, a claim or a file of the node.
+        !variables.pod.automountServiceAccountToken)
+      message: "No container here gets a token that it does not name."
     - expression: >-
-        !variables.runs || variables.same || !has(variables.pod.volumes) || variables.pod.volumes.all(v,
-          has(v.secret) || has(v.configMap) || has(v.emptyDir) || (has(v.projected) && has(v.projected.sources) &&
-            v.projected.sources.all(s, has(s.secret) || has(s.configMap) || has(s.downwardAPI) ||
-              (has(s.serviceAccountToken) && v.name == 'kubernetes'))))
-      message: "A volume here is a Secret, a ConfigMap or an empty directory, and a token is in the volume `kubernetes` alone."
+        !variables.runs || variables.same || (variables.account in variables.sources &&
+        variables.volumes.all(v, variables.sources[variables.account].exists(known, v.matches('^' + known + '$'))))
+      message: "Each volume here shows the ConfigMap, the Secret or the token that is known for it, by kind and name."
     # A policy of the installer opens nothing for the installer itself, which has no way to Proxmox.
     - expression: >-
         variables.what != 'networkpolicies' || !variables.installer || (has(object.spec.podSelector.matchLabels) &&
@@ -267,8 +302,9 @@ spec:
       message: "One network policy lets somebody in: pods of the hub's namespace, by their label, to the agent's two listeners."
     - expression: >-
         variables.what != 'services' || variables.same || ((!has(object.spec.type) || object.spec.type == 'ClusterIP') &&
-        !has(object.spec.externalIPs))
-      message: "The agent is reached inside the cluster only."
+        !has(object.spec.externalIPs) && has(object.spec.selector) &&
+        object.spec.selector == {'app.kubernetes.io/name': 'relay-vm-agent'})
+      message: "The one Service here leads to the agent's pod, and from inside the cluster only."
     - expression: >-
         variables.what != 'certificates' || variables.same || (
         object.spec.secretName == 'relay-vm-agent-fleet-tls' && object.spec.usages == ['server auth'] &&
