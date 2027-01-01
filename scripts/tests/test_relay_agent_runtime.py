@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Offline tests of the wiring between the live Relay hub and the VM agent (relay issue 1051; docs/runbooks/relay-agent-runtime.md):
-scripts/relay_agent_runtime.py and what it writes, the hub's components, the agent's tree, the small program that runs in
+scripts/relay_agent_runtime.py and what it writes, the hub's components, the agent's tree, the two small programs that run in
 the cluster, and the order of the switches. No cluster, no hub, no Proxmox, no network.
 
 The comparison with Relay's chart is test_relay_agent_chart_contract.py; the render with the real kustomize is
@@ -26,8 +26,10 @@ from unittest import mock
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "kubernetes/apps/relay-agent-runtime"), str(ROOT / "scripts/tests")]
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "kubernetes/apps/relay-agent-runtime"), str(ROOT / "scripts/tests"),
+                str(ROOT / "kubernetes/apps/relay-agent-runtime/recovery")]
 import relay_agent_pairing as pairing  # noqa: E402
+import relay_agent_recovery as recovery  # noqa: E402
 import relay_agent_runtime as tool  # noqa: E402
 import relay_agent_runtime_input as completing  # noqa: E402
 import relay_agent_unset as unset  # noqa: E402
@@ -1702,6 +1704,237 @@ class CompletingTheInput(unittest.TestCase):
         replaced = [path for row in yaml.safe_load((ROOT / tool.RUNTIME / "kustomization.yaml").read_text(encoding="utf-8"))["replacements"]
                     if row["source"]["fieldPath"] == "data.installer_image" for target in row["targets"] for path in target["fieldPaths"]]
         self.assertEqual({re.search(r"name=([a-z-]+)", path)[1] for path in replaced}, set(holders))
+
+
+class RunTwo(unittest.TestCase):
+    """recovery/relay_agent_recovery.py: the one deletion of the agent's pod, against an API that is made up here."""
+
+    SENT, DONE = "destroy_sent", "operation_result"
+    NO_LINE = {"event": "recovery", "result": "no line", "deleted": False, "reason": "the line destroy_sent did not come in time"}
+
+    class Log:
+        """The answer to a request: a body, or lines. An exception among the lines is raised where it stands."""
+
+        def __init__(self, *lines, body=b""):
+            self.lines, self.body = list(lines), body
+
+        def read(self):
+            return self.body
+
+        def readline(self, most):
+            line = self.lines.pop(0) if self.lines else b""
+            if isinstance(line, BaseException) or (isinstance(line, type) and issubclass(line, BaseException)):
+                raise line
+            return line[:most]
+
+    @staticmethod
+    def line(event, operation="op-1", **more):
+        return json.dumps({"ts": "2026-12-29T01:00:00.000Z", "event": event, "operationId": operation, **more}).encode() + b"\n"
+
+    @staticmethod
+    def pod(name="relay-vm-agent-aaaaa", uid="u-1", phase="Running", **more):
+        return {"metadata": {"name": name, "uid": uid, **more}, "status": {"phase": phase}}
+
+    def run_it(self, follow, now=(), pods=None, delete=202, limit=30, first=()):
+        """FOLLOW: the lines of each opened log, in their order. NOW: the lines that a read of the whole log finds. FIRST: what the first of
+        these reads get instead, each a status or an exception. -> (exit, what it printed, the requests). `self.printed` is what it had
+        printed when the deletion was asked for."""
+        asked, seconds, follow, first = [], iter(range(10 ** 6)), [list(lines) for lines in follow], list(first)
+        pods = [self.pod()] if pods is None else pods
+
+        def api(method, path, body=None):
+            asked.append((method, path, body))
+            if method == "DELETE":
+                self.printed = [json.loads(row) for row in out.getvalue().splitlines()]
+                if isinstance(delete, BaseException):
+                    raise delete
+                return delete, self.Log()
+            if "/log?" not in path:
+                return 200, self.Log(body=json.dumps({"items": pods}).encode())
+            if path.endswith("&follow=true"):
+                return 200, self.Log(*(follow.pop(0) if follow else ()))
+            if first:
+                answer = first.pop(0)
+                if isinstance(answer, BaseException):
+                    raise answer
+                return answer, self.Log()
+            return (200, self.Log(*now)) if now is not None else (404, self.Log())
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = recovery.main({}, api, limit=limit, clock=lambda: next(seconds), sleep=lambda _: None)
+        return code, [json.loads(row) for row in out.getvalue().splitlines()], asked
+
+    def deletions(self, asked):
+        return [row for row in asked if row[0] == "DELETE"]
+
+    def test_the_pod_goes_once_at_the_line_and_by_its_uid(self):
+        code, said, asked = self.run_it([[b"no json\n", b'["a"]\n', self.line("started"), self.line(self.SENT), self.line("later")]],
+                                        now=[self.line(self.SENT)])
+        self.assertEqual((code, said), (0, [
+            {"event": "following", "pod": "relay-vm-agent-aaaaa", "uid": "u-1"},
+            {"event": "deleting", "pod": "relay-vm-agent-aaaaa", "uid": "u-1", "operation": "op-1"},
+            {"event": "recovery", "pod": "relay-vm-agent-aaaaa", "uid": "u-1", "operation": "op-1", "result": "hit", "deleted": True, "whole_log": True}]))
+        self.assertEqual(self.printed, said[:2], "a Job that is stopped after the request has said for which delete it was")
+        self.assertEqual(self.deletions(asked), [("DELETE", "/api/v1/namespaces/relay-vm-agent/pods/relay-vm-agent-aaaaa", {
+            "apiVersion": "v1", "kind": "DeleteOptions", "gracePeriodSeconds": 1, "preconditions": {"uid": "u-1"}})])
+
+    def test_an_evidence_that_was_there_first_keeps_the_pod(self):
+        code, said, asked = self.run_it([[self.line(self.SENT)]], now=[self.line(self.SENT), self.line(self.DONE, outcome="done")])
+        self.assertEqual((code, said[-1]["result"], said[-1]["deleted"], self.deletions(asked)), (0, "missed", False, []))
+        # One of another operation is none of this one.
+        code, said, asked = self.run_it([[self.line(self.SENT)]], now=[self.line(self.DONE, "op-0"), self.line(self.SENT)])
+        self.assertEqual((said[-1]["result"], len(self.deletions(asked))), ("hit", 1))
+        # A log that is not there any more: the pod has gone by itself.
+        code, said, asked = self.run_it([[self.line(self.SENT)]], now=None)
+        self.assertEqual((said[-1]["result"], self.deletions(asked)), ("missed", []))
+        self.assertEqual([row["event"] for row in said], ["following", "recovery"], "nothing is said to be deleted")
+
+    def test_a_log_that_cannot_be_read_is_no_evidence(self):
+        """It is asked for again. When it stays like that the Job ends with the fault, and deletes nothing."""
+        sent, done = self.line(self.SENT), self.line(self.DONE)
+        for answer in (429, 500, 400, TimeoutError(), ConnectionResetError(), recovery.http.client.BadStatusLine("")):
+            with self.subTest(answer=repr(answer)):
+                code, said, asked = self.run_it([[sent]], now=[sent], first=[answer] * recovery.TRIES)
+                self.assertEqual((code, said[-1]["event"], self.deletions(asked)), (2, "refused", []), said)
+                self.assertIn(f"HTTP {answer}" if isinstance(answer, int) else "no answer", said[-1]["reason"])
+                self.assertEqual(sum("/log?" in path and "&follow=" not in path for _, path, _ in asked), recovery.TRIES)
+                code, said, asked = self.run_it([[sent]], now=[sent], first=[answer])
+                self.assertEqual((code, said[-1]["result"], len(self.deletions(asked))), (0, "hit", 1), said)
+        # What the next read finds counts, and a log that breaks off has no end.
+        code, said, asked = self.run_it([[sent]], now=[sent, done], first=[500])
+        self.assertEqual((code, said[-1]["result"], self.deletions(asked)), (0, "missed", []))
+        code, said, asked = self.run_it([[sent]], now=[sent, ConnectionResetError()])
+        self.assertEqual((code, said[-1]["event"], self.deletions(asked)), (2, "refused", []))
+
+    def test_an_evidence_that_still_came_is_said(self):
+        _, said, asked = self.run_it([[self.line(self.SENT), self.line(self.DONE)]], now=[self.line(self.SENT)])
+        self.assertEqual((said[-1]["result"], said[-1]["deleted"], len(self.deletions(asked))), ("missed", True, 1))
+
+    def test_a_log_that_breaks_off_after_the_deletion_is_said(self):
+        for broken in (ConnectionResetError(), TimeoutError()):
+            _, said, asked = self.run_it([[self.line(self.SENT), broken]], now=[self.line(self.SENT)])
+            self.assertEqual((said[-1]["result"], said[-1]["whole_log"], len(self.deletions(asked))), ("hit", False, 1))
+
+    def test_a_pod_that_another_took_away_is_a_miss(self):
+        for status in (404, 409):
+            code, said, asked = self.run_it([[self.line(self.SENT)]], delete=status)
+            self.assertEqual((code, said[-1]["result"], said[-1]["deleted"], len(self.deletions(asked))), (0, "missed", False, 1))
+
+    def test_nothing_is_sent_a_second_time(self):
+        """Neither after an answer that never came, nor after one that is no deletion, nor at the next line."""
+        twice = [[self.line(self.SENT), self.line(self.SENT, "op-2")], [self.line(self.SENT, "op-3")]]
+        for delete, code in ((202, 0), (500, 2), (TimeoutError(), 2), (ConnectionResetError(), 2), (recovery.Refusal("x"), 2)):
+            got, said, asked = self.run_it(twice, delete=delete)
+            self.assertEqual((got, len(self.deletions(asked))), (code, 1), said)
+            self.assertEqual(said[-1]["event"], "refused" if code else "recovery")
+
+    def test_a_quiet_or_a_broken_log_is_opened_again(self):
+        code, said, asked = self.run_it([[self.line("started"), TimeoutError()], [ConnectionResetError()], [], [self.line(self.SENT)]])
+        self.assertEqual((code, said[-1]["result"]), (0, "hit"))
+        self.assertEqual([row["event"] for row in said], ["following", "deleting", "recovery"], "the same pod is said once")
+        logs = {path for _, path, _ in asked if path.endswith("&follow=true")}
+        self.assertEqual(len(logs), 1, "each from the same second on, so no line is lost between two")
+        self.assertRegex(logs.pop(), r"/log\?container=agent&sinceTime=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ&follow=true$")
+
+    def test_only_the_one_running_pod_is_followed(self):
+        """Never one that is on its way out, and never one of two."""
+        for pods in ([], [self.pod(phase="Pending")], [self.pod(deletionTimestamp="x")], [self.pod(), self.pod("b", "u-2")]):
+            code, said, asked = self.run_it([[self.line(self.SENT)]], pods=pods)
+            self.assertEqual((code, said, self.deletions(asked)), (0, [self.NO_LINE], []))
+        _, said, _ = self.run_it([[self.line(self.SENT)]], pods=[self.pod(deletionTimestamp="x"), self.pod("b", "u-2")])
+        self.assertEqual((said[-1]["pod"], said[-1]["uid"]), ("b", "u-2"))
+
+    def test_without_the_line_it_ends_by_itself(self):
+        code, said, asked = self.run_it([[self.line(self.DONE), self.line("destroy_refused")] for _ in range(99)])
+        self.assertEqual((code, said[-1], self.deletions(asked)), (0, self.NO_LINE, []))
+        # One log with no end, and no line of an operation in it.
+        code, said, _ = self.run_it([[b"x\n"] * 1000])
+        self.assertEqual((code, said[-1]), (0, self.NO_LINE))
+
+    def test_a_delete_that_is_sent_without_the_line_keeps_the_pod_and_is_not_denied(self):
+        """An agent that ended between its declaration and the delete: the next one sends the delete, writes no `destroy_sent`, and logs its
+        evidence. The Job deletes neither pod, and its record does not say that no delete was sent."""
+        code, said, asked = self.run_it([[self.line("destroy_declared"), ConnectionResetError()], [self.line(self.DONE, outcome="destroyed")]])
+        self.assertEqual((code, said[-1], self.deletions(asked)), (0, self.NO_LINE, []))
+
+    def test_nothing_of_the_log_and_of_an_answer_is_repeated(self):
+        for operation in ("CANARY CANARY", "x" * 97, 7, None, "a\nCANARY"):
+            code, said, asked = self.run_it([[self.line(self.SENT, operation, note="CANARY")]])
+            self.assertEqual((code, said[-1]["result"], self.deletions(asked)), (0, "no line", []))
+            self.assertNotIn("CANARY", json.dumps(said))
+        for error in (ValueError("CANARY"), KeyError("CANARY"), PermissionError("CANARY")):
+            code, said, asked = self.run_it([[error]])
+            self.assertNotIn("CANARY", json.dumps(said))
+            self.assertEqual(self.deletions(asked), [])
+
+    def test_a_right_that_is_missing_ends_it(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(recovery.http.client, "HTTPSConnection") as connection, \
+                mock.patch.object(recovery.ssl, "create_default_context") as context:
+            pathlib.Path(directory, "token").write_text("TOKEN\n", encoding="utf-8")
+            api = recovery.Api("192.0.2.1", "443", directory)
+            for status in (401, 403):
+                connection.return_value.getresponse.return_value.status = status
+                with self.assertRaises(recovery.Refusal) as error:
+                    api("DELETE", "/x", {"a": 1})
+                self.assertNotIn("TOKEN", str(error.exception))
+            connection.return_value.getresponse.return_value.status = 200
+            self.assertEqual(api("GET", "/x")[0], 200)
+            context.assert_called_with(cafile=os.path.join(directory, "ca.crt"))
+            self.assertEqual(connection.call_args.kwargs["timeout"], recovery.QUIET)
+            (method, path), sent = connection.return_value.request.call_args_list[0]
+            self.assertEqual((method, path, sent), ("DELETE", "/x", {"body": b'{"a": 1}', "headers": {
+                "Authorization": "Bearer TOKEN", "Content-Type": "application/json"}}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(recovery.main({}), 2)
+        self.assertEqual(json.loads(out.getvalue()), {"event": "refused", "reason": "there is no address of the API"})
+
+
+class TheJobOfRunTwo(unittest.TestCase):
+    """recovery/recovery.yaml: what the program may do, and that nothing starts it but the one line."""
+
+    REL = f"{RECOVERY}/recovery.yaml"
+
+    def test_it_is_a_component_that_only_the_agents_overlay_can_take(self):
+        made_here = yaml.safe_load((ROOT / RECOVERY / "kustomization.yaml").read_text(encoding="utf-8"))
+        self.assertEqual((made_here["kind"], made_here["resources"]), ("Component", ["recovery.yaml"]))
+        overlay = (ROOT / tool.AGENT_OVERLAY).read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(r"(?m)^(?:# )?components: \[recovery\]$", overlay)), 1)
+        off, on = tool.recovery(overlay, False), tool.recovery(overlay, True)
+        self.assertEqual((yaml.safe_load(off).get("components"), yaml.safe_load(on)["components"]), (None, ["recovery"]))
+        self.assertEqual(tool.recovery(on, False), off)
+
+    def test_it_lists_and_deletes_pods_of_one_namespace_and_reads_their_logs(self):
+        role, binding = of(self.REL, "Role"), of(self.REL, "RoleBinding")
+        self.assertEqual(role["rules"], [{"apiGroups": [""], "resources": ["pods"], "verbs": ["list", "delete"]},
+                                         {"apiGroups": [""], "resources": ["pods/log"], "verbs": ["get"]}])
+        name = {"name": "relay-vm-agent-recovery", "namespace": recovery.NAMESPACE}
+        self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": role["metadata"]["name"]})
+        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", **name}])
+        for document in docs(self.REL):
+            self.assertEqual({key: document["metadata"][key] for key in name}, name)
+        self.assertEqual([document["kind"] for document in docs(self.REL)], ["ServiceAccount", "Role", "RoleBinding", "CiliumNetworkPolicy", "Job"])
+
+    def test_its_pod_runs_once_and_reaches_the_api_alone(self):
+        job, policy = of(self.REL, "Job"), of(self.REL, "CiliumNetworkPolicy")["spec"]
+        spec, pod = job["spec"], job["spec"]["template"]["spec"]
+        self.assertEqual((spec["backoffLimit"], pod["restartPolicy"]), (0, "Never"))
+        self.assertNotIn("ttlSecondsAfterFinished", spec, "Flux would make it again")
+        self.assertEqual(spec["activeDeadlineSeconds"], recovery.LIMIT + 300)
+        (container,), volumes = pod["containers"], {v["name"]: v for v in pod["volumes"]}
+        self.assertEqual({m["name"]: m["mountPath"] for m in container["volumeMounts"]}, {"kubernetes": recovery.IDENTITY, "scripts": "/scripts"})
+        self.assertEqual(set(volumes), {"kubernetes", "scripts"})
+        self.assertNotIn('"secret', json.dumps(pod))
+        self.assertEqual(container["command"][-1], "/scripts/" + pathlib.Path(recovery.__file__).name)
+        labels = spec["template"]["metadata"]["labels"]
+        self.assertNotEqual(labels["app.kubernetes.io/name"], recovery.NAME, "it would find its own pod")
+        self.assertEqual(policy, {"endpointSelector": {"matchLabels": {"app.kubernetes.io/name": labels["app.kubernetes.io/name"]}}, "egress": [
+            {"toEntities": ["kube-apiserver"], "toPorts": [{"ports": [{"port": "443", "protocol": "TCP"}, {"port": "6443", "protocol": "TCP"}]}]}]})
+
+    def test_what_it_follows_is_the_agent(self):
+        import relay_agent_guards as guards
+        self.assertEqual((recovery.NAMESPACE, recovery.NAME, recovery.CONTAINER), tuple(guards.AGENT[key] for key in ("namespace", "name", "container")))
 
 
 class TheHubsPatch(unittest.TestCase):
