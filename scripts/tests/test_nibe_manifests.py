@@ -394,7 +394,9 @@ def realm_nibe_elsewhere(root=KEYCLOAK):
     """The files under `root` (apps/keycloak) that name realm-nibe.json, hold realm nibe's client-secret placeholder or
     declare realm nibe, other than realm-nibe.json itself and the keycloak-realms generator of kustomization.yaml:
     another generator, a ConfigMap, a patch, a copy. A YAML or JSON file is also read parsed: its comments do not
-    count, and a mapping `realm: nibe` at any depth does, whatever the file's name or form."""
+    count, and a mapping `realm: nibe` at any depth does, whatever the file's name or form. It finds realm nibe
+    declared elsewhere by mistake, in these forms; a realm written in any other form (encoded, or split across keys)
+    is outside what it reads, and review holds that."""
     found = []
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
         if path == root / "realm-nibe.json":
@@ -2167,8 +2169,9 @@ def runbook_tokens(text):
       to the end of the text;
     - ("marker", its id) for <!-- procedure: ID --> outside a block;
     - ("heading", None) for an ATX heading outside a block, which ends a marker's reach;
-    - ("indented", the line) for any other line indented four spaces or a tab: an indented code block's, or a list
-      item's continuation."""
+    - ("indented", its lines) for any other line indented four spaces or a tab (an indented code block's, or a list
+      item's continuation), with each line after it that a trailing backslash continues, however indented, up to a
+      blank line, a fence, a heading or a marker."""
     lines, tokens, i = text.split("\n"), [], 0
     while i < len(lines):
         m = FENCE_OPEN.match(lines[i])
@@ -2182,7 +2185,13 @@ def runbook_tokens(text):
         if HEADING.match(lines[i]):
             tokens.append(("heading", None, i, i))
         elif INDENTED.match(lines[i]):
-            tokens.append(("indented", lines[i], i, i))
+            j = i
+            while (lines[j].endswith("\\") and j + 1 < len(lines) and lines[j + 1].strip()
+                   and not (FENCE_OPEN.match(lines[j + 1]) or HEADING.match(lines[j + 1])
+                            or PROCEDURE_MARKER.search(lines[j + 1]))):
+                j += 1
+            tokens.append(("indented", lines[i:j + 1], i, j))
+            i = j
         i += 1
     return tokens
 
@@ -2191,7 +2200,8 @@ def runbook_procedures(text):
     """({procedure id, None outside every procedure, or "(indented)": the command lines}, [the markers' ids in text
     order]) of the runbook `text`. A marker holds the blocks after it up to the next marker or heading. In each line of
     a block, continuations are joined, comments dropped and each run of whitespace is one space. Indented lines
-    outside the blocks are never a procedure's."""
+    outside the blocks are never a procedure's: their continuations are joined, and each run of whitespace is one
+    space (a comment is kept: it is read as well)."""
     blocks, markers, current = {}, [], None
     for kind, value, _, _ in runbook_tokens(text):
         if kind == "marker":
@@ -2200,7 +2210,7 @@ def runbook_procedures(text):
         elif kind == "heading":
             current = None
         elif kind == "indented":
-            blocks.setdefault("(indented)", []).append(" ".join(value.split()))
+            blocks.setdefault("(indented)", []).append(" ".join("\n".join(value).replace("\\\n", " ").split()))
         else:
             body = "\n".join(value).replace("\\\n", " ")
             blocks.setdefault(current, []).extend(
@@ -2235,6 +2245,17 @@ def restore_seconds():
     """How long the runbook waits for a restore to end: Velero's fsBackupTimeout, the time it gives a filesystem
     restore."""
     return go_seconds(one(VELERO, "HelmRelease", "velero")["spec"]["values"]["configuration"]["fsBackupTimeout"])
+
+
+def nibe_schedules():
+    """The Velero schedules whose backups hold namespace nibe whole, by the name the chart gives each (velero-KEY, the
+    release's name and the schedule's key): enabled, every namespace or nibe included, no excluded pattern that
+    matches nibe, no list of kinds, and the volumes by filesystem backup. The restore takes a backup of these only."""
+    schedules = one(VELERO, "HelmRelease", "velero")["spec"]["values"]["schedules"]
+    return [f"velero-{key}" for key, s in schedules.items() if not s.get("disabled")
+            and {"*", "nibe"} & set(s["template"].get("includedNamespaces") or [])
+            and not [p for p in s["template"].get("excludedNamespaces") or [] if fnmatch.fnmatchcase("nibe", p)]
+            and not s["template"].get("includedResources") and s["template"].get("defaultVolumesToFsBackup") is True]
 
 
 def nibe_bindings():
