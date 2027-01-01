@@ -5,7 +5,8 @@ tmux connector identity and user service. It is opt-in and is not included by th
 worker/site playbooks or the daily fleet converge. It does not enroll a host,
 rewrite its identity/token/service settings, approve access, enable ACP launches
 or start an agent. Relay's R0 rollout remains incomplete until the actual worker
-inventory, logout/reboot and fresh hub heartbeat checks pass.
+inventory, logout/reboot and fresh hub heartbeat checks pass. For the operator VM it also makes
+the account that the connector runs in ([below](#the-operator-vm)).
 
 On a host the program is `/opt/relay/connector/<sha>/relay-connector`. `<sha>` is the whole SHA-256 of that file, all 64
 characters as `sha256sum` prints them, and the role names the directory in the same way. (The 16 characters in a state
@@ -510,12 +511,13 @@ pinned release in the forge. A connected host shares the tmux sessions of the ac
    It prints the unit `relay-connector-<UUID>.service`, the state file and "Boot persistence verified". The UUID is the
    installation id. The credential stays in the state file (0600) and is never printed.
 5. **Approve**, as a Relay administrator, at `https://relay.chifor.me/#/fleet?selected=host:<UUID>` (the connector prints
-   the same page without the host). Compare the installation id, the account and the sockets with step 4, then "Approve
-   host…" and "Approve host". A request expires after 24 hours; the connector then asks again by itself, for 7 days,
-   with the same installation id. When its journal says "No approval in 7 days", a restart of the unit
-   (`systemctl --user restart relay-connector-<UUID>.service`) asks again. The requests of dev-worker-5 and -6 were approved
-   without the browser, with `approve-host` ([relay.md](relay.md#operator-automation-identity-just-in-time-admin-2026-11-16),
-   "Approving a host an owner decision names"), under a decision for these two names alone.
+   the same page without the host). Compare the installation id with the one of step 4, and the account and the sockets with
+   the `service` block of the state file (the second command of step 6), then "Approve host…" and "Approve host". A request
+   expires after 24 hours; the connector then asks again by itself, for 7 days, with the same installation id. When its
+   journal says "No approval in 7 days", a restart of the unit (`systemctl --user restart relay-connector-<UUID>.service`)
+   asks again. The requests of dev-worker-5 and -6 were approved without the browser, with `approve-host`
+   ([relay.md](relay.md#operator-automation-identity-just-in-time-admin-2026-11-16), "Approving a host an owner decision
+   names"), under a decision for these two names alone.
 6. **Check**, as the execution user:
 
    ```sh
@@ -537,6 +539,63 @@ execution user, stops and removes the unit and keeps the identity. After step 7,
 would install the unit again. In Relay, "Block…" refuses a request that waits, and "Revoke…" cuts an approved host off;
 "Unblock host" there makes a new request of the same identity. A new identity starts with the state directory removed.
 
+### The operator VM
+
+The connector of `dev-operator` runs in a Linux account of its own, `relay-connector`, and shares the tmux sessions of the
+account on the configured sockets. The account has no tmux session, so Fleet shows the machine as connected and without
+sessions. `relay-connectors.yml` has a play for it that makes the account: no password, no login shell, no other group, a
+private home `/var/lib/relay-connector`, linger, and no entry to the interactive user's home, `/workspace` or tmux
+sockets. tmux keeps its sockets in a folder of the interactive user with mode 0700, and the play checks that folder when
+it is there.
+
+On every run, with `--check` too once the account is there, the play checks as the account that it has no such entry and
+no other group, and that no process of the account has one. With `--check` it also fails for an entry or a group that the
+next run without it takes away. A process keeps the groups it was started with, so the user manager can still have a group
+that the play has taken from the account. The play then fails and names the process. Run `systemctl restart user@<uid of
+relay-connector>.service` as root, which restarts the connector too, and then the play again. This advice comes only when
+the account's own groups are right. If the line `groups:` comes instead, somebody has changed the account by hand, and a
+person looks why. Restart nothing before that: a restart would give the connector those groups.
+
+In this order: the request with the play and the approval's entry is merged, the play, the enrolment, `approve-host`, what
+the host says is read back, and then the request with the pin.
+
+1. **The account first.** Before the enrolment, from `ansible/`: `ansible-playbook relay-connectors.yml --limit
+   dev-operator --check --diff`, then without `--check`. Without a pin the play only sets up the account, with its home, its
+   two ACL entries and linger, and the role does nothing, so it needs no binary. The first run warns that Ansible made
+   `.ansible/tmp` in the account's home; that is all right. A second run reports `changed=0`.
+2. **Then steps 1 to 4 above**, with `relay-connector` as the execution user, and without a connect code ("Allow" in step
+   3), because `approve-host` takes no request that came with one. The account has no login. Open a shell for the steps,
+   from a directory that the account may enter, and leave it with `exit`:
+
+   ```sh
+   cd /
+   sudo -H -u relay-connector env XDG_RUNTIME_DIR=/run/user/$(id -u relay-connector) bash
+   ```
+
+   The account in Relay's request is `relay-connector`. The journal of the unit is read with
+   `sudo journalctl _SYSTEMD_USER_UNIT=relay-connector-<UUID>.service`, because the account is a system account.
+3. **Approve** it with `approve-host` instead of the browser ([relay.md](relay.md#operator-automation-identity-just-in-time-admin-2026-11-16),
+   "Approving a host an owner decision names"): name `dev-operator`, account `relay-connector`, decision
+   `2027-01-01-dev-operator`. First compare the request's installation id with the one that `service install` printed. It
+   prints neither the account nor the sockets: see that the `service` block of the state file, which the second command of
+   step 6 prints, has `relay-connector` and `[""]`. `approve-host` holds the request against the same two and refuses any
+   other. The decision ends on 2027-01-06 at 00:00 UTC. Then step 6 above.
+4. **The pin** goes into `ansible/host_vars/dev-operator.yml` without `relay_connector_user`: the play names the account.
+   The same request takes the entry out of `APPROVE_DECISIONS` again.
+
+**Back out:** as above, which keeps the identity. Whoever gives the enrolment up before the pin takes the entry out of
+`APPROVE_DECISIONS` as well, in a request, even when the account stays: while it is there, `approve-host` can approve a new
+request with this name and account until 2027-01-06, also after "Revoke…". To take the account away too, in this order:
+
+1. If the host was approved, revoke it in Fleet ("Revoke…"). A request that still waits is refused there with "Block…".
+2. Take the play out of `relay-connectors.yml`, and the entry if it is still there, in one request, and wait until it is
+   merged. The tests that hold the play and the entry go with them (`test_dev_operator_role`, `test_relay_admin_call`).
+3. As root: `setfacl -n -x u:relay-connector /home/c4 /workspace` (`-n` leaves the mask as it is), `loginctl disable-linger
+   relay-connector`, `systemctl stop user@<uid of relay-connector>.service` and `userdel -r relay-connector`.
+
+`/home/c4` is the home of `dev_worker_admin_user`. `userdel -r` removes the connector's identity and state with the
+account's home, so a later connection is a new enrolment.
+
 ## Converge one worker
 
 On the existing Ansible control node, use its normal reviewed inventory:
@@ -546,6 +605,9 @@ cd ansible
 ansible-playbook relay-connectors.yml --limit <reviewed-worker> -e @<host-vars-file> --check --diff
 ansible-playbook relay-connectors.yml --limit <reviewed-worker> -e @<host-vars-file> --diff
 ```
+
+Every run of this playbook names its host with `--limit`. Without it the run goes to every pinned dev-worker and to
+[the operator VM](#the-operator-vm).
 
 Staging requires a reachable user manager and the selected connector service
 inactive/dead with no pending job. It never stops a running service for you.
