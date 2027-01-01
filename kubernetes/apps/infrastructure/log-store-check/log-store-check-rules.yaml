@@ -1,0 +1,79 @@
+# Alerts for log-store-check (check.py) and for callers the log store's policy drops. Fixtures in
+# log-store-check-rules.test.yaml, run by scripts/rules-lint.sh. Runbook: docs/runbooks/log-store.md.
+#
+# Routing by severity (kube-prometheus-stack.yaml): the critical reaches the owner's phone, the warnings go to the
+# operators' topic. The metrics are check.py's; job="log-store-check" is pinned by servicemonitor.yaml.
+#
+# outside_writers 1 (the policy still has its interim rule, nothing is attested) is a known state of the roll-out: the
+# platform says `source_open` for as long as it lasts.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: log-store-check
+  namespace: log-store-check
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: log-store-check
+      rules:
+        # The one finding that is a fact and not a doubt: the store took a line from a pod that is not the
+        # collector. No `for`: one accepted push is enough, and a round comes only every 5 minutes.
+        - alert: LogStoreForeignWriteAccepted
+          expr: log_store_check_foreign_write_accepted == 1
+          labels: { severity: critical }
+          annotations:
+            summary: "The log store accepted a line from a pod that is not the collector"
+            description: >-
+              log-store-check pushed a test line to Loki and it was taken, so the policy
+              monitoring/loki-networkpolicy.yaml is missing, changed or not enforced. The attestation is no longer
+              renewed and runs out within 30 minutes; failure records then say that they are incomplete.
+              docs/runbooks/log-store.md, "The check fails".
+        # last_success is set only when EVERY step held, attesting included. 30 minutes is also how long an
+        # attestation lives, so this fires as the last one runs out.
+        - alert: LogStoreCheckStale
+          expr: time() - log_store_check_last_success_timestamp_seconds > 1800
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "log-store-check has not completed a good round for 30 minutes"
+            description: >-
+              No round of log-store-check has passed every step for 30 minutes, so the attestation of the log store
+              has run out. log_store_check_step_ok says which step fails;
+              `kubectl --context admin@ai -n log-store-check logs deploy/log-store-check` says why.
+              docs/runbooks/log-store.md, "The check fails".
+        # A pod that never passed a round has no last_success at all, and only absent() sees that: the pod is
+        # down, the scrape is refused, or a step has failed since the pod started.
+        - alert: LogStoreCheckMissing
+          expr: absent(log_store_check_last_success_timestamp_seconds)
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "log-store-check has reported no good round for 30 minutes"
+            description: >-
+              log_store_check_last_success_timestamp_seconds is absent: the pod is not running, Prometheus cannot
+              scrape it, or no round has passed since it started. `kubectl --context admin@ai -n log-store-check get
+              pods`, then its log. docs/runbooks/log-store.md, "The check fails".
+        # A caller that needs a rule often logs nothing itself (the edge had this on 2026-12-08), so the drop is
+        # reported from the other end. Both arms as in edge-direct-callers-rules.yaml: a series that rises, and a
+        # series that is new. The drops of log-store-check's own test connection and refused push are expected every round.
+        # Two kinds of refusal: a caller with no rule at all is a packet drop (POLICY_DENIED); a request an HTTP rule does
+        # not admit gets the proxy's 403, which Hubble counts as an L7 flow, reason DROP_REASON_UNKNOWN and protocol HTTP
+        # (Cilium 1.19, pkg/hubble/parser/seven and pkg/hubble/metrics/drop).
+        - alert: LogStoreCallerDropped
+          expr: |
+            sum by (source) (
+              increase(hubble_drop_total{reason=~"POLICY_DENIED|DROP_REASON_UNKNOWN", protocol!~"ICMP.*", destination="monitoring/loki-0", source!~"log-store-check/.*"}[10m])
+            ) > 0
+            or
+            sum by (source) (
+              hubble_drop_total{reason=~"POLICY_DENIED|DROP_REASON_UNKNOWN", protocol!~"ICMP.*", destination="monitoring/loki-0", source!~"log-store-check/.*"}
+                unless hubble_drop_total{reason=~"POLICY_DENIED|DROP_REASON_UNKNOWN", protocol!~"ICMP.*", destination="monitoring/loki-0", source!~"log-store-check/.*"} offset 10m
+            ) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ with $labels.source }}{{ . }}{{ else }}A caller that is not a pod{{ end }}: traffic to the log store is dropped by network policy"
+            description: >-
+              This caller has no rule in monitoring/loki-networkpolicy.yaml, or none for the request it made, so its
+              calls to Loki are refused. If it has to read logs, add a rule for the paths it needs and update the
+              reviewed copy (docs/runbooks/log-store.md, "Add a reader").

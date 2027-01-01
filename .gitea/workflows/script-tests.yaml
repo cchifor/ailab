@@ -75,14 +75,21 @@ jobs:
           # still run (test_script_tests_workflow.py).
           # `alone` run before the others, with nothing beside them: the first two make files in this checkout, which others
           # list and walk through, and the third gives real writes to the disk 1.5 seconds (owner-finalization.test.cjs).
-          # `slow` begin first of the others: ten and five minutes, nearly all of it waiting for real lease timers.
+          # `slow` begin first of the others: about five minutes each, nearly all of it waiting for real lease timers (phase A's two
+          # complete flows were one module of ten minutes until 2027-01-01). One place per processor and two more, at least
+          # five and at most eight (five until 2027-01-01): three places sleep on those timers, so at least two are left for
+          # the rest. At five places this step used at most 56 % of an 8-processor runner's CPU and about 2.3 GiB. Whole job,
+          # 2027-01-01: at eight places, with phase A split in two, 796 s on a 6-processor runner (cloud-ci-6; CPU 58 % on
+          # average, 98 % at the peak, 1.5 GiB), against 1,067 and 1,128 s at five places in the same hour; the three
+          # timer flows took 302 to 307 s, as at five (303 to 310 s for phase B).
           # A module without an end is red after 1500 seconds, and its log ends with the test that waited; the time limits
-          # inside phase A add up to 1140. `timeout` gives the module a process group of its own and sends SIGTERM to all of it,
-          # also to what a test started. What is left of the group when `timeout` has ended is killed (`watch`), after a good end
-          # too. --pdeathsig makes `timeout` send SIGTERM also when a cancelled run takes its shell away. Not reached: a program in
-          # a group or session of its own, and in a cancelled run one that ignores SIGTERM.
+          # inside phase A's two modules add up to 510 and 630 s. `timeout` gives the module a process group of its own and
+          # sends SIGTERM to all of it, also to what a test started. What is left of the group when `timeout` has ended is
+          # killed (`watch`), after a good end too. --pdeathsig makes `timeout` send SIGTERM also when a cancelled run takes
+          # its shell away. Not reached: a program in a group or session of its own, and in a cancelled run one that ignores
+          # SIGTERM.
           alone="test_relay_candidate_journal test_relay_researcher_agent_pin test_pi_owner_finalization"
-          slow="test_pi_owner_phase_a test_pi_owner_phase_b"
+          slow="test_pi_owner_phase_a test_pi_owner_phase_a_proxy test_pi_owner_phase_b"
           files=$(ls -S scripts/tests/test_*.py)  # the biggest first, so that none of them is the last to begin
           logs=$(mktemp -d) rest="" red=0 modules=0 tests=0
           for file in $files; do
@@ -114,7 +121,8 @@ jobs:
             echo "$end $4 ${SECONDS}s"
             [ "$end" = ok ]'
           printf '%s\n' $alone | xargs -n 1 -P 1 bash -c "$one" "$PY" "$logs" "$run" "$watch" || red=1
-          printf '%s\n' $slow $rest | xargs -n 1 -P 5 bash -c "$one" "$PY" "$logs" "$run" "$watch" || red=1
+          places=$(( $(nproc) + 2 )); [ "$places" -ge 5 ] || places=5; [ "$places" -le 8 ] || places=8
+          printf '%s\n' $slow $rest | xargs -n 1 -P "$places" bash -c "$one" "$PY" "$logs" "$run" "$watch" || red=1
           for log in "$logs"/ok.* "$logs"/test_* "$logs"/FAILED.*; do  # what failed comes last, where a reader looks
             [ -e "$log" ] || continue
             printf '\n=== %s\n' "${log##*/}"

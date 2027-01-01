@@ -1,0 +1,270 @@
+{
+  "endpointSelector": {
+    "matchLabels": {
+      "app.kubernetes.io/name": "loki",
+      "app.kubernetes.io/instance": "loki"
+    }
+  },
+  "ingress": [
+    {
+      "fromEndpoints": [
+        {
+          "matchLabels": {
+            "k8s:io.kubernetes.pod.namespace": "monitoring",
+            "k8s:io.cilium.k8s.policy.serviceaccount": "alloy",
+            "app.kubernetes.io/name": "alloy",
+            "app.kubernetes.io/instance": "alloy"
+          }
+        }
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "3100",
+              "protocol": "TCP"
+            }
+          ],
+          "rules": {
+            "http": [
+              {
+                "method": "POST",
+                "path": "/loki/api/v1/push"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "fromEntities": [
+        "world",
+        "remote-node"
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "3100",
+              "protocol": "TCP"
+            }
+          ],
+          "rules": {
+            "http": [
+              {
+                "method": "POST",
+                "path": "/loki/api/v1/push"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "fromEntities": [
+        "world",
+        "remote-node"
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "3100",
+              "protocol": "TCP"
+            }
+          ],
+          "rules": {
+            "http": [
+              {
+                "method": "GET",
+                "path": "/loki/api/v1/query(_range)?(\\?.*)?"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "fromEndpoints": [
+        {
+          "matchLabels": {
+            "k8s:io.kubernetes.pod.namespace": "monitoring",
+            "app.kubernetes.io/name": "grafana"
+          }
+        }
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "3100",
+              "protocol": "TCP"
+            }
+          ],
+          "rules": {
+            "http": [
+              {
+                "method": "GET",
+                "path": "/loki/api/v1/.*"
+              },
+              {
+                "method": "GET",
+                "path": "/ready"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "fromEndpoints": [
+        {
+          "matchLabels": {
+            "k8s:io.kubernetes.pod.namespace": "gatus",
+            "app.kubernetes.io/name": "gatus"
+          }
+        }
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "3100",
+              "protocol": "TCP"
+            }
+          ],
+          "rules": {
+            "http": [
+              {
+                "method": "GET",
+                "path": "/loki/api/v1/query(\\?.*)?"
+              },
+              {
+                "method": "GET",
+                "path": "/ready"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "fromEndpoints": [
+        {
+          "matchLabels": {
+            "k8s:io.kubernetes.pod.namespace": "homepage",
+            "app.kubernetes.io/name": "homepage"
+          }
+        }
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "3100",
+              "protocol": "TCP"
+            }
+          ],
+          "rules": {
+            "http": [
+              {
+                "method": "HEAD",
+                "path": "/ready"
+              },
+              {
+                "method": "GET",
+                "path": "/ready"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "fromEndpoints": [
+        {
+          "matchLabels": {
+            "k8s:io.kubernetes.pod.namespace": "strive-ailab",
+            "strive.io/service": "mcp-worker"
+          }
+        }
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "3100",
+              "protocol": "TCP"
+            }
+          ],
+          "rules": {
+            "http": [
+              {
+                "method": "GET",
+                "path": "/loki/api/v1/query(_range)?(\\?.*)?"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "fromEndpoints": [
+        {
+          "matchLabels": {
+            "k8s:io.kubernetes.pod.namespace": "log-store-check",
+            "k8s:io.cilium.k8s.policy.serviceaccount": "log-store-check",
+            "app.kubernetes.io/name": "log-store-check"
+          }
+        }
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "3100",
+              "protocol": "TCP"
+            }
+          ],
+          "rules": {
+            "http": [
+              {
+                "method": "GET",
+                "path": "/loki/api/v1/query(_range)?(\\?.*)?"
+              },
+              {
+                "method": "GET",
+                "path": "/ready"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "fromEndpoints": [
+        {
+          "matchLabels": {
+            "k8s:io.kubernetes.pod.namespace": "monitoring",
+            "app.kubernetes.io/name": "loki",
+            "app.kubernetes.io/instance": "loki"
+          }
+        }
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "9095",
+              "protocol": "TCP"
+            },
+            {
+              "port": "7946",
+              "protocol": "TCP"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

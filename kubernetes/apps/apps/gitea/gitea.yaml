@@ -48,11 +48,22 @@ spec:
   # stays as it is; when it is there, one upgrade brings the settings and the key. Another key is another annotation, so the
   # forge restarts by itself. Only the fingerprint is read here: Helm keeps the values of every release. The layer `apps`
   # waits for this release, so a key that does not come holds that layer up too: the runbook has the deadline.
+  # THE LISTENER'S CERTIFICATE FIRST, IN THE SAME WAY. The pod mounts gitea-tls-cert (the in-pod TLS listener,
+  # internal-tls.yaml), which cert-manager writes only after Flux has applied the Certificate. The Deployment is
+  # Recreate, so an upgrade before the Secret is there would stop the running forge and leave the new pod waiting for
+  # the volume. While the Secret is missing, helm-controller does not upgrade, and the running forge stays as it is.
+  # Only ca.crt is read: the public ailab root certificate. No template of the chart reads `internalTlsIssuer`, so it
+  # renders nothing, and a renewal of the listener's own certificate leaves it unchanged
+  # (scripts/tests/test_gitea_internal_tls.py).
   valuesFrom:
     - kind: Secret
       name: gitea-merge-key
       valuesKey: fingerprint
       targetPath: gitea.podAnnotations.merge-key
+    - kind: Secret
+      name: gitea-tls-cert
+      valuesKey: ca.crt
+      targetPath: internalTlsIssuer
   values:
     fullnameOverride: gitea
     replicaCount: 1
@@ -104,6 +115,79 @@ spec:
       # gpg's home, with the imported key. In memory, and not in a backup (podAnnotations below).
       - name: merge-key-home
         emptyDir: { medium: Memory, sizeLimit: 8Mi }
+      # The in-pod TLS listener (internal-tls.yaml): its ailab-ca certificate (a directory mount, never subPath, so
+      # a renewal swaps the pair together), its Caddyfile and reloader, and Caddy's own state, in memory and not in
+      # a backup.
+      - name: gitea-tls-certs
+        secret: { secretName: gitea-tls-cert, defaultMode: 0440 }
+      - name: gitea-tls-config
+        configMap: { name: gitea-internal-tls }
+      - name: gitea-tls-run
+        emptyDir: { medium: Memory, sizeLimit: 8Mi }
+    # The in-pod TLS listener (internal-tls.yaml): Caddy on 3443 with the ailab-ca certificate for
+    # gitea-tls.gitea.svc.cluster.local, proxying to Gitea on the pod's loopback (127.0.0.1:3000), and the reloader that
+    # loads a renewed certificate (internal-tls-reloader.sh). The same pinned image as relay-internal-tls, as uid 1000.
+    extraContainers:
+      - name: gitea-tls
+        image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+        imagePullPolicy: IfNotPresent
+        command: [caddy, run, --config, /etc/gitea-tls/Caddyfile, --adapter, caddyfile]
+        env:
+          - { name: XDG_DATA_HOME, value: /gitea-tls-run/data }
+          - { name: XDG_CONFIG_HOME, value: /gitea-tls-run/config }
+        ports:
+          - { name: https-internal, containerPort: 3443, protocol: TCP }
+        # No readinessProbe: the readiness of every container is the pod's, so one here would take the whole forge,
+        # gitea-http too, out of its Services whenever this listener failed it. A listener that stops accepting
+        # connections while its process lives is restarted alone, after about a minute. That the listener answers is
+        # checked through the door itself, after a merge and by its reader. TCP, because the kubelet's HTTPS probe sends
+        # no SNI, and strict SNI refuses it.
+        livenessProbe:
+          tcpSocket: { port: 3443 }
+          initialDelaySeconds: 10
+          periodSeconds: 20
+          timeoutSeconds: 5
+          failureThreshold: 3
+        resources:
+          requests: { cpu: 10m, memory: 32Mi }
+          limits: { memory: 128Mi }
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000 # the pod's fsGroup (the chart's 1000) makes the certificate group-readable
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          # Not for the port: the image's caddy binary carries the file capability cap_net_bind_service, and exec
+          # fails for a user whose bounding set lacks it (relay-internal-tls keeps it for the same reason).
+          capabilities: { drop: [ALL], add: [NET_BIND_SERVICE] }
+        volumeMounts:
+          - { name: gitea-tls-config, mountPath: /etc/gitea-tls, readOnly: true }
+          - { name: gitea-tls-certs, mountPath: /gitea-tls-certs, readOnly: true }
+          - { name: gitea-tls-run, mountPath: /gitea-tls-run }
+      - name: gitea-tls-reloader
+        image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+        imagePullPolicy: IfNotPresent
+        command: [sh, /etc/gitea-tls/internal-tls-reloader.sh]
+        env:
+          - { name: XDG_DATA_HOME, value: /gitea-tls-run/data }
+          - { name: XDG_CONFIG_HOME, value: /gitea-tls-run/config }
+          - { name: RELOAD_INTERVAL, value: "60" }
+        resources:
+          requests: { cpu: 5m, memory: 16Mi }
+          limits: { memory: 64Mi }
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000 # the pod's fsGroup (the chart's 1000) makes the certificate group-readable
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          # Not for the port: the image's caddy binary carries the file capability cap_net_bind_service, and exec
+          # fails for a user whose bounding set lacks it (relay-internal-tls keeps it for the same reason).
+          capabilities: { drop: [ALL], add: [NET_BIND_SERVICE] }
+        volumeMounts:
+          - { name: gitea-tls-config, mountPath: /etc/gitea-tls, readOnly: true }
+          - { name: gitea-tls-certs, mountPath: /gitea-tls-certs, readOnly: true }
+          - { name: gitea-tls-run, mountPath: /gitea-tls-run }
     extraContainerVolumeMounts:
       - name: actions-storage
         mountPath: /data-actions
@@ -157,9 +241,12 @@ spec:
       MERGE_KEY
     gitea:
       # Velero copies the volumes of a pod unless they are named here. The other annotation of the pod, `merge-key`, is the
-      # key's fingerprint, from valuesFrom above.
+      # key's fingerprint, from valuesFrom above. `internal-tls` is the sha256 of internal-tls.Caddyfile and then
+      # internal-tls-reloader.sh: their ConfigMap keeps its name (a HelmRelease value is not rewritten to a generated
+      # hash), so a change to either restarts the forge only through this (scripts/tests/test_gitea_internal_tls.py).
       podAnnotations:
-        backup.velero.io/backup-volumes-excludes: merge-key-home
+        backup.velero.io/backup-volumes-excludes: merge-key-home,gitea-tls-run
+        internal-tls: "ce5520deb9c0f57d2c0b124598895cedbf67f5beef173113fab773e3297c89be"
       # Break-glass local admin; OIDC is the day-to-day login. passwordMode keepUpdated re-syncs the
       # password from the secret on every start.
       admin:
@@ -217,8 +304,20 @@ spec:
           NAME: gitea
           USER: gitea
           SSL_MODE: disable # in-cluster; PASSWD injected via GITEA__database__PASSWD (see envs above)
+        # __Host- cookie names, so no other chifor.me host can plant or shadow them: browser script on an App host
+        # (<app>.c1.sandbox.chifor.me) can set Domain=chifor.me cookies, and Gitea reads the first cookie of the
+        # name it is sent (workbricks#723). A browser keeps a __Host- cookie only when it is Secure, Path=/ and
+        # has no Domain, and refuses to store one with a Domain. In 28.4.0 every Gitea cookie takes its path,
+        # domain and Secure flag from this section (modules/web/middleware/cookie.go SetSiteCookie, and the
+        # session middleware's options in routers/common/middleware.go). The path is ROOT_URL's path, and "/"
+        # when it has none, so ROOT_URL must keep no subpath and [session] DOMAIN must stay unset;
+        # scripts/tests/test_host_prefix_session_cookies.py holds both. COOKIE_SECURE is explicit even though
+        # an https ROOT_URL already defaults it to true. The remember-me cookie is [security]
+        # COOKIE_REMEMBER_NAME below. Renaming either signs every browser out once.
         session:
           PROVIDER: memory
+          COOKIE_NAME: __Host-i_like_gitea
+          COOKIE_SECURE: true
         cache:
           ADAPTER: memory
         queue:
@@ -253,6 +352,10 @@ spec:
         security:
           EGRESS_MODE: lax
           ALLOWED_HOST_LIST: "192.168.0.0/24, 10.96.0.0/12"
+          # The remember-me (long-term sign-in) cookie, prefixed for the reason given at [session] above: the
+          # sign-in page signs a signed-out browser in from it, so a planted one would sign that browser in as
+          # the planter's account.
+          COOKIE_REMEMBER_NAME: __Host-gitea_incredible
         # Periodic `git gc` on every repository. OFF by default in Gitea, and the cost of leaving it
         # off is paid on every clone: CI fetches this forge constantly (5 runners, many jobs each), and
         # each fetch runs git-upload-pack, which must search every pack and loose object in the repo.
