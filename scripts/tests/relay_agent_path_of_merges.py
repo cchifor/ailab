@@ -21,6 +21,10 @@ the history. A file that came or went concerns a test that listed the directory,
 file which has the name in it. Where the file system keeps no access times every test runs after every step.
 `--part N/M` takes the Nth of M shares of the tests, along the whole path.
 
+NOR IS A SHELL TEST STARTED TWICE. Where a test of a module starts a test-relay-agent-*.sh, that is its run (`scripts_of`), and the module
+is red when that test did not say ok, because it was skipped for example. Every other one runs by itself. The log and a red module
+name the scripts, and `--only` finds the module by them.
+
 THE SHORT WAY. Some files this work shares with the rest of the repository (`COMMON`), and the path changes only lines there
 that have its name, relay_agent or relay-agent. So a pull request has no part of the path in it when it changes no other file of
 this work, and touches no line of those with the name in it, in a key, a list entry or a recipe above it, or in a line under it.
@@ -37,6 +41,7 @@ IT IS NOT PART OF `script-tests` NOR OF THE OFFLINE CHECK (its name does not sta
 scripts/tests/test_relay_agent_automation_index.py compares PATH with the list of human acts.
 """
 import argparse
+import ast
 import concurrent.futures
 import datetime
 import fnmatch
@@ -574,9 +579,42 @@ CREDENTIALS = re.compile(r"(BAO|VAULT|PROXMOX_VE|PVE|TF_VAR)_.*|TF_ENCRYPTION|(G
 TIMEOUT = 1200  # of one test: the longest takes over 7 minutes beside three others, and a busy runner is slower
 
 
-def suite(root):
-    """{name: command} of what has to be green: as scripts/relay-agent-offline-check.sh finds it, and NEIGHBOURS."""
+def scripts_of(root):
+    """{module: {a test-relay-agent-*.sh that it starts: the (class, test) that does}}. Only this form counts: a test that begins with
+    `done = subprocess.run([bash, script], ...)` and has `self.assertEqual(done.returncode, 0`. The script's name is in the call or in a
+    constant of the module. A script that is started in any other way, or by no module, is not in here."""
     out = {}
+    for path in sorted((root / "scripts/tests").glob("test_relay_agent_*.py")):
+        text = path.read_text(encoding="utf-8")
+        if "test-relay-agent-" not in text:
+            continue
+        module = ast.parse(text).body
+        constants = {node.targets[0].id: ast.unparse(node.value) for node in module
+                     if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)}
+        for case, test in ((case, test) for case in module if isinstance(case, ast.ClassDef) for test in case.body
+                           if isinstance(test, ast.FunctionDef) and test.name.startswith("test")):
+            body = "\n".join(map(ast.unparse, test.body[1 if ast.get_docstring(test) else 0:]))
+            start = re.match(r"(\w+) = subprocess\.run\(\[(?:BASH|'bash'), ([^,\]]+)\]", body)
+            if not start or f"\nself.assertEqual({start[1]}.returncode, 0" not in body:
+                continue
+            named = " ".join((start[2], *(constants[name] for name in re.findall(r"\w+", start[2]) if name in constants)))
+            script = re.search(r"test-relay-agent-[\w-]+\.sh", named)
+            if script:
+                out.setdefault(path.stem, {})[script[0]] = (case.name, test.name)
+    return out
+
+
+def left_out(scripts, output):
+    """Those of the SCRIPTS of a module (`scripts_of`) whose test does not say ok in its OUTPUT. It was skipped, for example. One that lets
+    its script print to the log is in here too: it has to keep that output for its message."""
+    return [script for script, (case, test) in scripts.items()
+            if not re.search(rf"(?m)^{test} \([\w.]*\b{case}\b[\w.]*\)(?:\n.*)? \.\.\. ok$", output)]
+
+
+def suite(root):
+    """{name: command} of what has to be green: as scripts/relay-agent-offline-check.sh finds it, and NEIGHBOURS. But a shell test that a
+    module starts (`scripts_of`) is not started a second time, and that module says which tests it ran (-v)."""
+    out, started = {}, scripts_of(root)
     for path in sorted((root / "scripts").glob("relay_agent_*.py")):
         if re.search(r"""["']check["']""", path.read_text(encoding="utf-8")):
             out[f"{path.stem} check"] = (sys.executable, f"scripts/{path.name}", "check")
@@ -584,9 +622,10 @@ def suite(root):
     for name in (*sorted(path.stem for path in tests.glob("test_relay_agent_*.py")), *NEIGHBOURS):
         # As script-tests runs them, one module at a time.
         out[name] = (sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests", "-p", f"{name}.py",
-                     *(f"-k={part}" for part in NEIGHBOURS.get(name, ())))
+                     *(f"-k={part}" for part in NEIGHBOURS.get(name, ())), *(("-v",) if name in started else ()))
     for path in sorted(tests.glob("test-relay-agent-*.sh")):
-        out[path.name] = ("bash", f"scripts/tests/{path.name}")
+        if not any(path.name in scripts for scripts in started.values()):
+            out[path.name] = ("bash", f"scripts/tests/{path.name}")
     return out
 
 
@@ -594,7 +633,6 @@ def suite(root):
 # sharing hangs on it: a wrong number makes one part longer, and no test is lost. Measured on 27 December 2026, in three parts.
 SECONDS = {
     "test_relay_agent_owner_bootstrap": 5789,
-    "test-relay-agent-owner-bootstrap.sh": 5268,
     "test_relay_agent_vm_job": 5076,
     "test_relay_agent_plan_review": 4128,
     "test_relay_agent_host_pull": 3019,
@@ -604,7 +642,6 @@ SECONDS = {
     "test_relay_agent_sdn_guard": 1534,
     "test_relay_agent_iac_manifests": 831,
     "test_relay_agent_iac_provision": 677,
-    "test-relay-agent-iac-provision.sh": 660,
     "test_relay_agent_pairing": 631,
     "test_relay_agent_guards": 381,
     "test_relay_agent_vm_image": 330,
@@ -801,6 +838,7 @@ class Tests:
         for number in range(jobs):
             self.clones.put(Clone(estate, directory / f"clone-{number}"))
         self.pool = concurrent.futures.ThreadPoolExecutor(jobs)
+        self.scripts = scripts_of(estate.root)
         self.green = {}  # name -> [what it saw (`Clone.run`)]
         self.names = {}  # (blob, name) -> whether the file has that name in it
         self.remember = keeps_access_times(directory)
@@ -848,6 +886,9 @@ class Tests:
         if self.remember and any(self._the_same(saw, rows) for saw in tuple(self.green.get(name, ()))):
             return None
         name, status, output, saw, seconds = self._one(name, self.wanted[name], commit)
+        missed = left_out(self.scripts.get(name, {}), output) if status == 0 else []
+        if missed:
+            status, output = 1, f"{output}\nno test says ok that starts {', '.join(missed)}, and the path starts it nowhere else"
         if status == 0 and saw is not None:
             self.green.setdefault(name, []).append(saw)
         return name, status, output, seconds
@@ -910,8 +951,12 @@ def main(argv=None):
                 print(f"{number:3} {title}")
             return 0
         # The path adds and removes no test, so the tests of the last commit are those of every one.
-        every = {name: arguments for name, arguments in suite(estate.root).items() if re.search(args.only, name)}
+        started = scripts_of(estate.root)
+        every = {name: arguments for name, arguments in suite(estate.root).items()
+                 if any(re.search(args.only, one) for one in (name, *started.get(name, ())))}
         mine = share(every, SECONDS, part, parts)
+        for name in sorted(mine & started.keys()):
+            print(f"path-of-merges: {name} starts {', '.join(started[name])}", flush=True)
         tests, spent = Tests(estate, directory, args.jobs, {name: every[name] for name in every if name in mine}), {}
         first = len(steps) - 1 if short else 0
         if short:
@@ -925,6 +970,7 @@ def main(argv=None):
             print(f"{'FAIL' if red else 'ok  '} {number:3} {title}: {len(ran)} ran, {len(futures) - len(ran)} would see nothing that "
                   f"changed ({time.monotonic() - begun:.0f} s)", flush=True)
             for name, output in red:
+                name += f" (it starts {', '.join(started[name])})" if name in started else ""
                 bad.append(f"{number} {title}: {name}")
                 print(f"  RED {name}\n{end_of(output)}", flush=True)
         print("path-of-merges: seconds by test: " + ", ".join(f"{name} {spent[name]:.0f}" for name in sorted(spent, key=spent.get)[::-1]))

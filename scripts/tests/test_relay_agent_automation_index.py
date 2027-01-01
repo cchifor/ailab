@@ -20,6 +20,8 @@ run on the scratch tree, so this test never starts the repository's own suites a
 
     python3 -m unittest scripts.tests.test_relay_agent_automation_index -v
 """
+import contextlib
+import io
 import os
 import re
 import shutil
@@ -28,6 +30,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -252,11 +255,17 @@ class Index(unittest.TestCase):
     def test_the_path_runs_every_test_and_every_check_of_this_work_in_one_of_its_parts(self):
         tests = ROOT / "scripts/tests"
         every = path_of_merges.suite(ROOT)
-        wanted = {path.stem for path in tests.glob("test_relay_agent_*.py")} | {path.name for path in tests.glob("test-relay-agent-*.sh")}
+        wanted = {path.stem for path in tests.glob("test_relay_agent_*.py")}
         checks = {f"{path.stem} check" for path in (ROOT / "scripts").glob("relay_agent_*.py")
                   if '"check"' in path.read_text(encoding="utf-8")}
         self.assertTrue(checks)
         self.assertEqual(set(), (wanted | checks) - set(every))
+        # Each shell test once: a module starts it, or the path does.
+        by_themselves = {"test-relay-agent-sdn-deadman.sh"}
+        by_modules = [script for scripts in path_of_merges.scripts_of(ROOT).values() for script in scripts]
+        self.assertEqual(sorted(path.name for path in tests.glob("test-relay-agent-*.sh")), sorted([*by_modules, *by_themselves]),
+                         "a module starts it, or it is named here")
+        self.assertEqual(by_themselves, {name for name in every if name.endswith(".sh")})
         for parts in (1, 2, 3, 7):
             shares = [path_of_merges.share(every, {}, part, parts) for part in range(1, parts + 1)]
             self.assertEqual(sorted(every), sorted(name for share in shares for name in share), "each test in one part")
@@ -424,6 +433,72 @@ class Index(unittest.TestCase):
         positions = [body.find(word) for word in order]
         self.assertNotIn(-1, positions, dict(zip(order, positions)))
         self.assertEqual(sorted(positions), positions)
+
+
+class ShellTestsOfThePath(unittest.TestCase):
+    """Which test-relay-agent-*.sh the path of merges starts, and that a module which starts one itself runs it there."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / "scripts/tests").mkdir(parents=True)
+
+    def put(self, name, called, asked="self.assertEqual(done.returncode, 0)", above="", first="", script="echo it ran"):
+        """A shell test and a module with a test that makes the call. @ is the script's path."""
+        path = f"scripts/tests/test-relay-agent-{name}.sh"
+        (self.root / path).write_text(f"{script}\n", encoding="utf-8", newline="\n")
+        (self.root / f"scripts/tests/test_relay_agent_{name}.py").write_text(
+            f"import subprocess\nimport unittest\n\nBASH = 'bash'\nSCRIPT = '{path}'\n\n\nclass New(unittest.TestCase):\n    {above}\n"
+            f"    def test_it(self):\n        {first}\n        done = {called.replace('@', path)}\n        {asked}\n",
+            encoding="utf-8", newline="\n")
+
+    def test_one_that_no_module_starts_is_started_by_the_path(self):
+        zero = "self.assertEqual(done.returncode, 0)"
+        for called, asked, first, by_the_module in (
+                ("subprocess.run([BASH, '@'], timeout=9)", "self.assertEqual(done.returncode, 0, done)", "", True),
+                ("subprocess.run(['bash', str(SCRIPT)])", zero, "'''What it does.'''", True),
+                ("subprocess.run([BASH, '-n', '@'])", zero, "", False),
+                ("subprocess.run([BASH, '@', '--help'])", zero, "", False),
+                ("subprocess.run([BASH, '@'])", "self.assertTrue(done)", "", False),
+                ("subprocess.run([BASH, '@'])", "self.assertEqual(other.returncode, 0)", "", False),
+                ("subprocess.run([BASH, '@'])", "if not BASH: self.assertEqual(done.returncode, 0)", "", False),
+                ("subprocess.run([BASH, '@'])", zero, "if not BASH: return", False),
+                ("'@'", zero, "", False)):
+            with self.subTest(called, asked=asked, first=first):
+                self.put("new", called, asked, first=first)
+                every = path_of_merges.suite(self.root)
+                self.assertEqual("test-relay-agent-new.sh" not in every, by_the_module)
+                self.assertEqual("-v" in every["test_relay_agent_new"], by_the_module)
+                (self.root / "scripts/tests/test_relay_agent_new.py").unlink()
+                self.assertIn("test-relay-agent-new.sh", path_of_merges.suite(self.root), "its module is gone")
+
+    @unittest.skipUnless(os.name == "posix" and BASH, "the path runs where the runners do")
+    def test_a_module_that_does_not_run_its_own_is_red_on_the_path(self):
+        missed = "no test says ok that starts"
+        cases = {"good": ({}, None), "says": ({"first": "'''What it does.'''"}, None),
+                 "skip": ({"above": "@unittest.skipIf(True, 'no tool')"}, missed),
+                 "ends": ({"above": "def setUp(self): self.skipTest('no tool')"}, missed), "fails": ({"script": "exit 3"}, "3 != 0")}
+        for name, (how, _) in cases.items():
+            self.put(name, "subprocess.run([BASH, '@'], capture_output=True)", **how)
+
+        def git(*args):
+            return path_of_merges.command(self.root, "git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args)
+        for args in (("init", "-q", "-b", "main"), ("add", "-A"), ("-c", "commit.gpgsign=false", "commit", "-qm", "all")):
+            git(*args)
+
+        def run(only):
+            said = io.StringIO()
+            with mock.patch.multiple(path_of_merges, Estate=lambda directory: mock.Mock(root=self.root, git=git),
+                                     walk=lambda estate: [("nothing", git("rev-parse", "HEAD"))]), contextlib.redirect_stdout(said):
+                return path_of_merges.main(["--only", only, "--jobs", "2"]), said.getvalue()
+        status, said = run("test-relay-agent-good.sh")
+        self.assertEqual((status, "test_relay_agent_good starts test-relay-agent-good.sh\n" in said), (0, True), said)
+        self.assertNotIn("test_relay_agent_says", said)
+        status, said = run("")
+        self.assertEqual(status, 1, said)
+        red = dict(re.findall(r"  RED test_relay_agent_(\w+) \(it starts test-relay-agent-\1\.sh\)\n((?: {6}.*\n)+)", said))
+        self.assertEqual({name for name, (_, why) in cases.items() if why}, set(red), said)
+        for name, output in red.items():
+            self.assertIn(cases[name][1], output)
 
 
 class RewrittenRunbooks(unittest.TestCase):
