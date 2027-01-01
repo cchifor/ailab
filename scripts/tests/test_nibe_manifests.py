@@ -351,6 +351,20 @@ def realm_nibe_imported(files):
     return False
 
 
+def realm_nibe_staged_listed(files):
+    """Whether the keycloak-realms generator's `files` list the staged file itself: an entry whose path, normalised, is
+    realm-nibe.json in apps/keycloak, under its own name or a key=path key that ends in .json. The positive evidence of
+    activation; realm_nibe_imported is the broad detection, for the prerequisites."""
+    for entry in files:
+        key, sep, path = entry.partition("=")
+        if not sep:
+            key, path = "", key
+        if (posixpath.normpath(posixpath.join("apps/keycloak", path)) == "apps/keycloak/realm-nibe.json"
+                and (not sep or key.endswith(".json"))):
+            return True
+    return False
+
+
 def _strings(node):
     """Every string of a parsed YAML or JSON document, keys and values, in document order."""
     if isinstance(node, dict):
@@ -479,6 +493,14 @@ class KeycloakRealm(unittest.TestCase):
                             (["realm-nibe.json=realm-relay.json"], True), (["a.json=../keycloak/realm-nibe.json"], True)):
             with self.subTest(files=files):
                 self.assertIs(realm_nibe_imported(files), want)
+        # the positive evidence of activation: the staged file itself, not another file under its name
+        for files, want in ((["realm-relay.json", "realm-llm-router.json"], False), (["x.json=realm-relay.json"], False),
+                            (["realm-nibe.json"], True), (["realm-nibe.json=realm-nibe.json"], True),
+                            (["nibe.json=realm-nibe.json"], True), (["./realm-nibe.json"], True),
+                            (["a.json=../keycloak/realm-nibe.json"], True), (["realm-nibe.json=realm-relay.json"], False),
+                            (["x.txt=realm-nibe.json"], False), (["x/realm-nibe.json"], False)):
+            with self.subTest(staged=files):
+                self.assertIs(realm_nibe_staged_listed(files), want)
 
     def test_realm_nibe_only_in_its_generator(self):
         # The tripwire above reads the keycloak-realms generator. Everywhere else under apps/keycloak, realm-nibe.json,
@@ -648,6 +670,10 @@ class FluxUnit(unittest.TestCase):
         listed = bootstrap_listed()
         self.assertIs(suspended(auth), "nibe-auth.sops.yaml" not in listed,
                       "nibe-git-auth is resumed in the PR that lists nibe-auth")
+        if not suspended(auth):  # step 3: the Secret nibe-git-auth applies is the app's own, in nibe
+            (secret,) = [d for d in docs(BOOTSTRAP / "nibe-auth.sops.yaml")
+                         if d.get("kind") == "Secret" and d["metadata"]["name"] == "nibe-auth"]
+            self.assertEqual(secret["metadata"].get("namespace"), "nibe")
         self.assertIs(suspended(src), suspended(ks), "the GitRepository nibe and the Kustomization nibe resume together")
         if suspended(ks):
             return
@@ -659,9 +685,9 @@ class FluxUnit(unittest.TestCase):
         self.assertEqual(key["metadata"].get("namespace"), "flux-system")  # beside the GitRepository nibe
         self.assertEqual(sops_problems(key), [])
         self.assertLessEqual(DEPLOY_KEY_KEYS, sops_keys(BOOTSTRAP / "nibe-deploy-key.sops.yaml", "nibe-deploy-key"))
-        # realm nibe is listed in its generator's files; KeycloakRealm.test_imported_only_with_its_secret then holds
-        # its secret's prerequisites
-        self.assertTrue(realm_nibe_imported(keycloak_realms_files()), "the app is resumed with realm nibe listed")
+        # the staged realm-nibe.json itself is listed in its generator's files (not another file under its name);
+        # KeycloakRealm.test_imported_only_with_its_secret then holds its secret's prerequisites
+        self.assertTrue(realm_nibe_staged_listed(keycloak_realms_files()), "the app is resumed with realm nibe listed")
 
     def test_the_source_ships_only_the_chart(self):
         src = one(CLUSTER / "nibe.yaml", "GitRepository", "nibe")["spec"]
@@ -1768,9 +1794,10 @@ class NamespaceFence(unittest.TestCase):
                 self.assertEqual(verdicts(thing("NetworkPolicy", "nibe", spec=spec), CHART),
                                  {"nibe-fence-objects": [netpol]})
         # The API server defaults a port's omitted protocol to TCP before admission (server_defaults): admitted.
-        for what, change in (("ingress", lambda s: s["ingress"][0]["ports"][0].pop("protocol")),
-                             ("egress", lambda s: s["egress"][0]["ports"][0].pop("protocol")),
-                             ("both", lambda s: [r["ports"][0].pop("protocol") for r in s["ingress"] + s["egress"]])):
+        # (pop with a default: a chart whose own policy leaves the protocol out is admitted too)
+        for what, change in (("ingress", lambda s: s["ingress"][0]["ports"][0].pop("protocol", None)),
+                             ("egress", lambda s: s["egress"][0]["ports"][0].pop("protocol", None)),
+                             ("both", lambda s: [r["ports"][0].pop("protocol", None) for r in s["ingress"] + s["egress"]])):
             spec = copy.deepcopy(CHART_NETPOL)
             change(spec)
             with self.subTest(f"{what} without a protocol"):
@@ -2106,117 +2133,228 @@ class Backups(unittest.TestCase):
 
 
 RUNBOOK = ROOT / "docs/runbooks/nibe.md"
+# In text order: a fenced code block (``` or ~~~, with any info string or none: sh, bash, ...), a procedure marker
+# (<!-- procedure: ID -->), or a heading, which ends the marker's reach.
+RUNBOOK_TOKEN = re.compile(r"^(?P<fence>```|~~~)[^\n]*\n(?P<body>.*?)^(?P=fence)[ \t]*$"
+                           r"|<!--\s*procedure:\s*(?P<id>[\w-]+)\s*-->|^(?P<heading>#{1,6}\s)", re.M | re.S)
 
 
-def runbook_sections(text):
-    """{`## ` heading: the sh lines of its section} of the runbook `text`: continuation lines joined, comments dropped,
-    each run of whitespace one space."""
-    sections = {}
-    for section in re.split(r"\n(?=## )", text):
-        block = "\n".join(re.findall(r"```sh\n(.*?)```", section, re.S)).replace("\\\n", " ")
-        sections[section.split("\n", 1)[0]] = [y for y in (" ".join(re.sub(r"(^|\s)#.*", "", x).split())
-                                                           for x in block.splitlines()) if y]
-    return sections
+def runbook_procedures(text):
+    """({procedure id, or None outside every procedure: the command lines of its code blocks}, [the markers' ids in
+    text order]) of the runbook `text`. A marker holds the blocks after it up to the next marker or heading. In each
+    line, continuations are joined, comments dropped and each run of whitespace is one space."""
+    blocks, markers, current = {}, [], None
+    for m in RUNBOOK_TOKEN.finditer(text):
+        if m.group("id"):
+            current = m.group("id")
+            markers.append(current)
+        elif m.group("heading"):
+            current = None
+        else:
+            body = m.group("body").replace("\\\n", " ")
+            blocks.setdefault(current, []).extend(
+                y for y in (" ".join(re.sub(r"(^|\s)#.*", "", x).split()) for x in body.splitlines()) if y)
+    return blocks, markers
 
 
-K_LINE = 'K="kubectl --context admin@ai"'
+def go_seconds(duration):
+    """A Flux duration of hours, minutes and seconds (spec.timeout), in seconds."""
+    m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", duration)
+    if not duration or not m:
+        raise ValueError(duration)
+    h, mi, s = (int(x or 0) for x in m.groups())
+    return h * 3600 + mi * 60 + s
+
+
 FLUX_CLI = "flux --context admin@ai"
 DISABLED = "kustomize.toolkit.fluxcd.io/reconcile"
+CONTROLLER = {"kustomization": "kustomize-controller", "helmrelease": "helm-controller"}
+
+
+def wait_seconds(kind, name):
+    """How long the runbook waits for the object's controller: the object's own spec.timeout in git."""
+    path = {("kustomization", "nibe-operator"): CLUSTER / "nibe-operator.yaml",
+            ("kustomization", "nibe"): CLUSTER / "nibe.yaml", ("helmrelease", "nibe"): APP / "helmrelease.yaml"}
+    return go_seconds(one(path[kind, name], {"kustomization": "Kustomization", "helmrelease": "HelmRelease"}[kind],
+                          name)["spec"]["timeout"])
 
 
 def hold(ns, kind, name, parent):
     """The runbook's recipe for one object ("Suspending a Flux object so that it stays suspended, and its controller is
-    idle"): annotate it, suspend it, a run of its parent, the readback of both, then a new reconcile request of the
-    object and the wait until its controller has handled it (status.lastHandledReconcileAt)."""
-    get = f"$K -n {ns} get {kind} {name}"
+    idle"): annotate it, suspend it, a run of its parent, `held` (the readback), `idle` (a new reconcile request, and
+    the wait, at most the object's spec.timeout, until its controller has handled it)."""
     return [f"$K -n {ns} annotate {kind} {name} {DISABLED}=disabled",
             f"{FLUX_CLI} suspend {kind} {name}" + ("" if ns == "flux-system" else f" -n {ns}"),
             f"{FLUX_CLI} reconcile kustomization {parent} -n flux-system",
-            get + " -o jsonpath='{.spec.suspend} {.metadata.annotations.kustomize\\.toolkit\\.fluxcd\\.io/reconcile}"
-                  "{\"\\n\"}'",
-            "T=$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-            f'$K -n {ns} annotate --overwrite {kind} {name} reconcile.fluxcd.io/requestedAt="$T"',
-            f"until [ \"$({get} -o jsonpath='{{.status.lastHandledReconcileAt}}')\" = \"$T\" ]; do sleep 5; done"]
+            f"held {kind} {name} {ns}",
+            f"idle {kind} {name} {ns} {wait_seconds(kind, name)} {CONTROLLER[kind]}"]
 
 
-HR_RESUMED = [f"{FLUX_CLI} reconcile kustomization nibe -n flux-system",
+HELPERS = [
+    'K="kubectl --context admin@ai"',
+    "held() {",
+    "got=$($K -n \"$3\" get \"$1\" \"$2\" -o jsonpath='{.spec.suspend} "
+    "{.metadata.annotations.kustomize\\.toolkit\\.fluxcd\\.io/reconcile}')",
+    "[ \"$got\" = \"true disabled\" ] || { echo \"STOP: $1 $2 reads '$got', not 'true disabled'\"; STOP=1; }",
+    "}",
+    "idle() {",
+    "was=$($K -n \"$3\" get \"$1\" \"$2\" -o jsonpath='{.status.lastHandledReconcileAt}')",
+    "T=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)",
+    "$K -n \"$3\" annotate --overwrite \"$1\" \"$2\" reconcile.fluxcd.io/requestedAt=\"$T\" >/dev/null || "
+    "{ STOP=1; return 1; }",
+    "end=$(( $(date +%s) + $4 ))",
+    "while now=$($K -n \"$3\" get \"$1\" \"$2\" -o jsonpath='{.status.lastHandledReconcileAt}'); "
+    "[ \"$now\" != \"$T\" ]; do",
+    "if [ \"$now\" != \"$was\" ]; then",
+    "echo \"STOP: $1 $2 handled another request ($now), not $T\"; STOP=1; return 1",
+    "fi",
+    "if [ \"$(date +%s)\" -ge \"$end\" ]; then",
+    "echo \"STOP: $1 $2 has not handled $T in $4 s. Check the $5 pod and its log:\"",
+    "echo \" $K -n flux-system get pods -l app=$5; $K -n flux-system logs deploy/$5 --since=20m | grep $2\"",
+    "STOP=1; return 1",
+    "fi",
+    "sleep 5",
+    "done",
+    "}",
+]
+HR_RESUMED = [f"$K -n nibe annotate helmrelease nibe {DISABLED}-",
+              f"{FLUX_CLI} reconcile kustomization nibe -n flux-system",
               "$K -n nibe get helmrelease nibe -o jsonpath='{.spec.suspend}{\"\\n\"}'"]
-# Each procedure of the runbook, line by line: the order is the procedure. The HelmRelease nibe is held before the unit
-# nibe-operator (a run of its parent, nibe, depends on nibe-operator), and a binding is deleted only after every object
-# of its section is held and idle.
-SEQUENCES = {
-    "## Restoring into nibe (break-glass)": [K_LINE] + hold("nibe", "helmrelease", "nibe", "nibe") + hold(
-        "flux-system", "kustomization", "nibe-operator", "flux-system") + [
-        "$K delete validatingadmissionpolicybinding nibe-helmrelease-scope nibe-fence-workloads nibe-fence-objects",
-        "velero --kubecontext admin@ai restore create --from-backup <backup> --include-namespaces nibe"
-        " --exclude-resources helmreleases.helm.toolkit.fluxcd.io",
-        "velero --kubecontext admin@ai restore describe <restore>",
-        f"{FLUX_CLI} resume kustomization nibe-operator",
-        "$K get validatingadmissionpolicybinding -l app.kubernetes.io/part-of=nibe",
-        f"$K -n flux-system annotate kustomization nibe-operator {DISABLED}-",
-        f"$K -n nibe annotate helmrelease nibe {DISABLED}-"] + HR_RESUMED,
-    "## Lifting nibe-heat-pump-probe-hosts (its rollback)": [K_LINE] + hold(
-        "flux-system", "kustomization", "nibe-operator", "flux-system") + [
-        "$K delete validatingadmissionpolicybinding nibe-heat-pump-probe-hosts",
-        f"{FLUX_CLI} get sources git flux-system",
-        f"{FLUX_CLI} resume kustomization nibe-operator",
-        "$K get validatingadmissionpolicy nibe-heat-pump-probe-hosts",
-        f"$K -n flux-system annotate kustomization nibe-operator {DISABLED}-"],
-    "## A HelmRelease suspended by hand": [K_LINE] + hold("nibe", "helmrelease", "nibe", "nibe") + [
-        f"$K -n nibe annotate helmrelease nibe {DISABLED}-"] + HR_RESUMED,
-}
+
+
+@functools.lru_cache(maxsize=None)
+def sequences():
+    """Each procedure of the runbook, by its marker's id, line by line: the order is the procedure. The HelmRelease
+    nibe (when it exists) is held before the unit nibe and the unit nibe before nibe-operator (a run of nibe depends
+    on nibe-operator); the HelmRelease is checked again once nibe is idle; a binding is deleted only inside
+    `if [ -z "$STOP" ]`, after every object of its procedure is held and idle."""
+    hr = hold("nibe", "helmrelease", "nibe", "nibe")
+    operator = hold("flux-system", "kustomization", "nibe-operator", "flux-system")
+    return {
+        "helpers": HELPERS,
+        "restore": ["STOP=", "HR=$($K -n nibe get helmrelease nibe --ignore-not-found -o name)",
+                    'if [ -n "$HR" ]; then'] + hr + ["fi"] + hold("flux-system", "kustomization", "nibe", "flux-system") + [
+            "now=$($K -n nibe get helmrelease nibe --ignore-not-found -o jsonpath='{.metadata.name} {.spec.suspend}')",
+            "[ \"$now\" = \"${HR:+nibe true}\" ] || { echo \"STOP: the HelmRelease reads '$now' after step 1\"; STOP=1; }",
+        ] + operator + [
+            'if [ -z "$STOP" ]; then',
+            "$K delete validatingadmissionpolicybinding nibe-helmrelease-scope nibe-fence-workloads nibe-fence-objects",
+            "velero --kubecontext admin@ai restore create --from-backup <backup> --include-namespaces nibe"
+            " --exclude-resources helmreleases.helm.toolkit.fluxcd.io",
+            "velero --kubecontext admin@ai restore describe <restore>",
+            'else echo "STOPPED: no binding deleted, nothing restored; step 6 resumes what is held"; fi',
+            f"{FLUX_CLI} resume kustomization nibe-operator",
+            "$K get validatingadmissionpolicybinding -l app.kubernetes.io/part-of=nibe",
+            f"$K -n flux-system annotate kustomization nibe-operator {DISABLED}-",
+            f"$K -n flux-system annotate kustomization nibe {DISABLED}-",
+            f"{FLUX_CLI} reconcile kustomization flux-system -n flux-system",
+            "$K -n flux-system get kustomization nibe -o jsonpath='{.spec.suspend}{\"\\n\"}'",
+            'if [ -n "$HR" ]; then'] + HR_RESUMED + ["fi"],
+        "rollback": ["STOP="] + operator + [
+            'if [ -z "$STOP" ]; then',
+            "$K delete validatingadmissionpolicybinding nibe-heat-pump-probe-hosts",
+            'else echo "STOPPED: the binding stays; resume the unit and remove its annotation (the last two lines)"; fi',
+            f"{FLUX_CLI} get sources git flux-system",
+            f"{FLUX_CLI} resume kustomization nibe-operator",
+            "$K get validatingadmissionpolicy nibe-heat-pump-probe-hosts",
+            f"$K -n flux-system annotate kustomization nibe-operator {DISABLED}-"],
+        "helmrelease-by-hand": ["STOP="] + hr + HR_RESUMED,
+    }
+
+
 # What only those procedures may run.
 HELD_VERB = re.compile(r"\bflux\b.*\b(suspend|resume)\b|\bdelete validatingadmissionpolicy|\brestore create\b|"
                        r"reconcile=disabled|reconcile-(\s|$)")
 
 
-def sequence_problems(sections):
-    """What differs between the runbook's `sections` (runbook_sections) and SEQUENCES: a procedure's lines, other
-    than its sequence line for line, or a suspend, resume, binding deletion or restore in any other section."""
+def sequence_problems(blocks, markers):
+    """What differs between the runbook (runbook_procedures: `blocks`, `markers`) and sequences(): a procedure
+    marked other than once, or its lines other than its sequence, line for line; a marker of no known procedure; or a
+    suspend, resume, annotation removal, binding deletion or restore outside the known procedures."""
     problems = []
-    for heading, want in SEQUENCES.items():
-        got = sections.get(heading)
-        if got is None:
-            problems.append(f"{heading}: no such section")
-            continue
+    for pid, want in sequences().items():
+        if markers.count(pid) != 1:
+            problems.append(f"{pid}: marked {markers.count(pid)} times")
+        got = blocks.get(pid, [])
         for i in range(max(len(got), len(want))):
             g, w = (got[i] if i < len(got) else None), (want[i] if i < len(want) else None)
             if g != w:
-                problems.append(f"{heading}, line {i + 1}: {g!r}, not {w!r}")
+                problems.append(f"{pid}, line {i + 1}: {g!r}, not {w!r}")
                 break
-    for heading, lines in sections.items():
-        if heading not in SEQUENCES:
-            problems += [f"{heading}: {x!r}" for x in lines if HELD_VERB.search(x)]
+    problems += [f"unknown procedure {pid}" for pid in markers if pid not in sequences()]
+    for pid, lines in blocks.items():
+        if pid not in sequences():
+            problems += [f"{pid or 'outside the procedures'}: {x!r}" for x in lines if HELD_VERB.search(x)]
     return problems
 
 
 class Runbook(unittest.TestCase):
-    """docs/runbooks/nibe.md: a parent's apply takes a hand-set spec.suspend back and a suspend does not stop a run
-    already started, so each procedure there holds its objects in one order (hold), and the test holds each procedure,
-    line by line."""
+    """docs/runbooks/nibe.md. What this proves: each procedure there (by its `procedure` marker) equals sequences(),
+    line by line, and no other code block of the runbook, in any fence, suspends, resumes, removes the annotation,
+    deletes a binding or restores. What it does not prove: that the order is right. That rests on the review of hold()
+    and sequences() (the runbook's section "Suspending a Flux object ..." says why each step is where it is). The
+    controls below show only that the comparison sees every line and every fence; they are not an independent check
+    of the order."""
 
     def test_each_procedure_is_its_sequence(self):
-        sections = runbook_sections(RUNBOOK.read_text(encoding="utf-8"))
-        self.assertEqual(sequence_problems(sections), [])
-        # controls: each line dropped, moved to the front, or swapped with the next; a suspend in another section
-        for heading in SEQUENCES:
-            lines = sections[heading]
+        text = RUNBOOK.read_text(encoding="utf-8")
+        blocks, markers = runbook_procedures(text)
+        self.assertEqual(sequence_problems(blocks, markers), [])
+        # controls on the parsed procedures: each line dropped, moved to the front, or swapped with the next
+        for pid in sequences():
+            lines = blocks[pid]
             for i in range(len(lines)):
-                changed = {"dropped": lines[:i] + lines[i + 1:], "moved to the front": [lines[i]] + lines[:i] + lines[i + 1:]}
+                changed = {"dropped": lines[:i] + lines[i + 1:],
+                           "moved to the front": [lines[i]] + lines[:i] + lines[i + 1:]}
                 if i + 1 < len(lines) and lines[i] != lines[i + 1]:
                     changed["swapped with the next"] = lines[:i] + [lines[i + 1], lines[i]] + lines[i + 2:]
                 for what, new in changed.items():
                     if new == lines:
                         continue
-                    with self.subTest(heading=heading, line=lines[i], change=what):
-                        self.assertNotEqual(sequence_problems({**sections, heading: new}), [])
-        for extra in (f"{FLUX_CLI} suspend kustomization nibe-operator", f"{FLUX_CLI} resume helmrelease nibe -n nibe",
-                      "$K delete validatingadmissionpolicybinding nibe-fence-objects",
-                      "velero --kubecontext admin@ai restore create --from-backup x",
-                      f"$K -n nibe annotate helmrelease nibe {DISABLED}-"):
-            other = next(h for h in sections if h not in SEQUENCES and h.startswith("## "))
-            with self.subTest(elsewhere=extra):
-                self.assertNotEqual(sequence_problems({**sections, other: sections[other] + [extra]}), [])
+                    with self.subTest(procedure=pid, line=lines[i], change=what):
+                        self.assertNotEqual(sequence_problems({**blocks, pid: new}, markers), [])
+
+    def test_the_parser_sees_every_fence_and_marker(self):
+        # The cases name no heading, so that renaming one never fails this test.
+        text = RUNBOOK.read_text(encoding="utf-8")
+        suspend = f"{FLUX_CLI} suspend kustomization nibe-operator"
+        restore = text.index("<!-- procedure: restore -->")
+        restore_end = text.index("\n```\n", restore) + len("\n```\n")  # the end of the restore's block
+        cases = {
+            "a ```bash block": text + f"\n```bash\n{suspend}\n```\n",
+            "a ```shell block": text + f"\n```shell\n{suspend}\n```\n",
+            "a bare ``` block": text + f"\n```\n{suspend}\n```\n",
+            "a ~~~ block": text + f"\n~~~sh\n{suspend}\n~~~\n",
+            "a deletion in a second block": text + "\n```sh\n$K delete validatingadmissionpolicybinding nibe-fence-objects\n```\n",
+            "a restore under a heading after a procedure": text[:restore_end] + "\n### More\n\n```bash\nvelero "
+            "--kubecontext admin@ai restore create --from-backup x\n```\n" + text[restore_end:],
+            "an unknown procedure": text + f"\n<!-- procedure: other -->\n```sh\n{suspend}\n```\n",
+            "a procedure marked twice": text + "\n<!-- procedure: rollback -->\n",
+            "a procedure unmarked": text.replace("<!-- procedure: rollback -->\n", ""),
+            "a suspend in the resume block of the HelmRelease by hand": text.replace(
+                "```sh\n$K -n nibe annotate helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile-\n",
+                f"```sh\n{FLUX_CLI} suspend helmrelease nibe -n nibe\n"
+                "$K -n nibe annotate helmrelease nibe kustomize.toolkit.fluxcd.io/reconcile-\n"),
+        }
+        for what, new in cases.items():
+            self.assertNotEqual(new, text, what)
+            with self.subTest(what):
+                self.assertNotEqual(sequence_problems(*runbook_procedures(new)), [])
+        # every heading renamed: the markers, not the headings, name the procedures
+        renamed = re.sub(r"^(#{1,6}) ", r"\1 Renamed: ", text, flags=re.M)
+        self.assertNotEqual(renamed, text)
+        self.assertEqual(sequence_problems(*runbook_procedures(renamed)), [])
+
+    def test_each_wait_is_the_objects_timeout(self):
+        self.assertEqual([go_seconds(x) for x in ("5m", "10m", "1h2m3s", "90s")], [300, 600, 3723, 90])
+        for bad in ("", "5", "5x", "m"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                go_seconds(bad)
+        # each object the runbook holds declares its spec.timeout (hold() reads it), and the runbook waits that long
+        for kind, name in (("kustomization", "nibe-operator"), ("kustomization", "nibe"), ("helmrelease", "nibe")):
+            with self.subTest(kind=kind, name=name):
+                self.assertGreater(wait_seconds(kind, name), 0)
+                self.assertIn(f"idle {kind} {name} ", " ".join(" ".join(v) for v in sequences().values()))
 
 
 if __name__ == "__main__":
