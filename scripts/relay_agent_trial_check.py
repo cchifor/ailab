@@ -12,7 +12,7 @@ WHAT IT READS. The hub, through `relay-operator.py call list-fleets` and `call f
 for the one call and takes it back, as every call of that script does. When it cannot confirm that, or did not take it back because its
 Lease was not surely its own any more, the watch ends at once. Loki and Prometheus, at the LAN ports the estate already has: the logs of
 the site's agent and of the recovery Job, the VMs Proxmox has, the Router's requests. `image`: the build's record in the cluster, and main,
-which it fetches. No credential, and nothing it writes holds one. A record holds the name of who approved: it stays out of every repository.
+which it fetches. No credential, and nothing it writes holds one. A record has the name of who approved: no repository, request or log gets it.
 
 `passed`, `failed` OR `not read`. A row is as good as its worst check, and the run as its worst row. What was not read did not pass.
 An absence counts only when the same source showed the thing while it was there. What the sources do not say is not guessed from them:
@@ -84,21 +84,31 @@ DISK, IMAGE, APPROVAL, RECOVERY = ("disk-on-its-holder", "vm-has-the-approved-im
 # What only a person sees, and the row it belongs to.
 SEEN = {"refused-cluster-not-ready": "pause", "compose-ran-its-test": "task", "answer-holds-the-change": "task",
         "only-the-local-model": "task", DISK: "stop"}
-# What a person reads where no source says it, or where what was read does not decide. The record gives the sentence.
+# What a person reads where no source says it, or where what was read does not decide. The record gives the sentence, and for the checks of
+# SEEN also how to tell it what was seen.
 BY_HAND = {
     APPROVAL: "Read \"Installation\" and \"Approved token limit\" on the page of the approval. They go into the file for `--approval`, with "
               "who approved and when.",
     IMAGE: "Before the agent {agent} gets its first task: read `imageDigest` in the first line of the description of its VM, on the host, "
            "and give it to `image`. What that writes goes to `--image`. After \"Stop\" nobody can read it any more.",
-    "local-model-answered": "Read the requests of this agent's key on the Router's own page, before \"Stop\".",
+    "refused-cluster-not-ready": "While the site is paused, read the review in the Assistant: \"Approval blocked\", the sentence \"This VM "
+                                 "site is paused.\", and a button that cannot be clicked.",
+    "local-model-answered": "Before \"Stop\", read on the Router's own page, with the agent's key as Source, that it asked at all.",
+    "only-the-local-model": "Before \"Stop\", read on the Router's own page, with the agent's key as Source, that each request went to the "
+                            "local model. After \"Stop\" the page offers that key no more.",
+    "compose-ran-its-test": "Read in the agent's conversation that `docker compose up` and the test of the task ended well.",
+    "answer-holds-the-change": "Read in the agent's answer that it holds the change as text.",
     "agent-pod-replaced-once": "Read which pod the Job's line `deleting` names, and whether it was deleted: exactly one pod of the site's "
                                "agent with another name has to have started after it.",
+    "agent-gone": "Look at the fleet's agents on the page Fleet: after \"Remove\" the agent is not among them any more.",
+    "agents-log-has-no-alarm": "Read the log of the site's agent and the one of the Job. One `admission_halted` with the code `stopped` is "
+                               "right, from the pod that the Job's line `deleting` names. Another one is an alarm.",
     RECOVERY: "Read the hub's event \"Queued an environment lifecycle action\" of the click on \"Stop\", at /api/activity/<number of the "
               "event>. Its `details` name the action `destroy` and an `operationId`: that goes to `--stop-operation`.",
     "one-delete-sent": "Read in Proxmox's list of the deletes (`--tasks`) that one VM of the agents was deleted, and only one, between the "
                        "last line of the watch that says the agent runs and the first one that says `stopped`.",
     DISK: "Before \"Remove\", look in Proxmox: the agent's VM is gone, and the holder whose description has {agent} as `assetId`, and the "
-          f"number of that VM as `at`, has the disk as `scsi1`. Then give `--seen {DISK}` to the record."}
+          "number of that VM as `at`, has the disk as `scsi1`."}
 # No row has these, and the record has to say so (relay, docs/plans/2026-12-25-vm-provider/releases.md, "The two runs").
 ONLY_IN_CI = ("a second redemption of the secret is refused", "the VM agent is replaced at each exact moment of a delete",
               "a lost start answer, a shutdown of the guest and a replaced VM agent lead to no second start")
@@ -131,11 +141,13 @@ def operator(*op):
 
 
 def reading(site, call=operator, now=time.time):
-    """One look at the hub, and whether the watch has to end."""
+    """One look at the hub, and whether the watch has to end. An answer is of some moment between the start and the end of its call, and a call
+    takes seconds: it gives the admin first and takes it back afterwards. So the look keeps both times."""
     look, stop = {}, False
     for op, key in ((("list-fleets",), "fleets"), (("fleet-readiness", site), "installations")):
+        began = now()
         answer, why, stop = call(*op)
-        look[key + "At"] = now()
+        look[key + "From"], look[key + "At"] = began, now()
         look[key] = answer.get(key) if isinstance(answer, dict) else None
         if not isinstance(look[key], list):
             look[key], look[key + "Unread"] = None, why or "no list"
@@ -207,7 +219,7 @@ def sources(start, end, route, get=get):
         "vms": lambda: [[row["metric"]["id"], [float(at) for at, _ in row["values"]]] for row in get(
             prometheus, "/api/v1/query_range", query='pve_guest_info{job="pve-exporter",id=~"qemu/.*"}',
             start=start, end=end, step=STEP)],
-        # The counter itself: how far it rose between two times is computed here, so a reset is seen.
+        # The counter itself: what it rose from one sample to the next is computed here, so one that fell is seen.
         "requests": lambda: [[[float(at), float(n)] for at, n in row["values"]] for row in get(
             prometheus, "/api/v1/query_range", start=start, end=end, step=STEP,
             query=f'llm_router_requests_total{{job="llm-router",status="complete",route={json.dumps(route)}}}')],
@@ -260,30 +272,33 @@ class Run:
     def __init__(self, head, looks, read, tasks, seen, band, image=None, approval=None, operation=None):
         self.head, self.read, self.tasks, self.seen, self.band = head, read, tasks, seen, band
         self.image, self.approval, self.operation = image, approval, operation
-        known = [(look["fleetsAt"], look["fleets"]) for look in looks if look.get("fleets") is not None]
-        mine = next(filter(None, (fleet_id(fleets, head["site"], head["fleet"]) for _, fleets in known)), None)
-        self.fleets = [(at, next((fleet for fleet in fleets if fleet["id"] == mine), None)) for at, fleets in known]
+        # What a look shows is sure from the end of its call on, and it was sure up to the start of it. So a time from which something holds is
+        # the end of a look, and one up to which it held is the start of one.
+        known = [(look["fleetsFrom"], look["fleetsAt"], look["fleets"]) for look in looks if look.get("fleets") is not None]
+        mine = next(filter(None, (fleet_id(fleets, head["site"], head["fleet"]) for *_, fleets in known)), None)
+        self.fleets = [(at, next((fleet for fleet in fleets if fleet["id"] == mine), None)) for _, at, fleets in known]
         self.sites = [(look["installationsAt"], site) for look in looks for site in look.get("installations") or []
                       if site["installationId"] == head["site"]]
         # Every agent of the installation, whatever its fleet is: the run has one.
         self.agents = [(at, {one: state for fleet in fleets if fleet["installationId"] == head["site"]
-                             for one, state in agents_of(fleet).items()}) for at, fleets in known]
+                             for one, state in agents_of(fleet).items()}) for _, at, fleets in known]
         # The first one of the run's fleet is the agent of the run. What is there beside it or after it is another one, and no state of it.
         self.agent = next((one for _, found in self.agents for one in found if one[0] == mine), None)
-        states = [(at, found.get(self.agent)) for at, found in self.agents]
-        self.states, first = states, next((i for i, (_, state) in enumerate(states) if state), None)
-        self.made = None if first is None else states[first][0]
+        states = [(began, at, found.get(self.agent)) for (began, *_), (at, found) in zip(known, self.agents)]
+        self.states, first = states, next((i for i, (*_, state) in enumerate(states) if state), None)
+        self.made = None if first is None else states[first][1]
         self.before = states[first - 1][0] if first else None  # the last look without the agent
-        self.ready = next((at for at, state in states if state in UP), None)
-        self.stopped = next((at for at, state in states if state == "stopped" and self.ready and at > self.ready), None)
+        self.ready = next((at for _, at, state in states if state in UP), None)
+        self.stopped = next((at for _, at, state in states if state == "stopped" and self.ready and at > self.ready), None)
         # The last look at the running agent.
-        self.running = max((at for at, state in states if state in UP and at < (self.stopped or float("inf"))), default=None)
+        self.running = max((began for began, at, state in states if state in UP and at < (self.stopped or float("inf"))), default=None)
         # Up to here each look says stopped. What the site's agent reports after that is no word on this stop.
-        rest = [(at, state) for at, state in states if self.stopped and at >= self.stopped]
-        self.still = max((at for at, _ in itertools.takewhile(lambda one: one[1] == "stopped", rest)), default=None)
-        # It is gone when no later look has it, in this generation or another one.
-        last = max((at for at, found in self.agents if self.agent and any(one[:2] == self.agent[:2] for one in found)), default=None)
-        self.gone = next((at for at, _ in self.agents if last and at > last), None)
+        rest = [one for one in states if self.stopped and one[1] >= self.stopped]
+        self.still = max((began for began, *_ in itertools.takewhile(lambda one: one[2] == "stopped", rest)), default=None)
+        # It is gone when no later look has it, in this generation or another one. `back`: a look between two that have it does not.
+        there = [at for at, found in self.agents if self.agent and any(one[:2] == self.agent[:2] for one in found)]
+        self.gone = next((at for at, _ in self.agents if there and at > there[-1]), None)
+        self.back = bool(there) and len(there) < sum(there[0] <= at <= there[-1] for at, _ in self.agents)
 
     def recovery(self):
         """What the Job that deletes the agent's pod said last, and since when it named which operation and which pod. Kubernetes can start
@@ -367,12 +382,14 @@ def approval(run, fleet):
 
 
 def ready(run):
-    """The hub is looked at now and then: the true time is between two bounds, and only both of them together decide."""
+    """The hub is looked at now and then: the true time is between two bounds, and only both of them together decide. The longest is from the
+    start of the last look without the agent to the end of the first one that says ready. The shortest is from the end of the first look with
+    the agent to the start of the last one before it was ready."""
     if run.made is None or run.before is None:
         return {"ready-in-time": verdict(False, why="no look at the hub without the agent, or none with it")}
-    not_yet = max((at for at, state in run.states if at < (run.ready or run.head["until"])), default=run.made)
-    least, most = max(0, not_yet - run.made), (run.ready or run.head["until"]) - run.before
-    states = [state for at, state in run.states if state and (not run.ready or at < run.ready)]
+    waiting = [(began, state) for began, at, state in run.states if not run.ready or at < run.ready]
+    least, most = max(0, waiting[-1][0] - run.made), (run.ready or run.head["until"]) - run.before
+    states = [state for _, state in waiting if state]
     # A state that passes ends nothing, but a failed start that somebody repeated is no clean run.
     ended = "failed" if "failed" in states else states[-1] if states and not run.ready and states[-1] in ENDED else None
     limit = run.head["readySeconds"]
@@ -395,16 +412,17 @@ def image(run):
 
 def task(run):
     """How far the Router's counter was seen to rise while the agent ran: from one sample to the next, both from that time. The Router is read
-    every 30 seconds, so the first sample that holds nothing older is one step after ready. Without a rise nothing is said: the page of the
-    Router has the requests of the agent's own key."""
-    first, last = (run.ready + STEP, run.stopped or run.head["until"]) if run.ready else (1, 0)
+    every 30 seconds, so the first sample that holds nothing older is one step after ready, and the last one is from before the last look at
+    the running agent. A rise after that can be of another key, and a counter that fell says nothing of a request. Without a rise nothing is
+    said: the page of the Router has the requests of the agent's own key."""
+    first, last = (run.ready + STEP, run.running) if run.ready else (1, 0)
     rows = [[n for at, n in row if first <= at <= last] for row in run.read["requests"] or []]
-    rose = sum(b - a if b >= a else b for row in rows for a, b in zip(row, row[1:]))  # a counter that falls began again at 0
+    rose = sum(max(0, b - a) for row in rows for a, b in zip(row, row[1:]))
     return {"local-model-answered": verdict(rose, why={"requests": rose, "of": "every key of this route"})}
 
 
 def stop(run):
-    last = next((state for _, state in reversed(run.states) if state), None)
+    last = next((state for *_, state in reversed(run.states) if state), None)
     bad = last if run.ready and not run.stopped and last in ("failed", "held") else None
     out = {"hub-has-the-evidence": verdict(run.stopped, bad, {
         "state": bad or ("stopped" if run.stopped else None),
@@ -453,7 +471,8 @@ def remove(run):
              if site["capacity"] is not None]
     before = [names for at, names in taken if TAKEN in names and run.made and run.made <= at < (run.gone or run.head["until"])]
     after = [names for at, names in taken if run.gone and at > run.gone]
-    out = {"agent-gone": verdict(run.gone, run.made and not run.gone),
+    # A last look that still has the agent can be from before the click on "Remove". One that was missing and is there again was not removed.
+    out = {"agent-gone": verdict(run.gone, run.back),
            "slot-free": verdict(before and after and not after[-1], after and after[-1], {
                "before": before[0] if before else None, "after": after[-1] if after else None,
                "means": "what blocks the next start. The hub frees the slot only after the revocation of the Router key"})}
@@ -465,10 +484,13 @@ def remove(run):
 def whole(run):
     log, job = run.lines(run.head["from"], run.head["until"], *ALARMS), run.recovery()
     # The pod that the Job deleted ends once with this line and this code, as every stop by a signal does (relay, scripts/vm-agent.ts).
-    ended = [line for line in log if job.get("pod") and job["deleted"] is not False and line[1:3] == [job["pod"], "admission_halted"]
-             and line[5] == "stopped"][-1:]
-    alarms = sorted({line[2] for line in log if line not in ended})
-    return {"agents-log-has-no-alarm": verdict(run.read["log"] and not alarms, alarms, alarms or None)}
+    # When the Job named no pod, and does not say that it deleted none, nobody says here whether such an end is the right one.
+    signals = [line for line in log if line[2] == "admission_halted" and line[5] == "stopped"]
+    pod, none = job.get("pod"), job.get("deleted") is False
+    ended, unsaid = [line for line in signals if pod and line[1] == pod and not none][-1:], [] if pod or none else signals
+    alarms = sorted({line[2] for line in log if line not in ended and line not in unsaid})
+    return {"agents-log-has-no-alarm": verdict(run.read["log"] and not alarms and not unsaid, alarms, alarms or (
+        {"ended": [line[1] for line in unsaid], "means": "the Job's log names no pod, or was not read"} if unsaid else None))}
 
 
 ROWS = (("pause", pause), ("create", create), ("ready", ready), ("image", image), ("task", task), ("stop", stop), ("remove", remove),
@@ -490,7 +512,8 @@ def judge(run):
 
 def by_hand(check, agent):
     """The sentence for the person. `agent`: the key of the agent that it is about, once one was seen."""
-    return BY_HAND[check].format(agent=f"`{agent[1]}`" if agent else "of the run")
+    told = f" Then give `--seen {check}` to the record." if check in SEEN else ""
+    return BY_HAND[check].format(agent=f"`{agent[1]}`" if agent else "of the run") + told
 
 
 def utc(at):
@@ -547,7 +570,7 @@ def watch(a, look=reading, sleep=time.sleep, now=time.time):
             print(time.strftime("%H:%M:%S"), "fleets not read" if line["fleets"] is None else f"agent: {[*mine.values()] or 'none'}",
                   "site not read" if line["installations"] is None else " ".join(map(offer, line["installations"])), flush=True)
             if any(site["availableForNewFleet"] for site in line["installations"] or []):
-                ask("pause", f"The site was seen offered: pause it now, and end the pause only after a line with `{PAUSED}`.")
+                ask("pause", f"The site was seen offered: pause it now, and end the pause only after the second line with `{PAUSED}`.")
             for one, state in mine.items():
                 ask((one, IMAGE), "No task yet, before the operator's yes. " + by_hand(IMAGE, one))
                 if state == "stopped":
@@ -584,7 +607,8 @@ def of_the_watch(head, looks):
         return False
     for look in looks:
         fleets, places = ([] if look.get(key) is None else look[key] for key in ("fleets", "installations"))
-        if not (number(look.get("fleetsAt")) and number(look.get("installationsAt", 0)) and objects(fleets) and objects(places)):
+        if not (number(look.get("fleetsFrom")) and number(look.get("fleetsAt")) and number(look.get("installationsAt", 0))
+                and objects(fleets) and objects(places)):
             return False
         agents = [fleet.get("agents", []) for fleet in fleets]
         if not (all(texts(fleet, "id", "name", "installationId", "installation") for fleet in fleets) and all(map(objects, agents))
@@ -708,7 +732,7 @@ def main(argv=None):
     w.add_argument("--fleet", required=True, help="the name the new fleet will get")
     w.add_argument("--out", required=True)
     w.add_argument("--minutes", type=int, default=40)
-    w.add_argument("--every", type=int, default=20, help="seconds between two looks")
+    w.add_argument("--every", type=int, default=20, help="seconds to wait after each look")
     w.add_argument("--ready-seconds", type=int, default=READY_SECONDS, help="seconds from the approval until the agent has to be ready")
     i = sub.add_parser("image")
     i.add_argument("--in", dest="watched", required=True, help="the file of the watch, which runs")
