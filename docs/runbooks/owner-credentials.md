@@ -132,8 +132,10 @@ git grep -q '^start_checks() {' origin/main -- scripts/gitea-owner-merge.sh && e
 
 **Why these checks.** Gitea waits without end for a required check that nothing reports.
 
-- The three named workflows have no path filter (six since 2027-01-02, below). They reported on each of the last 225 pull requests merged into `main`
-  (2026-12-18 to 2026-12-26). A pull request with a skip mark in its title or in its last commit message (`[skip ci]`,
+- The three named workflows of 2026-12-26 have no path filter. They reported on each of the last 225 pull requests
+  merged into `main` (2026-12-18 to 2026-12-26). The three named on 2027-01-02 (below) have none either: they exist
+  since #3071 (2027-01-01), `test_promrule_spec.py` (`SuitesBesideManifests`) holds them to that, and the act names a
+  green run of all three. A pull request with a skip mark in its title or in its last commit message (`[skip ci]`,
   `[ci skip]`, `[no ci]`, `[skip actions]` or `[actions skip]`) gets none of them (`services/actions/notifier_helper.go`,
   line 280): take the mark away and push a commit without it. One that a job token opened gets none either (below).
 - Eleven more workflows run only when their paths change; 40 of those 225 pull requests had one or more of them. They are
@@ -300,15 +302,18 @@ change must merge `main` in to report the new name. In that run step 4 shows two
 `updated_unix`. To go back, do not use the rollback file, which takes the whole rule away: revert the pull request that renamed
 the job, let the owner merge that with the override too (the live rule still wants the new name), and run the act again.
 
-**Adding a named check** takes the same three files and the same run of steps 1 to 4 from `main`, and the new workflow
-goes on the reviewer's owner-only list (`pr_reviewer_owner_approval_paths_by_repo`; `test_relay_agent_iac_manifests.py`
-holds each required check's workflow to it). The check must already report on every pull request: no `paths:` filter,
-and on `main` long enough that open pull requests have it. The bots can then merge the pull request under the old rule.
-Merge it just before the act: `gitea-owner-merge.sh` already wants the new check from the moment the file lists it.
-Step 4 shows two lines only, `status_check_contexts` and `updated_unix`. To go back, revert that pull request and run the
-act again; a pull request that lacks the new check waits until it merges `main` in.
+**Adding a named check** takes the same three files and the same run of steps 1 to 4 from `main`. Before it, the new
+workflow goes on the reviewers' owner-only list, in the role (`pr_reviewer_owner_approval_paths_by_repo`;
+`test_relay_agent_iac_manifests.py` holds each required check's workflow to it) and live (`reviewer-policy-edit.py`,
+`dev-workers.md`). The check must already report on every pull request: no `paths:` filter, and on `main` long enough
+that open pull requests have it. The three files are owner-only, so the bots hold the pull request: the owner merges it
+with `gitea-owner-merge.sh`, just before the act, because that script wants the new check from the moment the file
+lists it. Step 4 shows two lines only, `status_check_contexts` and `updated_unix`. To go back, revert that pull request,
+let the owner merge the revert the same way, and run the act again at once: until then `gitea-owner-merge.sh` from that
+`main` refuses every merge, because the live rule requires contexts the file no longer lists. A pull request that lacks
+the new check waits until it merges `main` in.
 On 2027-01-02 this added `s2s-phase4`, `edge-runtime` and `workbricks-c1-provision`, three suites that were steps of
-`manifests` until #3071 split them out on 2027-01-01.
+`manifests` until #3071 split them out on 2027-01-01. #3090 put their workflows on the owner-only list first.
 
 **What the rule does not do.** It stops mistakes. It replaces neither the review nor care about who gets write access.
 

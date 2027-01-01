@@ -3081,17 +3081,20 @@ Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes 
        git -C /data/git/gitea-repositories/chifor/reviewer-coord.git cat-file blob "$BLOB" > policy.json.new
      [ "$(wc -c < policy.json.new)" = "$BYTES" ]
      [ "$(sha256sum < policy.json.new | cut -d' ' -f1)" = "$SUM" ]
-     mv policy.json.new policy.json
      printf 'blob %s\nreviewer-coord main %s\nbytes %s\nsha256 %s\nkept %s\n' \
-       "$BLOB" "$COMMIT" "$BYTES" "$SUM" "$(date -u +%FT%TZ)" > NOTE
+       "$BLOB" "$COMMIT" "$BYTES" "$SUM" "$(date -u +%FT%TZ)" > NOTE.new
+     mv -T policy.json.new policy.json
+     trap 'echo "policy.json REPLACED, NOTE NOT: run this block again"' ERR
+     mv -T NOTE.new NOTE
      echo KEPT
    )
    ```
 
-   Only a last line `KEPT` means the copy was replaced. A step that fails stops the subshell, with `NOT KEPT` or the
-   shell's own error (a variable not set), and nothing is written outside that directory. After a size or sum that
-   differs, `policy.json.new` stays beside the old copy: read again. This copy was not kept for the changes before the
-   one of 2027-01-01 (the three workflows); it is kept from that change on.
+   Only a last line `KEPT` means both files were replaced. A step that fails stops the subshell, and nothing is written
+   outside that directory. `NOT KEPT`, or the shell's own error (a variable not set), means neither file was replaced.
+   `policy.json REPLACED, NOTE NOT` means the second rename failed after the first: run the block again, which reads and
+   replaces both. After a size or sum that differs, `policy.json.new` stays beside the old copy: read again. This copy
+   was not kept for the changes before the one of 2027-01-01 (the three workflows); it is kept from that change on.
 
 **To stop a run**, press Ctrl-C once. The tool answers at once: with `stopped`, or after `EXECUTE` with `the run is
 stopping`. If no answer comes, the signal did not arrive: send it from another window with

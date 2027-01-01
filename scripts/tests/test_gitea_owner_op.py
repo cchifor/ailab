@@ -1006,8 +1006,8 @@ class GiteaOwnerOpTest(unittest.TestCase):
     def test_ailab_required_contexts_are_the_names_gitea_builds_from_the_workflows(self):
         # Gitea waits for ever for a named context that nothing reports, so a renamed workflow or job would hold every
         # merge. A context is "<workflow name> / <job name> (<event>)". A workflow that a path filter left out does not
-        # wait: Gitea 28.4.0 posts `skipped`, which counts as passed. That the three have no filter is
-        # test_promrule_spec.py's WorkflowTriggers.
+        # wait: Gitea 28.4.0 posts `skipped`, which counts as passed. That the first three have no filter is
+        # test_promrule_spec.py's WorkflowTriggers, and the other three its SuitesBesideManifests.
         built = []
         for name in ("manifests.yaml", "rules-lint.yaml", "script-tests.yaml", "s2s-phase4.yaml", "edge-runtime.yaml",
                      "workbricks-c1-provision.yaml"):
