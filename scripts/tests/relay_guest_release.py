@@ -196,6 +196,14 @@ def part(version, commit, agent, driver, runtime="9" * 64, managed=1):
             "template": {"instructionsDigest": "5" * 64, "harness": {"adapter": "pi", "adapterDigest": "6" * 64, "executableDigest": "7" * 64}}}
 
 
+def contract(signer, line, agent):
+    """Says in a COPY of the signing contract (scripts/relay-image-sign.py) what a release LINE signs: with the VM agent and its installer, or
+    without them. The lines of the made-up releases are in none."""
+    repositories = ("relay/worker-runtime-pi", *(("relay/vm-agent", "relay/vm-agent-install") if agent else ()), "relay/vm-guest")
+    with open(signer, "a", encoding="utf-8", newline="\n") as file:
+        file.write(f"\nSIGNED_REPOS_BY_LINE[{line}] = {repositories}\n")
+
+
 def openssl(*args, data=None):
     return subprocess.run(["openssl", *args], input=data, capture_output=True, check=True, timeout=60).stdout
 

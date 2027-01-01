@@ -585,17 +585,22 @@ def policy_request(root):
     return document
 
 
+def request_of_another_site(root):
+    """[what is wrong] when the merged request names another installation than the key in the approval makes, else []."""
+    request, rows = policy_request(root), approvals(root)
+    named, wanted = (request or {}).get("installations"), [(tenant(root), installation_of(row["publicKey"])) for row in rows]
+    if request is None or not rows or isinstance(named, list) and all(isinstance(row, dict) for row in named) \
+            and [(row.get("tenantId"), row.get("installationId")) for row in named] == wanted:
+        return []
+    return [f"{REQUEST} is not for the site that {pairing.APPROVALS} approves: with the key in that entry the one installation is "
+            f"{', '.join(installation for _, installation in wanted)}, of tenant {tenant(root)}"]
+
+
 def problems_of_the_policy(root):
     """The merge of the request is the owner's yes. So it is for the approved site and for nothing else, and what says which site that is,
     is the key in its approval: the two can be one change, and a pair that does not fit is none. And what is signed is what was merged."""
-    request, signed_one, rows, found = policy_request(root), json_of(root, f"{POLICY}/policy.json"), approvals(root), []
+    request, signed_one, found = policy_request(root), json_of(root, f"{POLICY}/policy.json"), request_of_another_site(root)
     signed_one = None if set(signed_one) == {PLACEHOLDER} else signed_one["policy"]
-    if request is not None and rows:
-        named, wanted = request.get("installations"), [(tenant(root), installation_of(row["publicKey"])) for row in rows]
-        if not isinstance(named, list) or not all(isinstance(row, dict) for row in named) \
-                or [(row.get("tenantId"), row.get("installationId")) for row in named] != wanted:
-            found.append(f"{REQUEST} is not for the site that {pairing.APPROVALS} approves: with the key in that entry the one installation is "
-                         f"{', '.join(installation for _, installation in wanted)}, of tenant {tenant(root)}")
     if signed_one is not None and request is None:
         found.append(f"{POLICY}/policy.json is signed and {REQUEST} is the placeholder: nobody merged what it says")
     elif signed_one is not None and (signed_one["epoch"] > request["epoch"]
@@ -930,10 +935,11 @@ def exceptions(root):
                   if rel != EXCEPTION_FILE and named.search((root / rel).read_bytes()))
 
 
-def rules_that_only_warn(root):
-    """The rules over the VM agent that refuse nothing, because their binding has no `Deny`."""
-    return sorted(doc["spec"]["policyName"] for doc in yaml.safe_load_all(text_of(root, guards.AGENT_GUARDS))
-                  if doc and doc["kind"].endswith("Binding") and "Deny" not in doc["spec"]["validationActions"])
+def rules_that_refuse_nothing(root):
+    """Those of the three rules over the VM agent that have not exactly one binding, with `Deny`. One that is not there is named too."""
+    bound = [doc["spec"] for doc in yaml.safe_load_all(text_of(root, guards.AGENT_GUARDS)) if doc and doc["kind"].endswith("Binding")]
+    return [name for name in (f"relay-agent-guard-{of}" for of in ("agent", "hub", "installer"))
+            if ["Deny" in spec["validationActions"] for spec in bound if spec["policyName"] == name] != [True]]
 
 
 def problems_of_the_switches(root, rows):
@@ -975,8 +981,9 @@ def problems_of_the_switches(root, rows):
         "with that statement") + ", and an older hub or installer refuses the whole site file")
     need("agent", on["hub"], "the hub's VM sites are off. Going back, the agent is suspended before the hub's side")
     need("agent", is_on(root, APPLIER_UNIT), f"{APPLIER_UNIT} is suspended: its Job makes the login that reads the Proxmox token")
-    warn = rules_that_only_warn(root) if on["agent"] else []
-    need("agent", not warn, f"these rules of {guards.AGENT_GUARDS} only warn: {', '.join(warn)}. They say `Deny` before the agent is there")
+    idle = rules_that_refuse_nothing(root) if on["agent"] else []
+    need("agent", not idle, f"these rules of {guards.AGENT_GUARDS} refuse nothing: {', '.join(idle)}. Each has its one binding, with `Deny`, before "
+         "the agent is there")
     hosts = yaml.safe_load(text_of(root, site_values.VNETS))["hosts"]
     dark = sorted(node for node in (v["half"] or {"proxmox": {"scope": {"nodes": {}}}})["proxmox"]["scope"]["nodes"]
                   if not hosts[node]["apply"])
@@ -1009,6 +1016,25 @@ def recovery(text, on):
     return re.sub(r"(?m)^(?:# )?(components: \[recovery\])$", rf"{'' if on else '# '}\1", text)
 
 
+def written(root, texts, wrong):
+    """Write TEXTS and what follows from them. -> the paths written. All of it or nothing: when WRONG names something in the tree of then, or a
+    step fails, every file is what it was."""
+    before = {rel: text_of(root, rel) for rel in {*texts, *RENDERED}}
+    changed = [rel for rel, text in texts.items() if before[rel] != text]
+    try:
+        for rel in changed:
+            (root / rel).write_bytes(texts[rel].encode("utf-8"))
+        changed += [rel for rel in render(root) if rel not in changed]
+        left = wrong()
+        if left:
+            raise Problem("not yet, and nothing was written: " + "; ".join(left))
+    except BaseException:
+        for rel, text in before.items():
+            (root / rel).write_bytes(text.encode("utf-8"))
+        raise
+    return changed
+
+
 def on(root, key=None):
     """R2 on, in one change: KEY as the public half of the policy key, no token limit, the hub's side, the agent's unit, and the pairing,
     with the workflow that looks by itself. -> the paths written. Nothing is written while `check` would refuse the result."""
@@ -1026,27 +1052,15 @@ def on(root, key=None):
         texts[unit] = re.sub(r"(?m)^  suspend: true$", "  suspend: false", text_of(root, unit))
     for rel in LOOKING.values():
         texts[rel] = schedule(text_of(root, rel), True)
-    before = {rel: text_of(root, rel) for rel in {*texts, *RENDERED}}
-    changed = [rel for rel, text in texts.items() if before[rel] != text]
-    try:
-        for rel in changed:
-            (root / rel).write_bytes(texts[rel].encode("utf-8"))
-        changed += [rel for rel in render(root) if rel not in changed]
-        left = check(root)[0] + pairing.problems(root)
-        left += [f"switch `{name}` is still off" for name in ("hub", "approvals", "agent", "pairing") if not switches(root)[name]]
-        if left:
-            raise Problem("not yet, and nothing was written: " + "; ".join(left))
-    except BaseException:
-        for rel, text in before.items():
-            (root / rel).write_bytes(text.encode("utf-8"))
-        raise
-    return changed
+    return written(root, texts, lambda: [
+        *check(root)[0], *pairing.problems(root),
+        *(f"switch `{name}` is still off" for name in ("hub", "approvals", "agent", "pairing") if not switches(root)[name])])
 
 
 def off(root):
     """Every switch off at once, for a hub that does not start: the hub's components out, no approval, both units suspended, no
     workflow that looks by itself, and no Job of run 2. -> the paths written. The hub's overlay is then what it was before switch 1,
-    and so is its render."""
+    and so is its render. Like `on`, it does all of it or nothing."""
     names = "|".join((*SITE_COMPONENTS, pathlib.PurePosixPath(POLICY).name))
     line = re.compile(rf"(?:^#[^\n]*\n)*^- \.\./\.\./\.\./components/(?:{names})\n", re.MULTILINE)
     texts = {pairing.HUB_OVERLAY: line.sub("", text_of(root, pairing.HUB_OVERLAY)),
@@ -1055,13 +1069,8 @@ def off(root):
         texts[unit] = re.sub(r"(?m)^  suspend: false$", "  suspend: true", text_of(root, unit))
     for rel in LOOKING.values():
         texts[rel] = schedule(text_of(root, rel), False)
-    changed = [rel for rel, text in texts.items() if text_of(root, rel) != text]
-    for rel in changed:
-        (root / rel).write_bytes(texts[rel].encode("utf-8"))
-    left = [name for name, value in switches(root).items() if value]
-    if left or approvals(root):
-        raise Problem(f"still on after the change: {', '.join(left)}. A file is not of the form this command edits: take it out by hand")
-    return changed + render(root)
+    return written(root, texts, lambda: [f"still on after the change: {name}. Its file is not of the form this command edits: take it out by hand"
+                                         for name, value in switches(root).items() if value])
 
 
 # ---- the commands -----------------------------------------------------------------------------------------------

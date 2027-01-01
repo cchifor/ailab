@@ -317,6 +317,8 @@ jobs:
           [ ! -d "${work}/agent" ] || AGENT=(--agent "${work}/agent")
           # After the block, which it reads: what the VM site states of the same release. With a pair it compares the two guests.
           python3 scripts/relay_agent_runtime.py guest "${ARTIFACT[@]}" "${AGENT[@]}"
+          # It makes the file also when this branch deletes it, and git compares only what it tracks.
+          git add --intent-to-add -- kubernetes/infra/relay-agent-identity/vm-guest-release.json
           if git diff --quiet -- ${RELEASE_INPUTS}; then
             echo "The committed block is current."
             exit 0

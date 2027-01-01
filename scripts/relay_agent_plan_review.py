@@ -555,7 +555,7 @@ def signed_releases(signatures):
 
 
 # What moves with the release that runs. The pair is there because it is over when another release takes its place.
-RUNS_FILES = {runtime.RELEASE, runtime.RELEASE_PART, guest_units.PAIR, site.guards.GUARDS, site.INPUTS, *runtime.RENDERED}
+RUNS_FILES = {runtime.RELEASE, runtime.RELEASE_PART, guest_units.PAIR, site.guards.GUARDS, site.guards.AGENT_GUARDS, site.INPUTS, *runtime.RENDERED}
 
 
 def run_from(tree, new):

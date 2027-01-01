@@ -548,9 +548,11 @@ class Tree:
         """An approvals file as the pairing tool writes one for the site of this tree, and the record beside it."""
         rows = [{**tool.entry_of(tool.documents(self.root)[2]), "name": name, "publicKey": key * 43, "approvedBy": approval(name)["approvedBy"]}] if name else []
         self.write(pairing.APPROVALS, json.dumps({"version": 1, "approvals": rows}))
-        left = [line for line in pairing.record(self.root) if not any(part in line for part in ("switch", "are off", "is not for the site"))]
+        left, late = pairing.record(self.root)
+        left = [line for line in left if not any(part in line for part in ("switch", "are off"))]
         if left:
             raise AssertionError(left)
+        return late
 
     def everything_on(self):
         """Switch 1 to 4 and run 2, as text edits, so that the overlay stays the file a person wrote."""
@@ -1062,11 +1064,21 @@ class Switches(unittest.TestCase):
             self.assertEqual(self.problems(tree), [])
             rules = tree.read(tool.guards.AGENT_GUARDS)
             tree.write(tool.guards.AGENT_GUARDS, rules.replace("validationActions: [Deny]", "validationActions: [Warn, Audit]", 1))
-            self.refused(tree, "switch `agent` is on", "only warn: relay-agent-guard-agent. They say `Deny`")
+            self.refused(tree, "switch `agent` is on", "refuse nothing: relay-agent-guard-agent. Each has its one binding, with `Deny`")
             unset.agents_rules(tree.root, "Warn, Audit")
-            self.refused(tree, "only warn: relay-agent-guard-agent, relay-agent-guard-hub, relay-agent-guard-installer.")
+            every = "refuse nothing: relay-agent-guard-agent, relay-agent-guard-hub, relay-agent-guard-installer."
+            self.refused(tree, every)
+            # One that is not there warns nobody either, and a second one of a name says something else than the first.
+            bindings = [part for part in rules.split("---\n") if "\nkind: ValidatingAdmissionPolicyBinding\n" in part]
+            self.assertEqual(len(bindings), 3)
+            for text, name in ((rules.replace(bindings[1], ""), "installer"), (f"{rules}---\n{bindings[2]}", "hub"),
+                               (f"{rules}---\n{bindings[2].replace('[Deny]', '[Warn, Audit]')}", "hub")):
+                tree.write(tool.guards.AGENT_GUARDS, text)
+                self.refused(tree, f"refuse nothing: relay-agent-guard-{name}. Each")
+            tree.write(tool.guards.AGENT_GUARDS, "".join(part for part in rules.split("---\n") if part not in bindings))
+            self.refused(tree, every)
             tree.suspend(tool.UNIT, True)
-            self.assertNotIn("only warn", "\n".join(self.problems(tree)), "nothing is there that they would hold")
+            self.assertNotIn("refuse nothing", "\n".join(self.problems(tree)), "nothing is there that they would hold")
 
     def test_the_pairing_waits_for_the_agent(self):
         with Tree() as tree:
@@ -1271,10 +1283,10 @@ class AnApproval(unittest.TestCase):
                     self.assertNotEqual(entry[key], value)
                     tree.write(pairing.APPROVALS, json.dumps({"version": 1, "approvals": [{**entry, key: value}]}))
                     self.assertIn(f"has another {key} than the site of now", tree.run("check")[1])
-                    self.assertIn(f"has another {key} than the site of now", "".join(pairing.record(tree.root)))
+                    self.assertIn(f"has another {key} than the site of now", "".join(pairing.record(tree.root)[0]))
                     self.assertEqual(json.loads(tree.read(tool.APPROVED)), {})
             tree.write(pairing.APPROVALS, json.dumps({"version": 1, "approvals": [entry]}))
-            self.assertEqual(pairing.record(tree.root), [])
+            self.assertEqual(pairing.record(tree.root), ([], []))
             # An old record stays what it is: the site can change afterwards, and `check` then asks for another pairing.
             tree.write(pairing.APPROVALS, json.dumps({"version": 1, "approvals": [{**entry, "slots": 2}]}))
             self.assertEqual(tree.run("check")[0], 0)
@@ -1320,7 +1332,8 @@ class AnApproval(unittest.TestCase):
                     for after in re.findall(re.escape(prefix) + r"([^\s'\"`,]*)", path.read_text(encoding="utf-8")):
                         found.setdefault(path.relative_to(ROOT).as_posix(), []).append(after)
         guards = "kubernetes/apps/relay-agent-guards/vm-agent.yaml"
-        self.assertEqual(found.pop(guards), ["[0-9a-f]{12}$"] * 2, "the guard on the Secret, and the one on who mounts it")
+        self.assertEqual(found.pop(guards), [tool.guards.ended("relay-vm-agent-installation-key").removeprefix(prefix), "[0-9a-f]{12}$"],
+                         "who mounts it, as the program writes it, and the guard on the Secret")
         self.assertEqual(found.pop("scripts/relay_agent_runtime.py"), ["{}"], "the one place that makes it")
         self.assertEqual(found.pop(f"{tool.RUNTIME}/installer.yaml"), ["unset"], "kustomization.yaml writes the name over it")
         measured = found.pop("scripts/relay_agent_guards_measure.py")
@@ -1389,11 +1402,14 @@ class ThePolicyIsForTheSite(unittest.TestCase):
             signed = tree.read(f"{tool.POLICY}/policy.json")
             tree.swap(tool.site_values.INPUTS, ("  attempt: 1\n", "  attempt: 2\n"))
             tree.render()
-            tree.approve(key="n")
-            code, said = tree.run("check")
-            self.assertEqual(code, 1)
-            self.assertIn(f"{tool.REQUEST} is not for the site that", said)
+            # The automation proposes the key all the same, because it is nowhere else. Its text says what is missing, and CI holds the merge.
+            (late,) = tree.approve(key="n")
+            self.assertIn(f"{tool.REQUEST} is not for the site that", late)
+            self.assertIn(tool.installation_of("n" * 43), late)
+            self.assertEqual(pairing.record(tree.root), ([], [late]))
+            self.assertEqual(tree.run("check"), (1, f"relay_agent_runtime: {late}\n"))
             tree.sign(epoch=5)
+            self.assertEqual(pairing.record(tree.root)[1], [])
             merged = tree.read(f"{tool.POLICY}/policy.json")
             tree.write(f"{tool.POLICY}/policy.json", signed)
             tree.render()
@@ -1462,10 +1478,18 @@ class TheHubIsDown(unittest.TestCase):
         with Tree() as tree:
             tree.everything_on()
             tree.suspend(tool.UNIT, False)
-            tree.write(tool.UNIT, tree.read(tool.UNIT).replace("suspend: false", "suspend:   false"))
+            fine = tree.read(tool.UNIT)
+            tree.write(tool.UNIT, fine.replace("suspend: false", "suspend:   false"))
+            before = self.files(tree)
             code, said = tree.run("off")
             self.assertEqual(code, 1)
-            self.assertIn("still on after the change: agent", said)
+            self.assertIn("nothing was written: still on after the change: agent", said)
+            self.assertEqual(self.files(tree), before, "half a way back is none")
+            tree.write(tool.UNIT, fine)
+            before = self.files(tree)
+            with mock.patch.object(tool, "render", side_effect=tool.Problem("a source is not of its form")):
+                self.assertIn("a source is not of its form", tree.run("off")[1])
+            self.assertEqual(self.files(tree), before)
 
 
 class R2On(unittest.TestCase):
@@ -1501,7 +1525,7 @@ class R2On(unittest.TestCase):
             unset.agents_rules(tree.root, "Warn, Audit")
             warn = self.files(tree)
             code, said = tree.run("on", "--policy-key", str(key))
-            self.assertEqual((code, "nothing was written" in said, "only warn" in said, self.files(tree)), (1, True, True, warn), said)
+            self.assertEqual((code, "nothing was written" in said, "refuse nothing" in said, self.files(tree)), (1, True, True, warn), said)
             unset.agents_rules(tree.root)
             code, said = tree.run("on", "--policy-key", str(key))
             self.assertEqual(code, 0, said)

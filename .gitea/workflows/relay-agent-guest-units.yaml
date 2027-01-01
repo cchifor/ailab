@@ -27,11 +27,13 @@
 #
 # IT CAN TURN RED WITHOUT A COMMIT: the VM agent's images are looked up by the commit of the pinned release, at every push. When they are
 # published or signed after the pin, main does not have them yet. The job then names the workflow that prints the file with them.
+# Whether the release has them is not asked of the registry: the signing contract says so (scripts/relay-image-sign.py), and a release
+# that has to have them and is listed without them is red.
 #
 # NO SECRET IS READ. No `secrets` context appears below. The registry lets anyone read (ansible/roles/registry_zot),
 # and it is read without a credential. Nothing of the artifact is run, and its unpack program is not even fetched. Two
-# signed images of the release are run, without a network, a volume or a capability: the Pi worker image prints its
-# manifest, and the installer makes the release part of it.
+# signed images of the release are run, without a network, a volume, a capability or root: the Pi worker image prints its
+# manifest, and the installer starts its `kubectl` from its shell, as the Job of the VM site does, and makes the release part.
 #
 # ONE job, no `needs:`, no matrix, no `continue-on-error`, no `|| true`, and a timeout.
 #
@@ -99,4 +101,6 @@ jobs:
           [ ! -d "${work}/agent" ] || AGENT=(--agent "${work}/agent")
           # What the VM site states of the same release, made again and compared. With a pair it compares the two guests.
           python3 scripts/relay_agent_runtime.py guest "${ARTIFACT[@]}" "${AGENT[@]}"
+          # It makes the file also when the commit has none, and git compares only what it tracks.
+          git add --intent-to-add -- kubernetes/infra/relay-agent-identity/vm-guest-release.json
           git --no-pager diff --exit-code -- kubernetes/infra/relay-agent-identity/vm-guest-release.json || behind

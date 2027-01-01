@@ -181,6 +181,7 @@ class Workflows(unittest.TestCase):
         job = self.doc["relay-agent-site-render"]["jobs"]["relay-agent-site-render"]
         inputs, table = "ansible/relay-agent-vm-image-inputs.yml", "ansible/roles/relay_agent_outer_filter/files/generated/table.nft"
         values, vm_site = "kubernetes/apps/relay-agent-iac/site/site-values.yaml", "kubernetes/components/relay-vm-sites/site.json"
+        states = "kubernetes/infra/relay-agent-identity/vm-guest-release.json"  # the branch has none, and the job makes it
         modules = job["env"]["MODULES"].split()
         locks = {f"{module}/.terraform.lock.hcl" for module in modules}
         python = f"""#!/bin/sh
@@ -194,6 +195,7 @@ case "$1 $2" in
   "scripts/relay_agent_site.py check") grep -q new {values} ;;
   "scripts/relay_agent_site.py render") echo new >{values} ;;
   "scripts/relay_agent_site.py files") echo {values} ;;
+  "scripts/relay_agent_runtime.py guest") mkdir -p "$(dirname {states})" && echo states >{states} ;;
   "scripts/relay_agent_runtime.py check") grep -q new {vm_site} ;;
   "scripts/relay_agent_runtime.py render") echo new >{vm_site} ;;
   "scripts/relay_agent_runtime.py files") echo {vm_site} ;;
@@ -203,7 +205,7 @@ esac
 echo "tofu $*" >>"$CALLS"
 case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.terraform.lock.hcl"; mkdir -p "${1#-chdir=}/.terraform" ;; esac
 """
-        everything = {*locks, inputs, table, values, vm_site}
+        everything = {*locks, inputs, states, table, values, vm_site}
         page = (ROOT / "docs/runbooks/relay-agent-automation.md").read_text(encoding="utf-8")
         (command,) = re.findall(r"(?m)^sed -nE .* job\.log \| git apply --index$", page)
         # what the pull request changes -> what the patch holds

@@ -965,7 +965,8 @@ class PlanReview(Case):
             self.assertIn(word, pull["body"])
         changed = set(self.git("diff", "--name-only", "main", f"origin/{review.RUNS_BRANCH}").splitlines())
         self.assertLessEqual({runtime.RELEASE, runtime.RELEASE_PART}, changed)
-        self.assertEqual(changed - {runtime.RELEASE, runtime.RELEASE_PART, *runtime.RENDERED}, {review.site.guards.GUARDS}, "and the guards admit it")
+        self.assertEqual(changed - {runtime.RELEASE, runtime.RELEASE_PART, *runtime.RENDERED},
+                         {review.site.guards.GUARDS, review.site.guards.AGENT_GUARDS}, "and the guards admit it")
         self.git("merge", "-q", "--ff-only", f"origin/{review.RUNS_BRANCH}")
         self.git("push", "-q", "origin", "HEAD:refs/heads/main")
         self.assertEqual(runtime.check(self.root)[0], [], "the pull request leaves nothing to render")

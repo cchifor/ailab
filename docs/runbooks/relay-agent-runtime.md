@@ -108,7 +108,7 @@ the pin instead and says why, and a new image is built. The pair ends by itself 
 | The site's public key | The installer | Pull request `relay-agent/site-approval` |
 | The approver's subject | The hub has it. The operator, once, with `approver` | An encrypted Secret |
 | The comparison with Relay's chart | [`generate`](#at-each-relay-release), from a private checkout | **By hand, once for each hub release.** Open: see below |
-| The policy to sign | Its pins by Relay's program `vm seed`, in the hub's image; its limits, its dates and the owner's id at the hub **by a decision of the owner** | `policy-request.json`, in the pull request with the approval. **By hand, once for each pairing.** Open: see below |
+| The policy to sign | Its pins by Relay's program `vm seed`, in the hub's image; its limits, its dates and the owner's id at the hub **by a decision of the owner** | `policy-request.json`, in a pull request that starts from the one with the approval. **By hand, once for each pairing.** Open: see below |
 | The policy's signature | The policy key | `policy.json`, in merge E |
 | `no_token_limit` | **The owner decides it** | One word in a pull request, before the pairing |
 
@@ -395,9 +395,11 @@ the same pull request raises the number. The pull request `relay-agent/vm-image`
    has no effect: the hub logs `replaced_site_in_use`, and the old site goes on. After a restore the hub waits for nothing here: the old installation
    is revoked already, so go to step 2.
 2. Merge the pull request with the higher number. The installer makes the new key and publishes it.
-3. The automation proposes the approval. It takes the place of the old entry. With the merge the new site is
-   approved, and at the same moment the old one is revoked.
-   The same pull request holds the policy for the new key, not signed yet, because the site has another installation now.
+3. The automation proposes the approval. It takes the place of the old entry. The site has another installation now, so it also needs a policy
+   for the new key, not signed yet, and `check` refuses the one without the other. The text of the proposal names the
+   installation. Start a branch from that proposal, put the new `policy-request.json` there, and merge that pull request. (A commit on
+   the automation's own branch would be gone with its next run.) With the merge the new site is approved, and at the same moment the old one
+   is revoked. The automation closes its own proposal, which main then holds.
 4. The signed form of it comes in the next pull request. With it the installer replaces the agent.
 
 **After a restore, look at the node for a VM that is left.** An agent that ran meanwhile is unknown to the new site, which
@@ -589,7 +591,8 @@ Needed there, and not worked around in silence:
 - That the installer image runs with the filled input. Relay's `release`, `plan`, `vm seed` and `vm core`, run from its source,
   take what is generated here.
 - That its init container `recovery-generation` reads the hub's ConfigMap in this cluster. Relay's Dockerfile puts `kubectl` v1.35.0
-  into that image, whose base has `sh`, and the installer calls the same `kubectl`.
+  into that image, whose base has `sh`, and the installer calls the same `kubectl`. That this `sh` starts it there, CI tries with each
+  release, without a cluster (`scripts/relay_agent_guest_units.py part`).
 - That a runner can pull and run the two signed images that make the release part.
 - That Cilium lets the four paths through and nothing else. The rules have the form of those that work today.
 - That the ESO login reads the token, with its own audience: the provision Job has not run with the role of the VM agent.

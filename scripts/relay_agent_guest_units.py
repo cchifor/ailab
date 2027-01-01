@@ -42,7 +42,9 @@ issue 1051, the second one for the probe).
 
 THE TWO PROGRAMS OF THE SITE, relay/vm-agent and relay/vm-agent-install, belong to the same release and are not in the
 artifact. `images` finds them for its release and commit, so nobody copies their digests either: a tag of the registry says
-where to look, and the signature, which names the repository, the release and the commit, decides. It writes them beside the
+where to look, and the signature, which names the repository, the release and the commit, decides. WHETHER a release has them is
+in the signing contract (SIGNED_REPOS_BY_LINE of scripts/relay-image-sign.py) and not in the registry: one that has to have them
+and is listed without them is refused. It writes them beside the
 artifact, where scripts/relay_agent_runtime.py `guest` reads them. Those are the pinned release's. What RUNS may be an older one
 (vm-agent-release.yaml), so `running` asks for the signatures of the two images in that file by itself.
 
@@ -114,7 +116,7 @@ WORKER_IMAGE, WORKER_MANIFEST = "relay/worker-runtime-pi", "/etc/relay/worker-ru
 TURN_DRIVER = "/opt/relay/runtime/fleet-devvm.mjs"
 PART_MEMBERS = {"version", "kind", "hubRelease", "minAgent", "agentImage", "runtimeDigest", "runtime", "turnDriver", "template"}
 SEALED = ("docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-          "--memory", "1g", "--pids-limit", "256")
+          "--user", "65532:65532", "--memory", "1g", "--pids-limit", "256")
 LIMIT = 300  # seconds for one container
 RELEASE_KEY = "relay_agent_vm_relay_release"
 FIELDS = ("version", "commit", "artifact", "rootfs", "rootfs_bytes", "harness", "probe")
@@ -407,7 +409,7 @@ def get(path, limit, repository=REPOSITORY):
     request = urllib.request.Request(f"{REGISTRY}/v2/{repository}/{path}", headers={"Accept": MANIFEST_TYPE + ", */*;q=0.1"})
     try:
         with opener.open(request, timeout=60) as answer:
-            data = answer.read(limit + 1)
+            data, more = answer.read(limit + 1), answer.headers.get("Link")
     except urllib.error.HTTPError as error:
         kind = Missing if error.code == 404 else Problem
         raise kind(f"the registry {REGISTRY} could not be read: HTTP {error.code} for {repository}/{path}") from None
@@ -415,6 +417,8 @@ def get(path, limit, repository=REPOSITORY):
         raise Problem(f"the registry {REGISTRY} could not be read: {type(getattr(error, 'reason', error)).__name__}") from None
     if len(data) > limit:
         raise Problem(f"{path} of {repository} is larger than it may be")
+    if more and path == "tags/list":  # so a registry names the next page, and only when this one is not the whole list
+        raise Problem(f"{path} of {repository} is not the whole list: the registry names more")
     return data
 
 
@@ -765,15 +769,30 @@ def fetch(root, into, digest=None):
     return f"{digest} is the guest artifact of relay {artifact.version}, commit {artifact.commit}"
 
 
-def cosign_image(root):
-    """The one cosign the estate signs with, by its digest: scripts/relay-image-sign.py has it."""
+def of_the_signer(root, name):
+    """A value of scripts/relay-image-sign.py, which says what the estate signs with, and what each release line signs."""
     spec = importlib.util.spec_from_file_location("relay_image_sign", pathlib.Path(root) / SIGNER)
     try:
         signer = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(signer)
-        return signer.COSIGN_IMAGE
+        return getattr(signer, name)
     except (OSError, SyntaxError, AttributeError, ImportError) as error:
-        raise Problem(f"{SIGNER} does not say which cosign to use ({type(error).__name__})") from None
+        raise Problem(f"{SIGNER} does not say {name} ({type(error).__name__})") from None
+
+
+def cosign_image(root):
+    """The one cosign the estate signs with, by its digest."""
+    return of_the_signer(root, "COSIGN_IMAGE")
+
+
+def has_agent(root, version):
+    """Whether this release has the two programs of a VM site. The signing contract says so, and the registry is not asked: one that lists
+    neither of them would otherwise be a release without them."""
+    signed = of_the_signer(root, "SIGNED_REPOS_BY_LINE").get(tuple(map(int, RELEASE.fullmatch(version).group(1, 2))), ())
+    have = [name for name in AGENT_IMAGES if name in signed]
+    if not signed or len(have) == 1:
+        raise Problem(f"{SIGNER} does not say what relay {version} has to have: its release line signs {', '.join(have) or 'nothing'}")
+    return bool(have)
 
 
 # What the pinned cosign exits with when there is no signature, and when none of them is this key's with these claims. A registry
@@ -816,23 +835,23 @@ def signature(root, directory, digest=None):
 
 def signed_image(root, artifact, repository, prefix):
     """The digest of the one image of this repository that is signed for the artifact's release, among the tags that start with
-    PREFIX; None when there is no such tag. A build that nobody signed is not it."""
+    PREFIX. The release has one, so a list without such a tag is no answer. A build that nobody signed is not it."""
     built = {platform_digest(repository, tag) for tag in tags(repository) if tag.startswith(prefix)}
+    if not built:
+        raise Problem(f"the registry lists no image of {repository} from commit {artifact.commit}, and relay {artifact.version} has one")
     signed = [digest for digest in sorted(built) if signing_key(root, repository, digest, artifact.version, artifact.commit)]
-    if built and len(signed) != 1:
+    if len(signed) != 1:
         raise Unsigned(f"{len(signed)} of the {len(built)} images of {repository} from commit {artifact.commit} are signed for "
                        f"relay {artifact.version}, expected 1 (docs/runbooks/relay-image-signing.md)")
-    return signed[0] if signed else None
+    return signed[0]
 
 
 def images(root, directory, digest=None):
     """Writes images.json beside the pinned artifact: {repository: the digest of its image of the same release}, or null for
     both when that release has no VM agent."""
-    artifact, found = pinned_artifact(root, directory, digest), {}
-    for repository in AGENT_IMAGES:
-        found[repository] = signed_image(root, artifact, repository, f"source-{artifact.commit}-")
-    if len({digest is None for digest in found.values()}) != 1:
-        raise Problem(f"relay {artifact.version} has one of {' and '.join(AGENT_IMAGES)} and not the other")
+    artifact = pinned_artifact(root, directory, digest)
+    has = has_agent(root, artifact.version)
+    found = {name: signed_image(root, artifact, name, f"source-{artifact.commit}-") if has else None for name in AGENT_IMAGES}
     (pathlib.Path(directory) / IMAGES).write_bytes((json.dumps(found, indent=2) + "\n").encode())
     return f"relay {artifact.version}: " + ", ".join(f"{name} {digest or 'is not in it'}" for name, digest in found.items())
 
@@ -893,16 +912,25 @@ def part(root, directory, digest=None):
     """Writes release-part.json beside images.json: what the release says of a VM site, printed by its own installer; null for a
     release without a VM agent."""
     artifact, where = pinned_artifact(root, directory, digest), pathlib.Path(directory)
+    has = has_agent(root, artifact.version)
     try:
         found = json.loads((where / IMAGES).read_bytes())
         agent, installer = (found[name] for name in AGENT_IMAGES)
+        if has != (agent is not None):
+            raise ValueError
     except (OSError, ValueError, KeyError, TypeError):
         raise Problem(f"{IMAGES} is not there or not what `images` writes: run it first") from None
     made, said = None, f"relay {artifact.version} has no VM agent"
-    if agent is not None:
+    if has:
+        # It is run here, and the file beside the artifact is no proof of who made it.
+        if signing_key(root, AGENT_IMAGES[1], installer, artifact.version, artifact.commit) is None:
+            raise Unsigned(f"{IMAGES} names {AGENT_IMAGES[1]}@{installer}, and no signature of it verifies for relay {artifact.version}")
+        # The Job of the VM site starts the same image with its shell, and that calls kubectl, before the installer itself.
+        tried = run([*SEALED, "--entrypoint", "sh", reference(AGENT_IMAGES[1], installer), "-euc", "exec kubectl version --client"])
+        if tried.returncode:
+            raise Problem(f"{AGENT_IMAGES[1]} of relay {artifact.version} does not start kubectl from sh (exit {tried.returncode}): "
+                          f"{' '.join((tried.stderr or '').split())[-200:]}")
         worker = signed_image(root, artifact, WORKER_IMAGE, f"{artifact.version}-terminal-")
-        if worker is None:
-            raise Unsigned(f"relay {artifact.version} has a VM agent and no {WORKER_IMAGE}")
         read = run([*SEALED, "--entrypoint", "/opt/relay/node", reference(WORKER_IMAGE, worker), "-e",
                     f'process.stdout.write(require("fs").readFileSync("{WORKER_MANIFEST}"))'])
         if read.returncode or not read.stdout:
