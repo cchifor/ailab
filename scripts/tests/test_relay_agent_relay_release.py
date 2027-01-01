@@ -33,7 +33,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT)]
 import relay_agent_relay_release as tool  # noqa: E402
 import relay_agent_runtime as runtime  # noqa: E402
-from scripts.tests import relay_guest_release as made  # noqa: E402
+from scripts.tests import relay_guest_release as made, test_relay_agent_vm_job as jobs  # noqa: E402
 from scripts.tests.test_relay_agent_ci_workflows import looks_by_itself  # noqa: E402
 from scripts.tests.test_relay_agent_guest_units import SIGNED, Registry  # noqa: E402
 from scripts.tests.test_relay_agent_plan_review import FACTS, HOST_RELEASE, IMAGE, TOKEN, Case  # noqa: E402
@@ -310,6 +310,22 @@ class Proposal(Case):
             self.merge()
             self.assertEqual(((self.root / runtime.RELEASE).read_bytes(), units.pair(self.root)["agent_release"]), (before, "v0.31.0"))
             self.assertEqual(runtime.check(self.root)[0], [])
+
+    def test_the_report_that_the_job_writes_names_the_image_that_stands(self):
+        """Every other report of these tests is made up. This one is what the change notice writes of that image."""
+        self.built()
+        self.publish("v0.31.0", files={units.CONNECTOR: b"0.31.0\n"})
+        writer, job, days = jobs.Notice(), jobs.job, tool.review.days_wanted(self.root)
+        writer.setUp()
+        self.addCleanup(writer.doCleanups)
+        writer.image = {job.IMAGE_STATE: "template", job.IMAGE_RELEASE: HOST_RELEASE, job.IMAGE_UBUNTU: days["ubuntu"],
+                        job.IMAGE_PACKAGES: days["packages"]}
+        writer.published = {**IMAGE, "relay_commit": made.COMMIT}
+        self.assertEqual(job.notice(writer.config), 0)
+        with self.reported(writer.reported), self.of_this_registry():
+            code, out = self.run_it()
+        self.assertEqual((code, self.forge.open_branches()), (0, [tool.BRANCH]), out)
+        self.assertEqual(self.forge.pulls[max(self.forge.pulls)]["title"], "feat(relay-agent): agents of relay v0.31.0 run from the VM image of v0.30.0")
 
     def test_without_an_image_that_stands_or_with_a_report_that_nobody_can_read(self):
         report = self.built()

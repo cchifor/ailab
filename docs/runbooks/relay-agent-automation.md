@@ -199,9 +199,9 @@ later pull request (act 27), in this order:
   `kubernetes/apps/clusters/ai/relay-agent-iac-vm.yaml`: the three workspaces of step 5, which plan from
   the same public mirror at one commit of `main` (`kubernetes/apps/relay-agent-iac/source/source.yaml`).
 
-`kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml` creates, in OpenBao: the four
+`kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml` creates, in OpenBao: the five
 Kubernetes-auth roles with their policies (the applier's two, the R1 gate's read of the provider's
-test token, the signer's; the VM agent's read of the runtime token comes with the change that names it in the Job), the transit signing key, the two policies of the bootstrap and the two state
+test token, the VM agent's read of the runtime token, the signer's), the transit signing key, the two policies of the bootstrap and the two state
 passphrases. The two logins that go with those policies it makes for the hours of the bootstrap only:
 `bootstrap_login.open_until` of `site.yaml` opens them, and `closed` there, or the first run of the Job after that time, takes
 them away (act 11). It runs again by itself when one of its inputs changes. Once the owner has recorded that
