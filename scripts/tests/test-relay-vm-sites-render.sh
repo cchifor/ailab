@@ -4,7 +4,7 @@
 #   * the live hub has no part of it;
 #   * switch 1 (relay-vm-sites with relay-vm-site-approvals), and all of its components together, change of the Relay
 #     Deployment only variables, mounts, volumes and one container, which runs the hub's own image; and add the objects that
-#     are named here and no other. Probes, limits and every other object stay as they are;
+#     are named here and no other. Every other member of the Deployment and every other object stay as they are;
 #   * `relay_agent_runtime.py off`, the way back when the hub is down, makes of a tree with every switch on the hub of before,
 #     byte for byte;
 #   * nothing but the component gives the hub the owner's exception (RELAY_VM_AGENT_ASSERTED_BINDING);
@@ -13,7 +13,9 @@
 #     chart is a comparison of the pod that would run;
 #   * the agent's tree gives the Job the image, the epoch and the run of generated.yaml, and applies no placeholder object, as main has it and
 #     with every value set;
-#   * the alert for a site without a token limit fires at the first request that no LAN server answered, by the pinned promtool;
+#   * the part of run 2 (relay-agent-runtime/recovery), switched on, adds its own objects to that tree and changes nothing else of it;
+#   * the alert for a site without a token limit fires at the first request that no LAN server answered, and says whose it was, by the pinned
+#     promtool;
 #   * both renders are valid by the pinned kubeconform (it fetches public schemas).
 # Requires docker. Exit non-zero on the first broken expectation. CI: .gitea/workflows/manifests.yaml.
 set -euo pipefail
@@ -62,6 +64,11 @@ with Tree() as tree:
     assert code == 0, said
     assert tree.read(pairing.HUB_OVERLAY) == before, "`off` left something in the hub's overlay"
     (work / "back.yaml").write_text(tree.read(pairing.HUB_OVERLAY), encoding="utf-8", newline="\n")
+# The agent's overlay without the part of run 2 and with it, whatever main has by now.
+overlays = [runtime.recovery(runtime.text_of(root, runtime.AGENT_OVERLAY), on) for on in (False, True)]
+assert [yaml.safe_load(text).get("components") for text in overlays] == [None, ["recovery"]]
+for name, text in zip(("run-1", "run-2"), overlays):
+    (work / f"{name}.yaml").write_text(text, encoding="utf-8", newline="\n")
 for name, listed in (("nobody", []), ("approver", ["approver.yaml", "approver.sops.yaml"])):
     for path in (root / pairing.COMPONENT).iterdir():
         shutil.copy(path, work / name)
@@ -87,14 +94,17 @@ done
 build /work/hub "$WORK/out/approver.yaml" -v "$WORK/without.yaml:/repo/$OVERLAY/kustomization.yaml:ro" \
   -v "$WORK/approver:/repo/kubernetes/components/relay-vm-site-approvals:ro"
 build "/repo/$OVERLAY" "$WORK/out/live.yaml"
-build /repo/kubernetes/apps/relay-agent-runtime "$WORK/out/agent.yaml"
-build /repo/kubernetes/apps/relay-agent-runtime "$WORK/out/agent-whole.yaml" \
-  -v "$WORK/generated.yaml:/repo/kubernetes/apps/relay-agent-runtime/generated.yaml:ro"
+AGENT=kubernetes/apps/relay-agent-runtime
+build "/repo/$AGENT" "$WORK/out/agent.yaml"
+for case in run-1 run-2; do # every value set
+  build "/repo/$AGENT" "$WORK/out/agent-$case.yaml" -v "$WORK/generated.yaml:/repo/$AGENT/generated.yaml:ro" \
+    -v "$WORK/$case.yaml:/repo/$AGENT/kustomization.yaml:ro"
+done
 cp "$WORK/generated.yaml" "$WORK/out/generated-whole.yaml"
 chmod -R a+rX "$WORK/out"
 
 "$PY" - "$WORK/out" "$REPO_ROOT" <<'PY'
-import pathlib, sys, yaml
+import json, pathlib, sys, yaml
 out, root = (pathlib.Path(arg) for arg in sys.argv[1:3])
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(root / "scripts"))
@@ -102,9 +112,18 @@ import relay_agent_chart_contract as contract
 import relay_agent_runtime as runtime
 
 
+def by_name(documents):
+    return {(d["kind"], d["metadata"].get("namespace"), d["metadata"]["name"]): d for d in documents if d}
+
+
 def load(name):
-    return {(d["kind"], d["metadata"].get("namespace"), d["metadata"]["name"]): d
-            for d in yaml.safe_load_all((out / f"{name}.yaml").read_text(encoding="utf-8")) if d}
+    return by_name(yaml.safe_load_all((out / f"{name}.yaml").read_text(encoding="utf-8")))
+
+
+def without_hash(documents, name):
+    """DOCUMENTS with the one ConfigMap NAME-<hash> as NAME, in itself and in what mounts it."""
+    (hashed,) = [key[2] for key in documents if key[0] == "ConfigMap" and key[2].startswith(f"{name}-")]
+    return by_name(json.loads(json.dumps(list(documents.values())).replace(f'"{hashed}"', f'"{name}"')))
 
 
 def pod(documents):
@@ -135,11 +154,7 @@ for case, objects in (("hub", hub_objects), ("all", hub_objects | more)):
     hashed = {name[:-1] for _, name in objects if name.endswith("*")}
     names = {(kind, next((h + "*" for h in hashed if name.startswith(h)), name)) for kind, _, name in extra}
     assert names == objects and len(extra) == len(objects), f"{case}: added {extra}"
-    before, after = (documents[("Deployment", "relay", "relay")] for documents in (plain, got))
-    for part in ("replicas", "strategy", "selector"):
-        assert before["spec"].get(part) == after["spec"].get(part), part
-    assert before["spec"]["template"]["metadata"] == after["spec"]["template"]["metadata"], "the pod's labels or annotations"
-    parts = contract.hub_additions(pod(plain), pod(got))
+    parts = contract.deployment_additions(*(documents[("Deployment", "relay", "relay")] for documents in (plain, got)))
     # Every ConfigMap of a hashed name is the one the pod mounts. The approvals reach it as a Secret (`approver` below).
     mounted = {source["configMap"]["name"] for v in pod(got)["volumes"]
                for source in (v, *v.get("projected", {}).get("sources", [])) if "configMap" in source}
@@ -155,6 +170,8 @@ assert set(named[("ConfigMap", "relay", source["name"])]["data"]) == {item["key"
 print("approver: the hub's file is made of the reviewed ConfigMap")
 
 seen = contract.flat({"hub": parts})
+# The live hub has one of them already, in a component that is none of these.
+assert {*seen} == {path for path in files if path.startswith("hub.")} - {"hub.env.RELAY_INFRASTRUCTURE_INSTALLATIONS"}, sorted(seen)
 for path, value in files.items():
     if path.startswith("hub.") and path not in ("hub.env.RELAY_INFRASTRUCTURE_INSTALLATIONS", "hub.env.RELAY_FLEET_POLICY_EPOCH"):
         if path == "hub.volumes.fleet-policy":  # with the hash of each name
@@ -165,8 +182,23 @@ for path, value in files.items():
         assert seen[path] == value, f"{path}: kustomize makes {seen[path]}, the files say {value}"
 print("all: the pod is what the comparison with Relay's chart reads")
 
-for name, generated in (("agent", root / runtime.GENERATED), ("agent-whole", out / "generated-whole.yaml")):
-    agent = load(name)
+# Everything that the contract reads from the files of the agent's tree. What it reads from the hub's side is above and in `objects`.
+ours = {path: value for path, value in files.items() if path.startswith(("rights.", "objects.", "job.")) and "/relay/" not in path}
+# And what it does not read, because the chart has nothing of the kind: test_relay_agent_runtime.py holds what these say.
+beside = {("Namespace", "relay-vm-agent"), ("NetworkPolicy", "relay-vm-agent-namespace"), ("NetworkPolicy", "relay-vm-agent-edge"),
+          ("CiliumNetworkPolicy", "relay-vm-agent-kubernetes-api"), ("ServiceAccount", "relay-vm-agent-eso"), ("SecretStore", "relay-vm-agent-store"),
+          ("ExternalSecret", "relay-vm-agent-proxmox-token"), ("ConfigMap", runtime.REFERENCES["fleetPolicyConfigMap"])}
+RUN_2, whole = "relay-vm-agent-recovery", {}
+own = by_name(yaml.safe_load_all(runtime.text_of(root, f"{runtime.RUNTIME}/recovery/recovery.yaml")))
+for name, generated, second in (("agent", root / runtime.GENERATED, runtime.switches(root)["recovery"]),
+                                ("agent-run-1", out / "generated-whole.yaml", False), ("agent-run-2", out / "generated-whole.yaml", True)):
+    agent = without_hash(load(name), "relay-vm-agent-runtime-scripts")
+    if second:
+        agent = without_hash(agent, f"{RUN_2}-scripts")
+        scripts = agent.pop(("ConfigMap", "relay-vm-agent", f"{RUN_2}-scripts"))
+        assert set(scripts["data"]) == {"relay_agent_recovery.py"}, set(scripts["data"])
+        assert {key: agent.pop(key, None) for key in own} == own, "the objects of run 2 are not the ones of their file"
+    whole[name] = by_name(json.loads(json.dumps(list(agent.values()))))
     values = next(d for d in yaml.safe_load_all(generated.read_text(encoding="utf-8"))
                   if d["metadata"]["name"] == "relay-agent-runtime-values")["data"]
     assert not [key for key in agent if key[2] == "relay-agent-runtime-values"], "the values are not an object of the cluster"
@@ -176,20 +208,19 @@ for name, generated in (("agent", root / runtime.GENERATED), ("agent-whole", out
     assert (installer["image"], installer["args"][2], template["metadata"]["annotations"]["relay-agent-runtime/run"]) == (
         values["installer_image"], values["policy_epoch"], values["run"])
     assert asks["image"] == installer["image"] and "registry.invalid" not in fills["image"]
-    scripts = next(v for v in template["spec"]["volumes"] if v["name"] == "scripts")["configMap"]["name"]
-    assert ("ConfigMap", "relay-vm-agent", scripts) in agent, scripts
     given = next(v for v in template["spec"]["volumes"] if v["name"] == "site-input")["configMap"]["name"]
     assert given == f"relay-vm-agent-site-input-{values['run']}" and ("ConfigMap", "relay-vm-agent", given) in agent, given
     installer["args"][2], asks["image"] = contract.SAMPLE_EPOCH, runtime.NO_IMAGE  # both are of the release, and seen above
-    roles = contract.rights([d for d in agent.values() if d["kind"] in ("Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding")], None)
     key = agent[("Role", "relay-vm-agent", "relay-vm-agent-install")]["rules"][0]["resourceNames"][0]
     assert key == values["installation_key"], "the installer's right to its key is not the one of this pairing"
-    seen = contract.numbered(contract.flat({"rights": roles, "job": contract.job_of(job)}))
-    for path, value in seen.items():
-        if path != "job.pod.volumes.scripts":
-            assert files[path] == value, path
+    read = [d for d in agent.values() if (d["kind"], d["metadata"]["name"]) not in beside]
+    seen = contract.numbered(contract.flat({"rights": contract.rights(read, None), "objects": contract.specs(read, None), "job": contract.job_of(job)}))
+    differing = [path for path in sorted({*seen, *ours}) if seen.get(path) != ours.get(path)]
+    assert not differing, f"{name}: kustomize makes something else than the files say, or one of the two has nothing: {differing}"
     assert not [key for key in agent if key[0] == "Secret"], "a Secret in Git"
-    print(f"{name}: {len(agent)} objects; the Job has the image {installer['image'].split('@')[0]}, the epoch and the run of its values")
+    print(f"{name}: {len(agent)} objects; the Job has the image {installer['image'].split('@')[0]}, the epoch and the run of its values"
+          + (f"; and the {len(own) + 1} of run 2" if second else ""))
+assert whole["agent-run-1"] == whole["agent-run-2"], "the part of run 2 changes something else of the agent's tree"
 PY
 
 # The owner's statement `no_token_limit` rests on this alert, so it is run and not only parsed.
@@ -197,7 +228,7 @@ PROMETHEUS_IMAGE="$(sed -n 's/^PROMETHEUS_IMAGE="\(.*\)"$/\1/p' "$REPO_ROOT/scri
 [ -n "$PROMETHEUS_IMAGE" ] || { echo "cannot find the pinned promtool image in scripts/rules-lint.sh" >&2; exit 1; }
 mkdir -p "$WORK/alert"
 "$PY" - "$WORK/alert" "$REPO_ROOT" <<'PY'
-import json, pathlib, sys
+import json, pathlib, re, sys
 import yaml
 out, root = (pathlib.Path(arg) for arg in sys.argv[1:3])
 sys.dont_write_bytecode = True
@@ -213,19 +244,30 @@ def series(account, values, route=route, provider="local", status="complete"):
             "values": values}
 
 
+def alert(account, provider):
+    """The alert as it goes out: the rule's label and the three of the query, and its words with them filled in."""
+    labels = {**rule["labels"], "route": route, "account": account, "provider": provider}
+    return {"exp_labels": labels, "exp_annotations": {
+        name: re.sub(r"\{\{ \$labels\.(\w+) \}\}", lambda found: labels[found[1]], text) for name, text in rule["annotations"].items()}}
+
+
 def case(minute, rows, *accounts):
+    """What the query finds at that minute, and that the alert has fired by then for each of those and for no other."""
     return {"interval": "1m", "input_series": rows, "promql_expr_test": [{
         "expr": f'count by (account) ({rule["expr"]})', "eval_time": f"{minute}m",
-        "exp_samples": [{"labels": f'{{account="{name}"}}', "value": 1} for name in accounts]}]}
+        "exp_samples": [{"labels": f'{{account="{name}"}}', "value": 1} for name, _ in accounts]}],
+        "alert_rule_test": [{"alertname": rule["alert"], "eval_time": f"{minute}m", "exp_alerts": [alert(*one) for one in accounts]}]}
 
 
 local = series("lan-192.0.2.7-18020", "0+3x60")
+first = [local, series("codex-2", "_x5 1x60", provider="codex")]
 tests = [
     case(30, [local, series("codex-2", "0+3x60", route="codex", provider="codex"), series("", "0+1x60", provider="", status="failed")]),
-    case(6, [local, series("codex-2", "_x5 1x60", provider="codex")], "codex-2"),        # the first request ever
-    case(30, [local, series("codex-2", "_x5 1x60", provider="codex")]),                    # and nothing since
-    case(32, [local, series("codex-2", "5x30 6x30", provider="codex")], "codex-2"),        # one more on an old counter
-    case(6, [local, series("openai-3", "_x5 1x60", provider="local")], "openai-3"),       # a paid account that is called local
+    case(4, first),
+    case(5, first, ("codex-2", "codex")),                                                  # the first request ever, in its first minute
+    case(30, first),                                                                       # and nothing since
+    case(31, [local, series("codex-2", "5x30 6x30", provider="codex")], ("codex-2", "codex")),      # one more on an old counter
+    case(5, [local, series("openai-3", "_x5 1x60", provider="local")], ("openai-3", "local")),      # a paid account that is called local
 ]
 (out / "rules.yml").write_text(yaml.safe_dump(spec), encoding="utf-8", newline="\n")
 (out / "tests.yml").write_text(yaml.safe_dump({"rule_files": ["rules.yml"], "evaluation_interval": "1m", "tests": tests}), encoding="utf-8", newline="\n")
@@ -233,12 +275,12 @@ PY
 chmod -R a+rX "$WORK/alert"
 docker run --rm --network none -v "$WORK/alert:/alert:ro" --entrypoint promtool "$PROMETHEUS_IMAGE" check rules /alert/rules.yml
 docker run --rm --network none -v "$WORK/alert:/alert:ro" --entrypoint promtool "$PROMETHEUS_IMAGE" test rules /alert/tests.yml
-echo "alert: it fires for an account that is no LAN server, from its first request on, and for nothing else"
+echo "alert: it fires for an account that is no LAN server, from the minute of its first request on, with its name, and for nothing else"
 
 docker run --rm -v "$WORK/out:/out:ro" "$KUBECONFORM_IMAGE" \
   -strict -summary -ignore-missing-schemas \
   -schema-location default \
   -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
   -skip Secret \
-  /out/all.yaml /out/approver.yaml /out/agent.yaml /out/agent-whole.yaml
+  /out/all.yaml /out/approver.yaml /out/agent.yaml /out/agent-run-1.yaml /out/agent-run-2.yaml
 echo "test-relay-vm-sites-render: OK"

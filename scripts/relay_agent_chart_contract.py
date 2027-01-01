@@ -5,27 +5,37 @@ VM-per-agent provider (relay issue 1051). docs/runbooks/relay-agent-runtime.md, 
 from this repository's manifests and not from Relay's chart, but the chart is what Relay tests. So the chart is rendered with
 THIS estate's values, what it adds for VM sites is written down, and the manifests here are compared with that:
 
-    python scripts/relay_agent_chart_contract.py check                  the manifests against the committed file. CI runs it
-    python scripts/relay_agent_chart_contract.py generate --relay DIR   write the file from a Relay checkout at a release tag
-    python scripts/relay_agent_chart_contract.py check --relay DIR      also: the file is what that checkout renders, and
-                                                                        Relay's installer reads the estate's input
+    python scripts/relay_agent_chart_contract.py check                      the manifests against the committed file. CI runs it
+    python scripts/relay_agent_chart_contract.py generate --relay DIR       write the chart's part, from a Relay checkout at the hub's
+                                                                            release tag
+    python scripts/relay_agent_chart_contract.py generate --installer DIR   write the installer's part, from one at the release of the VM
+                                                                            agent. Each leaves the other part as it is; both can be given
+    python scripts/relay_agent_chart_contract.py check [--relay DIR] [--installer DIR]
+                                                                            also: the part is what that checkout renders, and Relay's
+                                                                            installer there reads the estate's input
 
-WHO RUNS `generate`: whoever proposes the pull request that moves the hub's image, before it. CI of this repository cannot:
-Relay is a private repository, and no credential for it is kept here. `check` refuses a hub with VM sites on whose release is
-not the one the file is from, so it cannot be left out.
+TWO PARTS, EACH FROM ITS OWN RELEASE. The chart is the hub's. The installer that runs is the one of the VM agent's release, which
+ansible/relay-agent-vm-image-inputs.yml pins with the guest, or vm-agent-pair.yaml names for that pin, and that can be another one.
+
+WHO RUNS `generate`: whoever proposes the pull request that moves the hub's image or that pin, before it. CI of this repository cannot:
+Relay is a private repository, and no credential for it is kept here. `check` says which part is from another release than the one here
+and what to run. It fails from the moment that something rests on the part: for both when the hub's VM sites are on, and for the
+installer's also when one of the admission rules over the VM agent refuses. So it cannot be left out. Of a pin that moved, CI's values have to
+be in vm-guest-release.json before either part can be made: the job relay-agent-site-render prints the patch for them.
 
 THE FILE HOLDS NOTHING OF RELAY BUT DIGESTS. Relay is private and this repository is mirrored in public. So the file has, for
 each compared part, the part's name as the manifests here have it and the SHA-256 of what the chart says there. `check` finds
-that a part differs. What the chart says instead is printed with `--relay` only, by whoever has the checkout. One answer of
+that a part differs. What Relay says instead is printed with `--relay` or `--installer` only, by whoever has the checkout. One answer of
 Relay's code is there too, which is a digest itself: the installation that it makes of a site's public key, for a sample key.
 The check that a fleet policy is for the approved site stands on it.
 
 A DIFFERENCE IS EITHER REPAIRED OR A ROW OF `DELIBERATE` WITH ITS REASON. A row that no longer differs fails too.
 
-THE OBJECTS THAT THE INSTALLER APPLIES ARE THERE TOO, a digest for each. scripts/relay_agent_guards_measure.py asks a real API server what
-the admission guards do with them, and it types its own. So the two are compared.
+THE OBJECTS THAT THE INSTALLER APPLIES ARE THE SECOND PART, a digest for each. scripts/relay_agent_guards_measure.py asks a real API server
+what the admission guards do with them, and it types its own. So the two are compared. What differs at each pairing, release or address is
+made neutral before (`applied`), and only when it is what the guards admit: nothing that they refuse looks the same here.
 
-`--relay` needs helm, kustomize, git and that checkout's node_modules. Nothing is contacted, and nothing is written into the checkout.
+A checkout needs its node_modules, and `generate` needs helm, kustomize and git. Nothing is contacted, and nothing is written into a checkout.
 """
 import argparse
 import hashlib
@@ -52,7 +62,10 @@ WAY_OUT = "NetworkPolicy/relay-vm-agent/relay-vm-agent-install"
 SAMPLE_GENERATION = "00000000-0000-4000-8000-000000000001"  # not a hub's: the chart puts it into the input only
 SAMPLE_EPOCH = "1"
 SAMPLE_KEY = "k" * 43  # the form of a site's public key, and nobody's
-COMPARED = ("deploy", "scripts", "packages/contracts", "packages/infrastructure-protocol")
+CHARTS_RUN = "[0-9a-f]{10}"  # the last word of the names that are another one at each run
+FROM = ("relay_commit_sha256", "relay_release")  # what each part is from: a digest of the commit, which is Relay's, and the tag
+PROGRAM = "python3 scripts/relay_agent_chart_contract.py"
+guards = runtime.guards
 Problem = runtime.Problem
 
 # path (or a path and everything below it) -> why this estate differs from the chart.
@@ -79,6 +92,10 @@ DELIBERATE = {
     "job.pod.mounts./var/run/secrets/kubernetes.io/serviceaccount": "as above",
     f"objects.{WAY_OUT}.egress": "the chart opens the API server and the hub by address, which matches neither under Cilium: they are "
                                  "in two policies of their own (kubernetes/apps/relay-agent-runtime/networkpolicy.yaml)",
+    "objects.ConfigMap/relay/relay-fleet-policy": "the chart mounts the signed policy and leaves the making of it to whoever signs one: here it "
+                                                  "comes from the reviewed file (kubernetes/components/relay-fleet-policy)",
+    "objects.ConfigMap/relay-vm-agent/relay-vm-agent-openbao-ca": "for the login that reads the Proxmox token from this estate's vault",
+    "objects.ConfigMap/relay-vm-agent/relay-vm-agent-runtime-scripts": "the program of the second init container",
     "guard.agent.mounts./run/relay/enrollment": "Relay's installer adds this one to its base manifest, for a site whose agents get "
                                                 "their identity as a file",
 }
@@ -86,12 +103,20 @@ ITSELF = "the installer writes it by itself and not from its bundle; the guards 
 WRITTEN = {**{f"Secret/relay-vm-agent/relay-vm-agent-{name}": ITSELF for name in ("installation-key-N", "liveness-key", "enrollment-token")},
            **{f"ConfigMap/relay-vm-agent/{name}": ITSELF for name in (
                "relay-vm-agent-proxmox-ca", "relay-vm-agent-hub-client-ca", "relay-vm-site-approval-request", "relay-vm-agent-install-state")}}
+# What stands for a name that is another one at each pairing or release -> the kind of the object that has it, and its form, which is the
+# one that the admission rules ask for.
+GENERATED = {"relay-N-control": ("Namespace", r"relay-[0-9a-f]{8}-control"),
+             **{f"{stem}-N": (kind, guards.ended(stem)) for stem, kind in (("relay-vm-agent-config", "ConfigMap"),
+                                                                          ("relay-vm-agent-installation-key", "Secret"))}}
 
 
 # ---- what is compared --------------------------------------------------------------------------------------------
 
 def named(rows, key="name"):
-    return {row[key]: {name: value for name, value in row.items() if name != key} for row in rows or []}
+    out = {row[key]: {name: value for name, value in row.items() if name != key} for row in rows or []}
+    if len(out) != len(rows or []):
+        raise Problem(f"two rows of one list have the same {key}, of {', '.join(sorted(out))}")
+    return out
 
 
 def container(body):
@@ -131,27 +156,32 @@ def job_of(document):
     pod["volumes"] = named(pod["volumes"])
     inner = {**container(installer), "name": installer["name"]}
     whole = {("ofThePod." if key in inner else "") + key: value for key, value in pod.items()}
-    return {"labels": document["metadata"]["labels"], "podLabels": document["spec"]["template"]["metadata"]["labels"], "spec": spec,
+    return {"name": document["metadata"]["name"], "namespace": document["metadata"]["namespace"],
+            "labels": document["metadata"]["labels"], "podLabels": document["spec"]["template"]["metadata"]["labels"], "spec": spec,
             "pod": {**whole, **inner}}
 
 
 def specs(documents, namespace):
-    """{Kind/namespace/name: {member: value}} of what the installer waits for and of the network that its pod has. An object of
-    a kind that nothing here compares is refused: a new one of the chart would be missing here, and nobody would say so."""
-    known = {"Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "ServiceAccount",  # `rights`
-             "Job", "ConfigMap"}  # `job_of`; and what the volumes of the two pods name
-    out = {f"{d['kind']}/{d['metadata'].get('namespace', namespace)}/{d['metadata']['name']}": d["spec"]
-           for d in documents if d["kind"] in ("Certificate", "NetworkPolicy")}
-    strange = sorted({d["kind"] for d in documents} - known - {"Certificate", "NetworkPolicy"})
+    """{Kind/namespace/name: {member: value}} of what the installer waits for, of the network that its pod has, and of each ConfigMap, whose
+    texts are the site's: its names, and everything beside them. An object of a kind that nothing here compares is refused: a new one of the
+    chart would be missing here, and nobody would say so."""
+    known = {"Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "ServiceAccount", "Job"}  # `rights`, and `job_of`
+    out = {}
+    for d in documents:
+        if d["kind"] in ("Certificate", "NetworkPolicy", "ConfigMap"):
+            out[f"{d['kind']}/{d['metadata'].get('namespace', namespace)}/{d['metadata']['name']}"] = d["spec"] if d["kind"] != "ConfigMap" else {
+                **{name: value for name, value in d.items() if name not in ("apiVersion", "kind", "metadata")}, "data": sorted(d["data"])}
+    strange = sorted({d["kind"] for d in documents} - known - {"Certificate", "NetworkPolicy", "ConfigMap"})
     if strange:
         raise Problem(f"the chart makes a {strange[0]} for VM sites: this script does not know that")
     return out
 
 
-def numbered(value):
-    """VALUE without the part of a name that is this pairing's (the key's Secret) or this run's (the installer's input)."""
+def numbered(value, run="unset|[0-9a-f]{12}"):
+    """VALUE without the part of a name that is this pairing's (the key's Secret) or this run's (the installer's input). RUN is the form of a
+    run: the guards ask for this one here, and the chart counts in ten places."""
     text = re.sub(r"(relay-vm-agent-installation-key-)(?:unset|[0-9a-f]{12})(?![0-9a-z-])", r"\1N", json.dumps(value))
-    return json.loads(re.sub(r"(relay-vm-agent-site-input-)(?:unset|[0-9a-f]{10}|[0-9a-f]{12})(?![0-9a-z-])", r"\1N", text))
+    return json.loads(re.sub(rf"(relay-vm-agent-site-input-)(?:{run})(?![0-9a-z-])", r"\1N", text))
 
 
 def digests(parts):
@@ -257,13 +287,15 @@ def rendered_chart(checkout, root):
     if any(on.get(key) != d for key, d in off.items()):
         raise Problem("the chart changes another object of the hub for VM sites: this script does not know that")
     (job,) = [d for d in added if d["kind"] == "Job"]
+    # The chart makes a Job for each run, with the run as the last word of its name. Here Flux replaces the one Job, and the guards know its name.
+    job["metadata"]["name"] = re.sub(f"-{CHARTS_RUN}$", "", job["metadata"]["name"])
     text = (checkout / "deploy/vm-agent/manifests/deployment.yaml").read_text(encoding="utf-8")
     (agent,) = [c for d in yaml.safe_load_all(text) if d and d["kind"] == "Deployment" for c in d["spec"]["template"]["spec"]["containers"]]
     if agent.get("command") or agent.get("env") or agent.get("envFrom"):
         raise Problem("Relay's agent has a command or a variable now, and the admission guards refuse one")
     guard = guarded(agent["name"], agent["args"], [(m["name"], m["mountPath"]) for m in agent["volumeMounts"]])
     return numbered(flat({"hub": parts, "rights": rights(added, namespace), "objects": specs(added, namespace), "job": job_of(job),
-                          "guard": {"agent": guard}}))
+                          "guard": {"agent": guard}}), CHARTS_RUN)
 
 
 # ---- the estate ---------------------------------------------------------------------------------------------------
@@ -272,6 +304,18 @@ def component(root, rel):
     """(the patched containers, the volumes) of a component's deployment.yaml."""
     spec = yaml.safe_load(runtime.text_of(root, f"{rel}/deployment.yaml"))["spec"]["template"]["spec"]
     return named(spec["containers"]), named(spec["volumes"])
+
+
+def config_maps(root):
+    """The ConfigMaps of the hub's components and of the agent's tree, by the names before kustomize adds a hash. The agent's copy of the
+    signed policy is left out: it is there only while there is a policy, and scripts/relay_agent_runtime.py holds it against the hub's."""
+    found = [{"kind": "ConfigMap", "metadata": {"namespace": row["namespace"], "name": row["name"]},
+              "data": {one.split("=")[0].rpartition("/")[2]: "" for one in row["files"]}}
+             for rel in (runtime.SITES, pairing.COMPONENT, runtime.POLICY, runtime.RUNTIME)
+             for row in yaml.safe_load(runtime.text_of(root, f"{rel}/kustomization.yaml"))["configMapGenerator"]]
+    return found + [d for d in yaml.safe_load_all(runtime.text_of(root, runtime.GENERATED)) if d and d["kind"] == "ConfigMap"
+                    and "config.kubernetes.io/local-config" not in d["metadata"].get("annotations", {})
+                    and d["metadata"]["name"] != runtime.REFERENCES["fleetPolicyConfigMap"]]
 
 
 def estate(root):
@@ -300,8 +344,8 @@ def estate(root):
         roles.pop(f"{kind}/{runtime.HUB_NAMESPACE}/relay-vm-agent-recovery-generation")
     named_so = [d for rel in (f"{runtime.SITES}/client-certificate.yaml", f"{runtime.RUNTIME}/networkpolicy.yaml")
                 for d in yaml.safe_load_all(runtime.text_of(root, rel)) if d]
-    objects = specs([d for d in named_so if d["kind"] == "Certificate" or d["metadata"]["name"] == WAY_OUT.split("/")[2]], None)
-    known = runtime.guards.AGENT
+    objects = specs([*config_maps(root), *(d for d in named_so if d["kind"] == "Certificate" or d["metadata"]["name"] == WAY_OUT.split("/")[2])], None)
+    known = guards.AGENT
     guard = guarded(known["container"], known["args"], [mount.split(" ") for mount in known["mounts"]])
     return numbered(flat({"hub": {"env": env, "mounts": mounts, "volumes": volumes, "containers": {LINK: container(link)}},
                           "rights": roles, "objects": objects, "job": job_of(job), "guard": {"agent": guard}}))
@@ -323,27 +367,43 @@ def live_env(root):
 
 # ---- what the installer applies -------------------------------------------------------------------------------------
 
-def applied(documents):
+def applied(documents, root=ROOT, given=(), image=None):
     """{Kind/namespace/name: object}, without what is another one at each pairing or release: the site's own names, what a ConfigMap says, and the
-    image. The addresses are left out too: tests compare them with the input."""
-    out = {}
-    for doc in documents:
-        text = re.sub(r"relay-[0-9a-f]{8}-control", "relay-N-control", json.dumps(doc))
-        text = re.sub(r"relay-vm-agent-config-[a-z0-9]{10}", "relay-vm-agent-config-N", text)
-        doc = numbered(json.loads(re.sub(r'("relay\.vm-agent/read-at-start": )"[0-9a-f]{64}"', r'\1"N"', text)))
+    image. GIVEN are the names of the objects that are not among DOCUMENTS and that the installer writes by itself. IMAGE is the agent's by
+    the input, or else the one of the release that runs.
+
+    Nothing gets out of sight by that. A name becomes its N only in the form that the guards admit, as the one name of its kind in all of
+    DOCUMENTS, and when an object has it: so each reference points at its object. The ways out of a network policy become one word only when
+    they are the guards' own for this site, every destination and port, in their order, and so does the image when it is IMAGE. Anything else
+    stays as it is, and differs."""
+    def read(rel):
+        return runtime.text_of(root, rel)
+
+    text, ways, image, out = json.dumps(documents), guards.ways_out(read), image or guards.release_images(read)[0], {}
+    for neutral, (kind, form) in GENERATED.items():
+        whole = re.compile(rf"(?<![0-9A-Za-z-]){form}(?![0-9A-Za-z-])")
+        names = set(whole.findall(text))
+        if len(names) > 1:
+            raise Problem(f"the objects name more than one {neutral}: {', '.join(sorted(names))}")
+        if not names <= {*given, *(d["metadata"]["name"] for d in documents if d["kind"] == kind)}:
+            raise Problem(f"the objects name {names.pop()}, and no {kind} has that name")
+        text = whole.sub(neutral, text)
+    for doc in json.loads(re.sub(r'("relay\.vm-agent/read-at-start": )"[0-9a-f]{64}"', r'\1"N"', text)):
         if doc["kind"] == "ConfigMap":
             doc["data"] = sorted(doc["data"])
-        for rule in doc["spec"].get("egress", []) if doc["kind"] == "NetworkPolicy" else []:
-            if all(set(peer) == {"ipBlock"} for peer in rule["to"]):
-                rule["to"] = sorted({member for peer in rule["to"] for member in peer["ipBlock"]})
+        if doc["kind"] == "NetworkPolicy" and doc["spec"].get("egress") and doc["spec"]["egress"] == ways.get(doc["metadata"]["name"]):
+            doc["spec"]["egress"] = "the site's"
         if doc["kind"] == "Deployment":
             pod = doc["spec"]["template"]["spec"]
             pod["volumes"] = named(pod["volumes"])
             for one in pod["containers"]:
-                del one["image"]
+                one["image"] = "the release's" if one["image"] == image else one["image"]
                 one["volumeMounts"] = named(one["volumeMounts"], "mountPath")
         where = [doc["metadata"]["namespace"]] if "namespace" in doc["metadata"] else []
-        out["/".join([doc["kind"], *where, doc["metadata"]["name"]])] = doc
+        path = "/".join([doc["kind"], *where, doc["metadata"]["name"]])
+        if path in out:
+            raise Problem(f"two of the objects are {path}")
+        out[path] = doc
     return out
 
 
@@ -377,10 +437,12 @@ def differences(chart, here, deliberate=None, said=None):
 
 
 def contract(root):
+    """The file: the chart's part, and as its member `installer` the other one, with a release and a commit of its own."""
     document = runtime.json_of(root, CONTRACT)
-    if set(document) != {"generated_by", "relay_commit_sha256", "relay_release", "local_model", "installation", "chart", "installer"} \
-            or not all(isinstance(document[part], dict) for part in ("chart", "installer")):
-        raise Problem(f"{CONTRACT} is not of its form")
+    if set(document) != {"generated_by", *FROM, "local_model", "installation", "chart", "installer"} \
+            or not all(isinstance(document[part], dict) for part in ("chart", "installer")) \
+            or set(document["installer"]) != {*FROM, "objects"} or not isinstance(document["installer"]["objects"], dict):
+        raise Problem(f"{CONTRACT} is not of its form: run `{PROGRAM} generate` with --relay and --installer")
     return document
 
 
@@ -400,16 +462,40 @@ def measured(theirs, said=None):
     return found + [f"{path}: listed as written by the installer itself, and nobody asks about it" for path in WRITTEN if path not in mine]
 
 
+def digest_of(commit):
+    return hashlib.sha256(commit.encode("ascii")).hexdigest()
+
+
+def installers_release(root):
+    """(the release, the commit) whose installer makes the next VM agent: the pinned one, or the agent's of a pair that is named for that pin."""
+    pinned, pair = runtime.site_values._load(root, runtime.guest_units.INPUTS)[runtime.guest_units.RELEASE_KEY], runtime.guest_units.pair_of_the_pin(root)
+    return (pair["agent_release"], pair["agent_commit"]) if pair else (pinned["version"], pinned["commit"])
+
+
+def moved(root, document):
+    """[(whether something rests on it, what it is and what to run)], for each part that is from another release than the one here."""
+    hub, on = runtime.manifests(root)["hub_release"], runtime.switches(root)["hub"]
+    refuses = any("Deny" in d["spec"]["validationActions"] for d in yaml.safe_load_all(runtime.text_of(root, guards.AGENT_GUARDS))
+                  if d and d["kind"].endswith("Binding"))
+    rows, number = [], re.match(r"relay-([0-9.]+)-", hub)
+    if number is None or document["relay_release"] != f"v{number.group(1)}":
+        rows.append((on, f"the chart's part of {CONTRACT} is from {document['relay_release'] or 'no release'}, and the hub is {hub}",
+                     "relay", f"v{number.group(1)}" if number else "<the hub's release>"))
+    (release, commit), have = installers_release(root), document["installer"]
+    if release is not None and (have["relay_release"], have["relay_commit_sha256"]) != (release, digest_of(commit)):
+        rows.append((on or refuses, f"the installer's part of {CONTRACT} is from {have['relay_release'] or 'no release'}"
+                     + (" at another commit" if have["relay_release"] == release else "") + f", and the VM agent's next installer is of {release}, "
+                     f"commit {commit}", "installer", release))
+    return [(rests, f"{what}. Make it anew in the same pull request, with <relay> a checkout of Relay: `git -C <relay> checkout {wanted} && "
+                    f"npm --prefix <relay> ci && {PROGRAM} generate --{part} <relay>`") for rests, what, part, wanted in rows]
+
+
 def check(root, said=None, installer=None):
     document = contract(root)
-    found = differences(document["chart"], estate(root), said=said) + measured(document["installer"], installer)
+    found = differences(document["chart"], estate(root), said=said) + measured(document["installer"]["objects"], installer)
     if runtime.installation_of(document["installation"]["public_key"]) != document["installation"]["id"]:
         found.append("Relay makes another installation of a site's public key than relay_agent_runtime.py: `installation_of`")
-    hub = re.match(r"relay-([0-9.]+)-", runtime.manifests(root)["hub_release"])
-    if runtime.switches(root)["hub"] and (hub is None or document["relay_release"] != "v" + hub.group(1)):
-        found.append(f"{CONTRACT} is from {document['relay_release'] or 'no release'}, and the hub is "
-                     f"{runtime.manifests(root)['hub_release']}: run `generate` in a Relay checkout of the hub's release")
-    return found
+    return found + [line for rests, line in moved(root, document) if rests]
 
 
 def local_model(checkout, release, before):
@@ -423,24 +509,36 @@ def local_model(checkout, release, before):
     return {"statement_sha256": digest, "since": (before["since"] if same else None) or release}
 
 
-def from_checkout(checkout, root):
-    """-> (the file's text, the chart's own values, the installer's own objects)."""
-    checkout = checkout.resolve()
+def from_checkout(checkout):
+    """`FROM` of a checkout in which nothing was changed: the installer takes sources from everywhere in it. Its modules are no part of it."""
     git = ["git", "-C", str(checkout)]
-    if run([*git, "status", "--porcelain", "--", *COMPARED]).strip():
-        raise Problem(f"the Relay checkout has changes of its own under {', '.join(COMPARED)}")
+    changed = run([*git, "status", "--porcelain", "--untracked-files=normal", "--", ".", ":(exclude)node_modules"]).splitlines()
+    if changed:
+        raise Problem(f"the Relay checkout {checkout} has changes of its own: {', '.join(line[3:] for line in changed[:5])}")
     tags = [t for t in run([*git, "tag", "--points-at", "HEAD"]).split() if re.fullmatch(r"v" + runtime.VERSION.pattern, t)]
-    release = tags[0] if len(tags) == 1 else None
-    said, objects = rendered_chart(checkout, root), applied(bundle(checkout, root))
-    return json.dumps({
-        "generated_by": "scripts/relay_agent_chart_contract.py generate; do not edit",
-        "relay_commit_sha256": hashlib.sha256(run([*git, "rev-parse", "HEAD"]).strip().encode("ascii")).hexdigest(),
-        "relay_release": release,
-        "local_model": local_model(checkout, release, runtime.json_of(root, CONTRACT).get("local_model")),
-        "installation": installation(checkout),
-        "chart": dict(sorted(digests(said).items())),
-        "installer": dict(sorted(digests(objects).items())),
-    }, indent=1) + "\n", said, objects
+    return dict(zip(FROM, (digest_of(run([*git, "rev-parse", "HEAD"]).strip()), tags[0] if len(tags) == 1 else None)))
+
+
+def installers_objects(checkout, root):
+    """`applied`, of the bundle that the installer of that checkout makes of the estate's input."""
+    given = json.loads(input_text(root))
+    return applied(bundle(checkout, root), root, [given["references"]["installationKeySecret"]], given["site"]["release"]["agentImage"]["ref"])
+
+
+def generated(root, relay=None, installer=None):
+    """-> (the file's text with the part of each checkout that is given made anew, the chart's own values, the installer's own objects)."""
+    document = {} if relay and installer else contract(root)  # one alone is written beside what the file has of the other
+    said = objects = None
+    if relay:
+        source, said = from_checkout(relay), rendered_chart(relay, root)
+        document.update(source, local_model=local_model(relay, source["relay_release"], runtime.json_of(root, CONTRACT).get("local_model")),
+                        installation=installation(relay), chart=dict(sorted(digests(said).items())))
+    if installer:
+        source, objects = from_checkout(installer), installers_objects(installer, root)
+        document["installer"] = {**source, "objects": dict(sorted(digests(objects).items()))}
+    document["generated_by"] = "scripts/relay_agent_chart_contract.py generate; do not edit"
+    order = ("generated_by", *FROM, "local_model", "installation", "chart", "installer")
+    return json.dumps({name: document[name] for name in order}, indent=1) + "\n", said, objects
 
 
 def relays_node(checkout):
@@ -503,27 +601,36 @@ def installer_reads(checkout, root):
 def main(argv=None, root=ROOT):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("check").add_argument("--relay", type=pathlib.Path)
-    sub.add_parser("generate").add_argument("--relay", type=pathlib.Path, required=True)
+    for name in ("check", "generate"):
+        one = sub.add_parser(name)
+        one.add_argument("--relay", type=pathlib.Path, help="a Relay checkout at the hub's release: the chart's part")
+        one.add_argument("--installer", type=pathlib.Path, help="a Relay checkout at the release of the VM agent's installer: the installer's part")
     args = parser.parse_args(argv)
+    given = {name: path.resolve() for name, path in (("relay", args.relay), ("installer", args.installer)) if path}
+    if args.command == "generate" and not given:
+        parser.error("generate needs --relay, --installer or both")
+    notes = []
     try:
-        text, said, objects = from_checkout(args.relay, root) if args.relay else (None, None, None)
+        text, said, objects = generated(root, **given) if given else (None, None, None)
         if args.command == "generate":
             (root / CONTRACT).write_bytes(text.encode("utf-8"))
         found = check(root, said, objects)
-        if args.relay:
-            if text != runtime.text_of(root, CONTRACT):
-                found.append(f"{CONTRACT} is not what this Relay checkout renders: run `generate`")
-            installer_reads(args.relay.resolve(), root)
+        notes = [line for rests, line in moved(root, contract(root)) if not rests]
+        if given and text != runtime.text_of(root, CONTRACT):
+            found.append(f"{CONTRACT} is not what this checkout renders: run `{PROGRAM} generate` with the same")
+        for checkout in dict.fromkeys(given.values()):
+            installer_reads(checkout, root)
     except (Problem, pairing.Problem) as error:
         found = [str(error)]
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
         found = [f"a file is not of its form ({type(error).__name__}: {error})"]
     for line in found:
         print(f"relay_agent_chart_contract: {line}", file=sys.stderr)
+    for line in notes:
+        print(f"relay_agent_chart_contract: nothing rests on it yet, so this is no error: {line}")
     if not found:
         print(f"relay_agent_chart_contract: OK ({len(DELIBERATE)} deliberate differences"
-              + (", and Relay's installer reads the input)" if args.relay else ")"))
+              + (", and Relay's installer reads the input)" if given else ")"))
     return 1 if found else 0
 
 
