@@ -800,6 +800,18 @@ class ThePatch(unittest.TestCase):
             with self.subTest(what=what), self.assertRaisesRegex(site.Problem, said):
                 site.patch_of("\n".join(lines))
 
+    def test_a_few_rows_do_not_become_any_size(self):
+        for size in (site.LARGEST, site.LARGEST + 1):
+            patch = bytes(size)
+            packed = gzip.compress(patch).hex()
+            self.assertLess(len(packed), 50_000)
+            log = f"----- BEGIN PATCH: 1 rows, sha256 {hashlib.sha256(patch).hexdigest()} -----\n{packed}\n----- END PATCH -----"
+            if size == site.LARGEST:
+                self.assertEqual(hashlib.sha256(site.patch_of(log)).hexdigest(), hashlib.sha256(patch).hexdigest())
+            else:
+                with self.assertRaisesRegex(site.Problem, "larger than 16 MiB"):
+                    site.patch_of(log)
+
 
 @unittest.skipUnless(GIT, "git is not installed")
 class RealGit(Tree):

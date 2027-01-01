@@ -90,7 +90,6 @@ exits 1 and `render` writes nothing.
 """
 import argparse
 import datetime
-import gzip
 import hashlib
 import ipaddress
 import json
@@ -1272,12 +1271,14 @@ def behind(root, git):
 
 
 # What relay-agent-site-render.yaml prints above its packed patch: the number of rows, and the sum of the patch itself.
-PATCH = re.compile(r"----- BEGIN PATCH: ([0-9]+) rows, sha256 ([0-9a-f]{64}) -----")
+PATCH = re.compile(r"----- BEGIN PATCH: ([1-9][0-9]{0,5}) rows, sha256 ([0-9a-f]{64}) -----")
+LARGEST = 16 << 20  # bytes of a patch. The longest file that it can hold, what a Relay release says of a VM site, has about 130,000
 
 
 def patch_of(log):
     """The patch that CI's job printed into its LOG, as gzip in rows of hexadecimal digits. A log can lose its end, and a line of the runner can
-    stand between two rows. So the sum of the patch decides, and one that is not whole is refused."""
+    stand between two rows. So the sum of the patch decides, and one that is not whole is refused. Some packed rows can become any size, so no more
+    than LARGEST is unpacked."""
     lines = [re.sub(r"^[0-9-]+T[0-9:.]+Z ", "", line) for line in log.splitlines()]
     begins = [number for number, line in enumerate(lines) if PATCH.fullmatch(line)]
     if len(begins) != 1:
@@ -1285,11 +1286,14 @@ def patch_of(log):
                       "relay-agent-site-render that ended red for a stale file")
     rows, wanted = PATCH.fullmatch(lines[begins[0]]).groups()
     packed = [line for line in lines[begins[0] + 1:] if re.fullmatch("[0-9a-f]+", line)][:int(rows)]
+    unpack = zlib.decompressobj(wbits=31)  # gzip
     try:
-        patch = gzip.decompress(bytes.fromhex("".join(packed)))
-    except (ValueError, OSError, EOFError, zlib.error):
+        patch = unpack.decompress(bytes.fromhex("".join(packed)), LARGEST + 1)
+    except (ValueError, zlib.error):
         patch = b""
-    if hashlib.sha256(patch).hexdigest() != wanted:
+    if len(patch) > LARGEST:
+        raise Problem(f"the patch in this log is larger than {LARGEST >> 20} MiB, and none of this job is. Nothing comes out of it")
+    if not unpack.eof or hashlib.sha256(patch).hexdigest() != wanted:
         raise Problem(f"the patch in this log is NOT WHOLE: it has {len(packed)} of {rows} rows, and not the sum that the job named. "
                       "Nothing comes out of it. Run the job again, and save the log of that run")
     return patch

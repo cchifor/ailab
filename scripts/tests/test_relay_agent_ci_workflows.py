@@ -399,10 +399,11 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
     def test_the_last_step_of_the_render_and_the_step_of_main(self):
         """The steps themselves. `python3` is a stand-in that answers for the generator, the checks and the forge tool."""
         jobs = self.doc["relay-agent-site-render"]["jobs"]
-        stub = """#!/bin/sh
+        stub = f"""#!/bin/sh
 echo "$*" >>"$CALLS"
 case "$2 $3" in " "*) exit 0 ;; esac
 case "$1 $2" in
+  "scripts/relay_agent_site.py patch") exec {shlex.quote(sys.executable)} -B {shlex.quote(str(ROOT))}/scripts/relay_agent_site.py patch "$3" ;;
   "scripts/relay_agent_site.py check") if [ -e "$TMPDIR/rendered" ]; then exit 0; fi; exit "$WANT_SITE" ;;
   "scripts/relay_agent_site.py render") : >"$TMPDIR/rendered"
     case "$STALE" in "" | "no list" | "empty list") ;; missing) echo new >missing ;; *) echo new >generated ;; esac
@@ -470,6 +471,18 @@ esac
                     self.assertEqual((tmp / "token").read_text(encoding="ascii"), "CANARYtoken\n")
                 if wanted == "patch":
                     self.assertIn(b"\n+new\n", site_files.patch_of(done.stdout))
+                    self.assertTrue(done.stdout.endswith("\n----- END PATCH -----\nThe log is whole up to here.\n"), done.stdout)
+                    # A fault of the packing is found by the job itself, and nothing is printed that looks like a patch.
+                    for name, text in (("od", "exit 1"), ("od", "cat >/dev/null"), ("od", 'command -p od "$@" | sed 1d'),
+                                       ("gzip", 'command -p gzip "$@"; exit 1'), ("tr", "command -p tr -d ' ' | sed '1s/^../00/'")):
+                        with self.subTest(name=name, text=text):
+                            (tmp / "bin" / name).write_text(f"#!/bin/sh\n{text}\n", encoding="ascii")
+                            (tmp / "bin" / name).chmod(0o755)
+                            fault = subprocess.run(["bash", "-c", script], cwd=tmp / "work", env=env, capture_output=True, text=True, timeout=60)
+                            (tmp / "bin" / name).unlink()
+                            self.assertEqual(fault.returncode, 1, fault.stdout + fault.stderr)
+                            self.assertIn("\nThe fault is in the packing (gzip, od, tr) and not in the log.", fault.stdout)
+                            self.assertNotIn(" PATCH", fault.stdout)
                 else:
                     self.assertNotIn(" PATCH", done.stdout)
                 self.assertEqual("changed what the generator does not write, and nothing is pushed: reviewed\n" in done.stdout,
