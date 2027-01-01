@@ -14,8 +14,88 @@ path, `f765a05a957da5b4`, are something else: the start of the SHA-256 of the hu
 
 ## Release and inventory
 
+**Relay v0.31.4** (release workflow run 222561, 2027-01-01, source
+`150875903af55755443610dd9a1a8a6919f037e8`) is the default connector release:
+
+| Field | Pin |
+|---|---|
+| Source | `150875903af55755443610dd9a1a8a6919f037e8` |
+| Linux amd64 SHA-256 | `4142999c9875d750d2f7e445e10412d745ca2cc2ae6e7c39f17644ec461cd7e8` |
+| Linux arm64 SHA-256 | `22a8f5727873fa38ab151091634548f1cad59fbd8c512cb4132e4dc885ecb450` |
+
+The hashes are the `connectorHashes` of the release run's receipt, `deployment-images-222561.json`: the run writes them
+after it has downloaded the published files and compared them with the release's `manifest.json`. The file that is
+fetched for a worker must have the pinned hash ([below](#converge-one-worker)). No worker runs arm64.
+
+**What changes on a worker since v0.31.3:**
+
+- **A Full tmux view can be detached and suspended inside** (Relay #1112): tmux's prefix, then `d`, or then Ctrl+z. Both
+  could end the worker's tmux server until now. It holds for a view that this connector opened. With tmux 3.4 a
+  suspended view goes on by itself, after up to 250 ms without output.
+- **A view's session that a killed connector left behind** goes by itself after a minute (Relay #1115): only one without
+  a client, and never the last one that holds an agent's windows. Do not run `kill-session` on a `relay-view-…` session
+  by hand: if it is that last one, the agent ends with it.
+- **A screen that is too large to send whole opens** (Relay #1116). It loses the colors of its upper rows, and rows only
+  when its text alone is too large. Its first row says so.
+- **A watched pane loses nothing** of what tmux sent when its screen is asked for at that moment (Relay #1111).
+- **What stays:** the unit (only the path of the binary in it changes), the state file, the approval, the name, the
+  sockets and the form of `status --json`. The risk for the tmux server when the connector crashes or is killed stays
+  too, as described for v0.31.3 below.
+
+**The hub first.** The hub runs v0.31.4 before the first worker does. With an older hub, this connector puts a `0` and
+an invisible control character into the text of a screen that the Assistant reads; nothing else breaks. A worker that
+still has v0.31.3 works with the new hub.
+
+**Roll out one worker at a time**, in the order of the table under [Current inventory](#current-inventory):
+
+1. **Note the tmux server, close the Full tmux views of this worker in the browser, and leave its watched panes.** This
+   holds before every restart of the connector, with any release. A restart ends the tmux clients of both, and that can
+   end the tmux server with every session on it: even the newer connectors wait for tmux's answer for at most 2 seconds.
+   Ask on the worker, as the execution user:
+
+   ```sh
+   tmux list-sessions -F '#{pid} #{start_time}'
+   tmux list-clients -F '#{client_control_mode} #{session_name}'
+   ```
+
+   The first command prints the tmux server, the same line once for each session. Note that line: it has to be the same
+   one until the end. If the lines differ, stop. In what the second command prints, a Full tmux view is a line with a
+   `relay-view-` session: close it in the browser. Do not detach or suspend inside it, because a connector before v0.31.4
+   opened it. Relay's client for a watched pane is a line that begins with `1`: leave that pane in Relay, for a page
+   without a terminal. Each worker has one tmux server, on the default socket; on a host with more sockets, ask each one
+   with `tmux -S <socket>`. Where tmux finds no server, there is nothing to note, to close or to leave.
+
+   Go on when the second command prints neither of these two kinds of line, and the first one still prints the line you
+   noted and no other one. If it prints another one, stop, and look at the agents on this worker: their tmux server
+   ended. A new one can have the old names and screens, because tmux-continuum restores them.
+
+   **If `systemctl --user show relay-connector-<UUID>.service -p KillMode` says `control-group`,** the worker still runs
+   a connector before v0.31.3, which ends its client at once when a pane is left, whatever tmux is doing. Then leave the
+   panes one at a time, each only while nothing prints in **any** window of its tmux session, and ask with the first
+   command after each one.
+2. **Converge this worker** as in [Converge one worker](#converge-one-worker), with
+   `~/.ailab-converge/artifacts/relay-connector/v0.31.4/relay-connector-linux-amd64` as `relay_connector_source`. After
+   the `--check` run and right before the real one, ask as in step 1 once more: somebody may have opened a view or a
+   pane. The role restarts the connector once: a short gap in the console.
+3. **Look at it.** `/opt/relay/connector/<sha>/relay-connector --state <state file> status --json`, with the amd64 hash
+   above as `<sha>`, says `"state": "fresh"` at the top level, and inside `"status"` it says `"connected": true` and
+   `"version": "0.31.4"`. `systemctl --user show relay-connector-<UUID>.service -p KillMode` says `KillMode=mixed`, and
+   the tmux server is the one noted. Open a pane in Relay and leave it: it is still the same tmux server.
+4. **On the first worker only,** and only once step 3 says 0.31.4, open a new Full tmux view in Relay. Press tmux's
+   prefix and then Ctrl+z: the view goes on. Press the prefix and then `d`: the view closes. The tmux server is still
+   the one noted.
+
+**Roll back** to v0.31.3 with one change on main: `relay_connector_release` in
+`ansible/roles/relay_connector/defaults/main.yml` gets that version and the three values below. Nothing else changes,
+this page neither: `scripts/tests/test_relay_connector_release.py` accepts the pin of this release and that of the one
+below. The owner approves a change of that file, as for every pin, so the way back waits for that yes. Then converge one
+worker at a time, as in steps 1 to 3, with the binary, the version and the hash of v0.31.3. So here too, the worker's
+Full tmux views are closed in the browser and its watched panes are left before the restart. From then on, what is said
+of Full tmux views under v0.31.3 holds there again. The hub can stay on v0.31.4. If it goes back too, the connectors go
+first.
+
 **Relay v0.31.3** (release workflow run 221360, 2026-12-31, source
-`45ff4081d1155bf2960bd1c3cb9d2a5a13a3eda9`) is the default connector release:
+`45ff4081d1155bf2960bd1c3cb9d2a5a13a3eda9`), the previous connector release and the rollback target:
 
 | Field | Pin |
 |---|---|
@@ -23,15 +103,15 @@ path, `f765a05a957da5b4`, are something else: the start of the SHA-256 of the hu
 | Linux amd64 SHA-256 | `6f7f0da26391b4ecae25202c05c3b0085989730d65a41258b0a77e951fcaf256` |
 | Linux arm64 SHA-256 | `a7ef337109c72efae4c674884a3d285bded950a714d7fbba1457b6b9ca58d596` |
 
-The hashes are the `connectorHashes` of the release run's receipt, `deployment-images-221360.json`: the run writes them
-after it has downloaded the published files and compared them with the release's `manifest.json`. The file that is
-fetched for a worker must have the pinned hash ([below](#converge-one-worker)). No worker runs arm64.
+The hashes are those of its run's receipt, `deployment-images-221360.json`. Its binary is
+`~/.ailab-converge/artifacts/relay-connector/v0.31.3/relay-connector-linux-amd64` on the controller.
 
-**What changes on a worker since v0.10.11:**
+**What changed on a worker with v0.31.3, since v0.10.11:**
 
 - **Leaving a watched pane no longer ends the worker's tmux server** (Relay #1109). The connector ended its own tmux
   client at once, whatever tmux was doing, and at some moments that ended the tmux server with every session on it.
   Now it first waits for tmux's answer, and for another client that is just attaching, each for at most 2 seconds.
+  Where tmux takes longer, the old risk is still there.
 - **The unit says `KillMode=mixed`.** A stop signals the connector alone. It ends its tmux clients itself, all together
   and within about 7 seconds (`TimeoutStopSec` is 15), and systemd kills what is left of them. The template follows the
   pin, so an older pin keeps `control-group`.
@@ -50,62 +130,12 @@ fetched for a worker must have the pinned hash ([below](#converge-one-worker)). 
 - **What stays:** the state file (either connector reads what the other one wrote), the approval, the name, the sockets
   and what `status --json` says. The connector and the hub can be updated in either order.
 
-**Not covered yet: a Full tmux view.** Close it in the browser. Do not suspend it (tmux's prefix, then Ctrl+z): that
-ends the tmux server every time. Do not detach inside it either (tmux's prefix, then `d`) or from the worker
-(`detach-client`): that can still end the server, until the view gets its own change.
-
-**Roll out one worker at a time**, dev-worker-1, then -2, -3 and -4. The connector that runs until then still ends its
-tmux clients in the old way, also when the role restarts it, so nobody may watch a pane at that moment:
-
-1. **Nobody watches a pane of this worker.** Before anything is closed or left, ask on the worker, as the execution
-   user:
-
-   ```sh
-   tmux list-sessions -F '#{pid} #{start_time}'
-   tmux list-clients -F '#{client_control_mode} #{session_name}'
-   ```
-
-   The first command prints the tmux server, the same line once for each session. Note that line: it has to be the same
-   one until the end. If the lines differ, stop. In what the second command prints, Relay's client for a watched pane is
-   a line that begins with `1`; a Full tmux view is a line with a `relay-view-` session. Each worker has one tmux
-   server, on the default socket; on a host with more sockets, ask each one with `tmux -S <socket>`.
-
-   - **Best is a moment without such a line.** Then nothing has to be left, and leaving carries no risk.
-   - **If there is one,** close the Full tmux views in the browser. Leave the panes in Relay one at a time, for a page
-     without a terminal and not for the next pane. Leave a pane only once its screen has appeared, and while nothing
-     prints in **any** window of its tmux session: output in any window of the session counts, not only in the pane
-     itself. Every login on a worker joins the one session `main`, so that session is often busy. Then this one leave
-     carries the old connector's risk, as every leave did until now.
-   - **After leaving,** `tmux list-sessions` as above must print the line you noted, and no other one. If it does not,
-     stop, and look at the agents on this worker before going on: their tmux server ended. A new one can have the old
-     names and screens, because tmux-continuum restores them.
-2. **Converge this worker** as in [Converge one worker](#converge-one-worker), with
-   `~/.ailab-converge/artifacts/relay-connector/v0.31.3/relay-connector-linux-amd64` as `relay_connector_source`. After
-   the `--check` run and right before the real one, ask as in step 1 once more: somebody may have opened a pane. The
-   role loads the new unit and then restarts the connector once: a short gap in the console. systemd already stops the
-   old connector by the new unit's `KillMode` (checked with systemd 252), but that connector ends its tmux clients
-   itself then, in the old way. A host that `service install` set up restarts once too, although its `--check` run says
-   that nothing changes.
-3. **Look at it.** `/opt/relay/connector/<sha>/relay-connector --state <state file> status --json`, with the amd64 hash
-   above as `<sha>`, says `"state": "fresh"` at the top level, and inside `"status"` it says `"connected": true` and
-   `"version": "0.31.3"`. `systemctl --user show relay-connector-<UUID>.service -p KillMode` says `KillMode=mixed`, its
-   log has no line about `KillMode=control-group`, and the tmux server is the one noted. Open a pane in Relay and leave
-   it: it is still the same tmux server.
-
-**Roll back** to v0.10.11 with one change on main: `relay_connector_release` in
-`ansible/roles/relay_connector/defaults/main.yml` gets that version and the three values below. Nothing else changes,
-this page neither: `scripts/tests/test_relay_connector_release.py` accepts the pin of this release and that of the one
-below. The owner approves a change of that file, as for every pin, so the way back waits for that yes. Then converge one
-worker at a time, with the v0.10.11 binary.
-
-Here too nobody may watch a pane at the real run. So ask as in step 1, note the tmux server first, and ask once more
-after the `--check` run: the role loads the older unit before it stops the new connector, and that unit signals the tmux
-clients together with it. A pane that is open can be left at any time before that, because v0.31.3 waits for tmux. The
-tmux server must be the same one after leaving and after the run, as in step 1. After the way back, every leave carries
-the old connector's risk again.
+**Full tmux views of this connector:** close them in the browser. Do not suspend one (tmux's prefix, then Ctrl+z): that
+ends the tmux server every time. Do not detach inside one either (tmux's prefix, then `d`) or from the worker
+(`detach-client`): that can still end the server. v0.31.4 repairs both.
 
 **Relay v0.10.11** (release workflow run 145909, 2026-11-22, source
-`12ea8d52cda75fe67519ffd700c5e43ea9116ef0`), the previous connector release and the rollback target:
+`12ea8d52cda75fe67519ffd700c5e43ea9116ef0`), the connector release before that one:
 
 | Field | Pin |
 |---|---|
@@ -235,8 +265,9 @@ full plan is `docs/plans/2026-11-03-agent-bus-skill/plan.md` in the relay reposi
 
   Changing the unit makes the role restart the connector service. `KillMode=control-group` covers only
   the connector and its own tmux clients, not the agents' tmux servers, as qualified under a real
-  `systemd --user`. How a tmux client ends can still matter to its tmux server, so before v0.31.3
-  nobody may watch a pane of the worker then (step 1 of the roll out at the top).
+  `systemd --user`. How a tmux client ends can still matter to its tmux server, so before every
+  restart, with any connector, the worker's Full tmux views are closed and its watched panes are
+  left (step 1 of the roll out at the top).
 
 **Roll out in this order**, and stop at any step whose check fails. No agent or tmux session is ever restarted.
 
@@ -507,8 +538,8 @@ ansible-playbook relay-connectors.yml --limit <reviewed-worker> -e @<host-vars-f
 
 Staging requires a reachable user manager and the selected connector service
 inactive/dead with no pending job. It never stops a running service for you.
-For an intentional online upgrade, review the reconnect window, see that nobody watches
-a pane of the worker (step 1 under [Release and inventory](#release-and-inventory)), set
+For an intentional online upgrade, review the reconnect window, do step 1 of the roll out
+under [Release and inventory](#release-and-inventory), set
 `relay_connector_manage_service: true` and rerun. Linger must already be enabled
 by the worker account bootstrap; the role checks it and never silently grants it.
 Only the selected service is enabled/restarted. Tmux sessions, other connectors,
