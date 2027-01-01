@@ -165,7 +165,7 @@ agent_policy:
   # The id of the person at the hub who owns the fleets: an id of the hub's own, and no credential. PUBLIC FROM THE MERGE ON: it is
   # written here, into the policy and into its pull requests, and this repository has a public mirror.
   owner: null
-  # Days from the first to the last start, and then until the last agent has ended.
+  # Days from the first to the last start, 2 or more, and then until the last agent has ended.
   starts_for_days: null
   runs_on_days: null
   # How long one agent lives at most, and one turn of it.

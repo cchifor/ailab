@@ -10,7 +10,7 @@
 #
 # A NODE THAT GOES AWAY. The Job is bound to no node, and nothing of it is on one: its memory is ConfigMap
 # relay-agent-fleet-policy-signed (results.yaml). A run whose node is gone is replaced by the next one after five minutes. Two at a time do no
-# harm: they make the same signature, and the API server takes the write of one.
+# harm: an epoch is written there with its policy before anything is signed, and of two writes the API server takes one.
 #
 # TO STOP IT: `suspend: true` in `spec`, by a commit that Flux has applied, and its login out of OpenBao (openbao-provision-job.yaml). To suspend
 # the Flux unit relay-agent-release stops nothing.

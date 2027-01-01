@@ -7,8 +7,8 @@
 #   /v1/refused.json      the release tags the signer refused, and why
 #   /v1/approvals.json    the plans that wait for approval, their text, the change-notice record, and the built VM image
 #   /v1/site-approval-request.json   what a VM site asks to be approved with; HTTP 503 while pairing by a commit is off
-#   /v1/fleet-policy-signature.json  the signature of the merged policy of Relay's agents, its epoch and the digest of what was signed;
-#                                    epoch 0 while none was
+#   /v1/fleet-policy-signature.json  the highest epoch of a policy of Relay's agents, the digest of that policy, and when it is made
+#                                    its signature; epoch 0 before the first one
 #   /v1/fleet-policy-key.pem         the public half of the key it was made with
 #   /v1/fleet-policy-refused.json    why the merged policy is not signed; HTTP 503 while there is no such reason
 #

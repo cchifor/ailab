@@ -12,6 +12,7 @@ import datetime
 import hashlib
 import json
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -70,6 +71,16 @@ def request(epoch=1, now=NOW, days=14, **limits):
                                "templates": [{"templateId": "22222222-2222-4222-8222-222222222222", "templateDigest": "a" * 64,
                                               "inferenceDigest": "b" * 64, "profile": fleet.PROFILE, "tokenLimit": fleet.NO_LIMIT,
                                               "runtimeImage": "registry.example.invalid/relay/worker@sha256:" + "c" * 64}]}]}
+
+
+def sample_forms(good):
+    """Other files that say the same as GOOD, which is one of `fleet.pretty`: how they differ -> the text."""
+    found = json.loads(good)
+    return {
+        "no newline at the end": good[:-1], "one more newline": good + "\n", "other white space": json.dumps(found, sort_keys=True) + "\n",
+        "a blank at the end of a line": good.replace(",\n", ", \n", 1), "carriage returns": good.replace("\n", "\r\n"),
+        "another order": json.dumps(dict(reversed(found.items())), indent=2) + "\n", "an escaped letter": good.replace('"relay', '"\\u0072elay', 1),
+        "a member twice": re.sub(r'( *"epoch": \d+,\n)', r"\1\1", good), "a member of the site twice": re.sub(r'( *"maxUses": \d+,\n)', r"\1\1", good)}
 
 
 class TheSignature(unittest.TestCase):
@@ -180,6 +191,21 @@ class ThePolicy(unittest.TestCase):
             with self.assertRaisesRegex(fleet.Problem, said):
                 fleet.document(text, "f")
 
+    def test_a_policy_stands_in_git_in_one_form_only(self):
+        """Byte for byte. Each of the others says the same policy, or one reader says so and another one does not."""
+        one = request()
+        good = fleet.pretty(one)
+        self.assertEqual(fleet.ours(good, "f"), one)
+        self.assertEqual(fleet.pretty(dict(reversed(one.items()))), good, "the order in which it was made is no difference")
+        self.assertEqual(fleet.pretty({"b": [1], "a": "ä"}), '{\n  "a": "ä",\n  "b": [\n    1\n  ]\n}\n')
+        for name, text in sample_forms(good).items():
+            with self.subTest(form=name):
+                self.assertNotEqual(text, good)
+                with self.assertRaisesRegex(fleet.Problem, "^f: a member is there twice$" if "twice" in name else "^f is not written as scripts/"):
+                    fleet.ours(text, "f")
+        for free in ('{"OPERATOR-FILLS": "x"}', '{\n\n "OPERATOR-FILLS": "x" }'):
+            self.assertIsNone(fleet.ours(free, "f"), "nobody signs the placeholder")
+
     def test_the_form(self):
         self.assertEqual(fleet.problems_of_the_form(request()), [])
         site = ("installations", 0)
@@ -235,6 +261,7 @@ class ThePolicy(unittest.TestCase):
                 left = fleet.problems_of_the_dates(request(days=days), NOW + at * day)
                 self.assertEqual(left == [], said is None, left)
                 self.assertIn(said or "", "".join(left))
+        self.assertEqual([fleet.ended(request(), NOW + at * day) for at in (-2, 13.9, 14, 15)], [False, False, True, True])
         late = {**request(), "runExpiresAt": fleet.milliseconds(NOW + 22 * day)}
         self.assertIn("more than 7 days after it", fleet.problems_of_the_dates(late, NOW)[0])
 

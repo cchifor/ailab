@@ -153,7 +153,7 @@ switches [the signer of the policy](#who-signs-the-policy) on.
 | A | **The hub's release** (switch 0) | The operator, as each hub release | [That release](#which-relay-release), signed; no other hub work in that hour | None by the image: it migrates the database. A newer release repairs. So it is alone |
 | B | **What agents run from**: `relay-agent/vm-image`, with the VM image that was built from the hub's release. When the image that stands is of an older one, `relay-agent/relay-release` comes before it. With the same guest that one is enough, by [the pair](#an-agent-that-is-newer-than-its-image); otherwise it has a new image built | The automation. For a new pin or a pair the operator makes a branch from its proposal and adds [the installer's part](#at-each-relay-release) | A, and a finished VM image | A revert, while C is off. It is alone because a machine writes its digests from what the registry and the cluster say |
 | C | **R2 on** (switches 1, 2 and 3), with the policy key, [the statement](#no-token-limit) and [the owner's limits](#what-the-policy-says) | The operator, with [three commands](#merge-c-r2-on) | A and B; [the signer runs](#merge-c-r2-on); the R1 gate passed; the line `auth/kubernetes/role/af-app-relay-vm-agent written` in the log of the provision Job ([switch 2](#switch-2-the-agents-side)), which nothing here can see | One revert, until D is merged. Afterwards [switch by switch](#going-back) |
-| D | **`relay-agent/site-approval`**: the site, and the policy for it, not signed yet | The automation, from what the site asks for | C has run, and the site's key is there | A revert, before E. The site then has no policy, and no agent. It still asks, so the automation opens D again. When the policy was signed in between, the new one has the next epoch: the signer keeps the one that it signed |
+| D | **`relay-agent/site-approval`**: the site, and the policy for it, not signed yet | The automation, from what the site asks for | C has run, and the site's key is there | A revert, before E. The site then has no policy, and no agent. It still asks, so the automation opens D again. When the signer took the epoch in between, the new one has the next: an epoch stands for one policy |
 | E | **`relay-agent/fleet-policy`**: the signed policy (switch 4), and [run 2](#run-2) on | The automation, from the signature that the cluster reports | D, the signature, and that nobody works with the hub | [Going back](#going-back), row 4 |
 
 **Why D cannot be part of C:** the approval names a key that the site makes after C. **Why E cannot be part of D:** the signature is over
@@ -288,17 +288,18 @@ workflow that proposes the approval.
 | The installation | The site's key in the approval |
 | The template, the inference, the runtime image, the token limit | `vm seed` of the hub's own image, which reads the site file and the Router's connections, without a network and without a secret |
 | The owner's id, the longest life, the length of a turn, the starts, the replacements, the buses | `agent_policy` of `kubernetes/infra/relay-agent-identity/site.yaml` |
-| The dates | The first day is the day on which the automation makes the file, from 00:00 UTC; the length is in the same section |
-| The epoch | One more than the highest in Git and than the last one that was signed, which the cluster's report says (0 before the first). Without that answer no policy is proposed, and the workflow is red and says so |
+| The dates | The first day is the day on which the automation makes the file, from 00:00 UTC; the length is in the same section. An open pull request keeps its first day while nothing else would be different and more than half of the time is left |
+| The epoch | One more than the highest in Git and than the last one that [the signer took](#who-signs-the-policy), which the cluster's report says (0 before the first). Without that answer no policy is proposed, and the workflow is red and says so |
 
 **Two limits are easily read for something else.** `max_uses` counts every start for the whole life of the policy, replacements included,
 and a start never comes back. `max_buses` counts every bus that this site ever made, those of deleted fleets too. Left out, Relay would fill
 the first one in with four, so a policy without one of them is refused.
 
 The workflow opens `relay-agent/policy-request` by itself when less than half of the time is left, when a limit in `site.yaml` changed,
-when the hub's program prints other pins, or when the cluster's report says that the epoch of the merged policy was signed for another one.
+when the hub's program prints other pins, or when the cluster's report says that the epoch of the merged policy was taken by another one.
 `.gitea/workflows/relay-agent-pairing-check.yaml` compares each new policy with that section and with a fresh `vm seed`. It asks that before
-the merge only: on main the dates pass by themselves.
+the merge only, and only of a change that touches the file: on main the dates pass by themselves, and a file of main that is over or broken
+keeps no other change from its merge.
 
 ### Who signs the policy
 
@@ -308,13 +309,16 @@ CronJob `relay-agent-policy-signer` (`scripts/relay_agent_policy_signer.py`) loo
 1. It asks source-controller which commit of `main` has the forge's signature. Without one it ends there.
 2. It reads `policy-request.json` of that commit from the public mirror, by the commit's id. **The text comes from nowhere else**: no
    argument, no setting and no ConfigMap can hold one, so a Job that somebody starts of it by hand signs the merged policy or nothing.
-3. It refuses, with the reason in the report: a policy of another form than `scripts/relay_agent_fleet_policy.py` knows (one site, one agent,
-   every limit written out); one for another site than the approved one; one that has ended, or of which less than half is left; **an epoch
-   below the highest that was signed, and another policy under an epoch that was**.
+3. It refuses, with the reason in the report: a file that is not, byte for byte, what `scripts/relay_agent_policy_request.py` writes; a policy
+   of another form than `scripts/relay_agent_fleet_policy.py` knows (one site, one agent, every limit written out); one for another site than
+   the approved one; one that has ended, or of which less than half is left; **an epoch below the highest that was taken, and another policy
+   under an epoch that was**.
 4. It logs in to OpenBao for ten minutes or two requests, with one right: to sign with the key `relay-fleet-policy` and to read its public
    half. When that half is not the committed `policy-public-key.pub`, or the key has another setting than the provision Job gave it, or was
    imported and not made there, nothing is signed.
-5. It checks its own signature with the committed half, and publishes it. The workflow that proposes the approvals takes it from the report,
+5. **It takes the epoch**: it writes the epoch and the digest of the policy into its ConfigMap, and only then asks for the signature. So from
+   then on the epoch stands for that policy, also when the run is cut off.
+6. It checks its own signature with the committed half, and publishes it. The workflow that proposes the approvals takes it from the report,
    checks it again, and opens [merge E](#the-merges-of-r2).
 
 Every run also compares the committed half with the one it published, so a wrong half is in the report before a policy is merged. It reads
@@ -327,14 +331,17 @@ request, and verifies the signature again with another program.
 
 **A later policy** is a new `policy-request.json` with a higher epoch, and so is a return to an older one: the old content under a new number.
 The agents go on with the policy they have until the new one is signed and merged. An older signed policy is never put back: its signature is
-still good, and the hub remembers no epoch. The check of a pull request takes one below the request's epoch only as the file that main has.
+still good, and the hub remembers no epoch. The check of a pull request takes one below the request's epoch only as the file that main has,
+and none that has ended by then.
 
 **Another key is an act of its own that does not exist yet.** The check of a pull request refuses to change a committed public half, and
-compares the first one with the half in the cluster's report. While the report gives no answer, that check is red.
+compares the first one with the half in the cluster's report (`check --with-the-cluster`, which the workflow sets; without that option `check`
+asks no network). While the report gives no answer, that check is red.
 
 **It runs on any node.** Its memory of the highest epoch is ConfigMap `relay-agent-fleet-policy-signed` in the cluster's store, and the signed
-policy in Git is the second one. A run that is cut off leaves nothing behind, and the next one makes the same signature: an Ed25519 signature
-of the same text is the same 64 bytes.
+policy in Git is the second one: a ConfigMap that was lost gets its epoch back from there. When that file has a signature that the committed
+half does not verify, and the ConfigMap is empty, the run fails and the report says no epoch. A run that is cut off leaves at most the epoch
+that it took, and the next one makes the same signature: an Ed25519 signature of the same text is the same 64 bytes.
 
 **When `RelayAgentPolicyNotSigned` fires**, no run has succeeded for more than two hours. The log of the last Job says why, and a refusal is in the
 report too, as `/v1/fleet-policy-refused.json`. A refused policy is repaired by a new pull request, never at the key. Nothing here turns the key,

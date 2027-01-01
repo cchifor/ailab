@@ -31,7 +31,7 @@ import relay_agent_site as site_values  # noqa: E402
 import relay_guest_release as made  # noqa: E402
 import test_relay_agent_policy_signer as in_the_cluster  # noqa: E402 - the module, so that its tests do not run here too
 from relay_agent_unset import LIMITS  # noqa: E402
-from test_relay_agent_fleet_policy import SAMPLES, pem, sign  # noqa: E402
+from test_relay_agent_fleet_policy import SAMPLES, pem, sample_forms, sign  # noqa: E402
 from test_relay_agent_plan_review import TOKEN, FakeForge  # noqa: E402
 from test_relay_agent_runtime import ENCRYPTED, Tree  # noqa: E402
 
@@ -76,10 +76,14 @@ class Clone(unittest.TestCase):
     def git(self, *args, at=None):
         return subprocess.run(["git", "-C", str(at or self.root), *args], check=True, capture_output=True, text=True).stdout.strip()
 
-    def commit(self):
-        """A merge into main."""
+    def save(self):
+        """A commit on the branch of the tree."""
         self.git("add", "-A")
         self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "main")
+
+    def commit(self):
+        """A merge into main."""
+        self.save()
         self.git("push", "-q", "origin", "main")
         self.git("fetch", "-q", "origin")
 
@@ -96,7 +100,12 @@ class Clone(unittest.TestCase):
         return tool.compose(self.root, now, last, run or self.program())
 
     def write(self, policy):
-        self.tree.write(fleet.REQUEST, runtime.pretty(policy))
+        self.tree.write(fleet.REQUEST, fleet.pretty(policy))
+
+    def head(self, branch):
+        """(the commit, the policy in it) of the open proposal of BRANCH."""
+        self.git("fetch", "-q", "origin", branch)
+        return self.git("rev-parse", "FETCH_HEAD"), json.loads(self.git("show", f"FETCH_HEAD:{fleet.REQUEST}"))
 
     def reported(self, report):
         """REPORT is what the cluster says of the signature, or the error."""
@@ -169,6 +178,14 @@ class Compose(Clone):
         days = [site_values.INPUT_SHAPES[tool.SECTION][name][1][1] for name in ("starts_for_days", "runs_on_days")]
         self.assertEqual(days, [fleet.MAX_DAYS, fleet.MAX_RUN_ON_DAYS])
 
+    def test_the_shortest_time_can_be_proposed_and_signed_on_the_whole_of_its_first_day(self):
+        shortest, late = site_values.INPUT_SHAPES[tool.SECTION]["starts_for_days"][1][0], MORNING + DAY - datetime.timedelta(minutes=1)
+        self.tree.limits(starts_for_days=shortest)
+        self.assertEqual(self.compose(late)["expiresAt"], fleet.milliseconds(MORNING + shortest * DAY))
+        self.tree.limits(starts_for_days=shortest - 1)
+        with self.assertRaisesRegex(tool.Problem, "less than half"):
+            self.compose(late)
+
     def test_nothing_is_written_while_the_owner_has_not_said_a_limit(self):
         for name in LIMITS:
             self.tree.limits(**{name: None})
@@ -205,14 +222,67 @@ class Compose(Clone):
             self.compose()
 
 
+#: Of a change that touches none of the three files.
+NEITHER = (0, "relay_agent_policy_request: OK (this change brings neither a policy nor a key)\n")
+ALL = ("check", "--with-the-hub", "--with-the-cluster")  # as the workflow runs it
+
+
 class Check(Clone):
     def test_a_policy_of_main_is_asked_nothing(self):
-        self.assertEqual(self.main("check"), (0, "relay_agent_policy_request: OK (no policy is asked for)\n"))
+        self.assertEqual(self.main(*ALL), NEITHER)
         self.write(self.compose())
         self.commit()
         # A year later: its dates are over, and that is no reason for main to turn red.
-        self.assertEqual(self.main("check", "--with-the-hub", now=NOW + 365 * DAY), (0, "relay_agent_policy_request: OK (the policy of epoch 1 is that of main)\n"))
+        self.assertEqual(self.main(*ALL, now=NOW + 365 * DAY), NEITHER)
         self.assertEqual(len(self.ran), 1)
+
+    def test_a_change_that_began_before_a_newer_policy_is_asked_nothing_about_it(self):
+        """What is checked is the head of the branch and not the merge: its files are those of main at which it began, and the merge keeps the
+        newer ones."""
+        policy = self.compose()
+        self.write(policy)
+        self.commit()
+        self.git("checkout", "-q", "-b", "change")
+        self.tree.write("another-file.txt", "x\n")
+        self.save()
+        self.git("checkout", "-q", "main")
+        self.write({**policy, "epoch": 3})
+        self.tree.write(fleet.PUBLIC, pem(SAMPLES[1][0]))
+        self.commit()
+        self.git("checkout", "-q", "change")
+        self.assertEqual(self.main(*ALL), NEITHER)
+        # One that brings a policy is compared with main as it is now, and not as it was.
+        for epoch, code in ((2, 1), (3, 1), (4, 0)):
+            self.write({**self.compose(NOW - DAY), "epoch": epoch})
+            self.save()
+            ended, said = self.main("check")
+            self.assertEqual((ended, f"epoch {epoch} is not above 3" in said), (code, bool(code)), said)
+        self.write({**policy, "epoch": 3})
+        self.save()
+        self.assertEqual(self.main("check"), (0, "relay_agent_policy_request: OK (the policy of epoch 3 is that of main)\n"))
+
+    def test_a_broken_policy_on_main_keeps_no_other_change_from_its_merge(self):
+        """Above all not the one that stops the signer. The file is asked about when it comes in, and the change that repairs it passes."""
+        good = self.compose()
+        for form in ("a member twice", "other white space"):
+            with self.subTest(form):
+                self.tree.write(fleet.REQUEST, sample_forms(fleet.pretty(good))[form])
+                self.tree.suspend(runtime.SIGNER, False)
+                self.assertEqual(self.main("check")[0], 1)
+                self.commit()
+                self.tree.suspend(runtime.SIGNER, True)
+                self.assertEqual((self.main(*ALL), runtime.check(self.root)[0]), (NEITHER, []))
+                self.write(good)
+                self.assertEqual(self.main(*ALL)[0], 0)
+
+    def test_a_new_one_has_one_form(self):
+        """What the owner reads in the pull request is what is signed."""
+        for form, text in sample_forms(fleet.pretty(self.compose())).items():
+            with self.subTest(form):
+                self.tree.write(fleet.REQUEST, text)
+                code, said = self.main("check")
+                self.assertEqual(code, 1)
+                self.assertRegex(said, "a member is there twice|has a carriage return|is not written as scripts/relay_agent_policy_request.py writes it")
 
     def test_a_new_one_is_what_this_tool_writes(self):
         policy = self.compose()
@@ -257,7 +327,8 @@ class Check(Clone):
         changed["installations"][0]["maxUses"] = 10
         for epoch, code in ((5, 1), (4, 1), (6, 0)):
             self.write({**changed, "epoch": epoch})
-            self.assertEqual(self.main("check")[0], code, epoch)
+            ended, said = self.main("check")
+            self.assertEqual((ended, f"epoch {epoch} is not above 5" in said), (code, bool(code)), said)
         self.write({**first, "epoch": 3})
         self.assertIn("each change is a higher one, also one that goes back", self.main("check")[1])
 
@@ -286,9 +357,13 @@ class AgainstMain(Clone):
         self.assertEqual(self.main("check"), (0, "relay_agent_policy_request: OK (the policy of epoch 2 is new; the hub's own program was not asked)\n"),
                          "between the two merges the older one stays")
         self.commit()
-        # The same policy with a valid signature, and other bytes. Main's file is what stays.
-        self.tree.write(fleet.SIGNED, json.dumps(json.loads(first)))
+        # Another policy of that epoch with a valid signature: main's file is what stays.
+        self.signed({**policy, "runExpiresAt": policy["runExpiresAt"] + 1})
         self.assertIn("of epoch 1 and is not the file of main", self.main("check")[1])
+        for form, text in sample_forms(first).items():
+            with self.subTest(form):
+                self.tree.write(fleet.SIGNED, text)
+                self.assertRegex(self.main("check")[1], "a member is there twice|has a carriage return|is not written as")
         self.signed({**policy, "epoch": 2})
         self.assertEqual(self.main("check")[0], 0)
         self.commit()
@@ -300,9 +375,43 @@ class AgainstMain(Clone):
         self.assertEqual((code, "of epoch 1 and is not the file of main" in said), (1, True), said)
         self.assertEqual(self.ran[1:], [], "and the hub's program is not asked")
 
+    def test_a_signature_that_comes_after_a_newer_request_is_too_late(self):
+        """The files of the change fit each other. Main asks for a newer policy since it began."""
+        policy = self.compose()
+        self.write(policy)
+        self.commit()
+        self.git("checkout", "-q", "-b", "change")
+        self.signed(policy)
+        self.save()
+        self.assertEqual(self.main("check"), (0, "relay_agent_policy_request: OK (the signed policy of epoch 1 is new)\n"))
+        self.git("checkout", "-q", "main")
+        self.write({**policy, "epoch": 2})
+        self.commit()
+        self.git("checkout", "-q", "change")
+        code, said = self.main("check")
+        self.assertEqual((code, "While the policy of epoch 2 waits for its signature" in said), (1, True), said)
+
+    def test_a_signed_policy_that_has_ended_does_not_come_in(self):
+        """And the one that main has stays there, whatever the day is."""
+        policy = self.compose()
+        self.write(policy)
+        self.commit()
+        self.signed(policy)
+        self.assertEqual(self.main("check", now=NOW + 13 * DAY)[0], 0, "on its last day")
+        code, said = self.main("check", now=NOW + 14 * DAY)
+        self.assertEqual((code, f"{fleet.SIGNED}: the policy of epoch 1 has ended" in said), (1, True), said)
+        self.commit()
+        self.assertEqual(self.main(*ALL, now=NOW + 400 * DAY), NEITHER)
+        # A change that began before that merge and brings the very same file.
+        self.git("checkout", "-q", "-b", "change", "HEAD~1")
+        self.signed(policy)
+        self.tree.write("another-file.txt", "x\n")
+        self.save()
+        self.assertEqual(self.main("check", now=NOW + 400 * DAY), (0, "relay_agent_policy_request: OK (the signed policy of epoch 1 is that of main)\n"))
+
     def test_another_key_than_the_one_of_main_is_refused(self):
         self.tree.write(fleet.PUBLIC, pem(SAMPLES[1][0]))
-        code, said = self.main("check", key=pem(SAMPLES[1][0]).encode("ascii"))
+        code, said = self.main("check", "--with-the-cluster", key=pem(SAMPLES[1][0]).encode("ascii"))
         self.assertEqual((code, "is another key than the one of main" in said), (1, True), said)
         self.fetch.assert_not_called()
         # The way back of the merge that brought it.
@@ -313,15 +422,18 @@ class AgainstMain(Clone):
         mine = pem(SAMPLES[0][0])
         self.tree.write(fleet.PUBLIC, "OWNER-FILLS: not yet\n")
         self.commit()
-        self.assertEqual(self.main("check")[0], 0)
+        self.assertEqual(self.main(*ALL), NEITHER)
         self.fetch.assert_not_called()
         self.tree.write(fleet.PUBLIC, mine)
-        self.assertEqual(self.main("check", key=mine.encode("ascii"))[0], 0)
+        self.assertEqual(self.main("check", "--with-the-hub"), (0, "relay_agent_policy_request: OK (the first key; the cluster's report was not asked)\n"))
+        self.fetch.assert_not_called()  # without the option nothing leaves the machine
+        code, said = self.main("check", "--with-the-cluster", key=mine.encode("ascii"))
+        self.assertEqual((code, said), (0, "relay_agent_policy_request: OK (the first key is the one that the cluster reports)\n"))
         self.fetch.assert_called_once_with("/v1/fleet-policy-key.pem", None)
-        self.assertIn("is not the public half that the cluster reports", self.main("check", key=pem(SAMPLES[1][0]).encode("ascii"))[1])
-        self.assertEqual(self.main("check"), (1, "relay_agent_policy_request: HTTP 503\n"), "no answer is no yes")
+        self.assertIn("is not the public half that the cluster reports", self.main("check", "--with-the-cluster", key=pem(SAMPLES[1][0]).encode("ascii"))[1])
+        self.assertEqual(self.main("check", "--with-the-cluster"), (1, "relay_agent_policy_request: HTTP 503\n"), "no answer is no yes")
         self.commit()
-        self.assertEqual(self.main("check")[0], 0, "on main it is asked no more")
+        self.assertEqual(self.main(*ALL), NEITHER, "on main it is asked no more")
 
 
 class TheRequest(Clone):
@@ -331,13 +443,36 @@ class TheRequest(Clone):
         paths, body, title = self.proposed(tool.REQUEST_BRANCH)
         self.assertEqual((paths, title), ([fleet.REQUEST], "policy(site): a newer policy for Relay's agents"))
         self.assertEqual(json.loads(self.git("show", f"FETCH_HEAD:{fleet.REQUEST}")), self.compose())
+        self.git("checkout", "-q", "FETCH_HEAD")
+        self.assertEqual(self.main(*ALL), (0, "relay_agent_policy_request: OK (the policy of epoch 1 is new)\n"))
+        self.git("checkout", "-q", "main")
         for words in ("of epoch 1", "from 2026-02-01 00:00 UTC to 2026-02-15 00:00 UTC", "2026-02-16 00:00 UTC", "40 for the whole life of the policy",
                       "A start never comes back", "It counts every bus this site ever made, those of deleted fleets too", LIMITS["owner"], "480 minutes, and one turn 120"):
             self.assertIn(words, body)
         self.assertIn("unchanged", self.main("review", *API)[1])
         self.merge(tool.REQUEST_BRANCH)
         self.assertIn("the merged policy says what is to be", self.main("review", *API)[1])
-        self.assertEqual(self.main("check", "--with-the-hub")[0], 0)
+        self.assertEqual(self.main(*ALL), NEITHER)
+
+    def test_the_open_one_stays_as_it_is_while_only_the_day_is_another(self):
+        """Its checks and its approvals belong to its commit. Another one comes when something else differs, or its dates are not good any more."""
+        def after(days, **more):
+            self.main("review", *API, now=NOW + days * DAY, **more)
+            return self.head(tool.REQUEST_BRANCH)
+        first = after(0)
+        for days in (1, 6):
+            self.assertIn("unchanged", self.main("review", *API, now=NOW + days * DAY)[1])
+            self.assertEqual(self.head(tool.REQUEST_BRANCH), first)
+        taken = {"report": {"version": 1, "epoch": 1, "digest": "d" * 64}}
+        second = after(6, **taken)
+        self.assertEqual((second[1]["epoch"], second[1]["validFrom"]), (2, fleet.milliseconds(MORNING + 6 * DAY)), "its epoch was taken meanwhile")
+        self.assertEqual(after(12, **taken), second)
+        third = after(13, **taken)
+        self.assertEqual((third[1]["epoch"], third[1]["validFrom"]), (2, fleet.milliseconds(MORNING + 13 * DAY)), "less than half was left")
+        self.tree.limits(max_uses=12)
+        self.commit()
+        fourth = after(14, **taken)
+        self.assertEqual((fourth[1]["installations"][0]["maxUses"], fourth[1]["validFrom"]), (12, fleet.milliseconds(MORNING + 14 * DAY)))
 
     def test_when_a_newer_one_is_due(self):
         self.write(self.compose())
@@ -356,21 +491,34 @@ class TheRequest(Clone):
         self.assertIn("another templateDigest", self.main("review", "--dry-run", run=self.program(lambda found: found.update(templateDigest="d" * 64)))[1])
         self.assertIn("another expiresAt, runExpiresAt", self.with_days(7)[1])
 
-    def test_without_the_last_signed_epoch_nothing_is_proposed(self):
-        """A report that says nothing is not one that says 0: epoch 1 could be one that was signed for another policy."""
+    def test_a_merged_one_in_another_form_brings_another(self):
+        """The signer refuses it, so it would wait for ever."""
+        self.tree.write(fleet.REQUEST, sample_forms(fleet.pretty(self.compose()))["other white space"])
+        self.commit()
+        code, said = self.main("review", *API)
+        self.assertEqual((code, self.fake.open_branches()), (0, [tool.REQUEST_BRANCH]), said)
+        self.assertEqual((self.head(tool.REQUEST_BRANCH)[1]["epoch"], "not of the form that is signed" in said + self.proposed(tool.REQUEST_BRANCH)[1]), (2, True))
+
+    def test_without_the_last_epoch_nothing_is_proposed(self):
+        """A report that says nothing is not one that says 0: epoch 1 could be one that another policy has taken."""
         for given in (report_api.Problem("HTTP 503"), {}, {"version": 1}, {"version": 2, "epoch": 0},
                       *({"version": 1, "epoch": epoch} for epoch in ("0", None, True, -1))):
             with self.subTest(given=str(given)):
                 for more in (API, ("--dry-run",)):
                     code, said = self.main("review", *more, report=given)
                     self.assertEqual((code, self.fake.open_branches()), (1, []), said)
-                    self.assertIn("no policy is proposed while it is not known which epoch was signed last", said)
-        self.write(self.compose())
-        self.commit()
-        code, said = self.main("review", "--dry-run", report=report_api.Problem("HTTP 503"))
-        self.assertEqual((code, "the merged policy says what is to be" in said), (0, True), "with nothing to propose no answer stops nothing")
+                    self.assertIn("no policy is proposed while it is not known which epoch was taken last", said)
 
-    def test_an_epoch_that_was_signed_for_another_policy_is_used_up(self):
+    def test_the_report_is_read_once_in_a_run(self):
+        """What the one pull request says and what the other one says are of the same answer."""
+        self.main("review", *API)
+        self.asked.assert_called_once_with(tool.SIGNATURE, None)
+        self.merge(tool.REQUEST_BRANCH)
+        self.main("review", *API, report=self.signed_by_the_cluster(runtime.policy_request(self.root)))
+        self.assertEqual(self.fake.open_branches(), [tool.SIGNED_BRANCH])
+        self.asked.assert_called_once_with(tool.SIGNATURE, None)
+
+    def test_an_epoch_that_another_policy_has_taken_is_used_up(self):
         """A policy whose merge is taken back can be signed a moment later. The next one, with the same epoch, may be merged by then."""
         gone, merged = self.compose(NOW - DAY), self.compose()
         self.assertEqual((gone["epoch"], merged["epoch"]), (1, 1))
@@ -383,7 +531,7 @@ class TheRequest(Clone):
             self.assertEqual((ended, self.fake.open_branches()), (code, [tool.REQUEST_BRANCH]), said)
             paths, body, _ = self.proposed(tool.REQUEST_BRANCH)
             self.assertEqual((paths, json.loads(self.git("show", f"FETCH_HEAD:{fleet.REQUEST}"))), ([fleet.REQUEST], {**merged, "epoch": epoch}))
-            self.assertIn(f"epoch {taken} was signed for another policy", body)
+            self.assertIn(f"epoch {taken} was taken by another policy", body)
             self.merge(tool.REQUEST_BRANCH)
             said = self.main("review", *API, report=report)[1]
             self.assertIn("the merged policy says what is to be", said)
@@ -398,17 +546,20 @@ class TheRequest(Clone):
         self.assertIn("the merged policy says what is to be", said)
         # With its signature in Git it is the policy that stands, whatever the report says.
         self.merge(tool.SIGNED_BRANCH)
-        code, said = self.main("review", *API, report=self.signed_by_the_cluster(self.compose(NOW - DAY)))
-        self.assertEqual((code, self.fake.open_branches()), (0, []), said)
+        for given in (self.signed_by_the_cluster(self.compose(NOW - DAY)), report_api.Problem("HTTP 503")):
+            code, said = self.main("review", *API, report=given)
+            self.assertEqual((code, self.fake.open_branches()), (0, []), said)
 
     def test_a_report_without_an_answer_is_no_reason_for_another(self):
+        """Nobody knows then whether the merged one gets its signature, so the run is red."""
         self.write(self.compose())
         self.commit()
         other = {**self.signed_by_the_cluster(self.compose(NOW - DAY)), "epoch": 1}
         for over in ({"version": 2}, {"epoch": "1"}, {"epoch": True}, {"epoch": None}, {"digest": None}):
             with self.subTest(over):
-                said = self.main("review", "--dry-run", report={**other, **over})[1]
-                self.assertIn("the merged policy says what is to be", said)
+                code, said = self.main("review", "--dry-run", report={**other, **over})
+                self.assertEqual((code, "would open" in said), (1, False), said)
+                self.assertIn("it is not known which epoch was taken last", said)
 
     def test_an_open_one_stays_while_the_report_gives_no_answer(self):
         """The report was the reason for it, and no answer does not take the reason back."""
@@ -416,16 +567,15 @@ class TheRequest(Clone):
         self.write(merged)
         self.commit()
         other = self.signed_by_the_cluster(gone)
-        for given, ends in ((report_api.Problem("HTTP 503"), 0), ({"version": 2}, 0), ({**other, "epoch": -1}, 0),
-                            ({**other, "digest": None}, 1)):  # the last one is no signature of the merged policy either
+        for given in (report_api.Problem("HTTP 503"), {"version": 2}, {**other, "epoch": -1}, {**other, "digest": None}):
             with self.subTest(str(given)):
                 self.main("review", *API, report=other)
                 before = copy.deepcopy(self.fake.pulls), self.git("ls-remote", "origin")
                 self.assertEqual(self.fake.open_branches(), [tool.REQUEST_BRANCH])
                 code, said = self.main("review", *API, report=given)
-                self.assertEqual((code, (self.fake.pulls, self.git("ls-remote", "origin")), self.fake.comments), (ends, before, []), said)
-                self.assertIn("is not known, so an open request stays as it is", said)
-        # Epoch 0 has no digest, and it is an answer: nothing was signed yet.
+                self.assertEqual((code, (self.fake.pulls, self.git("ls-remote", "origin")), self.fake.comments), (1, before, []), said)
+                self.assertIn("An open request stays as it is", said)
+        # Epoch 0 has no digest, and it is an answer: no epoch was taken yet.
         code, said = self.main("review", *API, report=signer.NOTHING)
         self.assertEqual((code, self.fake.open_branches()), (0, []), said)
         self.assertIn(f"{tool.REQUEST_BRANCH}: closed, the merged policy says what is to be", said)
@@ -453,6 +603,7 @@ class TheRequest(Clone):
         self.tree.sub(pairing.SWITCH, r"(?m)^  suspend: false$", "  suspend: true")
         self.assertEqual(self.main("review", *API), (0, "relay_agent_policy_request: pairing by a commit is off: nothing was read and nothing is proposed\n"))
         self.assertEqual((self.fake.calls, self.ran), ([], []))
+        self.asked.assert_not_called()
 
 
 class WithTheApproval(Clone):
@@ -498,10 +649,27 @@ class WithTheApproval(Clone):
                 self.propose(run, report=report)
             self.assertIsNone(runtime.policy_request(self.root))
 
+    def test_the_open_approval_keeps_its_policy_on_another_day(self):
+        """Both are in the one pull request relay-agent/site-approval, and a new date alone would take its checks and its approvals away."""
+        self.propose(self.program())
+        first = runtime.policy_request(self.root)
+        self.git("checkout", "-q", "-b", "open")
+        self.save()
+        self.git("push", "-q", "origin", f"HEAD:refs/heads/{pairing.BRANCH}")
+        self.git("checkout", "-q", "main")
+        self.assertIsNone(runtime.policy_request(self.root))
+        self.propose(self.program(), NOW + DAY)
+        self.assertEqual(runtime.policy_request(self.root), first)
+        # For another key it is another policy.
+        self.git("checkout", "-q", "--", ".")
+        self.entry["publicKey"] = "p" * 43
+        self.propose(self.program(), NOW + DAY)
+        self.assertEqual(runtime.policy_request(self.root)["validFrom"], first["validFrom"] + 86_400_000)
+
     def signer_wants(self, policy, now, report):
         """Whether the signer signs POLICY as it is merged here, with REPORT as its memory."""
         last = signer.remembered({signer.SIGNATURE: json.dumps(report)})
-        return signer.wanted(policy, {fleet.APPROVALS: self.tree.read(fleet.APPROVALS)}, [(last["epoch"], last["digest"], last["signature"])] if last else [],
+        return signer.wanted(policy, {fleet.APPROVALS: self.tree.read(fleet.APPROVALS)}, [(last["epoch"], last["digest"], last.get("signature"))] if last else [],
                              fleet.key_of(self.tree.read(fleet.PUBLIC)), now)
 
     def test_after_the_way_back_of_the_approval_the_next_policy_is_signed_too(self):
@@ -522,7 +690,7 @@ class WithTheApproval(Clone):
         self.assertEqual((second["epoch"], second["validFrom"] - first["validFrom"]), (2, 86_400_000))
         self.assertEqual(self.main("check", "--with-the-hub", now=NOW + DAY), (0, "relay_agent_policy_request: OK (the policy of epoch 2 is new)\n"))
         self.assertTrue(self.signer_wants(second, NOW + DAY, report))
-        with self.assertRaisesRegex(signer.Refused, "epoch 1 was signed for another policy"):
+        with self.assertRaisesRegex(signer.Refused, "epoch 1 was taken by another policy"):
             self.signer_wants({**second, "epoch": 1}, NOW + DAY, report)
 
     def the_signer(self):
@@ -619,20 +787,50 @@ class TheSignature(Clone):
         self.assertNotIn("run 2", body.partition("docs/runbooks")[0])
 
     def test_no_signature_yet(self):
-        for given in (report_api.Problem("HTTP 503"), signer.NOTHING, self.report(version=2), {"version": 1}):
+        """No epoch was taken, or this one was and the signer is not through. That is the usual way, and a report without an answer is not."""
+        took = {name: self.report()[name] for name in ("version", "epoch", "digest")}
+        for given, ends in ((signer.NOTHING, 0), (took, 0), (report_api.Problem("HTTP 503"), 1), (self.report(version=2), 1), ({"version": 1}, 1)):
             code, said = self.main("review", *API, report=given)
-            self.assertEqual((code, self.fake.open_branches()), (0, []), said)
-            self.assertIn("the policy of epoch 1 is not signed yet", said)
+            self.assertEqual((code, self.fake.open_branches()), (ends, []), said)
+            self.assertIn("it is not known which epoch was taken last" if ends else "the policy of epoch 1 is not signed yet", said)
 
     def test_an_open_one_stays_while_the_report_gives_no_answer(self):
         self.main("review", *API, report=self.report())
+        before = self.head(tool.SIGNED_BRANCH)
         for given in (report_api.Problem("HTTP 503"), {"version": 2}):
             code, said = self.main("review", *API, report=given)
-            self.assertEqual((code, self.fake.open_branches()), (0, [tool.SIGNED_BRANCH]), said)
+            self.assertEqual((code, self.fake.open_branches(), self.head(tool.SIGNED_BRANCH)), (1, [tool.SIGNED_BRANCH], before), said)
+            self.assertIn(f"{tool.SIGNED_BRANCH}: no policy is proposed while it is not known which epoch was taken last", said)
+
+    def test_an_open_one_for_another_policy_than_the_merged_one_is_closed(self):
+        """Also when the report gives no answer, and when it says an older epoch: nobody may merge it."""
+        for over in ({"epoch": 2}, {"runExpiresAt": self.request["runExpiresAt"] + 1}):  # the next policy, and another one with the same epoch
+            for answers in (False, True):
+                with self.subTest(over=over, answers=answers):
+                    self.write(self.request)
+                    self.commit()
+                    self.main("review", *API, report=self.report())
+                    self.assertEqual(self.fake.open_branches(), [tool.SIGNED_BRANCH])
+                    self.write({**self.request, **over})
+                    self.commit()
+                    code, said = self.main("review", *API, report=signer.NOTHING if answers else report_api.Problem("HTTP 503"))
+                    self.assertNotIn(tool.SIGNED_BRANCH, self.fake.open_branches())
+                    self.assertIn(f"{tool.SIGNED_BRANCH}: closed, it is for another policy than the merged one", said)
+                    self.assertEqual((code, self.git("ls-remote", "origin", f"refs/heads/{tool.SIGNED_BRANCH}")), (0 if answers else 1, ""), said)
+
+    def test_a_policy_that_has_ended_brings_no_signature(self):
+        self.main("review", *API, now=NOW + 13 * DAY, report=self.report())
+        self.assertIn(tool.SIGNED_BRANCH, self.fake.open_branches(), "on its last day")
+        over = NOW + 14 * DAY
+        said = self.main("review", *API, now=over, report=report_api.Problem("HTTP 503"))[1]
+        self.assertNotIn(tool.SIGNED_BRANCH, self.fake.open_branches())
+        self.assertIn(f"{tool.SIGNED_BRANCH}: closed, the merged policy of epoch 1 has ended", said)
+        code, said = self.main("review", *API, now=over, report=self.report())
+        self.assertEqual((code, self.fake.open_branches(), self.head(tool.REQUEST_BRANCH)[1]["epoch"]), (0, [tool.REQUEST_BRANCH], 2), said)
 
     def test_a_signature_that_is_none(self):
         other = {**self.request, "epoch": 2}
-        for what, over, said in (("another policy under this epoch", {"digest": fleet.digest(other)}, "signed another policy of epoch 1"),
+        for what, over, said in (("another policy under this epoch", {"digest": fleet.digest(other)}, "epoch 1 was taken by another policy than the merged one"),
                                  ("the signature of another text", {"signature": sign(fleet.message(other))}, "does not verify with"),
                                  ("of another key", {"signature": sign(fleet.message(self.request), "00" * 32)}, "does not verify with"),
                                  ("in base64", {"signature": "A" * 88}, "does not verify with"), ("no text", {"signature": None}, "does not verify with")):
@@ -644,9 +842,9 @@ class TheSignature(Clone):
 
     def test_the_cluster_reports_what_this_tool_reads(self):
         self.assertEqual(signer.host.REPORTS[tool.SIGNATURE].rpartition("/")[2], signer.SIGNATURE)
-        for report, epoch in ((signer.NOTHING, 0), (self.report(epoch=7), 7)):
+        for report, epoch in ((signer.NOTHING, 0), (json.loads(signer.taken(6, "d" * 64)), 6), (self.report(epoch=7), 7)):
             with self.reported(report):
-                self.assertEqual(tool.last_signed(), epoch)
+                self.assertEqual(tool.last_taken(), epoch)
 
     def test_a_dry_run_opens_nothing(self):
         code, said = self.main("review", "--dry-run", report=self.report())
@@ -662,7 +860,7 @@ class TheWorkflows(unittest.TestCase):
         step, last = job["steps"][-1], other["steps"][-1]
         self.assertIn("relay_agent_policy_request.py review --api", step["run"])
         self.assertEqual(step["if"], "${{ !cancelled() }}", "a site's request that cannot be read says nothing about a merged policy")
-        self.assertIn("relay_agent_policy_request.py check --with-the-hub\n", last["run"])
+        self.assertIn("relay_agent_policy_request.py check --with-the-hub --with-the-cluster\n", last["run"])
         # Its dates pass by themselves: no run on main asks.
         self.assertEqual(last["if"], "github.event_name == 'pull_request'")
         self.assertEqual(other["steps"][0]["with"], {"fetch-depth": 0}, "main's policy is in the clone")

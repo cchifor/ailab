@@ -9,7 +9,7 @@
 #                                  the signer keeps these annotations when it writes
 #   relay-agent-approval-report    approvals.json; written by the change-notice CronJob of relay-agent-jobs
 #   relay-agent-fleet-policy-signed   signature.json, public-key.pem, refused.json, read-at; written by the policy signer. ALSO ITS
-#                                  MEMORY of the highest epoch that was signed, so Flux never prunes it either
+#                                  MEMORY of the highest epoch that was taken, so Flux never prunes it either
 apiVersion: v1
 kind: ConfigMap
 metadata:

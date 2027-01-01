@@ -541,15 +541,17 @@ A site that asks for nothing any more, an entry that is in the file already, and
 read each close an open proposal. The last also fails the run.
 
 **The policy has two pull requests more**, from the same workflow (`scripts/relay_agent_policy_request.py`): `relay-agent/policy-request`,
-when the merged policy runs out, does not say any more what is to be, or has an epoch that was signed for another one, and
+when the merged policy runs out, does not say any more what is to be, or has an epoch that was taken by another one, and
 `relay-agent/fleet-policy`, with [the signature](relay-agent-runtime.md#who-signs-the-policy) that the cluster made of the merged one. Both
 carry the label too.
 
-**A report that cannot be read, or does not say which epoch was signed last, does not close these two.** The approval above is closed then,
-because the report is what it proposes. The text of a newer policy comes from Git and the hub's program, and the epoch that was signed last
-never falls. So an open one stays as it is, the run says that the answer is missing, and the next run asks again. When the dates, a limit or
-another value is the reason for a newer policy, the report has to give that policy its epoch: without the answer an open
-`relay-agent/policy-request` is closed, and the run fails.
+**A report that cannot be read, or does not say which epoch was taken last, does not close these two.** The approval above is closed then,
+because the report is what it proposes. Here an open one stays as it is, and the run fails and says that the answer is missing. The next run
+asks again. `relay-agent/fleet-policy` is closed without any report when it is for another policy than the merged one, or when that one has
+ended.
+
+**An open policy keeps its commit from day to day**, with its checks and its approvals, in `relay-agent/site-approval` too. It is made anew when
+something else than its first day would be different, or when half of its time is over.
 
 **The switch** is `suspend` in `kubernetes/apps/clusters/ai/relay-agent-pairing.yaml`. [One merge of R2](relay-agent-runtime.md#merge-c-r2-on)
 turns it on together with the VM agent and its hub's side, and three commands write that change. The check refuses this switch without the

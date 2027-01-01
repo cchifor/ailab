@@ -10,6 +10,7 @@
 # site.yaml, its pins are what the hub's own program prints for the approved site, and at least half of its time is left. And what only
 # main and the cluster can say: an older signed policy stays main's file, and a key is main's. The first key has to be the one in the
 # cluster's public report. That change is the only one for which the report is asked, and without an answer it is red.
+# A change that touches none of those files is asked nothing about them, also when main has newer ones since it began.
 #
 # ONE job, no `needs:`, no matrix, no `continue-on-error`, no `|| true`, a timeout, and no secret.
 name: relay-agent-pairing-check
@@ -51,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0 # the policy of the change is compared with the one of main
+          fetch-depth: 0 # the policy of the change is compared with main as it is now, and with main at which the change began
 
       - name: The reviewed approvals are what the hub reads
         shell: bash
@@ -66,4 +67,4 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/relay_agent_policy_request.py check --with-the-hub
+          python3 scripts/relay_agent_policy_request.py check --with-the-hub --with-the-cluster

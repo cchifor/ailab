@@ -3,12 +3,15 @@
 
 VM-per-agent provider (relay issue 1051). docs/runbooks/relay-agent-runtime.md, "Who signs the policy".
 
-    python scripts/relay_agent_policy_request.py check [--with-the-hub]
-        whether a policy that is not main's yet says what kubernetes/infra/relay-agent-identity/site.yaml says, for the approved site, with
-        dates that are still good. With the option also whether its pins are what the hub's own program says at this moment, which needs
-        Docker and the hub's image (.gitea/workflows/relay-agent-pairing-check.yaml). A policy that is on main already is asked nothing:
-        its dates would turn main red by themselves one day. FIRST OF ALL whether the signed policy and the key are those that they may be:
-        an older signed policy is the file of main or none, and a key is main's, or the first one, which the cluster's report has to say
+    python scripts/relay_agent_policy_request.py check [--with-the-hub] [--with-the-cluster]
+        what a change brings of the policy, its signed form and the key. A FILE THAT THE CHANGE DOES NOT TOUCH IS ASKED NOTHING, compared with
+        the commit of main at which the change began: main's own may be newer, over or broken, and a change that only stops the signer
+        passes. Each of the two policies is, byte for byte, what this tool writes. A new request says what
+        kubernetes/infra/relay-agent-identity/site.yaml says, for the approved site, with dates that are still good and an epoch above that
+        of main as it is now. An older signed policy is the file of main or none, and a new one has not ended. A key is main's, or the first one.
+        --with-the-hub asks the hub's own program for the pins too, which needs Docker and the hub's image. --with-the-cluster asks the
+        cluster's report whether a first key is its own; without it nothing is asked over a network.
+        .gitea/workflows/relay-agent-pairing-check.yaml has both
     printf '%s\\n' "$FORGE_TOKEN" | python scripts/relay_agent_policy_request.py review --api URL --repo OWNER/NAME
         proposes a new policy when the merged one does not say what is to be, and the signed one when its signature is there. Run by
         .gitea/workflows/relay-agent-pairing-review.yaml
@@ -22,13 +25,17 @@ pull request with the approval (scripts/relay_agent_pairing.py), a later one in 
 THE PROGRAM'S ANSWER COUNTS AND NOT ITS EXIT CODE: called in a way that it does not expect, it prints nothing and ends with 0. So the answer
 has exactly the members of the hub's release, for exactly the site that was asked for, or there is no policy.
 
-THE NEXT EPOCH is above every one in Git and above the last one that the signer signed, which the cluster's report says: a merge that was taken
-back is in Git no more, and the signer remembers it. Without that answer no policy is proposed. It can also be signed a moment after that
-answer: then the merged policy has an epoch that is used up, and `review` proposes another one. While nothing else asks for a newer policy, a
-report that does not say which epoch was signed last closes neither of the two pull requests: the run says so, and the next one asks again.
+THE NEXT EPOCH is above every one in Git and above the last one that the signer took, which the cluster's report says: a merge that was taken
+back is in Git no more, and the signer remembers it. It can also take one a moment after that answer: then the merged policy has an epoch that is
+used up, and `review` proposes another one. THE REPORT IS READ ONCE in a run. Without an answer nothing is proposed that needs one, neither of
+the two pull requests is closed for it, and the run fails: the next one asks again.
+
+AN OPEN PROPOSAL KEEPS ITS DATES: the policy in it begins on the day on which it was made, and stays while another one would differ in that day
+alone and its dates are good. Its checks and its approvals belong to its commit.
 
 THE SIGNATURE COMES FROM THE CLUSTER'S REPORT and is taken for nothing: its epoch and its digest have to be those of the merged policy, and
-it has to verify with the committed public half. `relay-agent/fleet-policy` then holds the merged policy and those 64 bytes.
+it has to verify with the committed public half. `relay-agent/fleet-policy` then holds the merged policy and those 64 bytes. It is closed as soon
+as it is for another policy than the merged one, or that one has ended, whatever the report says.
 
 IT CANNOT MERGE. Every file it writes is on the owner-only list, and its pull requests carry the label `no-automerge`.
 """
@@ -66,7 +73,7 @@ PROBLEMS = (*runtime.PROBLEMS, report_api.Problem, forge_api.Problem)
 
 
 class NoAnswer(Problem):
-    """The cluster's report does not say whether an epoch is used up."""
+    """The cluster's report does not say which epoch was taken last. It is no reason to close anything."""
 
 
 # ---- the policy ------------------------------------------------------------------------------------------------------
@@ -101,21 +108,34 @@ def vm_seed(root, tenant, installation, profile, run=subprocess.run):
     return found
 
 
-def last_signed(where=None):
-    """The epoch that the signer in the cluster signed last. It says 0 while there is none; a report that does not say it is no 0, but no answer."""
+def reading(where=None):
+    """What the cluster's report says of the last epoch that the signer took: 0 before the first one, else with its digest, and with the signature
+    when that is made. A report that does not say it is no 0: `NoAnswer`."""
+    said = "no policy is proposed while it is not known which epoch was taken last"
     try:
         report = report_api.fetch_json(SIGNATURE, where)
     except report_api.Problem as problem:
-        raise Problem(f"no policy is proposed while it is not known which epoch was signed last: {problem}") from None
+        raise NoAnswer(f"{said}: {problem}") from None
     epoch = report.get("epoch")
-    if report.get("version") != 1 or type(epoch) is not int or epoch < 0:
-        raise Problem(f"no policy is proposed while it is not known which epoch was signed last: {SIGNATURE} does not say it")
-    return epoch
+    if report.get("version") != 1 or type(epoch) is not int or epoch < 0 or epoch and not isinstance(report.get("digest"), str):
+        raise NoAnswer(f"{said}: {SIGNATURE} does not say it")
+    return report
+
+
+def answered(report):
+    """REPORT, which `review` has read once and hands on, or the `NoAnswer` that it got in its place, for the one who needs an answer."""
+    if isinstance(report, NoAnswer):
+        raise report
+    return report
+
+
+def last_taken(where=None):
+    return reading(where)["epoch"]
 
 
 def compose(root, now, last, run=subprocess.run):
     """The policy that is to be, for the one approved site, from the start of this day on, with the next epoch. LAST is the epoch that was
-    signed last (`last_signed`); a policy that is only compared, without its epoch, needs none."""
+    taken last (`last_taken`); a policy that is only compared, without its epoch, needs none."""
     limits, rows, whole = decided(root), runtime.approvals(root), runtime.documents(root)[2]
     if "unset" in whole:
         raise Problem("these values of the site are unset: " + ", ".join(whole["unset"]))
@@ -156,10 +176,26 @@ def differences(policy, wanted):
     return found
 
 
-def write(tree, now, last, run=subprocess.run):
-    """Write the policy that is to be into TREE, not signed. -> what the pull request says of it."""
-    policy = compose(tree, now, last, run)
-    (tree / fleet.REQUEST).write_bytes(runtime.pretty(policy).encode("utf-8"))
+def proposed(root, branch):
+    """The request in the open proposal of BRANCH, {} when that one is not of our form, or None without a proposal."""
+    head = forge_api.git(root, "ls-remote", "origin", f"refs/heads/{branch}").split()
+    if not head:
+        return None
+    forge_api.git(root, "fetch", "--quiet", "--no-tags", "origin", head[0])
+    try:
+        found = fleet.document(forge_api.git(root, "show", f"{head[0]}:{fleet.REQUEST}"), fleet.REQUEST)
+    except fleet.Problem:
+        return {}
+    return {} if fleet.problems_of_the_form(found) else found
+
+
+def write(tree, now, last, branch, run=subprocess.run):
+    """Write the policy that is to be into TREE, not signed: the one that the open proposal of BRANCH holds, while that is the same one of an
+    earlier day and its dates are good. -> what the pull request says of it."""
+    policy, before = compose(tree, now, last, run), proposed(tree, branch)
+    if before and before["epoch"] == policy["epoch"] and not differences(before, policy) and not fleet.problems_of_the_dates(before, now):
+        policy = before
+    (tree / fleet.REQUEST).write_bytes(fleet.pretty(policy).encode("utf-8"))
     return policy, said_of(policy)
 
 
@@ -190,8 +226,18 @@ def said_of(policy):
 
 # ---- the check of a pull request -------------------------------------------------------------------------------------
 
+def touched(root):
+    """Those of the three files that this change changes: they differ from the commit of main at which it began. Of the rest main may have newer ones,
+    which the merge keeps."""
+    try:
+        base = forge_api.git(root, "merge-base", "HEAD", "origin/main")
+        return set(forge_api.git(root, "diff", "--name-only", "--no-renames", base, "--", fleet.REQUEST, fleet.SIGNED, fleet.PUBLIC).splitlines())
+    except forge_api.Problem as problem:
+        raise Problem(f"what is new in this change is not known: {problem}") from None
+
+
 def of_main(root, rel):
-    """The bytes of the file REL on main, or None when main has no such file."""
+    """The bytes of the file REL on main as it is now, or None when main has no such file."""
     done = subprocess.run(["git", "-C", str(root), "show", f"origin/main:{rel}"], capture_output=True, timeout=60, check=False)
     if done.returncode:
         listed = subprocess.run(["git", "-C", str(root), "ls-tree", "--name-only", "origin/main", "--", rel], capture_output=True, text=True,
@@ -202,43 +248,63 @@ def of_main(root, rel):
     return done.stdout
 
 
-def against_main(root, where=None):
-    """What a change may do neither to the signed policy nor to the key, and nothing but main and the cluster can say."""
-    found, request, (_, epoch, key) = [], runtime.policy_request(root), runtime.policy_of(root)
+def request_of_main(root):
+    """The policy that main asks for as it is now, or {}. A broken file there is none, so that a change can repair it."""
+    try:
+        found = fleet.document((of_main(root, fleet.REQUEST) or b"").decode("utf-8", "replace"), fleet.REQUEST) or {}
+    except fleet.Problem:
+        return {}
+    return found if type(found.get("epoch")) is int else {}
+
+
+def check_signed(root, now):
+    signed = fleet.ours(runtime.text_of(root, fleet.SIGNED), fleet.SIGNED)
+    if signed is None:
+        return [], "no policy is signed"  # whether that fits the switches: scripts/relay_agent_runtime.py
+    epoch, request = runtime.policy_of(root)[1], runtime.policy_request(root)  # it verifies the signature
+    if (root / fleet.SIGNED).read_bytes() == of_main(root, fleet.SIGNED):
+        return [], f"the signed policy of epoch {epoch} is that of main"
+    found, highest = fleet.problems_of_the_form(signed["policy"]), max(request["epoch"] if request else 0, request_of_main(root).get("epoch", 0))
     # The hub remembers no epoch. An older policy with its good signature would be taken by it again.
-    if request is not None and epoch is not None and epoch < request["epoch"] and (root / fleet.SIGNED).read_bytes() != of_main(root, fleet.SIGNED):
-        found.append(f"{fleet.SIGNED} is of epoch {epoch} and is not the file of main. While the policy of epoch {request['epoch']} waits for its signature, "
+    if epoch < highest:
+        found.append(f"{fleet.SIGNED} is of epoch {epoch} and is not the file of main. While the policy of epoch {highest} waits for its signature, "
                      "that file stays as main has it: take main in. Going back is a newer request with the older content")
+    elif not found and fleet.ended(signed["policy"], now):
+        found.append(f"{fleet.SIGNED}: the policy of epoch {epoch} has ended")
+    return found, f"the signed policy of epoch {epoch} is new"
+
+
+def check_key(root, with_the_cluster, where):
+    key = fleet.key_of(runtime.text_of(root, fleet.PUBLIC))
     theirs = (of_main(root, fleet.PUBLIC) or fleet.NO_KEY.encode("ascii")).decode("utf-8", "replace")
     theirs = fleet.key_of(theirs, f"{fleet.PUBLIC} of main")
-    if key is None or key == theirs:  # to take the key out again is the way back of the merge that brought it
-        return found
+    if key is None:  # the way back of the merge that brought it
+        return [], "no key is committed"
+    if key == theirs:
+        return [], "the key is that of main"
     if theirs is not None:
-        found.append(f"{fleet.PUBLIC} is another key than the one of main. Another key is an act of its own, and there is none yet")
-    elif report_api.fetch(report_api.POLICY_KEY, where) != key.encode("ascii"):  # no answer is no yes: it raises
-        found.append(f"{fleet.PUBLIC} is not the public half that the cluster reports")
-    return found
+        return [f"{fleet.PUBLIC} is another key than the one of main. Another key is an act of its own, and there is none yet"], ""
+    if not with_the_cluster:
+        return [], "the first key; the cluster's report was not asked"
+    if report_api.fetch(report_api.POLICY_KEY, where) != key.encode("ascii"):  # no answer is no yes: it raises
+        return [f"{fleet.PUBLIC} is not the public half that the cluster reports"], ""
+    return [], "the first key is the one that the cluster reports"
 
 
-def check(root, with_the_hub=False, now=None, run=subprocess.run, where=None):
-    """-> (problems, what was asked)."""
-    found = against_main(root, where)
-    if found:
-        return found, ""
-    now, request, main = now or fleet.now(), runtime.policy_request(root), of_main(root, fleet.REQUEST)
-    main = None if main is None else fleet.document(main.decode("utf-8", "replace"), f"{fleet.REQUEST} of main")
+def check_request(root, with_the_hub, now, run):
+    request, main = fleet.ours(runtime.text_of(root, fleet.REQUEST), fleet.REQUEST), request_of_main(root)
     if request is None:
         return [], "no policy is asked for"
-    if main is not None and fleet.canonical(main) == fleet.canonical(request):
-        return [], f"the policy of epoch {request['epoch']} is that of main"
     found = fleet.problems_of_the_form(request)
     if found:
         return found, ""
+    if fleet.canonical(main) == fleet.canonical(request):
+        return [], f"the policy of epoch {request['epoch']} is that of main"
     found = fleet.problems_of_the_dates(request, now)
     limits, site = decided(root), request["installations"][0]
     found += [f"{member} is {site[member]!r}, and {name} of `{SECTION}` is {limits[name]!r}" for member, name in {"ownerId": "owner", **LIMITS}.items()
               if site[member] != limits[name]]
-    highest = max(main["epoch"] if main else 0, runtime.policy_of(root)[1] or 0)
+    highest = max(main.get("epoch", 0), runtime.policy_of(root)[1] or 0)
     if request["epoch"] <= highest:
         found.append(f"epoch {request['epoch']} is not above {highest}: each change is a higher one, also one that goes back")
     if with_the_hub and not found:
@@ -248,6 +314,18 @@ def check(root, with_the_hub=False, now=None, run=subprocess.run, where=None):
     return found, f"the policy of epoch {request['epoch']} is new" + ("" if with_the_hub else "; the hub's own program was not asked")
 
 
+def check(root, with_the_hub=False, with_the_cluster=False, now=None, run=subprocess.run, where=None):
+    """-> (problems, what was asked), of the files that this change touches and of no other. The hub's program is asked last."""
+    now, new, said = now or fleet.now(), touched(root), []
+    for rel, asked in ((fleet.SIGNED, lambda: check_signed(root, now)), (fleet.PUBLIC, lambda: check_key(root, with_the_cluster, where)),
+                       (fleet.REQUEST, lambda: check_request(root, with_the_hub, now, run))):
+        found, line = asked() if rel in new else ([], "")
+        if found:
+            return found, ""
+        said += [line] if line else []
+    return [], "; ".join(said) or "this change brings neither a policy nor a key"
+
+
 # ---- the two pull requests -------------------------------------------------------------------------------------------
 
 def reason_for_another(root, now, wanted):
@@ -255,7 +333,7 @@ def reason_for_another(root, now, wanted):
     merged = runtime.policy_request(root)
     if merged is None:
         return "the approved site has no policy"
-    if fleet.problems_of_the_form(merged):
+    if runtime.text_of(root, fleet.REQUEST) != fleet.pretty(merged) or fleet.problems_of_the_form(merged):
         return "the merged policy is not of the form that is signed"
     other = differences(merged, wanted)
     if other:
@@ -264,21 +342,15 @@ def reason_for_another(root, now, wanted):
     return left[0] if left else None
 
 
-def used_up(root, where):
+def used_up(root, report):
     """Why the merged policy gets no signature under its epoch, or None. A policy whose merge was taken back can be signed a moment later, and
-    only the cluster's report says so. Epoch 0, nothing signed yet, has no digest and is an answer. Without an answer: `NoAnswer`."""
+    only the cluster's report says so."""
     merged = runtime.policy_request(root)
     if runtime.policy_of(root)[1] == merged["epoch"]:
         return None
-    try:
-        report = report_api.fetch_json(SIGNATURE, where)
-    except report_api.Problem as problem:
-        raise NoAnswer(str(problem)) from None
-    epoch, digest = report.get("epoch"), report.get("digest")
-    if report.get("version") != 1 or type(epoch) is not int or epoch < 0 or epoch and not isinstance(digest, str):
-        raise NoAnswer(f"{SIGNATURE} does not say it")
-    if epoch > merged["epoch"] or epoch == merged["epoch"] and digest != fleet.digest(merged):
-        return f"epoch {epoch} was signed for another policy, and the merged one has epoch {merged['epoch']}"
+    epoch = answered(report)["epoch"]
+    if epoch > merged["epoch"] or epoch == merged["epoch"] and report["digest"] != fleet.digest(merged):
+        return f"epoch {epoch} was taken by another policy, and the merged one has epoch {merged['epoch']}"
     return None
 
 
@@ -303,40 +375,33 @@ def _closed(root, forge, branch, why, push):
     return f"{branch}: {why}"
 
 
-def review_request(root, forge, where, now, run, push):
+def review_request(root, forge, report, now, run, push):
     rows, attempt = runtime.approvals(root), runtime.site_values._load(root, runtime.site_values.INPUTS)["agent_site"]["attempt"]
     approved = runtime.json_of(root, runtime.APPROVED)
     if not rows or any(approved.get(row["name"], {}).get("attempt") != attempt for row in rows):
         return _closed(root, forge, REQUEST_BRANCH, "the policy comes with the approval of the site" if not rows else "the site is to be paired anew, and "
                        "the policy comes with that approval", push)
-    try:
-        why = reason_for_another(root, now, compose(root, now, 0, run)) or used_up(root, where)
-    except NoAnswer as problem:  # the reason for an open one can stand: the epoch that was signed last never falls
-        return (f"{REQUEST_BRANCH}: the merged policy says what is to be. Whether its epoch was signed for another policy is not known, so an open "
-                f"request stays as it is: {problem}")
+    why = reason_for_another(root, now, compose(root, now, 0, run)) or used_up(root, report)
     if why is None:
         return _closed(root, forge, REQUEST_BRANCH, "the merged policy says what is to be", push)
-    last = last_signed(where)
+    last = answered(report)["epoch"]
     if forge is None:
         return f"would open {REQUEST_BRANCH}: {why}"
 
     def change(tree):
-        return [fleet.REQUEST], f"A newer policy for the approved site: {why}.\n\n" + write(tree, now, last, run)[1]
+        return [fleet.REQUEST], f"A newer policy for the approved site: {why}.\n\n" + write(tree, now, last, REQUEST_BRANCH, run)[1]
     return f"{REQUEST_BRANCH}: " + _propose(root, forge, REQUEST_BRANCH, "policy(site): a newer policy for Relay's agents", change, push)
 
 
-def signature(root, request, where=None):
-    """The signature of REQUEST as the cluster reports it, or None while it reports another one or none."""
-    try:
-        report = report_api.fetch_json(SIGNATURE, where)
-    except report_api.Problem as problem:
-        print(f"relay_agent_policy_request: {problem}")
+def signature(root, request, report):
+    """The signature of REQUEST as the cluster reports it, or None: another epoch is the last one, or this one was taken and is not signed yet."""
+    if report["epoch"] != request["epoch"]:
         return None
-    if report.get("version") != 1 or report.get("epoch") != request["epoch"]:
+    if report["digest"] != fleet.digest(request):
+        raise Problem(f"epoch {request['epoch']} was taken by another policy than the merged one")
+    if "signature" not in report:
         return None
-    key, given = runtime.policy_of(root)[2], report.get("signature")
-    if report.get("digest") != fleet.digest(request):
-        raise Problem(f"the cluster signed another policy of epoch {request['epoch']} than the merged one")
+    key, given = runtime.policy_of(root)[2], report["signature"]
     if key is None or not isinstance(given, str) or not fleet.verifies(key, fleet.message(request), given):
         raise Problem(f"the signature in the report does not verify with {fleet.PUBLIC}")
     return given
@@ -344,7 +409,7 @@ def signature(root, request, where=None):
 
 def put_signed(tree, request, given):
     """The signed policy, and with the first one the switch of the hub and the Job of run 2. -> (the paths, whether it is the first)."""
-    first, texts = not runtime.switches(tree)["policy"], {fleet.SIGNED: runtime.pretty({"policy": request, "signature": given})}
+    first, texts = not runtime.switches(tree)["policy"], {fleet.SIGNED: fleet.pretty({"policy": request, "signature": given})}
     if first:
         overlay = runtime.text_of(tree, pairing.HUB_OVERLAY)
         texts[pairing.HUB_OVERLAY] = overlay + f"- ../../../components/{pathlib.PurePosixPath(fleet.COMPONENT).name}\n"
@@ -371,12 +436,17 @@ def said_of_the_signed(request, first):
     return "\n".join([*lines, "", "docs/runbooks/relay-agent-runtime.md, \"Switch 4: the policy\" and \"Run 2\"."]) + "\n"
 
 
-def review_signed(root, forge, where, push):
+def review_signed(root, forge, report, now, push):
     request, epoch = runtime.policy_request(root), runtime.policy_of(root)[1]
     if request is None or epoch == request["epoch"]:
         return _closed(root, forge, SIGNED_BRANCH, "no policy waits for its signature", push)
-    given = signature(root, request, where)
-    if given is None:  # an open one is of this epoch or closed below, when the report says so
+    if not fleet.problems_of_the_form(request) and fleet.ended(request, now):
+        return _closed(root, forge, SIGNED_BRANCH, f"the merged policy of epoch {request['epoch']} has ended", push)
+    before = forge and proposed(root, SIGNED_BRANCH)
+    if before is not None and fleet.digest(before) != fleet.digest(request):  # that needs no report
+        print(f"relay_agent_policy_request: {_closed(root, forge, SIGNED_BRANCH, 'it is for another policy than the merged one', push)}")
+    given = signature(root, request, answered(report))
+    if given is None:
         return f"{SIGNED_BRANCH}: the policy of epoch {request['epoch']} is not signed yet"
     if forge is None:
         return f"would open {SIGNED_BRANCH}: the signed policy of epoch {request['epoch']}"
@@ -394,11 +464,17 @@ def review(root, forge, where=None, now=None, run=subprocess.run, push=None):
     left = runtime.check(root)[0]
     if left:
         raise Problem("main itself is not consistent: " + "; ".join(left))
-    said, failed = [], []
-    for branch, one in ((REQUEST_BRANCH, lambda: review_request(root, forge, where, now or fleet.now(), run, push)),
-                        (SIGNED_BRANCH, lambda: review_signed(root, forge, where, push))):
+    now, said, failed = now or fleet.now(), [], []
+    try:
+        report = reading(where)
+    except NoAnswer as problem:  # for the one who needs an answer: `answered`
+        report = problem
+    for branch, one in ((REQUEST_BRANCH, lambda: review_request(root, forge, report, now, run, push)),
+                        (SIGNED_BRANCH, lambda: review_signed(root, forge, report, now, push))):
         try:
             said.append(one())
+        except NoAnswer as problem:
+            failed.append(f"{branch}: {problem}. An open request stays as it is")
         except PROBLEMS as error:
             failed.append(f"{branch}: {error}")
             if forge is not None and not isinstance(error, forge_api.NotMarked):
@@ -409,7 +485,9 @@ def review(root, forge, where=None, now=None, run=subprocess.run, push=None):
 def main(argv=None, stdin=None, opener=None, root=ROOT, where=None, now=None, run=subprocess.run):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("check").add_argument("--with-the-hub", action="store_true")
+    one = sub.add_parser("check")
+    one.add_argument("--with-the-hub", action="store_true")
+    one.add_argument("--with-the-cluster", action="store_true")
     one = sub.add_parser("review")
     one.add_argument("--api")
     one.add_argument("--repo")
@@ -419,7 +497,7 @@ def main(argv=None, stdin=None, opener=None, root=ROOT, where=None, now=None, ru
         parser.error("--api and --repo are required without --dry-run")
     try:
         if args.command == "check":
-            failed, said = check(root, args.with_the_hub, now, run, where)
+            failed, said = check(root, args.with_the_hub, args.with_the_cluster, now, run, where)
             said = [] if failed else [f"OK ({said})"]
         else:
             forge = None if args.dry_run else forge_api.Forge(args.api, args.repo, (stdin or sys.stdin).readline().rstrip("\r\n"), opener)

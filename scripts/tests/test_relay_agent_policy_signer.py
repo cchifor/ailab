@@ -74,6 +74,7 @@ class Sign(unittest.TestCase):
         self.git("init", "-q", "-b", "main")
         for setting in ("allowFilter", "allowAnySHA1InWant"):
             self.git("config", f"uploadpack.{setting}", "true")
+        self.git("config", "core.autocrlf", "false")
         (self.dir / "token").write_text(JWT + "\n", encoding="ascii")
         self.files = {fleet.REQUEST: EMPTY, fleet.SIGNED: EMPTY, fleet.PUBLIC: "OWNER-FILLS: not yet\n",
                       fleet.APPROVALS: json.dumps({"version": 1, "approvals": []})}
@@ -113,7 +114,7 @@ class Sign(unittest.TestCase):
     def merge(self, **files):
         """A commit on main with these files: request, signed, public or approvals."""
         for name, text in files.items():
-            self.files[getattr(fleet, name.upper())] = text if isinstance(text, str) else json.dumps(text)
+            self.files[getattr(fleet, name.upper())] = text if isinstance(text, str) else fleet.pretty(text)
         for rel, text in self.files.items():
             (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / rel).write_text(text, encoding="utf-8", newline="\n")
@@ -169,38 +170,97 @@ class Sign(unittest.TestCase):
                                  "commit": commit})
         self.assertTrue(fleet.verifies(PUBLIC, fleet.message(request), found["signature"]))
         self.assertIn({"event": "signed", "commit": commit, "epoch": 1, "digest": fleet.digest(request), "key_version": 1}, said)
-        self.assertEqual((self.run_it()[0], self.writes, self.asked()), (0, 2, []), "nobody logs in for nothing")
-        # The signed file is merged, and the ConfigMap is lost: Git says that nothing is left to sign.
+        self.assertEqual((self.run_it()[0], self.writes, self.asked()), (0, 3, []), "nobody logs in for nothing")
+        # The signed file is merged, and the ConfigMap is lost: Git says that nothing is left to sign, and which epoch was the last.
         self.merge(signed={"policy": request, "signature": found["signature"]})
         self.stored = {}
-        self.assertEqual((self.run_it()[0], self.asked(), self.stored), (0, [self.LOGIN, self.KEY], {signer.HALF: PUBLIC, **NOTHING, **READ_NOW}))
+        self.assertEqual((self.run_it()[0], self.asked(), self.stored),
+                         (0, [self.LOGIN, self.KEY], {signer.HALF: PUBLIC, signer.SIGNATURE: self.took(request), **READ_NOW}))
         self.assertEqual(self.metadata["labels"], {"kustomize.toolkit.fluxcd.io/name": "unit"}, "what Flux wrote on it stays")
 
-    def test_a_second_run_makes_the_same_signature(self):
-        """A run whose node goes away before the write leaves nothing. The next one, on another node, publishes the same bytes."""
-        self.approve(sample.request())
+    @staticmethod
+    def took(request):
+        """What the ConfigMap has of an epoch that is taken and has no signature."""
+        return json.dumps({"digest": fleet.digest(request), "epoch": request["epoch"], "version": 1})
 
-        def gone():
-            raise signer.Refusal("the node went away")
+    @staticmethod
+    def gone(*_):
+        raise signer.Refusal("the node went away")
 
-        self.meanwhile = gone
+    def test_a_run_that_is_cut_off_leaves_at_most_the_epoch_that_it_took(self):
+        """Its node goes away before the epoch is written, before the signature, and before the result. The next run, on another node, goes on
+        each time, and publishes the signature that the first one got."""
+        request, whole = sample.request(), [self.LOGIN, self.KEY, self.SIGN]
+        self.approve(request)
+        self.meanwhile, good = self.gone, self.bao.signed
         self.assertIsInstance(self.run_it()[0], signer.Refusal)
-        self.assertEqual((self.asked()[-1], self.stored), (self.SIGN, {}))
+        self.assertEqual((self.asked(), self.stored), (whole[:2], {}), "nobody asks for a signature before the epoch is taken")
+        self.meanwhile, self.bao.signed = lambda: None, self.gone
+        self.assertIsInstance(self.run_it()[0], signer.Refusal)
+        self.assertEqual((self.asked(), self.writes, self.stored[signer.SIGNATURE]), (whole, 1, self.took(request)))
+        self.meanwhile, self.bao.signed = self.gone, good
+        self.assertIsInstance(self.run_it()[0], signer.Refusal)
+        self.assertEqual((self.asked(), self.writes, self.stored[signer.SIGNATURE]), (whole, 1, self.took(request)))
         self.meanwhile = lambda: None
-        self.assertEqual(self.run_it()[0], 0)
-        first = self.signature()
-        self.stored = {}
-        self.assertEqual((self.run_it()[0], self.signature()), (0, first))
+        self.assertEqual((self.run_it()[0], self.writes, self.signature()["signature"]), (0, 2, sample.sign(fleet.message(request))))
 
-    def test_of_two_runs_one_writes(self):
+    def test_an_epoch_that_was_taken_is_for_no_other_policy(self):
+        """A run is cut off, and nobody knows whether it got its signature. Then the merge is taken back, and another policy comes."""
+        self.approve(sample.request(epoch=3))
+        good, self.bao.signed = self.bao.signed, self.gone
+        self.assertIsInstance(self.run_it()[0], signer.Refusal)
+        self.bao.signed = good
+        self.asked()
+        self.merge(request=sample.request(epoch=3, maxUses=41))
+        self.refuses("epoch 3 was taken by another policy")
+        self.merge(request=sample.request(epoch=2))
+        self.refuses("epoch 2 is below 3")
+        self.merge(request=sample.request(epoch=4, maxUses=41))
+        self.assertEqual((self.run_it()[0], self.signature()["epoch"], "signature" in self.signature()), (0, 4, True))
+
+    def test_of_two_runs_one_takes_the_epoch(self):
+        """Both have read the same version, and the second one is through before the first one writes."""
         self.approve(sample.request())
+        codes = []
 
         def other():
-            self.metadata = {**self.metadata, "resourceVersion": "9"}
+            self.meanwhile = lambda: None
+            codes.append(self.run_it()[0])
 
         self.meanwhile = other
         self.assertIsInstance(self.run_it()[0], signer.Refusal)
-        self.assertEqual(self.stored, {})
+        self.assertEqual((codes, self.writes, self.asked().count(self.SIGN)), ([0], 2, 1), "the other one got no signature")
+        self.assertIn("signature", self.signature())
+
+    def test_a_run_that_waits_for_its_signature_does_not_go_back(self):
+        """A newer policy is merged and signed by another run meanwhile: the result of the first one is not written over it."""
+        newer, good, codes = sample.request(epoch=2), self.bao.signed, []
+        self.approve(sample.request())
+
+        def signed(message):
+            self.bao.signed = good
+            self.merge(request=newer)
+            codes.append(self.run_it()[0])
+            return good(message)
+
+        self.bao.signed = signed
+        self.assertIsInstance(self.run_it()[0], signer.Refusal)
+        self.assertEqual((codes, self.signature()["digest"]), ([0], fleet.digest(newer)))
+
+    def test_a_result_that_changed_after_the_epoch_was_taken_ends_the_run(self):
+        """Another run writes between the first write of this one and its look at it: the version that it reads then is not its own."""
+        self.approve(sample.request())
+        newer, real = sample.request(epoch=2), signer.read_result
+
+        def read(config):
+            if self.writes == 1:
+                self.stored = {**self.stored, signer.SIGNATURE: self.took(newer)}
+            return real(config)
+
+        with mock.patch.object(signer, "read_result", read):
+            code = self.run_it()[0]
+        self.assertIsInstance(code, signer.Refusal)
+        self.assertEqual((self.asked().count(self.SIGN), self.stored[signer.SIGNATURE]), (0, self.took(newer)))
 
     def test_the_text_comes_from_the_verified_commit_and_from_nowhere_else(self):
         """Whoever writes to the mirror can put another policy on its main. And nothing can be handed to the program."""
@@ -244,23 +304,42 @@ class Sign(unittest.TestCase):
         self.assertEqual(self.run_it()[0], 0)
         self.asked()
         self.merge(request=sample.request(epoch=5, maxUses=41))
-        self.refuses("epoch 5 was signed for another policy")
+        self.refuses("epoch 5 was taken by another policy")
         self.merge(request=sample.request(epoch=4))
-        self.refuses("epoch 4 is below 5, the highest that was signed")
+        self.refuses("epoch 4 is below 5, the highest that was taken")
         writes = self.writes
         self.merge()  # another commit with the same refusal is not written again
         self.assertEqual((self.run_it()[0], self.writes), (1, writes))
-        # Git is the second memory: with the ConfigMap lost, the signed policy says how far it went.
-        kept = self.stored.pop(signer.SIGNATURE)
-        self.merge(signed={"policy": sample.request(epoch=5), "signature": json.loads(kept)["signature"]})
-        self.refuses("epoch 4 is below 5")
+        # Git is the second memory: with the ConfigMap lost, or an older one, the signed policy says how far it went, and the report says it on.
+        five = sample.request(epoch=5)
+        self.merge(signed={"policy": five, "signature": self.signature()["signature"]})
+        for memory in ({}, NOTHING, {signer.SIGNATURE: self.took(sample.request(epoch=3))}):
+            with self.subTest(memory=memory):
+                self.stored = {signer.HALF: PUBLIC, **READ_NOW, **memory}
+                self.assertEqual((self.run_it()[0], self.asked(), self.stored[signer.SIGNATURE]), (1, [], self.took(five)))
+                self.assertIn("epoch 4 is below 5", self.reason())
         # Going back is a newer request with the older content.
         self.merge(request=sample.request(epoch=6))
         self.assertEqual((self.run_it()[0], self.signature()["epoch"], signer.REFUSED in self.stored), (0, 6, False))
 
-    def test_a_signature_in_git_that_verifies_nothing_stops_nothing(self):
+    def test_a_signature_in_git_that_verifies_nothing_is_no_memory(self):
+        """With an empty ConfigMap nobody knows then which epoch was the last, and the report does not say that there was none. It stops nothing
+        while the ConfigMap has its own."""
         self.approve(sample.request(), signed={"policy": sample.request(), "signature": "0" * 128})
-        self.assertEqual((self.run_it()[0], self.signature()["epoch"]), (0, 1))
+        self.assertEqual((self.run_it()[0], sorted(self.stored), self.asked()), (1, [signer.REFUSED], []))
+        self.assertIn("which epoch was taken last is not known", self.reason())
+        self.stored = {signer.HALF: PUBLIC, **NOTHING, **READ_NOW}
+        self.assertEqual((self.run_it()[0], self.signature()["epoch"], "signature" in self.signature()), (0, 1, True))
+
+    def test_a_file_is_byte_for_byte_what_the_tool_writes(self):
+        """What the person who merges it reads is what is signed: no second member of a name, and no other form in which one could hide."""
+        request = sample.request()
+        for name, document in (("request", request), ("signed", {"policy": request, "signature": sample.sign(fleet.message(request))})):
+            for form, text in sample.sample_forms(fleet.pretty(document)).items():
+                with self.subTest(file=name, form=form):
+                    self.stored = {}
+                    self.approve(**{"request": request, "signed": EMPTY, name: text})
+                    self.refuses("has a carriage return" if "carriage" in form else "a member is there twice" if "twice" in form else "is not written as")
 
     def test_what_it_refuses_before_it_logs_in(self):
         self.approve(sample.request())
@@ -344,6 +423,7 @@ class Sign(unittest.TestCase):
 
     def test_it_checks_its_own_signature_and_names_a_wrong_form(self):
         self.approve(sample.request())
+        self.stored = {signer.SIGNATURE: self.took(sample.request())}  # the epoch stays taken, and nothing else is published of it
         text = fleet.message(sample.request())
         good = base64.b64encode(bytes.fromhex(sample.sign(text))).decode("ascii")
         for answer, said in (
@@ -358,7 +438,10 @@ class Sign(unittest.TestCase):
     def test_a_memory_that_it_did_not_write_ends_the_run(self):
         self.approve(sample.request())
         good = {"version": 1, "epoch": 1, "digest": "a" * 64, "signature": "b" * 128, "key_version": 1, "commit": "c" * 40}
-        for text in ("", "{}", "[]", "x", json.dumps({**good, "epoch": "1"}), json.dumps({**good, "digest": None}), json.dumps({**good, "more": 1})):
+        took = {name: good[name] for name in ("version", "epoch", "digest")}
+        for text in ("", "{}", "[]", "x", *(json.dumps(other) for other in (
+                {**good, "epoch": "1"}, {**good, "digest": None}, {**good, "more": 1}, {**good, "signature": None}, {**took, "epoch": "1"},
+                {**took, "digest": None}, {**took, "version": 2}, {**took, "signature": good["signature"]}, {"version": 1, "epoch": 1}))):
             self.stored = {signer.SIGNATURE: text}
             code, _ = self.run_it()
             self.assertIsInstance(code, signer.Refusal, text)

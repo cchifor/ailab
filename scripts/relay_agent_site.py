@@ -244,7 +244,7 @@ INPUT_SHAPES = {
     # scripts/relay_agent_fleet_policy.py, and a test compares them.
     "agent_policy": {
         "owner": (str, re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")),
-        "starts_for_days": (int, (1, 31)),
+        "starts_for_days": (int, (2, 31)),  # from 00:00 UTC on: of a single day less than half is left after noon, and nobody signs it
         "runs_on_days": (int, (0, 7)),
         "max_lifetime_seconds": (int, (300, 604800)),
         "turn_minutes": (int, (1, 720)),

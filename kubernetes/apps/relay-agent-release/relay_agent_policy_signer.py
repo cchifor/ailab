@@ -12,26 +12,32 @@ argument, no setting and no ConfigMap holds one, and there is no word that would
 id is made of the content, so it can give no other. While that source is not ready nothing is read, and nobody logs in.
 
 WHAT IT REFUSES, before it logs in to OpenBao, each with its reason in the report:
-  * a policy that is not of the narrow form of scripts/relay_agent_fleet_policy.py, or that is for another site than the approved one;
+  * a file that is not, byte for byte, what this repository's own tool writes, or a policy that is not of the narrow form of
+    scripts/relay_agent_fleet_policy.py, or that is for another site than the approved one;
   * dates that are over, or of which less than half is left;
-  * an epoch below the highest one that was signed, and another policy under an epoch that was. RELAY DOES NOT GUARD AGAINST GOING BACK.
+  * an epoch below the highest one that was taken, and another policy under an epoch that was. RELAY DOES NOT GUARD AGAINST GOING BACK.
     Going back is a newer request with the older content;
 and after the login:
   * a key with another setting than the provision Job gives it, or whose public half is not the committed one. A key that somebody turned
     signs nothing until a merge brings its new half;
   * its own signature, when the committed half does not verify it.
 
-ITS MEMORY is the ConfigMap that it publishes: the last signature with its epoch, the digest of the signed bytes, the version of the key
-and the commit. It is in the cluster's etcd, on no volume of one node. The signed policy in Git is the second memory. Both are asked.
-Before the first signature it publishes epoch 0: whoever makes the next policy counts on from the last epoch, and a report that is
-missing does not say that there was none.
+ITS MEMORY is the ConfigMap that it publishes: the highest epoch with the digest of its bytes, and when it is there the signature, the
+version of the key and the commit. It is in the cluster's etcd, on no volume of one node. The signed policy in Git is the second memory:
+when the committed half verifies it and the ConfigMap has no epoch or a lower one, the ConfigMap takes its epoch and digest. Before the
+first policy it publishes epoch 0: whoever makes the next policy counts on from the last epoch, and a report that is missing does not say
+that there was none. With an empty ConfigMap and a signed policy that does not verify it says nothing of an epoch, and the run fails.
+
+AN EPOCH IS TAKEN BEFORE THE SIGNATURE IS ASKED FOR: the ConfigMap has the epoch and the digest then, and no signature. So no signature can
+exist whose epoch nobody remembers, and an epoch stands for one policy for good.
 
 THE PUBLIC HALF IT PUBLISHES IS THE ONE OF THE KEY THAT IS THERE. A key can be lost with OpenBao's storage, and the provision Job makes
 another one. So the half is read again when it was read more than an hour ago, and in every run until one is committed: the merge that
 commits it takes it from this report. Only a merged policy that is refused ends the run before that.
 
-A RUN THAT ENDS IN THE MIDDLE leaves nothing: one request to the API server writes the whole result, and it names the version that was
-read, so of two runs one is refused. The next run makes the same signature, byte for byte (Ed25519 has no random part), or refuses.
+A RUN THAT ENDS IN THE MIDDLE leaves the epoch that it took, or nothing. The next one finds it, makes the same signature, byte for byte
+(Ed25519 has no random part), and publishes it, or refuses another policy of that epoch. Each write is one request to the API server that
+names the version that was read, so of two runs one is refused.
 
 IT NEVER WRITES INTO THE HUB. scripts/relay_agent_policy_request.py proposes the signed file as a pull request.
 
@@ -55,7 +61,7 @@ SETTINGS = ("RELEASE_MIRROR_URL", "OPENBAO_ADDR", "OPENBAO_CA", "OPENBAO_ROLE", 
             "SOURCE_NAMESPACE", "SOURCE_NAME", "WORK_DIR")
 #: What is published. With the time at which OpenBao said the half these are the only names in the ConfigMap.
 SIGNATURE, HALF, REFUSED, READ_AT = "signature.json", "public-key.pem", "refused.json", "read-at"
-#: The first of the three while nothing was signed.
+#: The first of the three while no epoch was taken.
 NOTHING = {"version": 1, "epoch": 0}
 FILES = (policy.REQUEST, policy.SIGNED, policy.PUBLIC, policy.APPROVALS)
 MAX_BYTES = 256 * 1024
@@ -95,7 +101,10 @@ class Tree(host.Mirror):
         size = self.git("cat-file", "-s", name)[1].strip()
         if not size.isdigit() or int(size) > MAX_BYTES:
             raise Refusal(f"{path} is longer than this signer reads")
-        return self.git("cat-file", "blob", name)[1]
+        text = self.git("cat-file", "blob", name)[1]
+        if len(text.encode("utf-8")) != int(size):  # `git` gives its answer with every line end as a newline
+            raise Refused(f"{path} has a carriage return")
+        return text
 
 
 class Bao(host.Bao):
@@ -117,8 +126,13 @@ class Bao(host.Bao):
         return policy.signature_of(answer.get("signature"))
 
 
+def taken(epoch, digest, **signed):
+    """The memory of an epoch, for the ConfigMap: without SIGNED while it has no signature."""
+    return json.dumps({"version": 1, "epoch": epoch, "digest": digest, **signed}, sort_keys=True)
+
+
 def remembered(data):
-    """The last signature that this signer published, or None. Another content than its own ends the run: it is the memory."""
+    """What this signer published of the highest epoch, or None. Another content than its own ends the run: it is the memory."""
     raw = data.get(SIGNATURE)
     if raw is None:
         return None
@@ -126,24 +140,26 @@ def remembered(data):
         found = json.loads(raw)
         if found == NOTHING:
             return None
-        fine = set(found) == {"version", "epoch", "digest", "signature", "key_version", "commit"} and found["version"] == 1 \
-            and type(found["epoch"]) is int and re.fullmatch(policy.DIGEST, found["digest"]) and policy.SIGNATURE.fullmatch(found["signature"])
-    except (ValueError, TypeError):
+        more = set(found) - {"version", "epoch", "digest"}
+        fine = more in (set(), {"signature", "key_version", "commit"}) and found["version"] == 1 and type(found["epoch"]) is int \
+            and re.fullmatch(policy.DIGEST, found["digest"]) and (not more or policy.SIGNATURE.fullmatch(found["signature"]))
+    except (ValueError, TypeError, KeyError):
         fine = False
     if not fine:
         raise Refusal(f"{SIGNATURE} of the result ConfigMap is not what this signer writes, and it is its memory of the highest epoch")
     return found
 
 
-def merged(text):
-    """(epoch, digest, signature) of the signed policy in Git, or None for its placeholder."""
-    found = policy.document(text, policy.SIGNED)
+def merged(text, public):
+    """(epoch, digest, signature) of the signed policy in Git, or None for its placeholder. A signature that PUBLIC does not verify is None."""
+    found = policy.ours(text, policy.SIGNED)
     if found is None:
         return None
-    body = found.get("policy")
+    body, given = found.get("policy"), found.get("signature")
     if set(found) != {"policy", "signature"} or not isinstance(body, dict) or type(body.get("epoch")) is not int:
         raise Refused(f"{policy.SIGNED} is not a signed policy")
-    return body["epoch"], policy.digest(body), found["signature"]
+    good = public is not None and isinstance(given, str) and policy.verifies(public, policy.message(body), given)
+    return body["epoch"], policy.digest(body), given if good else None
 
 
 def wanted(request, files, known, public, now):
@@ -156,11 +172,10 @@ def wanted(request, files, known, public, now):
     epoch, digest = request["epoch"], policy.digest(request)
     for at, other, _ in known:
         if at == epoch and other != digest:
-            raise Refused(f"epoch {epoch} was signed for another policy: a change is a request with a higher epoch")
+            raise Refused(f"epoch {epoch} was taken by another policy: a change is a request with a higher epoch")
         if at > epoch:
-            raise Refused(f"epoch {epoch} is below {at}, the highest that was signed. Going back is a newer request with the older content")
-    if any(at == epoch and policy.SIGNATURE.fullmatch(str(signature)) and policy.verifies(public, policy.message(request), signature)
-           for at, _, signature in known):
+            raise Refused(f"epoch {epoch} is below {at}, the highest that was taken. Going back is a newer request with the older content")
+    if any(at == epoch and signature and policy.verifies(public, policy.message(request), signature) for at, _, signature in known):
         return False
     rows = (policy.document(files[policy.APPROVALS], policy.APPROVALS) or {}).get("approvals")
     try:
@@ -192,15 +207,22 @@ def sign(environ, tree=None, bao=None, now=None):
     commit = host.verified_main(config["SOURCE_NAMESPACE"], config["SOURCE_NAME"])  # before anything is read, and before the login
     tree = tree or Tree(config["WORK_DIR"], config["RELEASE_MIRROR_URL"])
     tree.fetch(commit)
-    files = {path: tree.file(commit, path) for path in FILES}
     result, data = read_result(config)
     last, epoch, new, reason = remembered(data), None, dict(data), None
-    new.setdefault(SIGNATURE, json.dumps(NOTHING, sort_keys=True))
+    new.pop(REFUSED, None)
     now = now or policy.now()
     old = host.stale(data.get(READ_AT, ""), now)
     try:
-        request, public = policy.document(files[policy.REQUEST], policy.REQUEST), policy.key_of(files[policy.PUBLIC])
-        known = [row for row in ((last["epoch"], last["digest"], last["signature"]) if last else None, merged(files[policy.SIGNED])) if row]
+        files = {path: tree.file(commit, path) for path in FILES}
+        public = policy.key_of(files[policy.PUBLIC])
+        signed = merged(files[policy.SIGNED], public)
+        if signed and signed[2] and signed[0] > (last["epoch"] if last else 0):  # the ConfigMap was lost, or is an older one
+            new[SIGNATURE] = taken(*signed[:2])
+        elif SIGNATURE not in data and signed:
+            raise Refused(f"which epoch was taken last is not known: none is remembered, and {policy.PUBLIC} does not verify {policy.SIGNED}")
+        new.setdefault(SIGNATURE, json.dumps(NOTHING, sort_keys=True))
+        request = policy.ours(files[policy.REQUEST], policy.REQUEST)
+        known = [row for row in ((last["epoch"], last["digest"], last.get("signature")) if last else None, signed) if row]
         epoch = request and request.get("epoch")
         due = request is not None and wanted(request, files, known, public, now)
         if due or public is None or HALF not in data or old:
@@ -213,16 +235,20 @@ def sign(environ, tree=None, bao=None, now=None):
         if public is not None and new[HALF] != public:  # in every run, also in one that did not read it again
             raise Refused(f"the key {policy.KEY} has another public half than {policy.PUBLIC}")
         if due:
-            message = policy.message(request)
+            message, digest = policy.message(request), policy.digest(request)
+            new[SIGNATURE] = taken(epoch, digest)
+            if data.get(SIGNATURE) != new[SIGNATURE]:  # a run that was cut off may have taken it already
+                host.write_result(config["RESULT_NAMESPACE"], result, new)
+                result, data = read_result(config)  # the next write names the version of this one
+                if data != new:
+                    raise Refusal("another run wrote the result meanwhile")
             by, signature = bao.signature(message)
             if by != version or not policy.verifies(public, message, signature):
                 raise Refused(f"the signature does not verify with {policy.PUBLIC}")
-            new[SIGNATURE] = json.dumps({"version": 1, "epoch": epoch, "digest": policy.digest(request), "signature": signature,
-                                         "key_version": version, "commit": commit}, sort_keys=True)
-            host.emit("signed", commit=commit, epoch=epoch, digest=policy.digest(request), key_version=version)
+            new[SIGNATURE] = taken(epoch, digest, signature=signature, key_version=version, commit=commit)
+            host.emit("signed", commit=commit, epoch=epoch, digest=digest, key_version=version)
     except (Refused, policy.Problem) as error:
         reason = str(error)
-    new.pop(REFUSED, None)
     if reason:
         new[REFUSED] = json.dumps({"commit": commit, "epoch": epoch if type(epoch) is int else None, "reason": reason}, sort_keys=True)
         host.emit("failed", commit=commit, epoch=epoch if type(epoch) is int else None, reason=reason)

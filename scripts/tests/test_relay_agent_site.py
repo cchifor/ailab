@@ -382,7 +382,8 @@ class Generate(Tree):
                 "turn_minutes": 120, "max_uses": 40, "max_replacements": 3, "allow_new_bus": True, "max_buses": 20}
         self.decide(agent_policy=fine)
         self.assertEqual((site.values(self.root, FakeGit())[-1], site.not_said(self.root)), ([], []))
-        for key, value in (("owner", "somebody"), ("max_uses", 0), ("max_uses", True), ("allow_new_bus", 1), ("starts_for_days", 32), ("max_buses", "20")):
+        for key, value in (("owner", "somebody"), ("max_uses", 0), ("max_uses", True), ("allow_new_bus", 1), ("starts_for_days", 1),
+                           ("starts_for_days", 32), ("max_buses", "20")):
             self.decide(agent_policy={**fine, key: value})
             self.assertTrue(any(f"agent_policy.{key} " in line for line in site.values(self.root, FakeGit())[-1]), (key, value))
 

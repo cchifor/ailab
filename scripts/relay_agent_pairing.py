@@ -369,7 +369,7 @@ def policy(tree, now=None, run=subprocess.run, where=None):
     nothing, and the one yes is for both."""
     import relay_agent_policy_request as policy_request  # it reads this module
     try:
-        return policy_request.write(tree, now or datetime.datetime.now(datetime.timezone.utc), policy_request.last_signed(where), run)[1]
+        return policy_request.write(tree, now or datetime.datetime.now(datetime.timezone.utc), policy_request.last_taken(where), BRANCH, run)[1]
     except policy_request.PROBLEMS as error:
         raise Problem(str(error)) from None
 

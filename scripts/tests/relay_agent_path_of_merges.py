@@ -572,8 +572,8 @@ def site_approved(key):
     def change(estate):
         request = {**runtime.entry_of(runtime.documents(estate.root)[2]), "publicKey": key * 43}
         try:
-            # No signer runs here: Git holds every epoch of this path, because no step takes a merged request back.
-            with mock.patch.object(policy_request, "last_signed", lambda _: 0):
+            # No signer runs here: Git holds every epoch of this path, because no step takes a merged request back. And no forge: nothing is open.
+            with mock.patch.multiple(policy_request, last_taken=lambda _: 0, proposed=lambda *_: None):
                 runtime.pairing.propose_into(estate.root, request, runtime.pairing.approver(estate.root), run=the_hubs_program)
         except runtime.pairing.Problem as error:
             raise Stuck(f"the automation does not propose the site: {error}") from None

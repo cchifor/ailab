@@ -92,6 +92,23 @@ def document(text, name):
     return None if set(found) == {PLACEHOLDER} else found
 
 
+def pretty(value):
+    """How a policy stands in Git: the members in name order, two spaces, a newline at the end."""
+    return json.dumps(value, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+
+
+def ours(text, name):
+    """`document` of a file that has to be, byte for byte, what `pretty` makes of it. Other white space, another order and a member twice are
+    refused: nobody writes these files by hand. The check of a pull request and the signer read with this. The placeholder may look as it does."""
+    found = document(text, name)
+    try:
+        if found is None or text == pretty(found):
+            return found
+    except RecursionError:
+        pass
+    raise Problem(f"{name} is not written as scripts/relay_agent_policy_request.py writes it")
+
+
 # ---- the form --------------------------------------------------------------------------------------------------------
 
 def _is(kind):
@@ -166,6 +183,11 @@ def milliseconds(at):
     return int(at.timestamp() * 1000)
 
 
+def ended(policy, now):
+    """Whether nothing may start by this policy any more at NOW, a datetime."""
+    return milliseconds(now) >= policy["expiresAt"]
+
+
 def problems_of_the_dates(policy, now):
     """What is wrong with the dates AT THIS MOMENT, a datetime. So only a pull request that brings a request and the signer ask it, and no
     check of main does: main would turn red by itself one day."""
@@ -175,7 +197,7 @@ def problems_of_the_dates(policy, now):
         return [f"the policy runs for longer than {MAX_DAYS} days, or its agents for more than {MAX_RUN_ON_DAYS} days after it"]
     if begins > at + day:
         return ["the policy begins later than in a day"]
-    if at >= ends:
+    if ended(policy, now):
         return ["the policy has ended"]
     if (ends - at) * 2 < ends - begins:
         return ["less than half of the policy's time is left: it needs a newer request"]

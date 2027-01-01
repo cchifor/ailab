@@ -563,7 +563,9 @@ def tenant(root):
 
 
 def policy_request(root):
-    """The policy that the owner merged and the cluster signs, or None while it is the placeholder."""
+    """The policy that the owner merged and the cluster signs, or None while it is the placeholder. Here it is read as JSON: nobody here knows which
+    file a change brings, and one that main has keeps no change from its merge, above all not the one that stops the signer. That it is, byte for
+    byte, what the tool writes, is asked where it comes in (scripts/relay_agent_policy_request.py, `check`) and where it is signed."""
     document = json_of(root, REQUEST)
     if set(document) == {PLACEHOLDER}:
         return None

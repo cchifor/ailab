@@ -188,12 +188,14 @@ class Pods(unittest.TestCase):
 class Access(unittest.TestCase):
     def test_each_writer_may_write_its_one_result_and_the_signers_read_the_one_source(self):
         roles = {(r["metadata"]["namespace"], r["metadata"]["name"]): r["rules"] for r in of_kind("Role")}
-        rule = {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "update", "patch"]}
         group, plural = signer.SOURCES.partition(".")[2], signer.SOURCES.partition(".")[0]
+
+        def one(name, *verbs):
+            return [{"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [name], "verbs": list(verbs)}]
         self.assertEqual(roles, {
-            (NAMESPACE, "relay-agent-host-signer"): [{**rule, "resourceNames": ["relay-agent-host-signatures"]}],
-            (NAMESPACE, "relay-agent-policy-signer"): [{**rule, "resourceNames": ["relay-agent-fleet-policy-signed"]}],
-            (NAMESPACE, "relay-agent-approval-report"): [{**rule, "resourceNames": ["relay-agent-approval-report"]}],
+            (NAMESPACE, "relay-agent-host-signer"): one("relay-agent-host-signatures", "get", "update", "patch"),
+            (NAMESPACE, "relay-agent-policy-signer"): one("relay-agent-fleet-policy-signed", "get", "update"),
+            (NAMESPACE, "relay-agent-approval-report"): one("relay-agent-approval-report", "get", "update", "patch"),
             ("flux-system", "relay-agent-host-signer-source"): [
                 {"apiGroups": [group], "resources": [plural], "resourceNames": ["relay-agent-verified"], "verbs": ["get"]}]})
         self.assertEqual({b["roleRef"]["kind"] for b in of_kind("RoleBinding")}, {"Role"})

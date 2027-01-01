@@ -4,7 +4,8 @@
 #                             relay-agent-verified), nothing else of that namespace. Its token is also its OpenBao
 #                             login: k8s-auth role relay-agent-host-signer, bound to exactly this ServiceAccount in
 #                             this namespace (relay-agent-iac/openbao-provision-job.yaml);
-#   relay-agent-policy-signer the CronJob that signs the policy of Relay's agents. The same two rights, on its own ConfigMap. Its
+#   relay-agent-policy-signer the CronJob that signs the policy of Relay's agents. `get` and `update` on its own ConfigMap, which
+#                             it replaces whole with the version that it read, and `get` on the same source. Its
 #                             OpenBao login (k8s-auth role relay-agent-policy-signer) takes a token of another audience, which
 #                             the pod gets beside this one;
 #   relay-agent-report        the server. No permission and no mounted token: it reads mounted ConfigMaps;
@@ -106,7 +107,7 @@ rules:
   - apiGroups: [""]
     resources: [configmaps]
     resourceNames: [relay-agent-fleet-policy-signed]
-    verbs: [get, update, patch]
+    verbs: [get, update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
