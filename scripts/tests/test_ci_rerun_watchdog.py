@@ -84,6 +84,8 @@ class FakeGitea:
         self.fail = {}
         self.calls = []
         self.total_override = None  # lie about total_count (incomplete-pagination test)
+        self.repo_info = {}  # GET /repos/{repo}
+        self.workflow_runs = {}  # GET /repos/{repo}/actions/workflows/{file}/runs, by (repo, file)
 
     def __call__(self, method, path, params=None, body=None, timeout=None):
         params = dict(params or {})
@@ -122,6 +124,23 @@ class FakeGitea:
         m = re.fullmatch(r"/repos/([^/]+/[^/]+)/actions/runs/(\d+)/jobs", path)
         if m:
             return self._page(self.jobs.get((m.group(1), int(m.group(2))), []), "jobs", page, limit)
+        m = re.fullmatch(r"/repos/([^/]+/[^/]+)/actions/workflows/([^/]+)/runs", path)
+        if m:
+            key = (m.group(1), urllib.parse.unquote(m.group(2)))
+            if key not in self.workflow_runs:
+                return 404, {}, b'{"message":"workflow not found"}'
+            runs = sorted(self.workflow_runs[key], key=lambda r: -r.get("id", 0) if isinstance(r, dict) else 0)
+            if params.get("event"):
+                runs = [r for r in runs if isinstance(r, dict) and r.get("event") == params["event"]]
+            if params.get("branch"):
+                runs = [r for r in runs if isinstance(r, dict) and r.get("head_branch") == params["branch"]]
+            return self._page(runs, "workflow_runs", page, limit)
+        m = re.fullmatch(r"/repos/([^/]+/[^/]+)", path)
+        if m:
+            info = self.repo_info.get(m.group(1))
+            if info is None:
+                return 404, {}, b""
+            return 200, {}, json.dumps(dict(info, full_name=m.group(1))).encode()
         m = re.fullmatch(r"/repos/([^/]+/[^/]+)/pulls", path)
         if m:
             prs = [p for p in self.pulls.get(m.group(1), []) if p.get("state", "open") == params.get("state", "open")]
@@ -1491,6 +1510,225 @@ class RunnerStatusFailure(Base):
         self.assertTrue(self.scan(now=NOW + 60)["ok"])
         self.assertEqual(self.metrics.get("runners_observed_timestamp_seconds"), NOW)  # what alerts
         self.assertEqual(self.metrics.get("runner_online", {"runner": "ci-runner-1", "runner_id": str(AILAB)}), 1)
+
+
+# --- the pause start (ci-runners-gitea-rules.yaml: CIRunnerPausedPastDeadline counts from it) -----
+class PauseStart(Base):
+    SINCE = "runner_disabled_since_timestamp_seconds"
+
+    def setUp(self):
+        super().setUp()
+        self.gitea.runners = [
+            {"id": AILAB, "name": "ci-runner-1", "status": "idle", "disabled": True, "labels": label_objs("self-hosted-hv")},
+            {"id": CLOUD_UP, "name": "cloud-ci-2", "status": "idle", "disabled": False, "labels": label_objs("self-hosted-hv")},
+        ]
+        self.r1 = {"runner": "ci-runner-1", "runner_id": str(AILAB)}
+        self.c2 = {"runner": "cloud-ci-2", "runner_id": str(CLOUD_UP)}
+
+    def since_in_state(self, rid):
+        return json.loads(self.store.data["runner_seen"]).get(str(rid), {}).get("disabled_since")
+
+    def test_only_a_paused_runner_has_a_pause_start(self):
+        self.assertTrue(self.scan()["ok"])
+        out = self.metrics.render()
+        self.assertIn('ci_rerun_watchdog_%s{runner="ci-runner-1",runner_id="%d"} %d\n' % (self.SINCE, AILAB, NOW), out)
+        self.assertNotIn('%s{runner="cloud-ci-2"' % self.SINCE, out)
+        self.assertEqual(self.since_in_state(AILAB), NOW)
+        self.assertIsNone(self.since_in_state(CLOUD_UP))
+
+    def test_the_first_sight_stays_across_scans_and_a_pod_restart(self):
+        self.scan()
+        self.scan(now=NOW + 60)
+        self.metrics = app.Metrics()  # a new pod: the metrics are gone, the state ConfigMap is not
+        self.scan(now=NOW + 3600)
+        self.assertEqual(self.metrics.get(self.SINCE, self.r1), NOW)
+        self.assertEqual(self.since_in_state(AILAB), NOW)
+
+    def test_a_resume_ends_it_and_the_next_pause_starts_afresh(self):
+        self.scan()
+        self.gitea.runners[0]["disabled"] = False
+        self.scan(now=NOW + 60)
+        self.assertNotIn('%s{runner="ci-runner-1"' % self.SINCE, self.metrics.render())
+        self.assertIsNone(self.since_in_state(AILAB))
+        self.gitea.runners[0]["disabled"] = True
+        self.scan(now=NOW + 120)
+        self.assertEqual(self.metrics.get(self.SINCE, self.r1), NOW + 120)
+
+    def test_a_runner_reported_without_the_disabled_field_is_not_paused(self):
+        self.scan()
+        del self.gitea.runners[0]["disabled"]
+        self.scan(now=NOW + 60)
+        self.assertIsNone(self.since_in_state(AILAB))
+        self.assertEqual(self.metrics.get("runner_disabled", self.r1), 0)
+
+    def test_a_failed_job_read_keeps_the_last_pause_start_and_the_state_keeps_the_new_one(self):
+        self.gitea.fail[("GET", r"^/orgs/[^/]+/actions/jobs$", None)] = 502
+        self.assertTrue(self.scan()["ok"])
+        self.assertNotIn(self.SINCE + "{", self.metrics.render())  # nothing observed yet
+        self.assertEqual(self.since_in_state(AILAB), NOW)  # but the first sight is kept
+        del self.gitea.fail[("GET", r"^/orgs/[^/]+/actions/jobs$", None)]
+        self.scan(now=NOW + 60)
+        self.assertEqual(self.metrics.get(self.SINCE, self.r1), NOW)
+
+    def test_the_rerun_gates_are_untouched_by_a_pause(self):
+        """The default runners and a lost-runner candidate: a pause on another runner changes nothing."""
+        self.gitea.runners = [mk_runner(CLOUD_LOST, "cloud-ci-1", "offline"),
+                              dict(mk_runner(AILAB, "ci-runner-1", "idle"), disabled=True)]
+        self.candidate_pr_run()
+        self.assertTrue(self.scan()["ok"])
+        self.assertEqual(self.posted_ids(), [100])
+
+
+# --- scheduled runs of the default branch (ci-rerun-watchdog-rules.yaml: CIScheduledRun*) -------
+PLATFORM = "cchifor/platform"
+
+
+def mk_sched(rid, conclusion="success", status="completed", completed=NOW - 3600, branch="main",
+             event="schedule", wf="ci.yml"):
+    return {"id": rid, "path": "%s@refs/heads/%s" % (wf, branch), "event": event, "head_branch": branch,
+            "head_sha": "s%d" % rid, "status": status, "conclusion": conclusion,
+            "completed_at": ts(completed) if status == "completed" else "0001-01-01T00:00:00Z",
+            "html_url": "https://git.chifor.me/%s/actions/runs/%d" % (PLATFORM, rid)}
+
+
+class ScheduledRuns(Base):
+    def setUp(self):
+        super().setUp()
+        self.gitea.repo_info[PLATFORM] = {"default_branch": "main"}
+        self.gitea.workflow_runs[(PLATFORM, "ci.yml")] = []
+        self.gitea.workflow_runs[(PLATFORM, "contract.yml")] = []
+
+    def cfg(self, **over):
+        over.setdefault("scheduled_workflows", [(PLATFORM, "ci.yml"), (PLATFORM, "contract.yml")])
+        return super().cfg(**over)
+
+    @staticmethod
+    def w(workflow, run_id=None):
+        labels = {"repo": PLATFORM, "workflow": workflow}
+        if run_id is not None:
+            labels["run_id"] = str(run_id)
+        return labels
+
+    def test_the_newest_finished_run_decides_and_a_live_one_is_passed_over(self):
+        self.gitea.workflow_runs[(PLATFORM, "ci.yml")] = [
+            mk_sched(300, status="in_progress", conclusion=""),
+            mk_sched(299, "failure", completed=NOW - 600),
+            mk_sched(298, "success", completed=NOW - 86400)]
+        self.gitea.workflow_runs[(PLATFORM, "contract.yml")] = [mk_sched(297, "success", completed=NOW - 900, wf="contract.yml")]
+        self.assertTrue(self.scan()["ok"])
+        g = self.metrics.get
+        self.assertEqual(g("scheduled_run_failed", self.w("ci.yml", 299)), 1)
+        self.assertEqual(g("scheduled_run_completed_timestamp_seconds", self.w("ci.yml")), NOW - 600)
+        self.assertEqual(g("scheduled_run_failed", self.w("contract.yml", 297)), 0)
+        self.assertEqual(g("scheduled_runs_observed_timestamp_seconds"), NOW)
+        self.assertEqual(g("scheduled_workflows_listed"), 2)
+        self.assertIn('ci_rerun_watchdog_scheduled_run_failed{repo="cchifor/platform",run_id="299",workflow="ci.yml"} 1\n',
+                      self.metrics.render())
+
+    def test_the_next_green_run_clears_it_and_the_red_run_leaves_the_gauge(self):
+        runs = self.gitea.workflow_runs[(PLATFORM, "ci.yml")]
+        runs.append(mk_sched(299, "failure", completed=NOW - 600))
+        self.scan()
+        runs.append(mk_sched(310, "success", completed=NOW + 3000))
+        self.scan(now=NOW + 3600)
+        out = self.metrics.render()
+        self.assertNotIn('run_id="299"', out)
+        self.assertEqual(self.metrics.get("scheduled_run_failed", self.w("ci.yml", 310)), 0)
+
+    def test_cancelled_is_red_and_skipped_is_passed_over(self):
+        self.gitea.workflow_runs[(PLATFORM, "ci.yml")] = [mk_sched(301, "skipped"), mk_sched(300, "cancelled")]
+        self.scan()
+        self.assertEqual(self.metrics.get("scheduled_run_failed", self.w("ci.yml", 300)), 1)
+        self.assertNotIn('run_id="301"', self.metrics.render())
+
+    def test_a_workflow_with_no_finished_run_has_no_verdict(self):
+        self.gitea.workflow_runs[(PLATFORM, "ci.yml")] = [mk_sched(300, status="queued", conclusion="")]
+        self.scan()
+        out = self.metrics.render()
+        self.assertNotIn('workflow="ci.yml"', out)
+        self.assertEqual(self.metrics.get("scheduled_runs_observed_timestamp_seconds"), NOW)
+
+    def test_it_asks_for_scheduled_runs_of_the_default_branch(self):
+        self.gitea.repo_info[PLATFORM] = {"default_branch": "trunk"}
+        self.gitea.workflow_runs[(PLATFORM, "ci.yml")] = [mk_sched(300, "failure", branch="main"),
+                                                         mk_sched(299, "success", branch="trunk")]
+        self.scan()
+        calls = [(p, q) for m, p, q in self.gitea.calls if "/actions/workflows/" in p]
+        self.assertEqual([p for p, _ in calls], ["/repos/cchifor/platform/actions/workflows/ci.yml/runs",
+                                                 "/repos/cchifor/platform/actions/workflows/contract.yml/runs"])
+        self.assertEqual({(q["event"], q["branch"], q["page"]) for _, q in calls}, {("schedule", "trunk", 1)})
+        self.assertEqual(self.metrics.get("scheduled_run_failed", self.w("ci.yml", 299)), 0)
+        # The default branch is read once per repo per scan.
+        self.assertEqual(sum(1 for m, p, q in self.gitea.calls if p == "/repos/cchifor/platform"), 1)
+
+    def test_the_verdict_reads_only_scheduled_runs_of_that_branch(self):
+        runs = [mk_sched(305, "failure", event="push"), mk_sched(304, "failure", branch="feat"),
+                mk_sched(303, "success"), "junk", {"id": "x"}]
+        self.assertEqual(app.newest_scheduled_verdict(runs, "main")["id"], 303)
+        self.assertIsNone(app.newest_scheduled_verdict([], "main"))
+
+    def test_an_unknown_workflow_is_an_error_that_keeps_the_last_values(self):
+        self.gitea.workflow_runs[(PLATFORM, "ci.yml")] = [mk_sched(299, "failure")]
+        self.scan()
+        del self.gitea.workflow_runs[(PLATFORM, "contract.yml")]  # renamed: the API answers 404
+        self.candidate_pr_run()
+        summary = self.scan(now=NOW + 60)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(self.posted_ids(), [100])  # the rerun path is untouched
+        self.assertEqual(self.metrics.get("scheduled_observe_errors_total", {"stage": "scheduled_runs"}), 1)
+        self.assertEqual(self.metrics.get("scheduled_runs_observed_timestamp_seconds"), NOW)  # what alerts
+        self.assertEqual(self.metrics.get("scheduled_run_failed", self.w("ci.yml", 299)), 1)
+        self.assertEqual(sum(self.metrics.get("errors_total", {"stage": s}) for s in app.KNOWN_STAGES), 0)
+
+    def test_a_repo_without_a_default_branch_is_an_error(self):
+        self.gitea.repo_info[PLATFORM] = {"default_branch": ""}
+        self.assertTrue(self.scan()["ok"])
+        self.assertEqual(self.metrics.get("scheduled_observe_errors_total", {"stage": "scheduled_runs"}), 1)
+        self.assertNotIn("\nci_rerun_watchdog_scheduled_runs_observed_timestamp_seconds ", self.metrics.render())
+
+    def test_the_read_comes_after_the_rerun_path_and_even_after_an_aborted_one(self):
+        self.candidate_pr_run()
+        self.scan()
+        calls = [(m, p) for m, p, _ in self.gitea.calls]
+        post = next(i for i, (m, _) in enumerate(calls) if m == "POST")
+        sched = [i for i, (m, p) in enumerate(calls) if "/actions/workflows/" in p]
+        self.assertLess(post, min(sched))
+        self.gitea.fail[("GET", r"/actions/runners$", None)] = 502
+        self.assertFalse(self.scan(now=NOW + 60)["ok"])
+        self.assertEqual(self.metrics.get("scheduled_runs_observed_timestamp_seconds"), NOW + 60)
+
+    def test_nothing_listed_reads_nothing(self):
+        self.scan(cfg=self.cfg(scheduled_workflows=[]))
+        self.assertFalse(any("/actions/workflows/" in p or p == "/repos/cchifor/platform" for _, p, _ in self.gitea.calls))
+        out = self.metrics.render()
+        self.assertIn("ci_rerun_watchdog_scheduled_workflows_listed 0\n", out)
+        self.assertNotIn("\nci_rerun_watchdog_scheduled_runs_observed_timestamp_seconds ", out)
+
+    def test_the_error_counters_exist_from_the_first_scrape(self):
+        app.init_metrics(self.metrics, self.cfg())
+        out = self.metrics.render()
+        for stage in app.SCHEDULED_STAGES:
+            self.assertIn('ci_rerun_watchdog_scheduled_observe_errors_total{stage="%s"} 0\n' % stage, out)
+        self.assertIn("ci_rerun_watchdog_scheduled_workflows_listed 2\n", out)
+
+
+class ScheduledWorkflowsConfig(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(app.parse_scheduled_workflows(" cchifor/platform:ci.yml, cchifor/platform:contract.yml ,,"
+                                                       "cchifor/platform:ci.yml"),
+                         [("cchifor/platform", "ci.yml"), ("cchifor/platform", "contract.yml")])
+        self.assertEqual(app.parse_scheduled_workflows(""), [])
+
+    def test_a_malformed_entry_stops_the_start(self):
+        for bad in ("cchifor/platform", "platform:ci.yml", "cchifor/platform:ci", "cchifor/platform:../x.yml",
+                    "cchifor/platform:.gitea/workflows/ci.yml"):
+            with self.assertRaises(ValueError, msg=bad):
+                app.parse_scheduled_workflows(bad)
+
+    def test_from_env(self):
+        cfg = app.Config.from_env({"SCHEDULED_WORKFLOWS": "cchifor/platform:ci.yml", "STATE_NAMESPACE": "x"})
+        self.assertEqual(cfg.scheduled_workflows, [("cchifor/platform", "ci.yml")])
+        self.assertEqual(app.Config.from_env({"STATE_NAMESPACE": "x"}).scheduled_workflows, [])
 
 
 if __name__ == "__main__":

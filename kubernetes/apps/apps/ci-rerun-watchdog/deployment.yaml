@@ -54,6 +54,12 @@ spec:
             # Actions that are NOT listed here are exported as ci_rerun_watchdog_unlisted_repos.
             - name: REPOS
               value: "cchifor/ailab,cchifor/platform,cchifor/dsh-team-conductor,cchifor/forge"
+            # The workflows whose scheduled runs of the default branch page when red or cancelled
+            # (CIScheduledRunFailed, ci-rerun-watchdog-rules.yaml): owner/repo:workflow-file, comma
+            # separated. Only workflows that are green by design belong here; a listed one that is red
+            # pages at once. A malformed entry stops the pod at start.
+            - name: SCHEDULED_WORKFLOWS
+              value: "cchifor/platform:ci.yml,cchifor/platform:contract.yml"
             - { name: SCAN_INTERVAL, value: "60" }
             - { name: LOOKBACK_SECONDS, value: "7200" }
             # A failed job correlates with its runner's loss when it ended no earlier than this

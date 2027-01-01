@@ -77,14 +77,27 @@ was stopped and disabled with no job running (its files are kept).
 **Stale-runner alerts** (`ci-runners-gitea-rules.yaml`, from Gitea's view, published by ci-rerun-watchdog,
 the one service whose token may list org runners): `CIRunnerOfflineInGitea` (VM up, daemon not polling),
 `CIRunnerNotRegisteredInGitea`, `CIRunnerUnmonitored`, `CIRunnerIdleWhileJobsQueued` (polls but takes
-no work), `CIRunnerJobStuck` (one job past the 4h30m cap), `CIRunnerPausedWhileJobsQueued`,
-`CIRunnerDuplicateRegistration`, `CIRunnerOrphanRegistration`, `CIRunnerQuarantinedOnline`,
-`CIJobsQueuedNoRunnerCanTake`, `CIRunnerPoolDown` (critical: jobs wait and no runner is online), and
-`CIRunnerStatusStale` / `CIRunnerStatusMissing` for the input itself. None fires on a planned OFF of the
-cloud pool, and none reads a clock: they key on what is up, so they stay right whether or not
+no work), `CIRunnerJobStuck` (one job past the 4h30m cap), `CIRunnerPausedPastDeadline` (paused,
+idle, VM up, past its resume deadline: a warning on the phone, critical 4 hours later),
+`CIRunnerPauseRecordUnused`, `CIRunnerDuplicateRegistration`, `CIRunnerOrphanRegistration`,
+`CIRunnerQuarantinedOnline`, `CIJobsQueuedNoRunnerCanTake`, `CIRunnerPoolDown` (critical: jobs wait and
+no runner is online), and `CIRunnerStatusStale` / `CIRunnerStatusMissing` for the input itself. None fires on a planned OFF of the
+cloud pool, and none reads a time of day: they key on what is up, so they stay right whether or not
 cloud-power's Auto OFF is enabled (it has been disabled since 2026-12-21). The file's header says why,
 rule by rule. A cloudlab host under ADR 0032's 30 GiB MemAvailable floor is `CloudHostMemoryUnderFloor`
 (`ci-runners-cloud-rules.yaml`).
+
+**Pausing a runner on purpose** (2027-01-01). A pause has a resume deadline: by default 4 hours after the
+watchdog first saw it, after which `CIRunnerPausedPastDeadline` pages. A runner kept paused with its VM
+running gets an entry in `ci_runner:pause_review_timestamp_seconds` (`ci-runners-gitea-rules.yaml`): the
+reason, who decided, and a review date, which is then its deadline. Resuming it = resume in Gitea and
+delete the entry in the same change. ci-runner-9 has one (ai-node3 runs hot; review 2027-01-15).
+
+**Scheduled runs of a default branch** page too: `CIScheduledRunFailed` (`ci-rerun-watchdog-rules.yaml`)
+when the newest finished scheduled run of a workflow in the watchdog's `SCHEDULED_WORKFLOWS`
+(`kubernetes/apps/apps/ci-rerun-watchdog/deployment.yaml`) is red or cancelled, because Gitea posts no
+commit status for a scheduled run. Listed: platform `ci.yml` and `contract.yml`. List only a workflow that
+is green by design.
 
 ## 1. Create the GitHub App (one-time)
 1. GitHub → Settings → Developer settings → **GitHub Apps → New GitHub App**. Name it (e.g.

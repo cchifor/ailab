@@ -43,7 +43,15 @@ kubernetes/apps/infrastructure/monitoring/ci-runners-gitea-rules.yaml read them.
 them, a failure there never aborts a scan, and they are read after the rerun stages (scan()), so their
 two paged GETs never delay a rerun decision. Only ORG runners are listed: a repo-scoped or
 instance-level runner is invisible here, so a job that only such a runner can take counts as
-unschedulable.
+unschedulable. A paused runner also gets the time this service first saw the pause
+(ci_rerun_watchdog_runner_disabled_since_timestamp_seconds), kept in the state ConfigMap across pod
+restarts, because Gitea records none; the paused-runner deadline alerts count from it.
+
+AND THE SCHEDULED RUNS (2027-01-01): for each workflow in SCHEDULED_WORKFLOWS, the newest finished
+scheduled run on its repo's default branch, as ci_rerun_watchdog_scheduled_run_* gauges
+(observe_scheduled_runs). Gitea posts no commit status for a scheduled run, so a red nightly shows on
+no PR and no branch; CIScheduledRunFailed (ci-rerun-watchdog-rules.yaml) reads these. Observation
+only, like the runner status: read after the rerun stages, never raising into the scan.
 """
 import http.client
 import json
@@ -111,6 +119,9 @@ class Config:
         self.page_limit = 50
         self.max_pages = 200
         self.http_timeout = 30
+        # (repo, workflow file) pairs whose scheduled runs of the default branch are observed
+        # (observe_scheduled_runs). Empty: nothing is read.
+        self.scheduled_workflows = []
         for k, v in overrides.items():
             if not hasattr(self, k):
                 raise TypeError("unknown config key %r" % k)
@@ -150,7 +161,27 @@ class Config:
             state_namespace=namespace,
             port=_int("PORT", 8128),
             cloud_runner_re=env.get("CLOUD_RUNNER_RE", r"^cloud-ci-\d+$"),
+            scheduled_workflows=parse_scheduled_workflows(env.get("SCHEDULED_WORKFLOWS", "")),
         )
+
+
+_SCHEDULED_ENTRY = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+\.ya?ml)$")
+
+
+def parse_scheduled_workflows(text):
+    """`owner/repo:file.yml,owner/repo:other.yaml` -> [(repo, file), ...]. A malformed entry raises
+    ValueError, so a typo stops the pod at start (CIRerunWatchdogMissing) instead of observing less."""
+    out = []
+    for item in (text or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        m = _SCHEDULED_ENTRY.match(item)
+        if not m:
+            raise ValueError("SCHEDULED_WORKFLOWS: %r is not owner/repo:workflow.yml" % item)
+        if (m.group(1), m.group(2)) not in out:
+            out.append((m.group(1), m.group(2)))
+    return out
 
 
 # --- errors ---------------------------------------------------------------------------------
@@ -331,6 +362,26 @@ class GiteaApi:
 
     def open_pulls(self, repo):
         return self._paged("pulls", "/repos/%s/pulls" % repo, None, {"state": "open"})
+
+    def default_branch(self, repo):
+        """The repo's default branch. Read for the scheduled-run gauges only."""
+        data, _headers = self._get("scheduled_runs", "/repos/%s" % repo)
+        branch = data.get("default_branch") if isinstance(data, dict) else None
+        if not isinstance(branch, str) or not branch:
+            raise ApiError("scheduled_runs", "GET /repos/%s: no default_branch" % repo)
+        return branch
+
+    def scheduled_runs(self, repo, workflow, branch, limit=10):
+        """The newest scheduled runs of one workflow file on one branch: the FIRST page only, newest
+        first, because only the newest finished one is read (observe_scheduled_runs) and a daily
+        workflow has it within the first two. An unknown workflow file is a 404, so an error."""
+        path = "/repos/%s/actions/workflows/%s/runs" % (repo, urllib.parse.quote(workflow, safe=""))
+        data, _headers = self._get("scheduled_runs", path,
+                                   {"event": "schedule", "branch": branch, "page": 1, "limit": limit})
+        runs = data.get("workflow_runs") if isinstance(data, dict) else None
+        if not isinstance(runs, list):
+            raise ApiError("scheduled_runs", "GET %s: no 'workflow_runs' list in the response" % path)
+        return runs
 
     def branch_sha(self, repo, name):
         """Tip sha of a branch, or None when the branch is gone (404)."""
@@ -611,7 +662,12 @@ def observe_runners(state, runners, now):
     BACK keeps its losses: a VM that crashed and restarted is a named target, and the zombie
     reap of the job it was running lands ~10 min after the loss - possibly after the restart.
     `lost_at` is the most recent loss, `losses` the last few (a runner flapping inside one
-    lookback); the reap window in classify() bounds how long either one stays relevant."""
+    lookback); the reap window in classify() bounds how long either one stays relevant.
+
+    `disabled_since` is when this service first saw the runner paused in Gitea, which records no
+    such time. It stays while the pause lasts (across pod restarts, in the state ConfigMap) and goes
+    when the runner is resumed. A pause older than the first scan that saw it reads as that scan's
+    time. Monitoring only: no rerun gate reads it."""
     seen = state.runner_seen
     for r in runners:
         if not isinstance(r, dict) or not isinstance(r.get("id"), int):
@@ -620,6 +676,11 @@ def observe_runners(state, runners, now):
         entry = seen.get(key)
         if not isinstance(entry, dict):
             entry = {}
+        if r.get("disabled") is True:
+            if not isinstance(entry.get("disabled_since"), (int, float)):
+                entry["disabled_since"] = now
+        else:
+            entry.pop("disabled_since", None)
         prev = entry.get("status")
         status = str(r.get("status", "")).lower()
         entry["name"] = r.get("name", "")
@@ -645,7 +706,8 @@ def observe_runners(state, runners, now):
 # goes stale, which ci-runners-gitea-rules.yaml alerts on).
 OBSERVE_STAGES = ("org_jobs", "observe")
 RUNNER_GAUGES = ("runner_online", "runner_disabled", "runner_running_jobs",
-                 "runner_oldest_running_job_seconds", "runner_eligible_queued_jobs")
+                 "runner_oldest_running_job_seconds", "runner_eligible_queued_jobs",
+                 "runner_disabled_since_timestamp_seconds")
 
 
 def _runner_labels(runner):
@@ -663,13 +725,15 @@ def _job_labels(job):
     return {x for x in (job.get("labels") or []) if isinstance(x, str) and x}
 
 
-def runner_status_series(runners, queued, running, now):
+def runner_status_series(runners, queued, running, now, seen=None):
     """The gauges as {name: [(labels, value), ...]}, for Metrics.replace.
 
     online mirrors observe_runners: any status but `offline` is online. A job is eligible for a
     runner when the runner carries every one of its runs-on labels, which is how Gitea matches
     them. A queued job is unschedulable when no runner that is online and not paused carries its
-    labels."""
+    labels. `seen` is the state's runner_seen: a paused runner's `disabled_since` from it is the
+    pause-start gauge, which only paused runners have."""
+    seen = seen if isinstance(seen, dict) else {}
     runners = [r for r in runners if isinstance(r, dict) and isinstance(r.get("id"), int)
                and isinstance(r.get("name"), str) and r["name"]]
     by_runner = {}
@@ -694,6 +758,10 @@ def runner_status_series(runners, queued, running, now):
         out["runner_running_jobs"].append((labels, count))
         out["runner_oldest_running_job_seconds"].append((labels, round(oldest, 1)))
         out["runner_eligible_queued_jobs"].append((labels, sum(1 for want in queued_labels if want <= have)))
+        entry = seen.get(str(r["id"]))
+        since = entry.get("disabled_since") if isinstance(entry, dict) else None
+        if disabled and isinstance(since, (int, float)):
+            out["runner_disabled_since_timestamp_seconds"].append((labels, since))
         if online and not disabled:
             schedulable.append(have)
     created = [parse_ts(j.get("created_at")) for j in queued if isinstance(j, dict)]
@@ -706,19 +774,84 @@ def runner_status_series(runners, queued, running, now):
     return out
 
 
-def observe_runner_status(api, cfg, metrics, runners, now):
+def observe_runner_status(api, cfg, metrics, runners, now, seen=None):
     """Publish runner_status_series for this scan. Never raises: a failure is counted and logged,
     and the previous values stay (their timestamp gauge stops moving, which is what alerts)."""
     try:
         queued = api.org_jobs(cfg.gitea_org, "queued")
         running = api.org_jobs(cfg.gitea_org, "in_progress")
-        metrics.replace(runner_status_series(runners, queued, running, now))
+        metrics.replace(runner_status_series(runners, queued, running, now, seen))
     except ApiError as e:
         metrics.inc("runner_observe_errors_total", {"stage": e.stage})
         log.warning("runner status not observed stage=%s error=%s", e.stage, e)
     except Exception as e:  # noqa: BLE001 - monitoring must never take the rerun path down
         metrics.inc("runner_observe_errors_total", {"stage": "observe"})
         log.warning("runner status not observed: %s: %s", type(e).__name__, e)
+
+
+# --- scheduled runs of the default branch, for monitoring ----------------------------------
+# A scheduled run tests the default branch as it stands, and Gitea posts no commit status for it, so a
+# red one shows on no PR and no branch. For each (repo, workflow) in SCHEDULED_WORKFLOWS: the newest
+# finished scheduled run on the repo's default branch, for CIScheduledRunFailed and
+# CIScheduledRunOverdue (ci-rerun-watchdog-rules.yaml). Observation only, as above: read after the rerun
+# stages, a failure is counted in scheduled_observe_errors_total and never aborts the scan, and the
+# gauges are replaced whole or not at all, so a partial read leaves the last complete one.
+SCHEDULED_STAGES = ("scheduled_runs", "observe")
+# What a finished run's conclusion says. `skipped` is neither (a run whose every job was skipped), so it
+# is passed over, and the run before it stands.
+SCHEDULED_VERDICT = {"success": 0, "failure": 1, "cancelled": 1}
+
+
+def newest_scheduled_verdict(runs, branch):
+    """The newest scheduled run on `branch` that finished success, failure or cancelled, or None.
+    A run still live is passed over: the last finished one stands until it ends."""
+    best = None
+    for run in runs:
+        if not isinstance(run, dict) or not isinstance(run.get("id"), int):
+            continue
+        if run.get("event") != "schedule" or run.get("head_branch") != branch:
+            continue
+        if run.get("status") != STATUS_DONE or run.get("conclusion") not in SCHEDULED_VERDICT:
+            continue
+        if best is None or run["id"] > best["id"]:
+            best = run
+    return best
+
+
+def scheduled_run_series(verdicts, now):
+    """{name: [(labels, value), ...]} for Metrics.replace. `verdicts` is [((repo, workflow), run)].
+    run_id is a label of the failed gauge so the alert can link the run; it changes once a day."""
+    failed, done = [], []
+    for (repo, workflow), run in verdicts:
+        labels = {"repo": repo, "workflow": workflow}
+        failed.append((dict(labels, run_id=str(run["id"])), SCHEDULED_VERDICT[run["conclusion"]]))
+        completed = parse_ts(run.get("completed_at"))
+        if completed is not None:
+            done.append((labels, completed))
+    return {"scheduled_run_failed": failed,
+            "scheduled_run_completed_timestamp_seconds": done,
+            "scheduled_runs_observed_timestamp_seconds": [({}, now)]}
+
+
+def observe_scheduled_runs(api, cfg, metrics, now):
+    """Publish scheduled_run_series for the listed workflows. Never raises."""
+    if not cfg.scheduled_workflows:
+        return
+    try:
+        branches, verdicts = {}, []
+        for repo, workflow in cfg.scheduled_workflows:
+            if repo not in branches:
+                branches[repo] = api.default_branch(repo)
+            run = newest_scheduled_verdict(api.scheduled_runs(repo, workflow, branches[repo]), branches[repo])
+            if run is not None:
+                verdicts.append(((repo, workflow), run))
+        metrics.replace(scheduled_run_series(verdicts, now))
+    except ApiError as e:
+        metrics.inc("scheduled_observe_errors_total", {"stage": e.stage})
+        log.warning("scheduled runs not observed stage=%s error=%s", e.stage, e)
+    except Exception as e:  # noqa: BLE001 - monitoring must never take the rerun path down
+        metrics.inc("scheduled_observe_errors_total", {"stage": "observe"})
+        log.warning("scheduled runs not observed: %s: %s", type(e).__name__, e)
 
 
 # --- metrics --------------------------------------------------------------------------------
@@ -746,6 +879,13 @@ METRIC_HELP = {
     "oldest_queued_job_seconds": ("gauge", "Age of the oldest queued org job since it was created (0 when none). A job that first waited on `needs:` counts from creation, so this overstates its wait for a runner."),
     "runners_observed_timestamp_seconds": ("gauge", "Unix time of the last complete runner and job observation."),
     "runner_observe_errors_total": ("counter", "Runner-status observations that failed, by stage. The scan itself goes on."),
+    "runner_disabled_since_timestamp_seconds": ("gauge", "Unix time this service first saw the paused org runner paused (Gitea records none; kept across restarts in the state ConfigMap). Only paused runners have one."),
+    # Scheduled runs of the default branch (observe_scheduled_runs). The rerun gates never read these.
+    "scheduled_workflows_listed": ("gauge", "Workflows in SCHEDULED_WORKFLOWS, whose scheduled runs of the default branch are observed."),
+    "scheduled_run_failed": ("gauge", "1 when the newest finished scheduled run of the listed workflow on its repo's default branch ended failure or cancelled, 0 when it succeeded (skipped runs are passed over), by repo, workflow and run_id."),
+    "scheduled_run_completed_timestamp_seconds": ("gauge", "Unix time that newest finished scheduled run completed, by repo and workflow."),
+    "scheduled_runs_observed_timestamp_seconds": ("gauge", "Unix time of the last complete observation of the listed workflows' scheduled runs."),
+    "scheduled_observe_errors_total": ("counter", "Scheduled-run observations that failed, by stage. The scan itself goes on."),
 }
 PREFIX = "ci_rerun_watchdog_"
 
@@ -832,6 +972,9 @@ def init_metrics(metrics, cfg):
         metrics.touch(name)
     for stage in OBSERVE_STAGES:
         metrics.touch("runner_observe_errors_total", {"stage": stage})
+    for stage in SCHEDULED_STAGES:
+        metrics.touch("scheduled_observe_errors_total", {"stage": stage})
+    metrics.set("scheduled_workflows_listed", len(cfg.scheduled_workflows))
     for repo in cfg.repos:
         for mode in ("live", "dry_run"):
             metrics.touch("reruns_total", {"repo": repo, "mode": mode})
@@ -1349,8 +1492,11 @@ def scan(api, store, cfg, now=None, metrics=None):
         # The runner-status gauges, AFTER the rerun path, so their two paged GETs never delay a rerun
         # decision, and whatever happened to it: an aborted rerun stage still observes the runners it
         # listed (the observation never raises). Only a failed runner list leaves nothing to observe.
+        # runner_seen carries the pause starts that observe_runners stamped this scan.
         if sc.runners is not None:
-            observe_runner_status(api, cfg, metrics, sc.runners, now)
+            observe_runner_status(api, cfg, metrics, sc.runners, now, seen=state.runner_seen)
+        # The scheduled runs need no runner list; they are read last, and never raise either.
+        observe_scheduled_runs(api, cfg, metrics, now)
     summary["ok"] = True
     metrics.set("last_scan_timestamp_seconds", now)
     return summary
@@ -1406,8 +1552,9 @@ def main():
     HEALTH["started"] = time.time()
     init_metrics(METRICS, cfg)  # zeros are scrapeable before the first scan completes
     serve(cfg.port)
-    log.info("starting dry_run=%s org=%s repos=%s interval=%ss lookback=%ss port=%s",
-             cfg.dry_run, cfg.gitea_org, ",".join(cfg.repos), cfg.scan_interval, cfg.lookback_seconds, cfg.port)
+    log.info("starting dry_run=%s org=%s repos=%s interval=%ss lookback=%ss port=%s scheduled=%s",
+             cfg.dry_run, cfg.gitea_org, ",".join(cfg.repos), cfg.scan_interval, cfg.lookback_seconds, cfg.port,
+             ",".join("%s:%s" % pair for pair in cfg.scheduled_workflows) or "-")
     while True:
         t0 = time.time()
         summary = scan(api, store, cfg)

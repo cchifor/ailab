@@ -164,7 +164,7 @@ spec:
             - receiver: ntfy
               matchers: ['severity = "critical"', 'alertname != "DevWorkerDiskFilling"']
               repeat_interval: 4h
-            # The warnings that page, by name, in four groups. None of them fired in the 7 days to
+            # The warnings that page, by name, in five groups. None of the first four fired in the 7 days to
             # 2026-12-15, so they cost the phone nothing in steady state. A new warning lands on ntfy-low
             # until it is added here, with a case in alertmanager-routes.test.txt (CI runs every case through
             # amtool: scripts/alertmanager-routes-lint.sh). Something down: a node, a control-plane etcd
@@ -188,6 +188,13 @@ spec:
             - receiver: ntfy
               matchers: ['severity = "warning"', 'alertname =~ "VLLMContentProbeMissing|SpecPulseProvisioningSignalMissing|NtfyUpstreamBudgetHigh"']
               repeat_interval: 4h
+            # CI left stopped or red with nobody told (2027-01-01): a runner paused past its resume deadline
+            # (ci-runners-gitea-rules.yaml; its critical, 4 hours later, is on the route above), and the newest
+            # scheduled run of a listed workflow on its default branch red or cancelled (ci-rerun-watchdog-rules.yaml).
+            # A red nightly stays red until the next night's run, so these repeat twice a day, not every 4 hours.
+            - receiver: ntfy
+              matchers: ['severity = "warning"', 'alertname =~ "CIRunnerPausedPastDeadline|CIScheduledRunFailed"']
+              repeat_interval: 12h
             # RelayAgentSourceNotChecked (relay-agent-source-rules.yaml) and RelayAgentControllerStopped
             # (relay-agent-controller-rules.yaml) can wait for the day, so the phone gets them in `daytime`
             # only. Outside its hours a route still takes the alert and sends nothing, so the operators' stream has a route

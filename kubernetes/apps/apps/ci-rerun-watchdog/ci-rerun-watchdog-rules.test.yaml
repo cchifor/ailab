@@ -161,3 +161,108 @@ tests:
       - eval_time: 30m
         alertname: CIRerunWatchdogUnresolved
         exp_alerts: []
+
+  # ---- scheduled runs of the default branch ----
+  - interval: 1m
+    name: ScheduledRunFailed fires on a red newest run after 5m, not on a green one, and clears when the next run is green
+    input_series:
+      # ci.yml run 299 is red until the watchdog reads run 310 (green) at 31m; contract.yml is green throughout.
+      - series: 'ci_rerun_watchdog_scheduled_run_failed{job="ci-rerun-watchdog", instance="10.244.0.10:8128", repo="cchifor/platform", workflow="ci.yml", run_id="299"}'
+        values: "1+0x30"
+      - series: 'ci_rerun_watchdog_scheduled_run_failed{job="ci-rerun-watchdog", instance="10.244.0.10:8128", repo="cchifor/platform", workflow="ci.yml", run_id="310"}'
+        values: "_x30 0+0x30"
+      - series: 'ci_rerun_watchdog_scheduled_run_failed{job="ci-rerun-watchdog", instance="10.244.0.10:8128", repo="cchifor/platform", workflow="contract.yml", run_id="297"}'
+        values: "0+0x60"
+      - series: 'ci_rerun_watchdog_scheduled_runs_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8128"}'
+        values: "0+60x60"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: CIScheduledRunFailed
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: CIScheduledRunFailed
+        exp_alerts:
+          - exp_labels: { severity: warning, repo: cchifor/platform, workflow: ci.yml, run_id: "299" }
+            exp_annotations:
+              summary: "The scheduled ci.yml run of cchifor/platform's default branch failed"
+              description: "The newest scheduled run of ci.yml on the default branch of cchifor/platform ended failed or cancelled: https://git.chifor.me/cchifor/platform/actions/runs/299. The branch as it stands does not pass this workflow. Read the failed job, fix it on the branch or rerun the run if the failure was the runner's; this clears when a scheduled run of the workflow succeeds."
+      - eval_time: 40m
+        alertname: CIScheduledRunFailed
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: CIScheduledRunStatusStale
+        exp_alerts: []
+
+  - interval: 1m
+    name: a stale observation closes the ScheduledRunFailed gate and raises ScheduledRunStatusStale
+    input_series:
+      - series: 'ci_rerun_watchdog_scheduled_run_failed{job="ci-rerun-watchdog", instance="10.244.0.10:8128", repo="cchifor/platform", workflow="ci.yml", run_id="299"}'
+        values: "1+0x60"
+      # The last complete observation was at t=0; the gauges keep their values.
+      - series: 'ci_rerun_watchdog_scheduled_runs_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8128"}'
+        values: "0+0x60"
+      - series: 'ci_rerun_watchdog_scheduled_workflows_listed{job="ci-rerun-watchdog", instance="10.244.0.10:8128"}'
+        values: "2+0x60"
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: CIScheduledRunStatusStale
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: CIScheduledRunFailed
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: CIScheduledRunStatusStale
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "ci-rerun-watchdog has not observed the scheduled runs for over 30 minutes"
+              description: "The scheduled-run observation has not completed for more than 30 minutes, so CIScheduledRunFailed cannot fire. ci_rerun_watchdog_scheduled_observe_errors_total by stage counts the failures; `kubectl --context admin@ai -n ci-rerun-watchdog logs deploy/ci-rerun-watchdog | grep 'scheduled runs'` names the call (a 404 is a listed workflow file that does not exist)."
+
+  - interval: 1m
+    name: ScheduledRunStatusStale fires when workflows are listed but no observation ever completed
+    input_series:
+      - series: 'ci_rerun_watchdog_scheduled_workflows_listed{job="ci-rerun-watchdog", instance="10.244.0.10:8128"}'
+        values: "2+0x30"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CIScheduledRunStatusStale
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: CIScheduledRunStatusStale
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "ci-rerun-watchdog has not observed the scheduled runs for over 30 minutes"
+              description: "The scheduled-run observation has not completed for more than 30 minutes, so CIScheduledRunFailed cannot fire. ci_rerun_watchdog_scheduled_observe_errors_total by stage counts the failures; `kubectl --context admin@ai -n ci-rerun-watchdog logs deploy/ci-rerun-watchdog | grep 'scheduled runs'` names the call (a 404 is a listed workflow file that does not exist)."
+
+  - interval: 1m
+    name: ScheduledRunStatusStale is quiet when nothing is listed
+    input_series:
+      - series: 'ci_rerun_watchdog_scheduled_workflows_listed{job="ci-rerun-watchdog", instance="10.244.0.10:8128"}'
+        values: "0+0x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CIScheduledRunStatusStale
+        exp_alerts: []
+
+  - interval: 1m
+    name: ScheduledRunOverdue fires when the newest finished run is over 27h old, not on a fresh one
+    input_series:
+      # ci.yml last finished at t=0; contract.yml at 1600m.
+      - series: 'ci_rerun_watchdog_scheduled_run_completed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8128", repo="cchifor/platform", workflow="ci.yml"}'
+        values: "0+0x1700"
+      - series: 'ci_rerun_watchdog_scheduled_run_completed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8128", repo="cchifor/platform", workflow="contract.yml"}'
+        values: "96000+0x1700"
+      - series: 'ci_rerun_watchdog_scheduled_runs_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8128"}'
+        values: "0+60x1700"
+    alert_rule_test:
+      - eval_time: 1640m        # 27h20m old, under for: 30m
+        alertname: CIScheduledRunOverdue
+        exp_alerts: []
+      - eval_time: 1660m
+        alertname: CIScheduledRunOverdue
+        exp_alerts:
+          - exp_labels: { severity: warning, repo: cchifor/platform, workflow: ci.yml }
+            exp_annotations:
+              summary: "No scheduled ci.yml run of cchifor/platform has finished for 1d 3h 40m 0s"
+              description: "The newest finished scheduled run of ci.yml on the default branch of cchifor/platform is more than 27 hours old, and the workflow is listed as daily (SCHEDULED_WORKFLOWS in kubernetes/apps/apps/ci-rerun-watchdog/deployment.yaml). Check that its `schedule:` trigger is still on the default branch and that its runs are not stuck queued: https://git.chifor.me/cchifor/platform/actions?workflow=ci.yml"
