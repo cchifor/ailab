@@ -20,7 +20,8 @@ OPs (the allowlist; nothing else is reachable):
     read-report BUS THREAD [--message ID]
                                         one agent's answer in that thread with its report, as one JSON object on
                                         stdout. Only relay-operator.py's own `read-report` starts it, which puts
-                                        that into a file. GET /api/conversations/buses/BUS/threads/THREAD (no text):
+                                        that into a file (READ_REPORT_MARK).
+                                        GET /api/conversations/buses/BUS/threads/THREAD (no text):
                                         exactly one answer must fit, else nothing is opened. An answer is a fleet
                                         agent's direct message to another one, without an intent. Then POST
                                         .../buses/BUS/disclosure under a new random view id ("Show message text":
@@ -185,6 +186,9 @@ FLEET_AGENT_FIELDS = ("id", "name", "state", "templateId", "template", "generati
                       "detail", "observedAt")
 RECENT_USE_S = 24 * 3600  # revoke-agent-key refuses a key used more recently unless --allow-recently-used
 OBSERVED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")  # the hub's exact microsecond text
+# A variable of the container that only relay-operator.py's `read_report` sets, which puts stdout into a file. Its `call`
+# prints stdout to the terminal, and hands on what a person typed as arguments of this program, which set no variable.
+READ_REPORT_MARK = "RELAY_OPERATOR_READ_REPORT"
 
 
 class Fail(Exception):
@@ -400,8 +404,8 @@ def close_text(c: Client, bus: str, message: str, view: dict, is_report: bool) -
     for _ in range(2):  # hiding twice does no harm
         try:
             c.api("DELETE", f"/api/conversations/buses/{bus}/disclosure", None, view)
-        except (OSError, http.client.HTTPException):
-            pass  # what the next read shows decides
+        except Exception:  # noqa: BLE001 - what the next read shows decides
+            pass
         try:
             if is_report:
                 st, out = c.api("GET", f"/api/conversations/buses/{bus}/messages/{message}/attachment", None, view)
@@ -410,7 +414,7 @@ def close_text(c: Client, bus: str, message: str, view: dict, is_report: bool) -
                 st, out = c.api("POST", "/api/conversations/messages/records",
                                 {"channelId": bus, "ids": [message], "text": False}, view)
                 closed = st == 200 and isinstance(out, dict) and out.get("text") is False
-        except (OSError, http.client.HTTPException) as e:
+        except Exception as e:  # noqa: BLE001 - whatever it is, there is a second try, and the outcome is told
             seen = _failure(e)
             continue
         if closed:
@@ -1571,6 +1575,8 @@ def main() -> int:
     ah.add_argument("--owner-decision", required=True,  # without `choices`: approval_decision_refusal says it in words
                     help="the owner decision that names this host (APPROVE_DECISIONS)")
     a = p.parse_args()
+    if a.op == "read-report" and os.environ.get(READ_REPORT_MARK) != "1":
+        p.error("read-report: refused, nothing sent: only relay-operator.py's own `read-report` starts it, which puts the text into a file")
     if getattr(a, "id", None) is not None and not UUID_RE.fullmatch(a.id):
         p.error("ID must be a lowercase UUID")
     if a.op == "read-report" and not all(UUID_RE.fullmatch(v) for v in (a.bus, a.thread, a.message) if v is not None):

@@ -468,6 +468,17 @@ class ReadReport(ThroughCall):
     def answers(self, rc, stdout):
         self.docker.side_effect = [subprocess.CompletedProcess([], rc, stdout=stdout, stderr=b"")]
 
+    def fresh(self):
+        """The good answer again, a directory of its own, and nothing printed yet."""
+        import tempfile
+        self.dir = pathlib.Path(tempfile.mkdtemp())
+        self.path = self.dir / "answer.json"
+        self.out.flush()
+        for stream in (self.out.buffer, sys.stderr):
+            stream.seek(0)
+            stream.truncate()
+        self.answers(0, self.json.dumps(self.doc).encode())
+
     def read(self, *more):
         with mock.patch.object(sys, "argv", ["relay-operator.py", "read-report", *self.IDS[:2], "--out", str(self.path), *more]):
             return ro.main()
@@ -508,6 +519,169 @@ class ReadReport(ThroughCall):
         self.revoke.side_effect = [ro.REVOKED, "1 memberships, 0 sessions"]
         self.assertEqual(self.read(), 3)
         self.assertFalse(self.path.exists())
+
+    def test_a_field_that_is_not_as_it_should_be_is_named_and_its_value_is_not(self):
+        foreign, half = "f" * 8 + "-0000-4000-8000-000000000001", "SECRETIVE \ud800"
+        for field, values in {
+                "version": (2, True, 1.0, "1", None), "kind": ("SECRETIVE", 1, None, ["relay-task-report"]),
+                "threadId": (foreign, "SECRETIVE", self.IDS[1].upper(), self.IDS[1] + "\n", 5, None, [self.IDS[1]]),
+                "messageId": (foreign, "SECRETIVE", self.IDS[2].upper(), self.IDS[2] + "\n", 5, None, {"SECRETIVE": 1}),
+                "sentAt": ("SECRETIVE", "2026-12-30T10:20:30.456Z", 0, -5, 5.5, True, 2 ** 53, None),
+                **{name: (5, None, ["SECRETIVE"], {"SECRETIVE": 1}, half) for name in ("scope", "summary", "report")}}.items():
+            for value in values:
+                for more in (["--message", self.IDS[2]], []):
+                    if (field, value, more) == ("messageId", foreign, []):
+                        continue  # any message is right then, when it is the only answer
+                    with self.subTest(field, value=value, more=more):
+                        self.fresh()
+                        self.answers(0, self.json.dumps({**self.doc, field: value}).encode())
+                        self.assertEqual(self.read(*more), 2)
+                        self.assertFalse(self.path.exists())
+                        printed = self.printed()
+                        self.assertIn(f"wrong in the answer: {field}. Nothing is kept\n", printed)
+                        for word in ("SECRETIVE", foreign, "reportSha256"):
+                            self.assertNotIn(word, printed)
+        with self.subTest("one more field"):
+            self.fresh()
+            self.answers(0, self.json.dumps({**self.doc, "SECRETIVE": 1}).encode())
+            self.assertEqual(self.read(), 2)
+            self.assertFalse(self.path.exists())
+            self.assertIn("wrong in the answer: one that is not known. Nothing is kept\n", self.printed())
+            self.assertNotIn("SECRETIVE", self.printed())
+        with self.subTest("no object"):  # each field is missed
+            self.fresh()
+            self.answers(0, b"[]")
+            self.assertEqual(self.read(), 2)
+            self.assertIn("version, kind, threadId, messageId, sentAt, scope, summary, report. Nothing", self.printed())
+
+    def test_without_message_the_one_answer_that_is_there_is_taken(self):
+        self.assertEqual(self.read(), 0)
+        self.assertEqual(self.json.loads(self.path.read_bytes())["messageId"], self.IDS[2])
+
+    def test_the_file_holds_what_was_checked_and_nothing_besides(self):
+        good = self.json.dumps(self.doc).encode()
+        self.answers(0, good.replace(b'{"version"', b'{"threadId": "SECRETIVE first", "version"'))  # the last one counts
+        self.assertEqual(self.read(), 0)
+        self.assertNotIn(b"SECRETIVE first", self.path.read_bytes())
+        self.assertEqual(self.json.loads(self.path.read_bytes()), self.doc)
+
+    def meanwhile(self, by):
+        """Somebody moves the command's file away, and puts something else in its place, or nothing."""
+        self.path.rename(self.dir / "moved.json")
+        if by == "another file":
+            self.path.write_text("mine")
+        elif by == "a link to the moved one":
+            self.path.symlink_to(self.dir / "moved.json")
+
+    def stays(self, by):
+        """What was put there is as it was, the command's file is empty wherever it is, and both are told."""
+        self.assertEqual((self.dir / "moved.json").read_bytes(), b"")
+        printed = self.printed()
+        if by == "another file":
+            self.assertEqual(self.path.read_text(), "mine")
+        self.assertEqual(self.path.is_symlink(), by == "a link to the moved one")
+        self.assertEqual(os.path.lexists(self.path), by != "nothing")
+        self.assertIn(f"{self.path} " + ("is not there any more" if by == "nothing" else "was replaced meanwhile, and stays"), printed)
+        self.assertIn(f"moved or removed (inode {(self.dir / 'moved.json').stat().st_ino}), and is empty\n", printed)
+        for word in ("SECRETIVE", "reportSha256"):
+            self.assertNotIn(word, printed)
+        for path in self.dir.iterdir():
+            self.assertNotIn(b"SECRETIVE", path.read_bytes())
+
+    @unittest.skipIf(sys.platform == "win32", "an open file is neither renamed nor removed there")
+    def test_a_file_that_was_put_in_the_place_of_this_one_stays(self):
+        good, sync = self.json.dumps(self.doc).encode(), os.fsync
+        for by in ("another file", "a link to the moved one", "nothing"):
+            for when in ("a failing call", "a good call", "the writing", "the receipt"):
+                with self.subTest(by, during=when):
+                    self.fresh()
+
+                    def docker(*a, **k):
+                        self.meanwhile(by)
+                        return subprocess.CompletedProcess([], 2 if when == "a failing call" else 0, stdout=good, stderr=b"")
+
+                    def synced(fd):
+                        sync(fd)
+                        if when == "the writing":
+                            self.meanwhile(by)
+
+                    class Receipt(io.StringIO):
+                        def flush(receipt):
+                            if when == "the receipt" and "reportSha256" in receipt.getvalue():
+                                self.meanwhile(by)
+                                raise OSError(28, "the receipt's flush")
+                    if when.endswith("call"):
+                        self.docker.side_effect = docker
+                    with mock.patch.object(ro.os, "fsync", side_effect=synced) as fsync:
+                        if when == "the receipt":
+                            with mock.patch.object(sys, "stdout", Receipt()), self.assertRaises(OSError):
+                                self.read()
+                        else:
+                            self.assertEqual(self.read(), 2)
+                    self.assertEqual(fsync.called, not when.endswith("call"))  # nothing is written into a file that was moved
+                    self.stays(by)
+
+    def test_it_is_closed_before_it_is_removed(self):
+        """Windows removes no open file."""
+        seen, opened, unlink = [], [], os.unlink
+        real = os.open
+
+        def opens(path, *a, **k):
+            fd = real(path, *a, **k)
+            opened.extend([fd] if str(path) == str(self.path) else [])
+            return fd
+
+        def removes(path, *a, **k):
+            if str(path) == str(self.path):
+                with self.assertRaises(OSError):
+                    os.fstat(opened[0])
+                seen.append(path)
+            return unlink(path, *a, **k)
+        self.answers(2, b"")
+        with mock.patch.object(ro.os, "open", opens), mock.patch.object(ro.os, "unlink", removes):
+            self.assertEqual(self.read(), 2)
+        self.assertEqual((len(opened), len(seen), self.path.exists()), (1, 1, False))
+
+    def test_a_file_that_cannot_be_told_or_removed_stays_and_that_is_said(self):
+        fstat, stat = os.fstat, os.stat
+
+        class Unflushed(io.StringIO):
+            def flush(self):
+                raise OSError(28, "the receipt's flush")
+
+        def no_number(fd):  # a file system that gives its files none
+            return os.stat_result([0 if i == 1 else v for i, v in enumerate(fstat(fd)[:10])])
+
+        def no_answer(path, *a, **k):
+            if str(path) == str(self.path):
+                raise PermissionError("SECRETIVE")
+            return stat(path, *a, **k)
+        unknown = "it is not known whether {} is still this call's file, so it stays; this call's file is empty\n"
+        for name, patched, words in (
+                ("no number", mock.patch.object(ro.os, "fstat", no_number), unknown),
+                ("no answer", mock.patch.object(ro.os, "stat", no_answer), unknown),
+                ("not removed", mock.patch.object(ro.os, "unlink", side_effect=PermissionError("SECRETIVE")),
+                 "{} could not be removed (PermissionError); it is empty\n")):
+            with self.subTest(name):
+                self.fresh()
+                with patched, mock.patch.object(sys, "stdout", Unflushed()), self.assertRaises(OSError) as cm:
+                    self.read()
+                self.assertEqual(cm.exception.errno, 28)
+                self.assertEqual(self.path.read_bytes(), b"")
+                self.assertIn(words.format(self.path), sys.stderr.getvalue())
+                self.assertNotIn("SECRETIVE", sys.stderr.getvalue())
+        with self.subTest("no number, and all is well"):
+            self.fresh()
+            with mock.patch.object(ro.os, "fstat", no_number):
+                self.assertEqual(self.read(), 0)
+            self.assertEqual(self.json.loads(self.path.read_bytes()), self.doc)
+        with self.subTest("not emptied"):
+            self.fresh()
+            with mock.patch.object(ro.os, "ftruncate", side_effect=OSError(5, "SECRETIVE")), \
+                    mock.patch.object(ro.os, "unlink", side_effect=PermissionError), \
+                    mock.patch.object(sys, "stdout", Unflushed()), self.assertRaises(OSError):
+                self.read()
+            self.assertIn("could not be removed (PermissionError); it MAY STILL HOLD THE REPORT (OSError)\n", sys.stderr.getvalue())
 
     def test_nothing_is_kept_when_the_file_or_its_receipt_cannot_be_finished(self):
         good = self.json.dumps(self.doc).encode()
@@ -568,6 +742,37 @@ class ReadReport(ThroughCall):
             with self.subTest(op), mock.patch.object(sys, "argv", ["relay-operator.py", "call", *op]):
                 self.assertEqual(ro.main(), 0)
                 self.assertEqual(self.docker.call_args.args[0][-len(op):], op)
+
+    def test_the_program_in_the_container_reads_a_report_for_this_command_alone(self):
+        """The real relay-admin-call.py, with the arguments and the variables that Docker gives it. It stops at its login."""
+        spec = importlib.util.spec_from_file_location("relay_admin_call_inside", _MOD_PATH.parent / "relay-admin-call.py")
+        inside = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(inside)
+        login = mock.patch.object(inside, "login", side_effect=inside.Fail("no login here")).start()
+        mock.patch.object(inside, "logout", return_value=("ok", True)).start()
+
+        def container(argv, **k):
+            image = argv.index(ro.IMAGE)
+            given = dict(value.split("=", 1) for option, value in zip(argv, argv[1:image]) if option == "-e")
+            with mock.patch.dict(os.environ, given, clear=True), mock.patch.object(sys, "argv", argv[argv.index("-I") + 1:]), \
+                    mock.patch.object(sys, "stdin", io.StringIO(k["input"].decode())):
+                try:
+                    rc = inside.main()
+                except SystemExit as e:
+                    rc = e.code
+            return subprocess.CompletedProcess([], rc, stdout=b"", stderr=b"")
+        self.docker.side_effect = container
+        self.assertEqual(self.read(), 2)
+        self.assertEqual(login.call_count, 1)  # with the mark it goes on, and the stand-in ends it there
+        self.assertNotIn("refused, nothing sent", self.printed())
+        for op in (["--made-up", "read-report"], ["-e", "RELAY_OPERATOR_READ_REPORT=1", "--made-up", "read-report"]):
+            with self.subTest(op), mock.patch.object(sys, "argv", ["relay-operator.py", "call", "--", *op, *self.IDS[:2]]):
+                self.assertEqual(ro.main(), 2)
+        # And when no word before it ends it: a variable of the operator's own shell goes nowhere.
+        with mock.patch.dict(os.environ, {"RELAY_OPERATOR_READ_REPORT": "1"}):
+            self.assertEqual(ro.call(["read-report", *self.IDS[:2]]), 2)
+        self.assertIn("read-report: refused, nothing sent", self.printed())
+        self.assertEqual((self.docker.call_count, login.call_count), (4, 1))
 
 
 if __name__ == "__main__":

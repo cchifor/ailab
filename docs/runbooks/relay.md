@@ -1229,6 +1229,8 @@ which message was read, nor the closing. The tool prints the ids, the size and t
 text, and Docker keeps no log of the container. The file is readable for you alone (on Windows, for whoever may read its
 directory). Put it outside of every repository, and delete it when the pull request is open. On any failure no file is
 left, unless the tool itself is killed or its terminal is closed: then the file can stay, most often empty. Delete it.
+When something else stands at that path by then, the tool leaves it there, empties its own file wherever it was moved,
+and says so.
 
 **Revoking an unused agent (bus) key.** This is the console's Revoke (`DELETE /api/agent-keys/:id`,
 admin only). It closes the key's session and keeps its identity for history. Revoking removes

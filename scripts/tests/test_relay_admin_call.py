@@ -5,6 +5,7 @@ import http.client
 import importlib.util
 import io
 import json
+import os
 import pathlib
 import re
 import sys
@@ -560,6 +561,24 @@ class FakeBus:
 class ReadReport(unittest.TestCase):
     OP = ["read-report", BUS, THREAD]
 
+    def setUp(self):  # as relay-operator.py's own `read-report` starts it
+        started = mock.patch.dict(os.environ, {rac.READ_REPORT_MARK: "1"})
+        started.start()
+        self.addCleanup(started.stop)
+
+    def test_without_the_operators_mark_nothing_is_asked(self):
+        for mark in (None, "", "0"):
+            with self.subTest(mark), mock.patch.dict(os.environ, {rac.READ_REPORT_MARK: mark or ""}), \
+                    mock.patch.object(sys, "argv", ["relay-admin-call.py", "--username", "u@x", *self.OP]), \
+                    mock.patch.object(sys, "stdin", io.StringIO("pw\n")), mock.patch.object(sys, "stderr", io.StringIO()) as err, \
+                    mock.patch.object(rac, "login", side_effect=AssertionError("must not reach login")):
+                if mark is None:
+                    del os.environ[rac.READ_REPORT_MARK]
+                with self.assertRaises(SystemExit) as cm:
+                    rac.main()
+                self.assertEqual(cm.exception.code, 2)
+                self.assertIn("read-report: refused, nothing sent", err.getvalue())
+
     def test_one_message_is_read_and_the_text_is_closed_before_it_is_handed_out(self):
         hub = FakeBus()
         rc, out, err = run_main(self.OP, hub)
@@ -740,6 +759,33 @@ class ReadReport(unittest.TestCase):
         # One bad moment is no reason to give up.
         hub = FakeBus(broken={"DELETE disclosure": (503, {"code": "temporarily_unavailable"})}, times=1)
         self.assertEqual((run_main(self.OP, hub)[0], hub.open), (0, set()))
+
+    def test_an_error_of_any_kind_while_closing_ends_neither_the_second_try_nor_the_word_about_it(self):
+        class Breaks(FakeBus):
+            """The close, or the read that checks it, raises an error that is no network failure, and is not carried out."""
+            def __init__(self, *ends, times):
+                super().__init__()
+                self.ends, self.left = ends, times
+
+            def answer(self, end, payload, view):
+                closing = end == "DELETE disclosure" or any(path.endswith("/disclosure") and m == "DELETE" for m, path, _ in self.calls)
+                if closing and end in self.ends and self.left:
+                    self.left -= 1
+                    raise ValueError("SECRETIVE words")
+                return super().answer(end, payload, view)
+        for end in ("DELETE disclosure", "GET attachment"):
+            with self.subTest(end, times=1):
+                hub = Breaks(end, times=1)
+                rc, out, err = run_main(self.OP, hub)
+                self.assertEqual((rc, hub.open, [c[0] for c in hub.calls[-4:]]), (0, set(), ["DELETE", "GET"] * 2), err)
+                self.assertIn("closed again", err)
+                self.assertNotIn("SECRETIVE", err)
+        with self.subTest("both, each time"):
+            hub = Breaks("DELETE disclosure", "GET attachment", times=99)
+            rc, out, err = run_main(self.OP, hub)
+            self.assertEqual((rc, out, [c[0] for c in hub.calls[-4:]]), (2, "", ["DELETE", "GET"] * 2))
+            self.assertRegex(err, r"NOT CONFIRMED CLOSED \(ValueError \(relay-admin-call\.py:\d+\)\)")
+            self.assertNotIn("SECRETIVE", err)
 
     def test_the_arguments_are_ids(self):
         for argv in ([BUS], [BUS, THREAD.upper()], ["../../admin", THREAD], [BUS, THREAD, "--message", "x"], [BUS, THREAD, ANSWER]):
