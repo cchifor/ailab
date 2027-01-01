@@ -535,23 +535,24 @@ nodes, the registry, the model servers and the edge VIP were all still on Home, 
 that day. S2 moved ai-node2, then agent-node-2 (15:10Z) and cp2 (15:14Z). With no rule, cp2 at `.2.42` could not
 pull from `registry.chifor.me` (`dial tcp 192.168.0.36:443: i/o timeout`) until 15:17:59Z, and two relay-agent-vm
 jobs on cp2 failed `transport` before T1 (see F11). The rows, paths and line numbers were read again from main at
-`70850ea1b` on 2027-01-01, after S5, C1, C3 and the rest of C2. F5's port, R4's NodePort and the relay pods'
-tolerations were read from the cluster the same day.
+`70850ea1b` on 2027-01-01, after S5, C1, C3 and the rest of C2. F5's port, R4's NodePort, the relay pods'
+tolerations, F18's live config and the N rows were read from the cluster, Proxmox and the nodes the same day.
 
 A pod leaves the cluster with its node's address, so every flow below comes from a Talos node's address. The
 networking change opened two temporary rules during S2 (2026-12-30): T1, `Infra` cluster nodes -> Home
 `192.168.0.0/23`, all; and T2, Home cluster nodes -> the `Infra` hypervisors `.2.2-.4`, all. Both are deleted after
 S4. Each line below is one flow that a final rule must carry, or that moved into `Infra` with its target. Since C3,
 F6 to F13 stay inside `Infra`, as F1 does from every node but `relay-worker-1`, and F5 goes through the node's own
-hypervisor: none of these needs a zone rule. The final rules carry the flows to Home (F2 to F4), the flows to Lab
-(F14 to F19) and the R rows.
+hypervisor: none of these needs a zone rule. The final rules carry F1 from `relay-worker-1` (Home `.0.52` ->
+`.2.36`, tcp/443), the flows to Home (F2 to F4), the flows to Lab (F14 to F17 and F19; F18 goes with dsh, see its
+row), the N rows (`relay-worker-1` and the `Infra` nodes) and the R rows.
 
 Sources: **CP** means the pods that can run on the control planes (most workloads); **AG** means the agent nodes
 (tainted `dedicated=agent`: llm-router, relay); **all** means every Talos node itself (containerd, kubelet, the
 DaemonSets). No pod of relay-agent-jobs or relay-agent-iac tolerates `dedicated=agent`: none of their manifests
 sets a toleration, and none of their live pods had one on 2027-01-01. So F10 and F11 come from CP only. F1, the one
 **all** row, also comes from `relay-worker-1`, which stays on Home (`.0.52`): from that node, F1 crosses into
-`Infra`.
+`Infra`, and a final rule carries it. That node's other flows with the `Infra` nodes are the N rows below.
 
 | # | From | To | Port | Used by (path at main) |
 | --- | --- | --- | --- | --- |
@@ -559,7 +560,7 @@ sets a toleration, and none of their live pods had one on 2027-01-01. So F10 and
 | F2 | CP | NAS `.1.225` | tcp/7070 | versitygw S3: `kubernetes/apps/backup/velero/helmrelease.yaml:186`, `kubernetes/apps/backup/talos-backup/cronjob.yaml:39`, `kubernetes/apps/backup/talos-backup/prune-cronjob.yaml:54`, `kubernetes/apps/backup/talos-backup/versitygw-probe.yaml:119`, `kubernetes/apps/backup/backup-offsite/rclone-openbao-cronjob.yaml:103`, `kubernetes/apps/backup/backup-offsite/rclone-specpulse-cronjob.yaml:56`, `kubernetes/apps/infrastructure/security/openbao/raft-snapshot.yaml:461,535` |
 | F3 | CP | NAS `.1.225` | tcp/443 | the QNAP UI behind `kubernetes/apps/apps/edge/cloudflared.yaml:126` and `kubernetes/apps/apps/edge/proxy/Caddyfile:583,1025`; gatus `kubernetes/apps/apps/gatus/configmap.yaml:474` |
 | F4 | CP | NAS `.1.225` | udp/161 | `kubernetes/apps/infrastructure/monitoring/qnap-snmp-exporter.yaml:242` |
-| F5 | CP | the NAS HTTP API on the storage fabric, `10.55.0.254`, through the node's own hypervisor (`ansible/roles/storage_router`) | tcp/8080 | trident-controller, `kubernetes/apps/qnap-storage/backend.yaml:5-12`. `storageAddress` and `port` are in `kubernetes/apps/qnap-storage/backend-secret.sops.yaml`; the port was read on 2027-01-01 from the controller's session log (`Host=10.55.0.254 Port=8080`). The iSCSI data path (all, tcp/3260) takes the same way. Not carried, on purpose: the `.1.225` fallback that `backend.yaml` documents. Using it means changing `storageAddress`, and that change adds its own rules: all -> `.1.225` tcp/3260 (iscsid runs on the node) and CP -> `.1.225` for the API |
+| F5 | CP | the NAS HTTP API on the storage fabric, `10.55.0.254`, through the node's own hypervisor (`ansible/roles/storage_router`) | tcp/8080 | trident-controller, `kubernetes/apps/qnap-storage/backend.yaml:5-12`. `storageAddress` and `port` are in `kubernetes/apps/qnap-storage/backend-secret.sops.yaml`; the port was read on 2027-01-01 from the controller's session log (`Host=10.55.0.254 Port=8080`). The iSCSI data path (all, tcp/3260) takes the same way; `relay-worker-1` has none (see the N rows). Not carried, on purpose: the `.1.225` fallback that `backend.yaml` documents. Using it means changing `storageAddress`, and that change adds its own rules: all -> `.1.225` tcp/3260 (iscsid runs on the node) and CP -> `.1.225` for the API |
 | F6 | AG, CP | model servers `.0.26` (`.2.26` after C2, cloud-llm-3), `.0.27` (`.2.27` after C2, cloud-exec-1), `.0.28` (`.2.28` after C2, cloud-exec-2) | tcp/8080 to `.2.26` and `.2.27`, tcp/18020 to `.2.28`, and no other port: the Home rule's 8081, 11434, 1234 and 8000 are not carried | the router's egress, `kubernetes/apps/apps/llm-router/router.yaml:543-551` (the Home rule, `:526-535`, and the discovery list, `:349-350`, still name the Home side; the list moves at the next router roll, `:536-542`); `kubernetes/apps/apps/ai/litellm.yaml:357,371,400,465,471`; `kubernetes/apps/apps/ai/litellm-local.yaml:68,83`; gatus `kubernetes/apps/apps/gatus/configmap.yaml:149,326` |
 | F7 | CP | model servers `.0.26` (`.2.26` after C2) and `.0.27` (`.2.27` after C2); not `.2.28` | tcp/9100 | Prometheus, `kubernetes/apps/infrastructure/monitoring/cloud-vllm-lxc.yaml:45-46` |
 | F8 | CP | Proxmox hosts `.0.2` (`.2.2` after S4), `.0.3` (`.2.3` after S2), `.0.4` (`.2.4` after S3): all three | tcp/9100 | Prometheus, `kubernetes/apps/infrastructure/monitoring/proxmox-node.yaml:27-29` |
@@ -572,11 +573,42 @@ sets a toleration, and none of their live pods had one on 2027-01-01. So F10 and
 | F15 | CP | dev-workers `.0.8`-`.0.11` (`.3.8`-`.3.11`), CI runners `.0.14`-`.0.19` and `.0.31` (`.3.14`-`.3.19` and `.3.31`), reviewers `.0.24` / `.0.25` (`.3.24` / `.3.25`), all after C1 | tcp/9100 | Prometheus: `kubernetes/apps/infrastructure/monitoring/dev-workers-node.yaml:26-29`, `kubernetes/apps/infrastructure/monitoring/ci-runners-node.yaml:39-43,54,67`, `kubernetes/apps/infrastructure/monitoring/reviewers-node.yaml:27-28` |
 | F16 | CP | reviewers `.0.24` / `.0.25` (`.3.24` / `.3.25` after C1) | tcp/12345 | Prometheus (alloy), `kubernetes/apps/infrastructure/monitoring/reviewers-node.yaml:58-59` |
 | F17 | CP | reviewers `.0.24` / `.0.25` (`.3.24` / `.3.25` after C1) | tcp/8477 | Gitea's org webhooks; Gitea's outbound host list is `kubernetes/apps/apps/gitea/gitea.yaml:250-255` (`ALLOWED_HOST_LIST`) |
-| F18 | CP | ci-runner-1 `.0.14` (`.3.14` after C1) | tcp/22 | the dsh conductor's validation host, `kubernetes/apps/apps/dsh/conductor.runtime.json:27` (it names `192.168.0.14`) |
+| F18 | CP | ci-runner-1 `.0.14` (`.3.14` after C1); the conductor still dials `192.168.0.14` | tcp/22 | the dsh conductor's validation host, `kubernetes/apps/apps/dsh/conductor.runtime.json:27` (`"host":"192.168.0.14"`), generated into a ConfigMap by `kubernetes/apps/apps/dsh/kustomization.yaml:37` and read through `DSH_TEAM_CONDUCTOR_CONFIG`, `kubernetes/apps/apps/dsh/deployment.yaml:594`. The live address is `192.168.0.14`: the running ConfigMap (`dsh-conductor-release-f4k9545g56`) names it. That Home address is free since 2026-12-31 (`docs/network-plan.md:87`) and did not answer on 2027-01-01; ci-runner-1 is `192.168.3.14` (`kubernetes/apps/infrastructure/monitoring/ci-runners-node.yaml:39`). No final rule carries F18, and deleting T1 changes nothing for it: dsh is retired (owner decision of 2026-12-26, `docs/runbooks/dsh.md:671`), its validator image pin left ci-runner-1 in C1 (`docs/runbooks/dsh.md:667-678`), and the conductor's config goes with the retirement (`docs/runbooks/dev-workers.md:256-258`) |
 | F19 | CP | cloud CI runners on Lab (`192.168.3.x`, since C1) | tcp/9100 | Prometheus, `kubernetes/apps/infrastructure/monitoring/ci-runners-cloud.yaml:43-44,47-49,79-83,115-121` (the C1 copies, T3) |
 
 The first read's F20, the tunnel's route to the Home /24, went away with the Tailscale subnet router on 2026-12-31
 (#3004).
+
+`relay-worker-1` and the `Infra` nodes. `relay-worker-1` stays on Home (`.0.52`). It is VM 4304 on ai-node3 (`.2.4`
+since S3), on the untagged bridge (`ipconfig0 ip=192.168.0.52/24`). It has been stopped since the C2 power change
+of 2026-12-30 (15:54Z; the fields are `kubernetes/infra/agent-nodes/relay-workers.tf:21-27`, and `onboot` is 0),
+and it is not in the node list, so today no rule carries any flow of it. When it runs, it exchanges N1 to N8 with
+the `Infra` nodes (the CPs `.2.41`-`.2.43`, the agent nodes `.2.47`-`.2.49`), each in the direction given, and the
+final rules carry them; T1 covers the ones that start on an `Infra` node. Cilium runs in tunnel mode:
+`kubernetes/infra/bootstrap/cilium-values.yaml` sets no `routingMode` or `tunnelProtocol`, and the live
+`kube-system/cilium-config` reads `routing-mode: tunnel`, `tunnel-protocol: vxlan` and no `tunnel-port`, so VXLAN
+on Cilium's default port. Prometheus, hubble-relay and metrics-server are pods (all three on cp3 on 2027-01-01):
+the source of N3 to N6 is whichever `Infra` node runs them. Each port below was seen listening on agent-node-1 or
+cp1 (`talosctl netstat`, 2027-01-01).
+
+Its storage path needs no row. No pod that the pool takes mounts a PVC (the relay agent and egress-proxy
+Deployments and the canary pods, read on 2027-01-01), so the node attaches no Trident volume and opens no iSCSI
+session. The trident-controller sets no toleration and cannot run there, so there is no tcp/8080 from it either.
+The storage DaemonSets that tolerate every taint (`trident-node-linux`, `csi-nfs-node`) run there and mount only
+what a pod there uses. The node's route to `10.55.0.254/32` goes through its hypervisor
+(`kubernetes/infra/agent-nodes/machine-config/relay-worker.yaml.tftpl:23-24`, `host_ip`), and since S3 ai-node3 has
+only its `Infra` address: a volume on this node would change that route first, not a zone rule.
+
+| # | From | To | Port | Set where |
+| --- | --- | --- | --- | --- |
+| N1 | the `Infra` nodes and `.0.52`, both ways | each other | udp/8472 | the VXLAN overlay, which carries every packet between a pod on `.0.52` and a pod on another node: Cilium's default port for `tunnel-protocol: vxlan` (the live `cilium-config`; `cilium-values.yaml` sets no tunnel option) |
+| N2 | the `Infra` nodes and `.0.52`, both ways | each other | tcp/4240, ICMP echo | Cilium's node health checks: the live `enable-health-checking: true` and `health-check-icmp-failure-threshold: 3`; 4240 is Cilium's default |
+| N3 | `Infra` nodes (hubble-relay) | `.0.52` | tcp/4244 | the Hubble peer: the live `hubble-listen-address: :4244`; hubble-relay is turned on in `kubernetes/infra/bootstrap/cilium-values.yaml:64-65` |
+| N4 | `Infra` nodes (Prometheus) | `.0.52` | tcp/9965 | Hubble's metrics, `kubernetes/infra/bootstrap/cilium-values.yaml:58-63` (the live `hubble-metrics-server: :9965`), scraped by `kubernetes/apps/infrastructure/monitoring/hubble-metrics-servicemonitor.yaml:1,19` |
+| N5 | `Infra` nodes (Prometheus) | `.0.52` | tcp/9100 | node-exporter, the DaemonSet of `kubernetes/apps/infrastructure/monitoring/kube-prometheus-stack.yaml` at the chart's port (live: 9100, and it tolerates every `NoSchedule` taint) |
+| N6 | the CPs (the API server: logs, exec, port-forward); `Infra` nodes (Prometheus, metrics-server) | `.0.52` | tcp/10250 | the kubelet, at its default port: the chart's ServiceMonitor `kube-prometheus-stack-kubelet`, and `kubernetes/apps/infrastructure/monitoring/metrics-server.yaml` |
+| N7 | `.0.52` | the API VIP `.2.40` and the CPs `.2.41`-`.2.43` | tcp/6443 | the kubelet and Cilium through KubePrism on `localhost:7445` (`kubernetes/infra/bootstrap/cilium-values.yaml:39-40`), which balances over the CPs and the cluster endpoint `https://${var.cluster_vip}:6443` (`kubernetes/infra/agent-nodes/talos.tf:21`; `cluster_vip` is `192.168.2.40`, `kubernetes/infra/agent-nodes/variables.tf:113-118`); the node's pods through the `kubernetes` Service, whose endpoints are the CPs (live) |
+| N8 | `.0.52` | the CPs `.2.41`-`.2.43` (by their addresses or the VIP `.2.40`) | tcp/50001 | trustd, which signs the worker's certificates when it boots: Talos's own port, set nowhere in the repo |
 
 The other direction: Home and Lab clients to the nodes, and to the registry (R6). The final rules must also carry
 these. A client on `Infra`, such as dev-operator, reaches the same targets inside its own network.
