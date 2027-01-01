@@ -4,9 +4,10 @@ The VM-per-agent provider (relay issue 1051), gate R2. **Everything here ships o
 ([The switches](#the-switches)); `python3 scripts/relay_agent_runtime.py check` says what is on. It needs a hub release that knows
 VM sites: see [Which Relay release](#which-relay-release).
 
-**The programs and the checks that this page names come with the next requests**, `scripts/relay_agent_runtime.py` and
-`scripts/relay_agent_chart_contract.py` among them. Until then, and while no VM site is on, a release of the hub goes as
-[relay.md](relay.md) says.
+**Two programs that this page names come with the next request**: `scripts/relay_agent_chart_contract.py`, and
+`scripts/relay_agent_relay_release.py` with its workflow, which opens the pull request `relay-agent/relay-release`. Until then, and
+while no VM site is on, a release of the hub goes as [relay.md](relay.md) says, and
+[a person moves the pin](relay-agent-vm-image.md#the-relay-release) of the Relay release.
 
 One fleet agent runs in one Proxmox VM. For that, two programs run in the cluster:
 
@@ -407,12 +408,12 @@ will not destroy its VM. It ends with its lease, and its disk stays until a pers
 
 ### A release that changes the agent's pod
 
-The guards admit the agent's pod in one form: its container, its arguments and where it mounts what, as the Relay release of this commit has
-them (`AGENT` in `scripts/relay_agent_guards.py`). A new form arrives with its merge, and the agent that runs keeps the old one until the site is
+The guards admit the agent's pod in one form: its container, its arguments, what its volumes show and where it mounts them, as the Relay release
+of this commit has them (`AGENT` in `scripts/relay_agent_guards.py`). A new form arrives with its merge, and the agent that runs keeps the old one until the site is
 paired anew. If its pod had to be replaced in between, the guards would refuse it, and its VM would stay. So `check` refuses another form
-while a site is approved. The record of the approval holds the container, the arguments and the mounts. A change of anything else that the rule
-in `kubernetes/apps/relay-agent-guards/vm-agent.yaml` says of that pod, such as the name of a Secret, needs the same way while a site is approved,
-and `check` does not see it. The order is then:
+while a site is approved. The record of the approval holds the container, the arguments, the mounts and the volumes. A change of anything else
+that the rule in `kubernetes/apps/relay-agent-guards/vm-agent.yaml` says of that pod needs the same way while a site is approved, and `check`
+does not see it. The order is then:
 
 1. [Going back](#going-back), rows 4 and 3: the old VM is gone, and the approval is taken out.
 2. The pull requests of the release: the hub's, and then what agents run from. The site's key is another one by that, because its runtime is.
@@ -497,7 +498,7 @@ If the hub still does not start after this change, the reason is not on this pag
 
 ## At each Relay release
 
-**Not yet:** the programs and the checks of this section come with the next requests. Until then, and while no VM site is on, a
+**Not yet:** the program of this section comes with the next request. Until then, and while no VM site is on, a
 release of the hub goes as [relay.md](relay.md) says, without this step.
 
 The live hub is not the chart, so the two could drift. `scripts/relay-agent-chart-contract.json` holds a digest for each part of what the

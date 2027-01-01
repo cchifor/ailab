@@ -53,6 +53,7 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import relay_agent_forge as forge_api  # noqa: E402
+import relay_agent_guest_units as guest_units  # noqa: E402
 import relay_agent_pairing_collector as collector  # noqa: E402
 import relay_agent_report as report_api  # noqa: E402
 
@@ -226,8 +227,7 @@ def as_built(root, run=subprocess.run):
     in them, whatever its place in the list, and what the kustomization above the overlay does to them."""
     try:
         (image,) = re.findall(r'^KUSTOMIZE_IMAGE="(\S+@sha256:[0-9a-f]{64})"$', (root / KUSTOMIZE).read_text(encoding="utf-8"), re.M)
-        done = run([*contained(), "--volume", f"{root}:/repo:ro", "--workdir", "/repo", image, "build", HUB_BUILT],
-                   capture_output=True, text=True, timeout=600, check=False)
+        done = guest_units.contained([*contained(), "--volume", f"{root}:/repo:ro", "--workdir", "/repo", image, "build", HUB_BUILT], 600, run)
         objects = [d for d in yaml.safe_load_all(done.stdout or "") if d]
     except (OSError, ValueError, subprocess.TimeoutExpired, yaml.YAMLError) as error:
         raise Problem(f"{HUB_BUILT} was not built: {type(error).__name__}") from None
@@ -284,7 +284,7 @@ def run_program(root, directory, *args, run=subprocess.run):
     image, issuer = hub(root)
     command = [*contained(), "--volume", f"{directory}:/work", "--workdir", "/app", image, "node", PROGRAM, *args, issuer]
     try:
-        done = run(command, capture_output=True, text=True, timeout=600, check=False)
+        done = guest_units.contained(command, 600, run)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise Problem(f"the hub's program did not run: {type(error).__name__}") from None
     lines = [line for line in (done.stdout or "").splitlines() if line.startswith("{")]

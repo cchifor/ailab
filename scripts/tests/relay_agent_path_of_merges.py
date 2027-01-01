@@ -40,6 +40,7 @@ import argparse
 import concurrent.futures
 import datetime
 import fnmatch
+import hashlib
 import importlib
 import os
 import pathlib
@@ -61,6 +62,7 @@ import relay_agent_forge_key as forge_key  # noqa: E402
 import relay_agent_guest_units as guest_units  # noqa: E402
 import relay_agent_host_facts as host_facts  # noqa: E402
 import relay_agent_plan_review as review  # noqa: E402
+import relay_agent_runtime as runtime  # noqa: E402
 import relay_agent_site as site  # noqa: E402
 import relay_agent_unset as unset  # noqa: E402
 import relay_guest_release as made  # noqa: E402
@@ -107,6 +109,18 @@ def command(where, *args, env=None):
     return done.stdout.strip()
 
 
+def with_its_agent(artifact):
+    """What `images` and `part` find of the release whose guest artifact is in that directory: its VM agent, the installer, and what the
+    installer says of a VM site."""
+    release = guest_units.Artifact(artifact)
+    images = {name: "sha256:" + digit * 64 for name, digit in zip(guest_units.AGENT_IMAGES, "ab")}
+    agent = guest_units.reference(guest_units.AGENT_IMAGES[0], images[guest_units.AGENT_IMAGES[0]])
+    part = made.part(release.version, release.commit, agent, guest_units.turn_driver(release),
+                     hashlib.sha256(release.commit.encode()).hexdigest())  # as in reality, every release has a runtime of its own
+    for name, said in ((guest_units.IMAGES, images), (guest_units.PART, part)):
+        (artifact / name).write_text(runtime.pretty(said), encoding="utf-8")
+
+
 class Estate:
     """The repository's main in a scratch directory. A merge is a commit, and origin/main moves with it."""
 
@@ -151,6 +165,7 @@ class Estate:
     def merge(self, title):
         """The pull request is merged, with what CI rendered into it. False when it changed nothing."""
         self.tool("relay_agent_site", "render")
+        self.tool("relay_agent_runtime", "render")
         self.git("add", "--all")
         if not self.git("status", "--porcelain"):
             return False
@@ -165,9 +180,13 @@ class Estate:
 
     def suspend(self, name, value):
         self.put(FLUX.format(name), r"(?m)^  suspend: (?P<v>true|false)$", value)
-        if name == "relay-agent-release":  # the workflow that asks it every quarter of an hour has its schedule while it is on
-            text, mark = self.read(PLAN_REVIEW), "" if value == "false" else "# "
-            self.write(PLAN_REVIEW, re.sub(r"(?m)^  (?:# )?(schedule:|  - cron: )", rf"  {mark}\1", text))
+        looking = {"relay-agent-release": PLAN_REVIEW, "relay-agent-pairing": runtime.LOOKING["pairing"]}.get(name)
+        if looking:
+            self.looks(looking, value == "false")
+
+    def looks(self, workflow, on):
+        """The workflow that asks a unit, or for what a switch needs, has its schedule while that is on."""
+        self.write(workflow, runtime.schedule(self.read(workflow), on))
 
     def proof(self, pin, approval_):
         """The pin and the approval of the applier's no-op proof."""
@@ -194,6 +213,9 @@ class Estate:
         digest = made.write(artifact, made.make(**({"commit": self.relay()} if probe else {}))) if pinned else "null"
         self.put(guest_units.INPUTS, r"(?m)^  relay_artifact: (?P<v>\S+)$", digest)
         self.tool("relay_agent_guest_units", "render", *(("--artifact", artifact) if pinned else ()))
+        if pinned:
+            with_its_agent(artifact)
+        self.tool("relay_agent_runtime", "guest", *(("--artifact", artifact) if pinned else ()))
         if pinned and probe:
             self.tool(PROBE_TOOL, "render", "--relay", self.elsewhere / "relay")
 
@@ -279,8 +301,11 @@ def conditions_open(estate):
 def begin(estate):
     """Nothing is switched on, whatever main has reached by now. The lock files that CI writes are there."""
     unset.applier(estate.root)
+    unset.vm_site(estate.root)
     for name in (*APPLIER, *GUARDED, "relay-agent-release", "relay-agent-jobs"):
         estate.suspend(name, "true")
+    for workflow in runtime.LOOKING.values():
+        estate.looks(workflow, False)
     estate.proof("0" * 40, "")
     for section, key, value in (("state_encryption", "may_generate", "true"), ("bootstrap_login", "open_until", "closed"),
                                 ("template", "protection", "true"),

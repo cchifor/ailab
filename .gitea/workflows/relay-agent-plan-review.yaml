@@ -23,6 +23,8 @@
 # AND THE PUBLIC KEY OF THE FORGE'S OWN MERGES, which the forge serves to this job's token (relay_agent_source.py): the units
 # of the cluster read main only with that signature. It is needed first of all, before the cluster can report anything.
 #
+# AND THE VM IMAGE that the cluster built, with the VM agent and its installer of the same Relay release: what agents run from.
+#
 # AN APPROVAL PULL REQUEST CARRIES THE LABEL `no-automerge`, which the review bots never pass: a person merges it.
 #
 # THE CHECKS main REQUIRES do not start by this job's token, and this job posts none of their names. The merge tool starts
@@ -51,6 +53,8 @@ on:
       - "kubernetes/apps/clusters/ai/relay-agent-iac*.yaml"
       - "docs/keys/relay-agent-host-release.pub"
       - "kubernetes/apps/relay-agent-source/forge.asc"
+      # what holds the VM image back: the hub's release, above all
+      - "kubernetes/apps/apps/relay/relay.yaml"
       - "scripts/relay_agent_plan_review.py"
       - ".gitea/workflows/relay-agent-plan-review.yaml"
 

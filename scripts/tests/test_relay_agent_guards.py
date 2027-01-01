@@ -33,6 +33,7 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -326,6 +327,17 @@ class TheAgent(Policies):
     def test_the_known_containers_are_the_manifests_own(self):
         self.assertEqual(guards.agent_text(read), read(guards.AGENT_GUARDS), "run `python3 scripts/relay_agent_site.py render`")
 
+    def test_a_generated_name_has_the_end_that_kustomize_writes(self):
+        """In a projected volume too, and in no other letters."""
+        alone = "          configMap:\n            name: relay-vm-agent-recovery-scripts\n            defaultMode: 365 # 0555\n"
+        job, form = guards.AGENT_JOBS[1], "relay-vm-agent-recovery-scripts-[2456789bcdfghkmt]{10}"
+        projected = read(job).replace(alone, "          projected: { sources: [{ configMap: { name: relay-vm-agent-recovery-scripts } }] }\n")
+        self.assertNotEqual(projected, read(job))
+        for text in (read(job), projected):
+            made = guards.objects(lambda rel, text=text: text if rel == job else read(rel), [job])[-1]
+            self.assertIn(f"scripts configMap {form}", guards.volumes(guards.pod_of(made)))
+        self.assertIsNone(re.fullmatch(form, "relay-vm-agent-recovery-scripts-0123456789"))
+
     def test_the_agents_unit_is_off_while_one_of_its_rules_only_warns(self):
         warn = sorted(spec["policyName"] for spec in self.bindings if "Deny" not in spec["validationActions"])
         if warn:
@@ -376,6 +388,36 @@ class TheAgent(Policies):
                     if {"create", "patch", "update"} & set(rule["verbs"]):
                         for group in rule["apiGroups"]:
                             self.assertLessEqual({(group, r) for r in rule["resources"]}, asked, doc["metadata"])
+
+    def test_the_names_are_those_of_the_site_input(self):
+        import relay_agent_runtime as runtime  # it reads this module
+        named = self.words(self.rules)
+        self.assertLessEqual(set(runtime.REFERENCES.values()), named)
+        given = runtime.example(REPO)["fleetBinding"]
+        client = given["hubClientCertificate"]["objectName"]
+        self.assertLessEqual({client, given["origin"].split("/")[2].split(":")[0]}, named)
+        self.assertNotIn(client + "-client", named, "the hub's certificate comes with its component, and not from the installer")
+        self.assertEqual(guards.AGENT["namespace"], runtime.manifests(REPO)["agent_namespace"])
+        # The Proxmox token is written by External Secrets, and it is mounted in the agent's own pod.
+        self.assertEqual(self.rules.count(runtime.REFERENCES["proxmoxTokenSecret"]), 2)
+
+    def test_the_agents_ways_are_those_of_the_installers_input(self):
+        """What the installer makes the agent's network policies of is what the guard admits. What the API server makes of the rules: the
+        measurement."""
+        import relay_agent_runtime as runtime
+        given = runtime.example(REPO)
+        network, ways = given["network"], guards.ways_out(read)
+        for name, peer, ports in (("egress-kubernetes-api", "kubernetesApi", network["kubernetesApi"]["ports"]),
+                                  *((f"egress-{name}", name, [urllib.parse.urlsplit(given[name]["origin"]).port or 443]) for name in ("hub", "proxmox"))):
+            self.assertEqual(ways[f"relay-vm-agent-{name}"], [{"to": [{"ipBlock": {"cidr": cidr}} for cidr in network[peer]["cidrs"]],
+                                                               "ports": [{"protocol": "TCP", "port": port} for port in ports]}], name)
+        (peer,) = ways["relay-vm-agent-egress-dns"][0]["to"]
+        self.assertEqual((peer["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"], peer["podSelector"]["matchLabels"]),
+                         (network["dns"]["namespace"], network["dns"]["podLabels"]))
+        held = [v["expression"] for v in self.policies["agent"]["validations"] if "object.spec.egress" in v["expression"] or "object.spec.ingress" in v["expression"]]
+        self.assertEqual(len(held), 2)
+        self.assertIn(f"{{'kubernetes.io/metadata.name': '{network['hubIngress']['namespace']}'}}", held[1])
+        self.assertNotIn("variables.same", " ".join(held), "an update is asked about as a whole")
 
     def test_the_root_ca_comes_from_its_controller_alone(self):
         rule = " ".join(self.policies["agent"]["validations"][0]["expression"].split())

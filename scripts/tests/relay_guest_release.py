@@ -10,14 +10,20 @@ image must add (NEEDS) is the whole list that a release of commit 4712278c8 publ
 VM_GUEST_IMAGE_PROVIDES of scripts/build-vm-guest-template.mjs less what the artifact brings, and the site's content of
 scripts/build-vm-guest-artifact.ts. They stand here and are not taken from the image role, so that a test shows whether the ROLE follows them. Nothing here is a program that does
 something: a boot of the real chain needs a real release.
+
+`owner` and `policy` are a made-up owner of a VM site and what that one signs. The signature is a real one, by a key that is made for
+the run: none stands here.
 """
+import functools
 import hashlib
 import io
 import json
 import pathlib
 import re
+import subprocess
 import sys
 import tarfile
+import tempfile
 
 VERSION, COMMIT = "v1.2.3", "a1" * 20
 UNITS = "/usr/lib/systemd/system/"
@@ -178,6 +184,42 @@ def write(directory, parts):
     for name, data in zip(("manifest.json", "config.json", "rootfs.tar"), parts):
         (directory / name).write_bytes(data)
     return digest(parts[0])
+
+
+def part(version, commit, agent, driver, runtime="9" * 64, managed=1):
+    """What the installer of a release prints of a VM site. The manifest has only the members that something here reads."""
+    number = version.removeprefix("v")
+    return {"version": 1, "kind": "vm", "hubRelease": number, "minAgent": "0.1.0",
+            "agentImage": {"ref": agent, "release": {"version": version, "commit": commit}}, "runtimeDigest": runtime,
+            "runtime": {"manifest": {"version": number, "sourceCommit": commit, "supervisorConfig": {"terminal": {"harness": "pi", "managedPi": managed}}}},
+            "turnDriver": {"contract": "relay.turn-driver/v1", "digest": driver},
+            "template": {"instructionsDigest": "5" * 64, "harness": {"adapter": "pi", "adapterDigest": "6" * 64, "executableDigest": "7" * 64}}}
+
+
+def openssl(*args, data=None):
+    return subprocess.run(["openssl", *args], input=data, capture_output=True, check=True, timeout=60).stdout
+
+
+@functools.cache
+def keys(number):
+    private = openssl("genpkey", "-algorithm", "ed25519")
+    return private, openssl("pkey", "-pubout", data=private).decode("ascii")
+
+
+def owner(number=1):
+    """(the private key, the public one as policy-public-key.pub has it) of a made-up owner, another one for each NUMBER."""
+    return keys(number)  # `cache` takes a call without the number for another one than a call with it
+
+
+def policy(epoch=4, by=1, **more):
+    """policy.json as that owner signs it: Relay's form, and only the members that something here reads."""
+    said = {"schema": "relay.standard-fleets/v1", "epoch": epoch, **more}
+    with tempfile.TemporaryDirectory() as work:
+        key, text = pathlib.Path(work, "key"), pathlib.Path(work, "text")
+        key.write_bytes(owner(by)[0])
+        text.write_bytes(b"relay.standard-fleets/v1\0" + json.dumps(said, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        signature = openssl("pkeyutl", "-sign", "-inkey", str(key), "-rawin", "-in", str(text))
+    return json.dumps({"policy": said, "signature": signature.hex()}, indent=2) + "\n"
 
 
 if __name__ == "__main__":

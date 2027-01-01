@@ -611,6 +611,18 @@ class Check(Clone):
             row, = json.loads(template.replace(pairing.STAND_IN, subject))["approvals"]
             self.assertEqual(row["approvedBy"].rpartition("|")[2], subject)
 
+    def test_the_hubs_program_does_not_outlive_its_time(self):
+        ran = []
+
+        def run(command, **more):
+            ran.append((command, more["timeout"]))
+            if command[1] == "run":
+                raise subprocess.TimeoutExpired(command, more["timeout"])
+        with self.assertRaisesRegex(pairing.Problem, "did not run: TimeoutExpired"):
+            pairing.run_program(self.root, self.root, "check", "/work/approvals.json", run=run)
+        (started, limit), (removed, _) = ran
+        self.assertEqual((limit, removed), (600, ["docker", "rm", "--force", started[started.index("--name") + 1]]))
+
     def test_the_hubs_own_reader_is_asked_when_it_is_on(self):
         self.assertEqual((self.check()[0], self.ran), (0, []), "offline without the option")
         self.assertEqual(self.check("--with-the-hub")[0], 0)

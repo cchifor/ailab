@@ -180,7 +180,7 @@ class Workflows(unittest.TestCase):
         render writes the file it writes in reality, once."""
         job = self.doc["relay-agent-site-render"]["jobs"]["relay-agent-site-render"]
         inputs, table = "ansible/relay-agent-vm-image-inputs.yml", "ansible/roles/relay_agent_outer_filter/files/generated/table.nft"
-        values = "kubernetes/apps/relay-agent-iac/site/site-values.yaml"
+        values, vm_site = "kubernetes/apps/relay-agent-iac/site/site-values.yaml", "kubernetes/components/relay-vm-sites/site.json"
         modules = job["env"]["MODULES"].split()
         locks = {f"{module}/.terraform.lock.hcl" for module in modules}
         python = f"""#!/bin/sh
@@ -194,17 +194,20 @@ case "$1 $2" in
   "scripts/relay_agent_site.py check") grep -q new {values} ;;
   "scripts/relay_agent_site.py render") echo new >{values} ;;
   "scripts/relay_agent_site.py files") echo {values} ;;
+  "scripts/relay_agent_runtime.py check") grep -q new {vm_site} ;;
+  "scripts/relay_agent_runtime.py render") echo new >{vm_site} ;;
+  "scripts/relay_agent_runtime.py files") echo {vm_site} ;;
 esac
 """
         tofu = """#!/bin/sh
 echo "tofu $*" >>"$CALLS"
 case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.terraform.lock.hcl"; mkdir -p "${1#-chdir=}/.terraform" ;; esac
 """
-        everything = {*locks, inputs, table, values}
+        everything = {*locks, inputs, table, values, vm_site}
         page = (ROOT / "docs/runbooks/relay-agent-automation.md").read_text(encoding="utf-8")
         (command,) = re.findall(r"(?m)^sed -nE .* job\.log \| git apply --index$", page)
         # what the pull request changes -> what the patch holds
-        for change, wanted in (([f"{modules[0]}/main.tf", inputs], everything), (["inventory/hosts.yml"], {table, values})):
+        for change, wanted in (([f"{modules[0]}/main.tf", inputs], everything), (["inventory/hosts.yml"], {table, values, vm_site})):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
                 tmp = Path(tmp)
 
@@ -222,7 +225,7 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
                     (tmp / directory).mkdir()
                 git("init", "-q", "--bare", "-b", "main", at="origin")
                 git("init", "-q", "-b", "main")
-                for rel in (*(f"{module}/main.tf" for module in modules), inputs, values, "inventory/hosts.yml"):
+                for rel in (*(f"{module}/main.tf" for module in modules), inputs, values, vm_site, "inventory/hosts.yml"):
                     write(rel, "old\n")
                 git("add", "-A")
                 git("commit", "-q", "-m", "main")
@@ -260,7 +263,8 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
                 calls = (tmp / "calls").read_text(encoding="utf-8")
                 self.assertEqual("tofu " in calls, wanted == everything, calls)
                 if inputs in change:
-                    order = [calls.index(f"guest_units.py {verb}") for verb in ("fetch", "signature", "check", "render", "show")]
+                    order = [calls.index(f"guest_units.py {verb}") for verb in
+                             ("fetch", "signature", "images", "part", "running", "check", "render", "show")]
                     self.assertEqual(order, sorted(order), "the signature is judged before anything is written")
                     self.assertIn("-m unittest scripts.tests.test_relay_agent_vm_image", calls)
                 self.assertEqual(list((tmp / "tmp").iterdir()), [], "nothing of the release stays behind")
@@ -280,17 +284,21 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
         import fnmatch
         import sys
         sys.path.insert(0, str(ROOT / "scripts"))
+        import relay_agent_runtime as runtime
         import relay_agent_site as site
         paths = self.triggers("relay-agent-site-render")["push"]["paths"]
         import relay_agent_guest_units as guest_units
         self.assertEqual(self.doc["relay-agent-site-render"]["jobs"]["relay-agent-site-render"]["env"]["RELEASE_INPUTS"].split(), [
             guest_units.INPUTS, guest_units.JOBS, guest_units.ROLE_VARS, guest_units.ROLE_DEFAULTS,
-            "scripts/relay_agent_guest_units.py", guest_units.SIGNER, *guest_units.PUBLIC_KEYS])
+            "scripts/relay_agent_guest_units.py", guest_units.SIGNER, *guest_units.PUBLIC_KEYS, runtime.GUEST_RELEASE, runtime.RELEASE,
+            guest_units.PAIR, "scripts/relay_agent_runtime.py"])
+        self.assertEqual(guest_units.RUNNING, runtime.RELEASE)
         self.assertIn('GENERATED = ROLE / "files/generated"', (ROOT / "scripts/relay_agent_outer_filter.py").read_text(encoding="utf-8"))
         for rel in (*site.SOURCES, site.HOST_VARS.format(node="ai-node3"), *site.GENERATED, "kubernetes/infra/relay-agent-pool/main.tf",
                     guest_units.INPUTS, guest_units.ROLE_VARS, guest_units.ROLE_DEFAULTS, "scripts/relay_agent_guest_units.py",
                     guest_units.SIGNER, *guest_units.PUBLIC_KEYS, "scripts/relay_agent_outer_filter.py",
-                    "ansible/roles/relay_agent_outer_filter/files/generated/rule-sets.md"):
+                    "ansible/roles/relay_agent_outer_filter/files/generated/rule-sets.md",
+                    *runtime.SOURCES, *runtime.RENDERED, "scripts/relay_agent_runtime.py"):
             self.assertTrue(any(fnmatch.fnmatch(rel, pattern) for pattern in paths), rel)
         # What main's job may push is what the generator says it writes.
         done = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/relay_agent_site.py"), "files"], capture_output=True, text=True, timeout=60)
@@ -387,16 +395,20 @@ case "$2 $3" in " "*) exit 0 ;; esac
 case "$1 $2" in
   "scripts/relay_agent_site.py check") if [ -e "$TMPDIR/rendered" ]; then exit 0; fi; exit "$WANT_SITE" ;;
   "scripts/relay_agent_site.py render") : >"$TMPDIR/rendered"
-    case "$STALE" in "" | "no list" | "empty list") ;; missing) echo new >missing ;; *) echo new >generated ;; esac
+    case "$STALE" in "" | "no list" | "empty list" | "the VM site" | "no list of the VM site" | "empty list of the VM site") ;;
+      missing) echo new >missing ;; *) echo new >generated ;; esac
     [ "$STALE" != another ] || echo new >reviewed ;;
   "scripts/relay_agent_site.py files") case "$STALE" in unnamed | "no list") exit 1 ;; "empty list") exit 0 ;; esac; echo generated; echo missing ;;
+  "scripts/relay_agent_runtime.py check") if [ -e "$TMPDIR/runtime" ]; then exit 0; fi; exit "$WANT_RUNTIME" ;;
+  "scripts/relay_agent_runtime.py render") : >"$TMPDIR/runtime"; [ "$STALE" != "the VM site" ] || echo new >site-input ;;
+  "scripts/relay_agent_runtime.py files") case "$STALE" in "no list of the VM site") exit 1 ;; "empty list of the VM site") exit 0 ;; esac; echo site-input ;;
   "scripts/relay_agent_approval.py check") exit "$WANT_APPROVAL" ;;
   "scripts/relay_agent_forge.py propose" | "scripts/relay_agent_forge.py withdraw") cat >"$TMPDIR/token" ;;
 esac
 """
         render, main = "relay-agent-site-render", "relay-agent-site-values"
-        # job, pin or file stale, `check` before the render, `approval check` -> exit, what happens
-        for job, stale, site, approval, code, wanted in (
+        # job, pin or file stale, the site's `check` before the render, `approval check` -> exit, what happens; the VM site's `check`
+        for job, stale, site, approval, code, wanted, runtime in (*((*row, 0) for row in (
                 (main, "", 0, 0, 0, "withdraw"), (main, "1", 0, 0, 0, "propose"), (main, "1", 1, 0, 1, "propose"),
                 # A standing approval holds the pin: a pull request that would move it is open since before, and is closed.
                 (main, "1", 0, 1, 0, "withdraw"), (main, "1", 1, 1, 1, "withdraw"),
@@ -404,11 +416,15 @@ esac
                 (main, "another", 0, 0, 1, None),
                 # The generator does not name its own files, whether one of them is stale or none: that is a fault, and no "main is current".
                 (main, "unnamed", 0, 0, 1, None), (render, "unnamed", 1, 0, 1, None),
-                *((job, stale, 0, 0, 1, None) for job in (main, render) for stale in ("no list", "empty list")),
+                *((job, stale, 0, 0, 1, None) for job in (main, render) for stale in (
+                    "no list", "empty list", "no list of the VM site", "empty list of the VM site")),
                 # A file of the generator that the commit does not have: git shows it as untracked, and not as a difference.
                 (main, "missing", 1, 0, 1, "propose"), (render, "missing", 1, 0, 1, "patch"),
-                (render, "", 0, 0, 0, None), (render, "", 1, 0, 1, None), (render, "1", 1, 0, 1, "patch"), (render, "1", 1, 1, 1, None)):
-            with self.subTest(job=job, stale=stale, site=site, approval=approval), tempfile.TemporaryDirectory() as tmp:
+                (render, "", 0, 0, 0, None), (render, "", 1, 0, 1, None), (render, "1", 1, 0, 1, "patch"), (render, "1", 1, 1, 1, None))),
+                # The input of the VM site has a generator and a check of its own.
+                (main, "the VM site", 0, 0, 1, "propose", 1), (render, "the VM site", 0, 0, 1, "patch", 1),
+                (main, "", 0, 0, 1, "withdraw", 1), (render, "", 0, 0, 1, None, 1)):
+            with self.subTest(job=job, stale=stale, site=site, approval=approval, runtime=runtime), tempfile.TemporaryDirectory() as tmp:
                 tmp, script = Path(tmp), jobs[job]["steps"][-1]["run"]
 
                 def git(*args, at="work"):
@@ -421,7 +437,7 @@ esac
                     (tmp / directory).mkdir()
                 git("init", "-q", "--bare", at="origin")
                 git("init", "-q", "-b", "main")
-                for file in ("generated", "reviewed"):
+                for file in ("generated", "site-input", "reviewed"):
                     (tmp / "work" / file).write_text("old\n", encoding="ascii")
                 git("add", "-A")
                 git("commit", "-q", "-m", "x")
@@ -430,7 +446,7 @@ esac
                 (tmp / "bin/python3").write_text(stub, encoding="ascii")
                 (tmp / "bin/python3").chmod(0o755)
                 env = {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "HOME": str(tmp), "TMPDIR": str(tmp), "CALLS": str(tmp / "calls"),
-                       "WANT_SITE": str(site), "WANT_APPROVAL": str(approval), "STALE": stale, "RUNNER_TEMP": str(tmp)}
+                       "WANT_SITE": str(site), "WANT_RUNTIME": str(runtime), "WANT_APPROVAL": str(approval), "STALE": stale, "RUNNER_TEMP": str(tmp)}
                 if job == main:  # the other one gets none of it, and `set -u` would say so
                     env |= {"REPOSITORY": "o/r", "API_URL": "https://forge.invalid/api/v1", "BRANCH": "relay-agent/site-values",
                             "FORGE_TOKEN": "CANARYtoken"}
@@ -445,7 +461,7 @@ esac
                     self.assertEqual(f"relay_agent_forge.py {verb}" in calls, wanted == verb, calls)
                 self.assertEqual(git("for-each-ref", at="origin"), before, "the steps push nothing themselves")
                 if wanted == "propose":
-                    changed = "missing" if stale == "missing" else "generated"
+                    changed = {"missing": "missing", "the VM site": "site-input"}.get(stale, "generated")
                     self.assertRegex(calls, rf"propose .* to main {changed}\n", "exactly the changed file")
                     self.assertIn(" --label no-automerge ", calls, "the review bots merge none that has it")
                     self.assertEqual((tmp / "token").read_text(encoding="ascii"), "CANARYtoken\n")

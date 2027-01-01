@@ -2,6 +2,7 @@
 
     unset.applier(root)      what `root` holds of kubernetes/apps/relay-agent-iac, of its Flux units and of its verified source
     unset.gate(root)         no run of the R1 gate and no image of it
+    unset.vm_site(root)      no Relay release pinned, none that runs, no value of a person for the VM site, every switch off
 
 THE COMMITTED TREE MOVES: the automation pins a commit, the owner unsuspends a unit, approves a plan, clears it, tears a
 workspace down. Each is a merge, and a test that takes the committed files for "nothing is on yet" turns red with it;
@@ -15,6 +16,7 @@ import relay_agent_guards as guards
 import relay_agent_source as source
 
 IAC = "kubernetes/apps/relay-agent-iac"
+NO_POLICY = '{\n  "OPERATOR-FILLS": "not yet"\n}\n'  # policy-request.json and policy.json before there is a policy
 UNITS = {"relay-agent-source": source.KEY.rpartition("/")[0], "relay-agent-iac": IAC, "relay-agent-iac-sdn": f"{IAC}/sdn", "relay-agent-iac-vm": f"{IAC}/vm"}
 WORKSPACE_FILES = ("sdn/terraform-sdn.yaml", "vm/terraform-template.yaml", "vm/terraform-pool.yaml")
 OVERLAYS = ("teardown/sdn/kustomization.yaml", "teardown/vm/kustomization.yaml")
@@ -79,3 +81,33 @@ def gate(root):
     if (root / guards.GUARDS).is_file():
         rules = guards.text(lambda rel: (root / rel).read_text(encoding="utf-8"))
         (root / guards.GUARDS).write_bytes(rules.encode("utf-8"))
+
+
+OURS = ("relay-vm-sites", "relay-vm-site-approvals", "relay-fleet-policy")  # the hub's components (relay-agent-runtime.md)
+
+
+def vm_site(root):
+    """ROOT is a copy of (part of) the repository. The hub is 0.29.0, which is older than VM sites. Render after it: the generated
+    files are what they were."""
+    import relay_agent_runtime as tool
+    pairing = tool.pairing
+    _edit(root / pairing.HUB_OVERLAY, (rf"(?m)^- \.\./\.\./\.\./components/({'|'.join(OURS)})\n", "", None))
+    _edit(root / tool.AGENT_OVERLAY, (r"(?m)^(?:# )?components: \[recovery\]$", "# components: [recovery]", 1))
+    for unit in (tool.UNIT, tool.APPLIER_UNIT, pairing.SWITCH):
+        _edit(root / unit, (r"(?m)^  suspend: \w+$", "  suspend: true", 1))
+    _edit(root / pairing.HUB, (r"(chifor\.me/release: relay-)[0-9.]+-", r"\g<1>0.29.0-", 1))
+    _edit(root / tool.site_values.INPUTS, (r"(?m)^  (attempt|run): [0-9]+$", r"  \1: 1", 2),
+          (r"(?m)^  no_token_limit: \w+$", "  no_token_limit: false", 1))
+    _edit(root / tool.guest_units.INPUTS, (r"(?m)^  relay_artifact: \S+$", "  relay_artifact: null", 1),
+          (r"(?m)^# relay artifact: \S+$", "# relay artifact: none", 1),
+          (rf"(?m)^  ({'|'.join(tool.guest_units.FIELDS)}): .*$", r"  \1: null", len(tool.guest_units.FIELDS)))
+    # The certificate is a block of lines once it is there.
+    _edit(root / tool.host_facts.FILE, (r"(?m)^proxmox_ca_certificate: .*\n(?:  .*\n)*", 'proxmox_ca_certificate: ""\n', 1))
+    gate(root)
+    _edit(root / pairing.KUSTOMIZATION, (r"(?m)^resources:\n(?:- .*\n)+", "resources: []\n", None))
+    for rel, text in ((tool.RELEASE, tool.release_text(dict.fromkeys(tool.RELEASE_SHAPES))), (tool.RELEASE_PART, "{}\n"),
+                      (tool.GUEST_RELEASE, tool.guest_text()), (tool.guest_units.PAIR, tool.guest_units.pair_text()), (tool.REQUEST, NO_POLICY), (f"{tool.POLICY}/policy.json", NO_POLICY),
+                      (f"{tool.POLICY}/policy-public-key.pub", "OWNER-FILLS: not yet\n"),
+                      (pairing.APPROVALS, tool.pretty({"version": 1, "approvals": []})), (tool.APPROVED, "{}\n")):
+        if (root / rel).is_file():
+            (root / rel).write_bytes(text.encode("utf-8"))

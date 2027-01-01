@@ -12,6 +12,7 @@ server (scripts/tests/test_relay_agent_host_signer.py holds the server and its c
   * the release key and the hosts' facts are proposed whether or not there is an approval report;
   * an approval pull request is born with the label the review bots never merge, or it is closed again;
   * the hosts' public facts become a pull request that holds them and the files generated from them, nothing else;
+  * the VM image that the cluster built becomes one with the whole Relay release it was built from, and waits for the hub;
   * nothing merges, nothing outside relay-agent/ is pushed, and the token is printed nowhere.
 """
 import base64
@@ -37,16 +38,17 @@ from unittest import mock
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts"))
-sys.path.insert(0, str(pathlib.Path(__file__).parent))
+sys.path[:0] = [str(ROOT / "scripts"), str(pathlib.Path(__file__).parent), str(ROOT)]
 import relay_agent_approval as approval  # noqa: E402
 import relay_agent_forge as forge_api  # noqa: E402
 import relay_agent_host_facts as host_facts  # noqa: E402
 import relay_agent_plan_review as review  # noqa: E402
+import relay_agent_runtime as runtime  # noqa: E402
 import relay_agent_site as site  # noqa: E402
 import relay_agent_forge_key as sample  # noqa: E402
 import relay_agent_source as source  # noqa: E402
 import relay_agent_unset as unset  # noqa: E402
+from scripts.tests import relay_guest_release as made  # noqa: E402
 
 GIT = shutil.which("git")
 TOKEN = "CANARYforgeJOBtoken0123456789"  # made up
@@ -57,10 +59,13 @@ POOL, TEMPLATE, SDN = "relay-agent-pool", "relay-agent-template", "relay-agent-s
 CA = "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"
 FACTS = {"captured_at": "2026-01-02T11:00:00Z", "proxmox_ca_certificate": CA,
          "corosync_link_networks": ["192.0.2.0/25"], "migration_networks": ["192.0.2.0/25"]}
+IMAGE = {"template_name": "relay-agent-vm-0123456789ab", "image_digest": "c" * 64, "relay_commit": "e" * 40}
+HOST_RELEASE = "relay-agent-host-9"  # what IMAGE was built from
+HUB_CA = yaml.safe_load((ROOT / site.INPUTS).read_text(encoding="utf-8"))["hub"]["ca_file"]
 
 
 class FakeForge:
-    """The calls of the forge's API the helper makes. `signs_with`: the public key it serves, None as while it signs nothing.
+    """The calls of the forge's API the helpers make. `signs_with`: the public key it serves, None as while it signs nothing.
     `deaf`: it takes a pull request and drops its labels. `down`: calls that it answers with 502, each once. It serves fewer
     rows on a page than it is asked for, as a forge with a lower limit does. `refuse(method, path, body)`: whether it answers HTTP 500."""
 
@@ -94,6 +99,8 @@ class FakeForge:
         answer, status = {}, 200
         if method == "GET" and path == "/signing-key.gpg" and self.signs_with is not None:
             answer = self.signs_with.encode()
+        elif method == "GET" and path.startswith("/pulls?state=closed"):
+            answer = [p for p in self.pulls.values() if p["state"] == "closed"]
         elif method == "GET" and path.startswith("/pulls?"):
             answer = page([p for p in self.pulls.values() if p["state"] == "open"])
         elif method == "GET" and path.startswith("/commits/"):
@@ -168,6 +175,7 @@ class Case(unittest.TestCase):
         if not Case.made:
             made = tempfile.TemporaryDirectory()
             unittest.addModuleCleanup(made.cleanup)
+            unittest.addModuleCleanup(setattr, Case, "made", None)  # the tests of a second module begin anew
             self.begin()
             for part in ("clone", "origin"):
                 shutil.copytree(self.dir / part, pathlib.Path(made.name) / part, symlinks=True)
@@ -187,11 +195,12 @@ class Case(unittest.TestCase):
         self.git("config", "core.autocrlf", "false")
         self.git("remote", "add", "origin", str(self.origin))
         shutil.copytree(ROOT / review.IAC, self.root / review.IAC)
-        for rel in dict.fromkeys((*site.FLUX_UNITS, *site.SOURCES, *site.GENERATED, review.guest_units.INPUTS)):
+        for rel in dict.fromkeys((*site.FLUX_UNITS, *site.SOURCES, *site.GENERATED, *runtime.SOURCES, *runtime.RENDERED, runtime.UNIT,
+                                  runtime.APPLIER_UNIT, runtime.pairing.SWITCH, HUB_CA, review.guest_units.INPUTS)):
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.root / rel).write_bytes((ROOT / rel).read_bytes().replace(b"\r\n", b"\n"))
         unset.applier(self.root)
-        unset.gate(self.root)
+        unset.vm_site(self.root)
         self.reporters("false")
         self.set_facts(captured_at="", proxmox_ca_certificate="", corosync_link_networks=[], migration_networks=[],
                        image_release_tag="")
@@ -200,6 +209,7 @@ class Case(unittest.TestCase):
         text = values.read_text(encoding="utf-8")
         values.write_bytes(re.sub(r'(?m)^  plan_commit: ".*"$', f'  plan_commit: "{PIN}"', text).encode())
         site.render(self.root, Pinned())
+        runtime.render(self.root)
         self.commit()
 
     def reporters(self, suspended, *units):
@@ -213,6 +223,13 @@ class Case(unittest.TestCase):
     def may_generate(self, word):
         path = self.root / site.INPUTS
         text, count = re.subn(r"(?m)^  may_generate: (true|false)$", f"  may_generate: {word}", path.read_text(encoding="utf-8"))
+        self.assertEqual(count, 1)
+        path.write_bytes(text.encode())
+
+    def protection_on(self):
+        """The template's protection, whatever this repository has now: the teardown takes it off for good."""
+        path = self.root / site.INPUTS
+        text, count = review.PROTECTION.subn(r"\1true", path.read_text(encoding="utf-8"))
         self.assertEqual(count, 1)
         path.write_bytes(text.encode())
 
@@ -896,17 +913,181 @@ class PlanReview(Case):
         changed = set(self.git("diff", "--name-only", "main", f"origin/{review.FACTS_BRANCH}").splitlines())
         self.assertIn(host_facts.FILE, changed)
         self.assertIn(site.SITE_VALUES, changed)
-        self.assertEqual(changed - {host_facts.FILE, *site.GENERATED}, set())
+        self.assertIn(runtime.GENERATED, changed, "the VM site's input holds the CA of the API too")
+        self.assertEqual(changed - {host_facts.FILE, *site.GENERATED, *runtime.RENDERED}, set())
         self.git("merge", "-q", "--ff-only", f"origin/{review.FACTS_BRANCH}")
         self.git("push", "-q", "origin", "HEAD:refs/heads/main")
         self.assertEqual({key: host_facts.committed(self.root)[key] for key in FACTS}, FACTS)
         self.assertEqual(yaml.safe_load((self.root / site.SITE_VALUES).read_text(encoding="utf-8"))["data"]["pve_ca_certificate"], CA)
         self.assertEqual(site.stale(self.root, Pinned())[1], [])
         self.assertEqual(site.stale(self.root, Pinned())[0], [], "the pull request leaves nothing to render")
+        self.assertEqual(runtime.render(self.root), [])
         self.assertEqual(self.run_main(self.report(), facts={**FACTS, "captured_at": "2026-02-02T11:00:00Z"})[0], 0)
         self.assertEqual(self.forge.open_branches(), [], "a second reading of the same facts is no change")
         self.run_main(self.report(), facts={**FACTS, "proxmox_ca_certificate": CA.replace("QUJD", "REVG")})
         self.assertIn("REPLACES", self.forge.pulls[2]["body"], "another certificate is said to be one")
+
+    def pin_release(self, version="v0.29.0", agent="sha256:" + "a" * 64):
+        """main pins a Relay release, as .gitea/workflows/relay-agent-guest-units.yaml writes it."""
+        path, artifact = self.root / runtime.guest_units.INPUTS, "sha256:" + "d" * 64
+        text = path.read_text(encoding="utf-8")
+        for name, value in (("relay_artifact", artifact), ("version", version), ("commit", IMAGE["relay_commit"]), ("artifact", artifact)):
+            text, count = re.subn(rf"(?m)^  {name}: \S+$", f"  {name}: {value}", text)
+            self.assertEqual(count, 1)
+        path.write_bytes(text.encode())
+        image = agent and runtime.guest_units.reference("relay/vm-agent", agent)
+        (self.root / runtime.GUEST_RELEASE).write_bytes(runtime.pretty({
+            "artifact": artifact, "turnDriver": "f" * 64, "relay/vm-agent": agent,
+            "relay/vm-agent-install": agent and "sha256:" + "b" * 64,
+            "part": image and made.part(version, IMAGE["relay_commit"], image, "f" * 64)}).encode())
+        self.protection_on()  # with it off, the protection is proposed beside the image
+        self.set_facts(**FACTS, image_release_tag=HOST_RELEASE)
+        runtime.render(self.root)
+        self.commit()
+        self.git("tag", "-f", HOST_RELEASE)  # the host release that has this pin, which the image is built from
+        site.render(self.root, site.Behind(site.Git(self.root)))
+        runtime.render(self.root)
+        if self.git("status", "--porcelain"):
+            self.commit()
+
+    def built(self, *rows, image=IMAGE, state="template", release=HOST_RELEASE, **days):
+        """The report of a cluster whose image build finished, with the days of what main asks for unless DAYS says another."""
+        return self.report(*rows, built_image=image, image={"state": state, "release": release, "applied_sequence": 1,
+                                                            **review.days_wanted(self.root), **days})
+
+    def test_the_built_vm_image_becomes_one_pull_request_with_its_whole_release(self):
+        self.pin_release()
+        code, out = self.run_main(self.built())
+        self.assertEqual((code, self.forge.open_branches()), (0, [review.RUNS_BRANCH]), out)
+        (pull,) = self.forge.pulls.values()
+        self.assertEqual([row["name"] for row in pull["labels"]], [review.HOLD])
+        for word in (IMAGE["template_name"], IMAGE["image_digest"], "vm-agent@sha256:" + "a" * 64, "vm-agent-install@sha256:" + "b" * 64):
+            self.assertIn(word, pull["body"])
+        changed = set(self.git("diff", "--name-only", "main", f"origin/{review.RUNS_BRANCH}").splitlines())
+        self.assertLessEqual({runtime.RELEASE, runtime.RELEASE_PART}, changed)
+        self.assertEqual(changed - {runtime.RELEASE, runtime.RELEASE_PART, *runtime.RENDERED}, {review.site.guards.GUARDS}, "and the guards admit it")
+        self.git("merge", "-q", "--ff-only", f"origin/{review.RUNS_BRANCH}")
+        self.git("push", "-q", "origin", "HEAD:refs/heads/main")
+        self.assertEqual(runtime.check(self.root)[0], [], "the pull request leaves nothing to render")
+        self.assertEqual(runtime.release_of(self.root)["guest_image.name"], IMAGE["template_name"])
+        code, out = self.run_main(self.built())
+        self.assertEqual((code, self.forge.open_branches()), (0, []), "main has it")
+
+    def test_an_image_is_proposed_only_while_its_template_stands_and_main_asks_for_it(self):
+        """The record of the last template stays while the next one is built, and after a build that failed. After a merge that has the same
+        host release built from a newer Ubuntu image or with newer packages, the last report is of the template that is gone, and only its days
+        say so."""
+        self.pin_release()
+        asks = review.days_wanted(self.root)
+        self.assertEqual(list(asks), ["ubuntu", "packages"])
+        self.assertRegex(asks["ubuntu"], r"^20\d\d-\d\d-\d\d$")
+        self.assertRegex(asks["packages"], r"^(20\d\d-\d\d-\d\d|none)$")
+        another = "the last report is of a template with the day"
+        for over, why in (({"state": "building"}, "the image's state is building"), ({"state": "failed"}, "the image's state is failed"),
+                          ({"release": "relay-agent-host-8"}, "it is of host release relay-agent-host-8, and main records " + HOST_RELEASE),
+                          ({"release": None}, "it is of host release None"),
+                          *(({key: "2026-01-02"}, f"{another} 2026-01-02 ({key}), and main asks for {day}") for key, day in asks.items()),
+                          *(({key: None}, f"{another} not said ({key}), and main asks for {day}") for key, day in asks.items())):
+            with self.subTest(over=over):
+                self.run_main(self.built())
+                self.assertIn(review.RUNS_BRANCH, self.forge.open_branches())
+                self.run_main(self.built(state=None))
+                self.assertIn(review.RUNS_BRANCH, self.forge.open_branches(), "what cannot be read closes nothing")
+                code, out = self.run_main(self.built(**over))
+                self.assertEqual((code, review.RUNS_BRANCH in self.forge.open_branches()), (0, False), out)
+                self.assertIn(f"the VM image {IMAGE['template_name']} is not proposed: {why}", out)
+        # Another guest artifact of the same Relay commit is another image.
+        path = self.root / runtime.guest_units.INPUTS
+        path.write_bytes(path.read_bytes().replace(b"sha256:" + b"d" * 64, b"sha256:" + b"9" * 64))
+        guest = self.root / runtime.GUEST_RELEASE
+        guest.write_bytes(guest.read_bytes().replace(b"sha256:" + b"d" * 64, b"sha256:" + b"9" * 64))
+        self.commit()
+        self.assertIn(f"{HOST_RELEASE} has another Relay release than main pins", self.run_main(self.built())[1])
+        self.assertNotIn(review.RUNS_BRANCH, self.forge.open_branches())
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        with mock.patch.object(review, "teardown_live", return_value={"sdn": False, "vm": True}):
+            self.assertIn("the VMs are being torn down", review.runs_wanted(self.root, self.built())[1][0])
+
+    def test_a_request_that_is_closed_names_what_the_image_waits_for_and_why_it_is_not_proposed(self):
+        self.pin_release()
+        self.run_main(self.built())
+        self.assertEqual(self.forge.open_branches(), [review.RUNS_BRANCH])
+        code, out = self.run_main(self.built(state="building"))
+        self.assertEqual((code, self.forge.open_branches()), (0, []), out)
+        for reason in ("image: a build runs", f"the VM image {IMAGE['template_name']} is not proposed: the image's state is building"):
+            with self.subTest(reason=reason):
+                self.assertIn(reason, self.forge.comments[-1])
+                self.assertEqual(out.count(f"relay_agent_plan_review: {reason}\n"), 1)
+
+    def test_an_image_for_an_approved_site_is_another_pairing_and_the_pull_request_says_so(self):
+        """The hub keeps the image that a site was approved with (scripts/relay_agent_runtime.py, `pair_anew`)."""
+        self.pin_release()
+        entry = {"name": "ailab-vm-1", "publicKey": "k" * 43, "clusterUid": "0f0e0d0c-0b0a-4908-8706-050403020100", "substrate": "proxmox",
+                 "slots": 1, "sizeProfile": "default", "approvedBy": "https://id.example.invalid|x"}
+        (self.root / runtime.pairing.APPROVALS).write_bytes(runtime.pretty({"version": 1, "approvals": [entry]}).encode())
+        kept = {"publicKey": entry["publicKey"], "attempt": 1, "values": {"guestImage": {"ref": "older", "digest": "0" * 64}},
+                "pod": runtime.agent_pod()}
+        (self.root / runtime.APPROVED).write_bytes(runtime.pretty({entry["name"]: kept}).encode())
+        self.commit()
+        with mock.patch.object(runtime, "documents", self.whole), mock.patch.object(runtime, "check", return_value=([], "")):
+            code, out = self.run_main(self.built())
+        self.assertEqual((code, self.forge.open_branches()), (0, [review.RUNS_BRANCH]), out)
+        (pull,) = self.forge.pulls.values()
+        self.assertIn("It pairs `ailab-vm-1` anew", pull["body"])
+        self.assertIn("BEFORE MERGING remove the agent", pull["body"])
+        changed = self.git("diff", "--name-only", "main", f"origin/{review.RUNS_BRANCH}").splitlines()
+        self.assertIn(site.INPUTS, changed)
+        self.assertNotIn(runtime.APPROVED, changed, "what was approved stays on record until the next approval")
+        self.assertIn("+  attempt: 2", self.git("diff", "main", f"origin/{review.RUNS_BRANCH}", "--", site.INPUTS))
+
+    @staticmethod
+    def whole(root, real=runtime.documents):
+        """The input as it is with every value set, which the values of this clone are not."""
+        rows, *_ = real(root)
+        whole = runtime.example(root)
+        return rows, whole["site"], whole
+
+    def test_an_image_that_does_not_fit_main_is_not_proposed_and_says_why(self):
+        self.assertEqual(self.run_main(self.report())[0], 0, "a report without an image, as before")
+        self.pin_release()
+        self.run_main(self.built())
+        self.assertEqual(self.forge.open_branches(), [review.RUNS_BRANCH])
+        code, out = self.run_main(self.built(image={**IMAGE, "relay_commit": "1" * 40}))
+        self.assertEqual((code, self.forge.open_branches()), (0, []))
+        self.assertIn("another Relay release than the pinned one", out)
+        self.pin_release(agent=None)
+        self.assertIn("has no VM agent", self.run_main(self.built())[1])
+
+    def test_a_record_of_the_image_that_cannot_be_read_closes_nothing_and_holds_no_plan_back(self):
+        """Nothing was decided about the open request, so it stays as it is. The run is red, with its reason."""
+        self.pin_release()
+        self.run_main(self.built())
+        plan = "relay-agent/approve-relay-agent-pool"
+        head = self.git("ls-remote", "origin", f"refs/heads/{review.RUNS_BRANCH}")
+
+        def stays(said, report):
+            code, out = self.run_main(report)
+            self.assertEqual((code, sorted(self.forge.open_branches())), (1, sorted([plan, review.RUNS_BRANCH])), out)
+            self.assertEqual(self.git("ls-remote", "origin", f"refs/heads/{review.RUNS_BRANCH}"), head)
+            self.assertIn(said, out)
+            self.assertNotIn("main holds it", out + " ".join(self.forge.comments))
+        for bad in ({**IMAGE, "x": "y"}, {**IMAGE, "image_digest": None}, "relay-agent-vm", {**IMAGE, "template_name": "a\nb"}):
+            with self.subTest(bad=bad):
+                stays("Problem: ", self.built(self.row(POOL), image=bad))
+        for error, said in ((runtime.Problem("a source"), "Problem: a source"), (KeyError("x"), "KeyError: 'x'"),
+                            (RecursionError("deep"), "Problem: the VM image: RecursionError: deep")):  # one that nobody named
+            with self.subTest(error=error), mock.patch.object(review, "runs_wanted", side_effect=error):
+                stays(said, self.built(self.row(POOL)))
+
+    def test_an_image_of_a_release_that_the_hub_does_not_run_is_held_back_and_a_plan_is_not(self):
+        self.pin_release()
+        self.run_main(self.built())
+        self.assertEqual(self.forge.open_branches(), [review.RUNS_BRANCH])
+        with mock.patch.object(runtime, "check", lambda tree: (["the hub goes first, and back last"], "")):
+            code, out = self.run_main(self.built(self.row(POOL)))
+        self.assertEqual((code, self.forge.open_branches()), (0, ["relay-agent/approve-relay-agent-pool"]), out)
+        self.assertIn(f"{review.RUNS_BRANCH}: held back: the hub goes first", out)
+        self.assertIn("held back: the hub goes first", self.forge.comments[-1])
 
     def test_facts_that_are_not_of_their_form_are_not_proposed(self):
         for over in ({"proxmox_ca_certificate": "trust me"}, {"corosync_link_networks": ["192.0.2.1/25"]},
@@ -999,19 +1180,19 @@ class Image(Case):
         super().setUp()
         self.signed = {}
         self.pin("a")
-        # On, whatever this repository has now: the teardown takes it off for good.
-        inputs = self.root / site.INPUTS
-        text, count = review.PROTECTION.subn(r"\1true", inputs.read_text(encoding="utf-8"))
-        self.assertEqual(count, 1)
-        inputs.write_bytes(text.encode())
+        self.protection_on()
         self.set_facts(**FACTS, image_release_tag="")
         self.pull("main holds the facts")
 
     def pin(self, letter):
         """main pins the relay release whose digest is that letter, 64 times."""
         text = (ROOT / self.INPUTS).read_text(encoding="utf-8")
-        text = re.sub(r"(?m)^  relay_artifact: .*$", f"  relay_artifact: sha256:{letter * 64}" if letter else "  relay_artifact: null", text)
+        artifact = f"sha256:{letter * 64}" if letter else None
+        text, count = re.subn(r"(?m)^  (relay_artifact|artifact): .*$", rf"  \1: {artifact or 'null'}", text)
+        self.assertEqual(count, 2, "the pin, and what CI writes for it")
         (self.root / self.INPUTS).write_bytes(text.encode())
+        released = self.root / runtime.GUEST_RELEASE  # CI writes this one too
+        released.write_bytes(runtime.pretty({**json.loads(released.read_bytes()), "artifact": artifact}).encode())
 
     def pull(self, _title):
         self.git("add", "-A")
@@ -1019,6 +1200,7 @@ class Image(Case):
             self.git("commit", "-q", "-m", _title)
         self.git("push", "-q", "-f", "origin", "HEAD:refs/heads/main")
         site.render(self.root, site.Behind(site.Git(self.root)))
+        runtime.render(self.root)
         if self.git("status", "--porcelain"):
             self.git("commit", "-q", "-a", "-m", "rendered")
             self.git("push", "-q", "-f", "origin", "HEAD:refs/heads/main")

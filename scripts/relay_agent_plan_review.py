@@ -22,6 +22,9 @@ pull request open for each of these:
                                       the VM image is built from (`image_wanted` below)
     relay-agent/template-protection   template.protection of site.yaml: off when a VM that is there has to be replaced,
                                       on again when the new template exists
+    relay-agent/vm-image              kubernetes/infra/relay-agent-identity/vm-agent-release.yaml and what is generated
+                                      from it: the VM image that the cluster built, with the VM agent and its installer of
+                                      the same Relay release (scripts/relay_agent_runtime.py, `next_release`)
 
 MERGING IS THE APPROVAL, AND THIS TOOL CANNOT MERGE. An approval pull request carries the label `no-automerge` from
 its first moment (ADR 0052): no bot merges one, whatever its reviews say; the owner does. Nobody copies a plan id: the reviewer reads the text in the
@@ -50,6 +53,10 @@ build seed has applied. The image's release is proposed as long as no template e
 that failed the newest one. A template that exists is replaced when main pins another relay release than it was built
 from: that pull request is the decision, and nobody names a tag. Protected, a VM cannot be replaced, so its protection is
 proposed off first, and on again at the end. Each is a pull request; each plan it leads to is approved like any other.
+
+WHAT AGENTS RUN FROM is proposed when the image was built from the Relay release that main pins, and main names another
+one. With VM sites on, the whole of `relay_agent_runtime.py check` must hold for the result, and it is held back otherwise:
+above all while the hub is older than that release. Its merge replaces the agent's release, so it carries the label too.
 
 THE FORGE'S KEY comes from the forge itself, over verified TLS, and from no report. A wrong one does no harm in silence: the
 applier's source accepts one key and no other, so with a key that is not the forge's it refuses every merge of the forge, and
@@ -82,6 +89,7 @@ import relay_agent_guards as guards  # noqa: E402
 import relay_agent_host_facts as host_facts  # noqa: E402
 import relay_agent_host_release as release  # noqa: E402
 import relay_agent_report as report_api  # noqa: E402
+import relay_agent_runtime as runtime  # noqa: E402
 import relay_agent_site as site  # noqa: E402
 import relay_agent_source as source  # noqa: E402
 
@@ -96,6 +104,7 @@ PROTECTION_BRANCH = "relay-agent/template-protection"
 PROTECTION = re.compile(r"(?m)^(template:\n(?:(?:  .*)?\n)*?  protection: )(true|false)$")
 TEMPLATE_WORKSPACE = "relay-agent-template"
 IMAGE_STATES = ("none", "building", "failed", "template")
+RUNS_BRANCH = "relay-agent/vm-image"
 HOLD = "no-automerge"  # the review bots' absolute hold (ansible/roles/pr_reviewer)
 MAX_AGE = datetime.timedelta(minutes=30)
 # The units that make the approval report: the one that serves it, and the one whose change notice writes it.
@@ -117,8 +126,12 @@ class NoReport(Problem):
     """There is no approval report, or none of now."""
 
 
+class Held(Exception):
+    """This change may not be proposed now. The others are."""
+
+
 # What ends the work on one pull request, or on all of them, with a word instead of a trace.
-FAILURES = (Problem, forge_api.Problem, source.Problem, *NOT_KNOWN)
+FAILURES = (Problem, forge_api.Problem, source.Problem, *runtime.PROBLEMS, *NOT_KNOWN)
 
 
 def not_reporting(root):
@@ -323,6 +336,84 @@ def records(root, key=None, facts=None, release_tag=None):
     return wanted
 
 
+def days_wanted(root):
+    """{the report's word for it: the day} of the Ubuntu image and of the packages that main asks for, as the run that finds the template
+    writes them. Without a state of Ubuntu's archives the second one is `none`, an answer like a date."""
+    image = yaml.safe_load((root / site.INPUTS).read_text(encoding="utf-8"))["image"]
+    days = site.job.image_days({"image_url": image["url"], "apt_snapshot": image["apt_snapshot"]})
+    return {"ubuntu": days[site.job.IMAGE_UBUNTU], "packages": days[site.job.IMAGE_PACKAGES]}
+
+
+def stands(root, report):
+    """Why the image of the record is not the finished template of what main asks for, or None. The record stays when a build
+    begins or fails, so it alone does not say that there is a template: the state does, and the host release it was built from.
+    The same host release can be built again from a newer Ubuntu image or with newer packages, and the two days tell those apart. Until a
+    run has found the new template the report is still of the one that is gone. A day that is not there is waited for: every run that
+    finds the template writes both."""
+    said, have = report.get("image") or {}, host_facts.committed(root)["image_release_tag"]
+    if teardown_live(root)["vm"]:
+        return "the VMs are being torn down"
+    if said.get("state") != "template":
+        return f"the image's state is {said.get('state')}"
+    if not have or said.get("release") != have:
+        return f"it is of host release {said.get('release')}, and main records {have or 'none'}"
+    if guest_units.named(root, have) != guest_units.pinned(root):
+        return f"{have} has another Relay release than main pins, whose own image comes next"
+    for key, day in days_wanted(root).items():
+        if said.get(key) != day:
+            return f"the last report is of a template with the day {said.get(key) or 'not said'} ({key}), and main asks for {day}"
+    return None
+
+
+def runs_wanted(root, report):
+    """What agents in VMs should run from -> ({branch: action}, [why the finished image is not proposed]). None for the first
+    while the image's state cannot be read: what is open then stays open."""
+    image = image_of(report)
+    if image is None:
+        return {}, []
+    if (report.get("image") or {}).get("state") is None:
+        return None, []
+    why = stands(root, report)
+    if why:
+        return {}, [f"the VM image {image['template_name']} is not proposed: {why}"]
+    new, why = runtime.next_release(root, image)
+    notes = [f"the VM image {image['template_name']} is not proposed: {why}"] if why else []
+    if new is None:
+        return {}, notes
+    return {RUNS_BRANCH: {"verb": "image", "release": new, "labels": (HOLD,),
+                          "title": f"feat(relay-agent): agents run from {new['guest_image.name']}, relay {new['relay.version']}",
+                          "body": image_body(runtime.release_of(root), new, [row["name"] for row in runtime.approvals(root)])}}, notes
+
+
+def image_of(report):
+    """The finished VM image the report names, or None. A report from before it had one names none."""
+    image = report.get("built_image")
+    if image is not None and (not isinstance(image, dict) or set(image) != {"template_name", "image_digest", "relay_commit"}
+                              or not all(isinstance(value, str) for value in image.values())):
+        raise Problem("the approval report's VM image is not of its form")
+    return image
+
+
+def image_body(have, new, approved):
+    return ("**Merging this decides that agents in VMs run from this image, with the VM agent and the installer of the same Relay "
+            "release.** While the unit relay-agent-runtime is on, the installer's Job then runs again and replaces the agent.\n\n"
+            "The image is the one that the cluster built and sealed; the other digests were verified by signature when the release was "
+            "pinned. Nobody copied them.\n\n") + what_moves(have, new, approved)
+
+
+def what_moves(have, new, approved):
+    """What runs now and what will, value for value, and what that means for an approved site."""
+    lines = ["| | now | with this |", "| --- | --- | --- |"]
+    lines += [f"| {name} | `{have[name] or 'none'}` | `{new[name]}` |" for name in new]
+    if approved:
+        lines += ["", f"**It pairs {', '.join(f'`{name}`' for name in approved)} anew.** The hub keeps the image that a site was "
+                  "approved with, so this raises `agent_site.attempt`: the installer makes another key, and the approval of it comes as "
+                  "the pull request `relay-agent/site-approval`. **BEFORE MERGING remove the agent that runs there, with its "
+                  "workspace, in the hub.** After it the owner approves the site and its policy again "
+                  "(docs/runbooks/relay-agent-runtime.md, \"Pairing anew\")."]
+    return "\n".join(lines) + "\n"
+
+
 def forge_key(root, served):
     """{branch: action} for the public key of the forge's merges. SERVED is what the forge answers, None when it has none."""
     committed = (root / source.KEY).read_text(encoding="utf-8")
@@ -463,6 +554,18 @@ def signed_releases(signatures):
     return rows
 
 
+# What moves with the release that runs. The pair is there because it is over when another release takes its place.
+RUNS_FILES = {runtime.RELEASE, runtime.RELEASE_PART, guest_units.PAIR, site.guards.GUARDS, site.INPUTS, *runtime.RENDERED}
+
+
+def run_from(tree, new):
+    """Have agents in VMs run from NEW (scripts/relay_agent_runtime.py, `next_release`), with everything that follows from it."""
+    runtime.take_release(tree, new)
+    runtime.pair_anew(tree)  # an approved site keeps its image: another one is another pairing, with another key
+    site.render(tree, site.Behind(site.Git(tree)))  # the admission guards admit the two images by digest
+    runtime.render(tree)
+
+
 def edit(tree, action):
     """Make the action's change in a checkout and prove that it is only that. -> the changed paths."""
     if action["verb"] == "key":
@@ -481,13 +584,24 @@ def edit(tree, action):
         (tree / host_facts.FILE).write_bytes(host_facts.text(action["facts"]).encode("utf-8"))
         # The copies, with the pin left where it is: another pull request moves it. The tag's commit is Git's.
         site.render(tree, site.Behind(site.Git(tree)))
+        runtime.render(tree)  # the VM site's input holds the API's CA too, and reads what the line above wrote
         changed = forge_api.git(tree, "diff", "--name-only").split()
-        strange = sorted(set(changed) - {host_facts.FILE, *site.GENERATED})
+        strange = sorted(set(changed) - {host_facts.FILE, *site.GENERATED, *runtime.RENDERED})
         if strange or host_facts.FILE not in changed:
             raise Problem(f"the host facts changed something else, or nothing: {strange}")
         left = approval.problems(tree / IAC)
         if left:
             raise Problem("the host facts change what a standing approval covers: clear it first")
+        return changed
+    if action["verb"] == "image":
+        run_from(tree, action["release"])
+        left = runtime.check(tree)[0]
+        if left:
+            raise Held("; ".join(left))
+        changed = forge_api.git(tree, "diff", "--name-only").split()
+        strange = sorted(set(changed) - RUNS_FILES)
+        if strange:
+            raise Problem(f"the release that runs changed something else: {strange}")
         return changed
     if action["verb"] == "protection":
         path = tree / site.INPUTS
@@ -557,6 +671,9 @@ def carry_out(forge, root, wanted, close_reason, only, push=None):
                 finally:
                     forge_api.git(root, "worktree", "remove", "--force", str(tree))
             done.append(f"{branch}: {result}")
+        except Held as why:
+            done.append(f"{branch}: held back: {why}")
+            close(branch, f"Closed by the automation, held back: {why}")
         except forge_api.NotMarked as error:
             failed = failed or error
             done.append(f"{branch}: {error}")
@@ -600,7 +717,7 @@ def main(argv=None, stdin=None, opener=None, root=ROOT, now=None, where=None):
         forge = None
         if not args.dry_run:
             forge = forge_api.Forge(args.api, args.repo, (stdin or sys.stdin).readline().rstrip("\r\n"), opener)
-        kept, read, wanted, notes, waits, unknown, failed = {}, [], {}, [], [], None, None
+        kept, read, wanted, notes, waits, unknown, broken, failed = {}, [], {}, [], [], None, None, None
         try:
             key, facts, releases = signer_report(where)
             kept = records(root, key, facts)
@@ -619,6 +736,15 @@ def main(argv=None, stdin=None, opener=None, root=ROOT, now=None, where=None):
                 if "protection" in image:
                     kept[PROTECTION_BRANCH] = protection_action(image["protection"])
                 read += [PROTECTION_BRANCH] + ([FACTS_BRANCH] if facts is not None else [])
+            try:
+                runs, held = runs_wanted(root, report)
+            except Exception as error:  # neither does a broken record of the image, whatever breaks: what is open stays as it is
+                runs, held, broken = None, [], error if isinstance(error, FAILURES) else Problem(f"the VM image: {type(error).__name__}: {error}")
+            notes += held
+            waits = [*waits, *held]  # a request that is closed below names the reasons of both
+            if runs is not None:
+                kept.update(runs)
+                read.append(RUNS_BRANCH)
         except (Problem, *NOT_KNOWN) as error:
             unknown = error
             wanted, notes = {}, []
@@ -648,6 +774,7 @@ def main(argv=None, stdin=None, opener=None, root=ROOT, now=None, where=None):
             carry(kept, " ".join(["main holds it, or something else goes before it.", *waits]), "|".join(read) or r"(?!)")
             # Last: a forge without a usable key holds back no plan.
             carry(forge_key(root, forge.signing_key()), "main holds the forge's key, or the forge has none.", FORGE_KEY_BRANCH)
+        failed = failed or broken
         if unknown is not None:
             # Suspending a unit takes nothing away: an approval that stands may be a finished one, and only a report says so. For one
             # that no longer fits, the clearing is offered already. A workspace may hold two, one of them in the teardown overlay:
@@ -659,7 +786,7 @@ def main(argv=None, stdin=None, opener=None, root=ROOT, now=None, where=None):
             if not off:
                 raise unknown
             print(f"relay_agent_plan_review: no plan can wait for approval while {' and '.join(off)} is suspended ({unknown})")
-        elif not kept and not wanted and not notes:
+        elif not kept and not wanted and not notes and broken is None:
             print("relay_agent_plan_review: no plan waits and no approval is left standing")
         if failed is not None:
             raise failed
