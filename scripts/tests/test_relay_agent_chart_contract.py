@@ -450,7 +450,9 @@ class TheChart(unittest.TestCase):
         """The comparison leaves this one mount out, because the Job here mounts the completed input at the same place."""
         for mounts in ((), (self.TMP,), ({**self.INPUT, "mountPath": "/etc/other"}, self.TMP), ({**self.INPUT, "subPath": "site.json"}, self.TMP),
                        (self.INPUT, {**self.INPUT, "mountPath": "/etc/other"}), (self.INPUT, {**self.TMP, "mountPath": tool.INPUT_AT}),
-                       ({**self.TMP, "mountPath": tool.INPUT_AT}, {**self.INPUT, "mountPath": "/etc/other"})):
+                       ({**self.TMP, "mountPath": tool.INPUT_AT}, {**self.INPUT, "mountPath": "/etc/other"}),
+                       ({"name": "site-input", "mountPath": tool.INPUT_AT}, self.TMP), ({**self.INPUT, "readOnly": False}, self.TMP),
+                       ({**self.INPUT, "readOnly": 1}, self.TMP)):
             with self.subTest(mounts=mounts), self.assertRaisesRegex(tool.Problem, "reads the site input at /etc/relay-vm-agent-install, and its mounts"):
                 tool.without_run(self.added(mounts=mounts))
 
@@ -480,6 +482,21 @@ class TheChart(unittest.TestCase):
                                  ([before, before], [after, *added], "Deployment/relay/relay")):
                 with self.subTest(who=who), self.assertRaisesRegex(tool.Problem, f"the chart makes two objects {who}$"):
                     read(off, on)
+
+            # A role of the cluster has no namespace. With one it would be another object here, and its rules would stand for both.
+            def role(verb, **metadata):
+                return {"kind": "ClusterRole", "metadata": {"name": "reads", **metadata},
+                        "rules": [{"apiGroups": [""], "resources": ["nodes"], "verbs": [verb]}]}
+
+            binding = {"kind": "ClusterRoleBinding", "metadata": {"name": "reads"}, "roleRef": {"kind": "ClusterRole", "name": "reads"},
+                       "subjects": [{"kind": "ServiceAccount", "namespace": "relay-vm-agent", "name": "x"}]}
+            got = read([before], [after, *added, role("delete"), binding])
+            self.assertEqual((got["rights.ClusterRole/reads"], got["rights.ClusterRoleBinding/reads"]["to"]), (role("delete")["rules"], "ClusterRole/reads"))
+            there = {**binding, "metadata": {"name": "reads", "namespace": "relay-vm-agent"}}
+            for more, kind in (([role("delete"), role("get", namespace="relay-vm-agent")], "ClusterRole"), ([binding, there], "ClusterRoleBinding"),
+                               ([there], "ClusterRoleBinding")):
+                with self.subTest(more=more), self.assertRaisesRegex(tool.Problem, f"names a namespace for the {kind} reads, which has none$"):
+                    read([before], [after, *added, *more])
 
     def test_an_object_of_a_new_kind_is_refused(self):
         """Nothing here would compare it, and it would be missing in this estate."""

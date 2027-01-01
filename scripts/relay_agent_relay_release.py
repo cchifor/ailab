@@ -202,7 +202,8 @@ def installers_part(release):
 # How what a person makes gets into it.
 BRANCH_OF_THEIRS = ("Do that on a branch of your own that starts from this one, and merge that one: this branch is the automation's, and its next run "
                     "makes it anew without a commit of yours. Once main has the release, the next run of the workflow relay-agent-relay-release "
-                    "closes this one. A run starts with each merge that moves the pin or the hub's image, and every hour once the hub has VM sites on. "
+                    "closes this one, or brings it to a newer signed release, or leaves it open while the signatures of a newer one are "
+                    "missing. A run starts with each merge that moves the pin or the hub's image, and every hour once the hub has VM sites on. "
                     "After any other merge, start one by hand; it takes no input.")
 
 

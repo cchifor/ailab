@@ -128,7 +128,8 @@ class Proposal(Case):
             self.assertIn(word, pull["title"] + pull["body"])
         for word in ("`script-tests` passes only after a person has read", "`scripts/tests/test_relay_agent_network_rows.py`", f"\ncommit: {made.COMMIT}\n",
                      "generate --installer <checkout of relay at v0.31.0>`", "on a branch of your own that starts from this one",
-                     "its next run makes it anew without a commit of yours"):
+                     "its next run makes it anew without a commit of yours",
+                     "closes this one, or brings it to a newer signed release, or leaves it open while the signatures of a newer one are missing"):
             self.assertIn(word, pull["body"], "what a new guest asks of a person")
         changed = self.git("diff", "--name-only", "main", f"origin/{tool.BRANCH}").splitlines()
         self.assertEqual(sorted(changed), sorted((units.INPUTS, units.JOBS, runtime.GUEST_RELEASE)))
@@ -185,6 +186,20 @@ class Proposal(Case):
         self.assertEqual((code, self.forge.open_branches()), (0, [tool.BRANCH]), out)
         self.assertIn(digest, self.forge.pulls[1]["body"])
         self.assertRegex(out, r"relay-agent/relay-release: opened \(relay v0\.31\.0, v0\.31\.0-\d+\); v0\.31\.0-\d+ waits: no signature")
+
+    def test_what_main_has_stays_open_for_a_newer_release(self):
+        """As its text says. That it is closed when there is none is in the first test."""
+        self.publish("v0.30.0")
+        self.run_it()
+        self.merge()
+        self.publish("v0.31.0", signed=False, commit="1" * 40)
+        code, out = self.run_it()
+        self.assertEqual((code, self.forge.open_branches(), self.forge.pulls[1]["title"].split()[-1]), (0, [tool.BRANCH], "v0.30.0"), out)
+        self.assertRegex(out, r"^relay_agent_relay_release: v0\.31\.0-\d+ waits: no signature")
+        self.publish("v0.31.0")
+        code, out = self.run_it()
+        self.assertEqual((code, self.forge.open_branches(), self.forge.pulls[1]["title"].split()[-1]), (0, [tool.BRANCH], "v0.31.0"), out)
+        self.assertEqual(len(self.forge.pulls), 1)
 
     def test_a_check_that_did_not_run_fails_the_run(self):
         self.publish("v0.30.0", signed=False)
@@ -266,7 +281,7 @@ class Proposal(Case):
             self.assertEqual(pull["title"], "feat(relay-agent): agents of relay v0.31.0 run from the VM image of v0.30.0")
             for word in ("the yes to one pair", "No VM is built", f"`guest_release: v0.30.0` with its guest artifact `{pinned}`", digest,
                          IMAGE["template_name"], "while main pins v0.30.0;", "generate --installer <checkout of relay at v0.31.0>`",
-                         "on a branch of your own that starts from this one",
+                         "on a branch of your own that starts from this one", "or brings it to a newer signed release, or leaves it open while",
                          f"differ between the two releases: {units.CONNECTOR}.**", "no check here can see that"):
                 self.assertIn(word, pull["body"])
             self.assertNotIn("test_relay_agent_network_rows", pull["body"], "the guest stays, and the probe with it")

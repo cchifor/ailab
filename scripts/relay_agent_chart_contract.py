@@ -293,7 +293,8 @@ def without_run(documents):
         raise Problem(f"the chart's Job {job['metadata']['name']} mounts {mounted}, and the site inputs are {inputs}: they have to be one, of one run")
     (installer,) = pod["containers"]
     there = [m for m in installer.get("volumeMounts", []) if m["name"] == "site-input" or m["mountPath"] == INPUT_AT]
-    if there != [{"name": "site-input", "mountPath": INPUT_AT, "readOnly": True}]:
+    # The number 1 equals True in Python, and it is no boolean to Kubernetes.
+    if there != [{"name": "site-input", "mountPath": INPUT_AT, "readOnly": True}] or there[0]["readOnly"] is not True:
         raise Problem(f"the chart's installer reads the site input at {INPUT_AT}, and its mounts of it or there are {runtime.canonical(there)}")
     job["metadata"]["name"] = name
     return job
@@ -301,10 +302,13 @@ def without_run(documents):
 
 def by_identity(text, namespace):
     """{(kind, namespace, name): object} of one render. NAMESPACE is what an object that states none gets. Two of one identity are refused here:
-    later only the last of them would be there, and whoever counts the objects would find one."""
+    later only the last of them would be there, and whoever counts the objects would find one. So is a role of the cluster, or a binding of one,
+    that names a namespace: a cluster ignores it, and here it would be another object than the one of the same name without it."""
     out = {}
     for d in yaml.safe_load_all(text):
         if d:
+            if d["kind"] in ("ClusterRole", "ClusterRoleBinding") and "namespace" in d["metadata"]:
+                raise Problem(f"the chart names a namespace for the {d['kind']} {d['metadata']['name']}, which has none")
             who = (d["kind"], d["metadata"].get("namespace") or namespace, d["metadata"]["name"])
             if who in out:
                 raise Problem(f"the chart makes two objects {'/'.join(who)}")
