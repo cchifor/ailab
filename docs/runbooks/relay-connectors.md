@@ -51,28 +51,35 @@ still has v0.31.3 works with the new hub.
 1. **Note the tmux server, close the Full tmux views of this worker in the browser, and leave its watched panes.** This
    holds before every restart of the connector, with any release. A restart ends the tmux clients of both, and that can
    end the tmux server with every session on it: even the newer connectors wait for tmux's answer for at most 2 seconds.
-   Ask on the worker, as the execution user:
+   **Before anything is closed or left,** ask on the worker, as the execution user:
 
    ```sh
+   systemctl --user show relay-connector-<UUID>.service -p KillMode
    tmux list-sessions -F '#{pid} #{start_time}'
    tmux list-clients -F '#{client_control_mode} #{session_name}'
    ```
 
-   The first command prints the tmux server, the same line once for each session. Note that line: it has to be the same
-   one until the end. If the lines differ, stop. In what the second command prints, a Full tmux view is a line with a
-   `relay-view-` session: close it in the browser. Do not detach or suspend inside it, because a connector before v0.31.4
-   opened it. Relay's client for a watched pane is a line that begins with `1`: leave that pane in Relay, for a page
-   without a terminal. Each worker has one tmux server, on the default socket; on a host with more sockets, ask each one
-   with `tmux -S <socket>`. Where tmux finds no server, there is nothing to note, to close or to leave.
+   The first command says how the panes have to be left. The second one prints the tmux server, the same line once for
+   each session. Note that line: it has to be the same one until the end. If the lines differ, stop. In what the third
+   command prints, a Full tmux view is a line with a `relay-view-` session, and Relay's client for a watched pane is a
+   line that begins with `1`. Each worker has one tmux server, on the default socket; on a host with more sockets, ask
+   each one with `tmux -S <socket>`. Where tmux finds no server, there is nothing to note, to close or to leave.
 
-   Go on when the second command prints neither of these two kinds of line, and the first one still prints the line you
+   **Then leave the watched panes** in Relay, for a page without a terminal:
+
+   - **With `KillMode=control-group`** the worker still runs a connector before v0.31.3, which ends its client at once
+     when a pane is left, whatever tmux is doing. Best is a moment without a watched pane: then none has to be left.
+     Otherwise leave one pane at a time, and not for the next pane. Leave it only once its screen has appeared, and
+     while nothing prints in **any** window of its tmux session: output in any of them counts, not only in the pane
+     itself. After each one, the second command must still print the line you noted, and no other one.
+   - **With `KillMode=mixed`** they can be left in any order, each once its screen has appeared.
+
+   **Close the Full tmux views** in the browser. Do not detach or suspend inside one, because a connector before v0.31.4
+   opened it.
+
+   Go on when the third command prints neither of these two kinds of line, and the second one still prints the line you
    noted and no other one. If it prints another one, stop, and look at the agents on this worker: their tmux server
    ended. A new one can have the old names and screens, because tmux-continuum restores them.
-
-   **If `systemctl --user show relay-connector-<UUID>.service -p KillMode` says `control-group`,** the worker still runs
-   a connector before v0.31.3, which ends its client at once when a pane is left, whatever tmux is doing. Then leave the
-   panes one at a time, each only while nothing prints in **any** window of its tmux session, and ask with the first
-   command after each one.
 2. **Converge this worker** as in [Converge one worker](#converge-one-worker), with
    `~/.ailab-converge/artifacts/relay-connector/v0.31.4/relay-connector-linux-amd64` as `relay_connector_source`. After
    the `--check` run and right before the real one, ask as in step 1 once more: somebody may have opened a view or a
@@ -80,10 +87,10 @@ still has v0.31.3 works with the new hub.
 3. **Look at it.** `/opt/relay/connector/<sha>/relay-connector --state <state file> status --json`, with the amd64 hash
    above as `<sha>`, says `"state": "fresh"` at the top level, and inside `"status"` it says `"connected": true` and
    `"version": "0.31.4"`. `systemctl --user show relay-connector-<UUID>.service -p KillMode` says `KillMode=mixed`, and
-   the tmux server is the one noted. Open a pane in Relay and leave it: it is still the same tmux server.
-4. **On the first worker only,** and only once step 3 says 0.31.4, open a new Full tmux view in Relay. Press tmux's
-   prefix and then Ctrl+z: the view goes on. Press the prefix and then `d`: the view closes. The tmux server is still
-   the one noted.
+   the tmux server is the one noted.
+
+Detaching and suspending inside a Full tmux view are not tried on a worker: a fault there ends every session on it. They
+are tried with the released file in a container with the workers' tmux, before the first worker is converged.
 
 **Roll back** to v0.31.3 with one change on main: `relay_connector_release` in
 `ansible/roles/relay_connector/defaults/main.yml` gets that version and the three values below. Nothing else changes,
