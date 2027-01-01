@@ -132,6 +132,15 @@ gitea-runners:
     cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey \
       ansible-playbook gitea-runners.yml
 
+# Ansible: the light runner pool's VM only (docs/runbooks/ci-runners.md, "Light pool"). The same playbook, limited to
+# gitea_light_runners: the heavy play skips these hosts (gitea_runner_enabled: false), the light play converges them.
+# This recipe is the one that may CONVERT a heavy VM (gitea_light_runner_convert): drain it in Gitea first. The role
+# refuses while the heavy act_runner has a job, and a plain `just gitea-runners` leaves an unconverted VM alone.
+# Extra args pass through (`just gitea-light-runners -e gitea_light_slots=1` for one slot first).
+gitea-light-runners *args:
+    cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey \
+      ansible-playbook gitea-runners.yml --limit gitea_light_runners -e gitea_light_runner_convert=true {{args}}
+
 # Ansible: connectivity check for the Gitea Actions runner VMs
 ping-gitea-runners:
     cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" ansible gitea_runners -m ping

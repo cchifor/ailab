@@ -1,0 +1,42 @@
+# The VM agent of the Relay hub's one VM site (relay issue 1051; docs/runbooks/relay-agent-runtime.md). Path and picture:
+# kubernetes/apps/relay-agent-runtime.
+#
+# SHIPPED SUSPENDED, AND `suspend` IS SWITCH 2 of that runbook. It comes after the hub's side is on (switch 1, two components
+# in kubernetes/apps/apps/relay): the installer asks a hub that knows VM sites, and it writes into the hub's namespace with a
+# Role that the hub's side brings. `scripts/relay_agent_runtime.py check` refuses another order, forward and back.
+#
+# SUSPENDING IT AGAIN STOPS NOTHING THAT RUNS: the agent stays. "Going back" in the runbook says how it ends.
+#
+# wait: false. The Job runs until a person has approved the site, and the ExternalSecret is not Ready before the owner's
+# bootstrap: neither may hold anything else up.
+#
+# dependsOn:
+#   apps                  the hub, its namespace and its side of the site
+#   external-secrets      the ESO CRDs (and, through it, `openbao`)
+#   cert-manager-config   ClusterIssuer ailab-ca
+#   relay-agent-iac       its provision Job makes the login that reads the Proxmox token; and, through it, relay-agent-guards
+#   backup                the schedules that leave this namespace out: the site's keys must never be in a backup
+# Flux compares the commit of a dependency only when it reads the same source, and here that is relay-agent-iac alone. Each of the
+# others counts as soon as it is Ready, at any commit. So inside one merge the hub's side can come after this unit (runbook, "Switch 2").
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: relay-agent-runtime
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 5m
+  dependsOn:
+    - name: apps
+    - name: external-secrets
+    - name: cert-manager-config
+    - name: relay-agent-iac
+    - name: backup
+  sourceRef:
+    kind: GitRepository
+    name: relay-agent-verified # signed by the forge: relay-agent-source.yaml
+  path: ./kubernetes/apps/relay-agent-runtime
+  prune: true
+  wait: false
+  suspend: true

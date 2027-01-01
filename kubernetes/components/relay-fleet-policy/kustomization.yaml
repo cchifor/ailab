@@ -1,0 +1,35 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+# The signed fleet policy, for the hub (relay issue 1051; docs/runbooks/relay-agent-runtime.md, "Switch 4"). The policy says which
+# sites may run fleet agents, with what lease and lifetime. This directory is the one home of its three files. None is a secret:
+#
+#   policy-public-key.pub   the public half of the policy key. It comes with "R2 on": the site input holds it, so the agent checks
+#                           the signature too
+#   policy-request.json     the policy as the owner merged it, not signed yet. It names the paired site, so it comes with the
+#                           site's approval. NOTHING IN THE CLUSTER READS IT, and it is in no ConfigMap below
+#   policy.json             the same policy with its signature. It comes last
+#
+# All three are PLACEHOLDERS that Relay refuses. deployment.yaml's epoch, and the copy of the policy that the agent's namespace
+# gets, are written by scripts/relay_agent_runtime.py from policy.json: nobody types an epoch.
+#
+# NOT INCLUDED ANYWHERE. kubernetes/apps/apps/relay includes it in the change that brings policy.json;
+# `scripts/relay_agent_runtime.py check` refuses it with a placeholder, before a site is approved, for another site than that one,
+# and when policy.json says anything else than the merged request of its epoch. Including it, and every later policy, is a Recreate
+# rollout of Relay: the hub reads the files again at each use, but the epoch is a setting of the pod.
+configMapGenerator:
+- name: relay-fleet-policy
+  namespace: relay
+  files:
+  - policy.json
+  options:
+    labels:
+      app.kubernetes.io/part-of: relay
+- name: relay-vm-site-policy-key
+  namespace: relay
+  files:
+  - policy-public-key.pem=policy-public-key.pub # Git ignores every *.pem of this repository
+  options:
+    labels:
+      app.kubernetes.io/part-of: relay
+patches:
+- path: deployment.yaml

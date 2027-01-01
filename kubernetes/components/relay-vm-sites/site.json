@@ -1,0 +1,11 @@
+{
+  "unset": [
+    "agent_image",
+    "installer_image",
+    "guest_name",
+    "guest_digest",
+    "release_version",
+    "release_part",
+    "policy_owner_key"
+  ]
+}

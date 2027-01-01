@@ -331,6 +331,10 @@ the old control plane before the replacement Pod runs these steps:
    containers start only after all three init containers succeed. The runtime
    has neither the backup credential nor a mount of the backup volume.
 
+So the hub is away for as long as these steps take, not for some seconds. Once
+an agent runs in a Proxmox VM, an absence of more than 15 minutes ends it:
+nobody could renew its lease ([the VM agent's runbook](relay-agent-runtime.md#the-switches)).
+
 This permits a fresh backup and deployment entirely through the normal reviewed
 GitOps change when an imperative deployment kubeconfig is unavailable. Pin the
 receipt's application image digest in both `migrate` and `relay`, update the
@@ -1099,9 +1103,11 @@ account with **no Relay membership at rest**:
    `list-hosts [--match TEXT]`,
    `delete-host ID --expect-name NAME --expect-revision N --expect-last-seen TEXT|null` (see below),
    `remove-cluster-agent WORKER --expect-name NAME --installation ID --owner-decision KEY` (see below),
+   `pause-vm-site` and `resume-vm-site` (`docs/runbooks/relay-agent-runtime.md`, "Pausing the site"),
    `approve-host ID --expect-name NAME --expect-revision N --expect-account ACCOUNT --expect-sockets default
    --owner-decision KEY` (see below), the only approval there is, and none without an owner decision. There is no
-   grant, no policy, no delegation, no key creation and no key reveal;
+   grant, no policy, no delegation, no key creation and no key reveal. `read-report` is not called this way: it has a
+   command of its own (see below), because its text belongs into a file;
 4. `POST /api/auth/logout` with `Origin` (without it the 403 would leave the session alive for 8 h),
    then `/api/auth/me` must answer 401;
 5. in a `finally` that already covers the grant (`member.js` can commit and still report a transport
@@ -1199,6 +1205,37 @@ python scripts/relay-operator.py call enrollment-token <installation-id> --ttl 9
 
 (On Windows, `kubectl.exe` has no `/dev/stdin`. Build the Secret JSON in memory and pipe it to
 `kubectl create -f -` instead.)
+
+**Reading an agent's report.** An agent in a VM has no login for the forge, so it answers a task with a patch as
+its report. This puts one answer with its report into a file, for `scripts/report-to-pr.mjs` of the relay repository:
+
+```bash
+python scripts/relay-operator.py read-report <bus-uuid> <thread-uuid> --out <new-file>
+```
+
+THREAD is the last part of the thread's address in the console. The tool first reads the thread without its text.
+Relay gives it the newest 100 messages. An answer is a direct message of a fleet agent to another message, and no request.
+When not exactly one answer fits, or the thread has older messages too, it lists the ids and times of the answers it saw,
+opens nothing and ends; then add `--message <uuid>`. An answer that is older than those 100 messages cannot be read this
+way. The rest is one `call`, with its grant and its revoke:
+
+1. It opens message text, as the console's **Show message text** does. Relay opens it for one person, one view and one
+   whole bus, for ten minutes. The view here is a new random id that is written nowhere but in Relay's own event.
+2. It reads the text of that one message, and its report. A task's brief is not read. Relay's record also has the start of
+   the message that is answered; the tool drops it.
+3. It closes the text again and asks for the report once more. Only when Relay refuses that is the report handed out.
+
+`NOT CONFIRMED CLOSED` means that the opening may still be there for this one view. The revoke at the end of the `call`
+takes the access away, and the opening itself ends after its ten minutes. If the tool itself is killed there is no revoke,
+and the reaper takes the membership away ([relay-operator-reaper.md](relay-operator-reaper.md)).
+
+Relay records the opening in Activity ("Showed message text on bus ..."), with the bus and the view. It does not record
+which message was read, nor the closing. The tool prints the ids, the size and the SHA-256 of the report, never its
+text, and Docker keeps no log of the container. The file is readable for you alone (on Windows, for whoever may read its
+directory). Put it outside of every repository, and delete it when the pull request is open. The tool removes no file. On
+any failure, also when it asks for `--message`, it empties its own file, wherever it was moved, and leaves it: take a new
+name for the next try, and delete the empty file. If the tool itself is killed or its terminal is closed, the file can
+still hold the report. Delete it.
 
 **Revoking an unused agent (bus) key.** This is the console's Revoke (`DELETE /api/agent-keys/:id`,
 admin only). It closes the key's session and keeps its identity for history. Revoking removes

@@ -1,0 +1,27 @@
+# {{ ansible_managed }}
+# act_runner config of light slot {{ n }}. Root 0644 and read-only inside the slot, so a job cannot change what
+# the next start declares. The labels here are the ones Declare sends: exactly the light label.
+log:
+  level: info
+runner:
+  file: /var/lib/gitea-light/{{ n }}/.runner
+  capacity: 1
+  timeout: {{ gitea_light_job_timeout }}
+  # A stop (a converge, a reboot) gives the running job 25 s to end before act_runner cancels it, inside the
+  # unit's 30 s TimeoutStopSec.
+  shutdown_timeout: 25s
+  insecure: false
+  fetch_timeout: 5s
+  fetch_interval: {{ gitea_light_fetch_interval }}
+  labels:
+    - "{{ gitea_light_label }}:host"
+cache:
+  enabled: false
+container:
+  network: ""
+  privileged: false
+  options: ""
+  force_pull: false
+  valid_volumes: []
+host:
+  workdir_parent: /var/lib/gitea-light/{{ n }}/run/work

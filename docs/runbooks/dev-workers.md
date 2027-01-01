@@ -1366,7 +1366,7 @@ Use the same `pr_reviewer_mode` on both hosts. Quote `"off"` in YAML.
 | `packaged` | Stopped and disabled | Enabled and running on 127.0.0.1 port 8478 |
 
 **Prepare while both hosts are still in legacy mode.** The owner-reviewed
-`group_vars/reviewers.yml` pins the private reviewer wheel (v0.3.5 since 2026-12-23) and SHA-256 for both hosts.
+`group_vars/reviewers.yml` pins the private reviewer wheel (v0.3.7 since 2027-01-01) and SHA-256 for both hosts.
 The host checks its local wheel first. If the file is missing or fails SHA-256
 verification, a host-local helper reads the packaged bot PAT and downloads over
 HTTPS. The PAT stays on the reviewer. git.chifor.me serves the release download
@@ -1484,8 +1484,8 @@ verified cache nor the PAT fails its converge with a message pointing here (revi
 but that host's later tasks wait for the fix).
 
 ```bash
-sha=3a6ffa56ae6240de9c444c5b7fc11cb6c6d3dc85602018657d301fea54434d57
-wheel=reviewer-0.3.5-py3-none-any.whl
+sha=0ddd6803b53a42753420b168057b355579b549b2d5904f73bee7db891b72ce83
+wheel=reviewer-0.3.7-py3-none-any.whl
 echo "$sha  $wheel" | sha256sum -c -          # the local copy; stop on FAILED
 host=reviewer-1  # repeat with reviewer-2
 # The wheel and the helper need Python >= 3.11 (requires-python, hashlib.file_digest).
@@ -1739,9 +1739,13 @@ One procedure for every release. The table gives each version's wheel and what t
 | [0.3.3](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.3) | 2026-12-21 | `e9cccebf04b63c7ea3b9c82ee498ac6c9e5676be3111e5f33290198900fb7eab` | one rejected answer in a large (multipart) review repeats that call once instead of failing the whole review; the prompts state every answer limit; rejections name the limit and part (reviewer #50) | none at startup: `reviewer_multipart_rejections_total` appears only with the first rejection, so the running-version proof is the unit's start time |
 | [0.3.4](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.4) | 2026-12-22 | `2fa5c5c961c2ea8c8989d3e1fc2f11cb4b1dca94718a6181895bca6133468c23` | a Gitea CI-status or open-PR list that changes between pages still holds, but the first two in a row are quiet (`forge.list_changed`, `forge_list_changes_total`) instead of a warning and `forge_errors_total` (reviewer #52, ADR 0015 amendment); a refused merge logs `merge.refused` with the PR, head, status and a fixed reason such as `outdated-branch` (#54) | `reviewer_forge_list_changes_total{collection,outcome}`: four series at 0 from startup (new in 0.3.4); `merge.refused` appears only with the first refused merge |
 | [0.3.5](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.5) | 2026-12-23 | `3a6ffa56ae6240de9c444c5b7fc11cb6c6d3dc85602018657d301fea54434d57` | an over-deep JSON body from the forge, the policy, a webhook, the router or a CLI seat reads as unparseable instead of raising `RecursionError`; error bodies are read after leaving the HTTP error's handler; a request `http.client` refuses fails as `<method>: invalid request`; MCP answers over-deep bodies, nested or empty batches and ids that are not a string, finite number or null with JSON-RPC errors (reviewer #61, fixes #53); a forge token, `oauth-token` or router key file with whitespace, a control or a non-ASCII character inside is refused where it is read, naming the file and never the value: a bad forge token stops startup, a bad seat credential parks the seat (#62, fixes #58); a coordination tag the forge lost stops its PR as `coord-lost` before any lease wait, claim or model run: nothing is written, it counts once in `forge_errors_total{op="claim"}`, logs once naming the restore procedure and stays in the queue age; a tag create answered 2xx or 409 that never reads back is counted and parked; the chart's claude default is `replicas: 1` (reviewer #65, fixes #63; ADR 0021) | none at startup: `coord-lost` and `forge-fault` appear only on a lost tag or a create that never reads back, so the running-version proof is the unit's start time; also no credential refusal in the journal since the start and no seat parked as a login failure in `reviewer_status` (#62) |
+| [0.3.7](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.7) | 2027-01-01 | `0ddd6803b53a42753420b168057b355579b549b2d5904f73bee7db891b72ce83` | a maintenance release of 0.3.5, cut from its tag (it does not contain 0.3.6, the router's typed answers): a required Gitea status context needs a real `success` before a merge. Gitea's combined state counts `skipped` as a pass, so a head whose required CI never ran (pushed while its PR targeted another branch, or a `[skip ci]` commit) merged on 2027-01-01. After a combined `success` the gate reads the base branch (`GET /repos/{r}/branches/{b}`) and holds the PR as `ci-pending` unless each required glob matches a context with `success`; skipped still passes beside a success and for contexts no glob requires; no rule or no required contexts: unchanged; an unreadable or contradictory rule holds (reviewer #75, the same change on main as #74; its ADR 0022). The release workflow now builds the wheel twice and attaches it and its `.sha256` to the release | none at startup: only a held head logs, once, at WARNING: `merge <repo> held at <head> (base '<base>'): required check ... has no success (skipped/missing)`, and the PR holds as `ci-pending`. So the running-version proof is the unit's start time and `reviewer --version` |
 
 From 0.3.1 on, every wheel is built reproducibly from its tag (two clean builds identical; the served
-asset hashes the same), and no release changes policy, configuration, the coordination tags or the rules
+asset hashes the same; from 0.3.7 on the release workflow does both builds and attaches the wheel and its
+`.sha256`; 0.3.6 was never pinned, so 0.3.7's rollback is the 0.3.5 row). Reproduce a wheel as a normal
+user: built as root, 0.3.7 keeps `git archive`'s 0664 mode on its licence file and hashes differently
+(`d2c2037f…`), which is a root build, not a tampered asset (cchifor/reviewer #76). No release changes policy, configuration, the coordination tags or the rules
 between instances (0.3.5 adds a local stop on lost tags to the protocol document), so each one
 interoperates with the row above it. These statements do not cover 0.3.0, which introduced the multipart
 policy keys (ADR 0020) through the cut-over; a future release that changes policy or a state format gets
@@ -1784,6 +1788,17 @@ Verification records, each tied to the code it passed at (all commits are ancest
   - The combined code: `/workspace/archive/llmr-tools/runs/r035-tag-equiv.log` (merge-gate and discovery
     differentials at the tagged tree `09fdab9`: byte-identical to 0.3.4, 0 bugs in 400 and 2000 scenarios and
     2400 sweeps).
+- 0.3.7 (tag on `421a86d`, the merge of `e85588a` with an identical tree):
+  - reviewer #75 and #74 (the same commits on main): Codex in three rounds, then a confirmation at the final
+    heads, APPROVE WITH NITS at `e85588a` and `7904240`, and Fable APPROVE WITH NITS on the same heads. The
+    verdicts and each round's findings with their fixes are comments on both PRs; the remaining nits go to
+    main for 0.3.8. The tests and mutants (each fix reverted fails its tests) ran on dev-operator.
+  - The wheel: `dev-operator:~/evidence/reviewer-0.3.7/rebuild.log` (sha256 `5a4dcc3d…`).
+    - It records the release job's two identical builds and its byte-for-byte read-back of both assets.
+    - Rebuilt from an exact archive of the tag (tree `ead5ac3`): as a normal user on the Ubuntu 24.04 host, and
+      as uid 1000 in `python:3.12-bookworm`, the same `0ddd6803…`. As root in that container, `d2c2037f…`, which
+      differs only in the licence file's mode (0664 against 0644).
+    - Both hosts fetched the served asset with the role's `fetch-wheel.py`, which verified `0ddd6803…`.
 
 **From 0.3.5 on, one process per persona.** reviewer-1 runs claude and reviewer-2 codex, one instance
 each; `scripts/tests/test_reviewbot.py` fails if the inventory gains a second host of either persona. The
@@ -2347,7 +2362,10 @@ apply main to either host. Recheck before each play. Keep suspension across
 scheduled runs until G or H permits release. Leave both inventory PRs
 unmerged. Complete steps 1–3, capturing the
 following snapshot during step 1. Use the
-owner-verified v2 `policy.json` from coordination main in escrow. In a separate
+owner-verified v2 `policy.json` from coordination main in escrow: on dev-operator,
+`~/escrow/reviewer-policy/policy.json`, which step 5 of "A decided change of
+`policy.json`" (below) keeps with a `NOTE` of its blob and commit. It is the
+`$ESCROW/policy.json` of the commands here. In a separate
 private output directory per pass, run
 
 ```bash
@@ -3014,11 +3032,13 @@ paths, so list any case variant that exists in the tree, or keep such a PR vetoe
 
 **A decided change of `policy.json`** goes in as one commit that the operator sends with
 `scripts/reviewer-policy-edit.py`. The policy is private, so this repository holds only the change, in the code of that
-tool. The present one adds two more paths to the owner's paths of `cchifor/ailab` (`owner_approval_paths_by_repo`):
-`scripts/relay-operator.py` and `scripts/relay-admin-call.py`, as the role's `pr_reviewer_owner_approval_paths_by_repo`
-names them. It starts from the commit of `chifor/reviewer-coord` `main` that the tool names (`BEFORE_COMMIT`). The one
-before it, which that commit holds, added `kubernetes/apps/infrastructure/monitoring/relay-agent-image-rules.yaml` to the
-same list. `epoch` and `v` stay: a reviewer that sees another epoch stops until it is restarted.
+tool. The present one adds three more paths to the owner's paths of `cchifor/ailab` (`owner_approval_paths_by_repo`):
+`.gitea/workflows/s2s-phase4.yaml`, `.gitea/workflows/edge-runtime.yaml` and
+`.gitea/workflows/workbricks-c1-provision.yaml`, as the role's `pr_reviewer_owner_approval_paths_by_repo` names them.
+They hold three suites that were steps of the owner-only `manifests.yaml` until #3071 (2027-01-01). It starts from the
+commit of `chifor/reviewer-coord` `main` that the tool names (`BEFORE_COMMIT`). The one before it, which that commit
+holds, added `scripts/relay-operator.py` and `scripts/relay-admin-call.py` to the same list. `epoch` and `v` stay: a
+reviewer that sees another epoch stops until it is restarted.
 
 The tool knows two files, the one before and the one after the change, and does nothing while another one is live. It
 finds both itself, through git in the forge's pod, so nobody copies the policy or builds a request. It starts a write only
@@ -3035,9 +3055,9 @@ Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes 
    python3 scripts/reviewer-policy-edit.py write
    ```
 
-   It prints exactly two lines with `+` and none with `-`: `+ owner_approval_paths_by_repo > cchifor/ailab: "…"`, one for
-   each path above. If the list has one of them already, or in another spelling (another letter case, a `/` in front), the
-   tool refuses and says which, and nothing is sent.
+   It prints exactly three lines with `+` and none with `-`: `+ owner_approval_paths_by_repo > cchifor/ailab: "…"`,
+   one for each path above. If the list has one of them already, or in another spelling (another letter case, a `/` in
+   front), the tool refuses and says which, and nothing is sent.
 3. The same with `--execute`. It ends with `LIVE`, the digest that both reviewers must report, and the ids of the new
    commit and file. After `NOT LIVE` its last lines say why, and what comes next: no write was sent, the forge refused it, or
    the answer was lost. After `NOT KNOWN` run `reviewer-policy-edit.py verify` first. The same command may always run again:
@@ -3050,7 +3070,43 @@ Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes 
    /opt/reviewer/"${SHA:?}"/bin/reviewer policy gitea -c /etc/reviewer/config.toml | jq -cS . | sha256sum
    ```
 
-5. Put the new file into the escrow in place of the old copy.
+5. Keep the new file in the escrow, in place of the old copy: on dev-operator, where the operator's owner steps run
+   (not the workstation), as `~/escrow/reviewer-policy/policy.json`. This is the `$ESCROW/policy.json` that the reviewer
+   window reads ("Window conditions" under "Full reviewer cutover", above). The directory has mode 700 and the file is
+   written with umask 077, by the same read-only blob read the tool uses: no token. `BLOB` and `COMMIT` are the new
+   file's and the new commit's ids from step 3; `BYTES` and `SUM` are the size and sha256 on the `new:` line of step 2.
+   The file holds no credential, but it is private: it stays in that directory.
+
+   ```bash
+   # dev-operator, in a login shell (it sets KUBECONFIG). One subshell that stops at the first failure: nothing may
+   # follow it on the same line, because after && or || bash no longer stops there.
+   (
+     set -euo pipefail
+     trap 'echo "NOT KEPT: the copy there is unchanged"' ERR
+     : "${BLOB:?}" "${COMMIT:?}" "${BYTES:?}" "${SUM:?}"
+     umask 077
+     mkdir -p ~/escrow/reviewer-policy
+     chmod 700 ~/escrow/reviewer-policy
+     cd ~/escrow/reviewer-policy
+     pod=$(kubectl --context admin@ai -n gitea get pod \
+       -l app.kubernetes.io/name=gitea,app.kubernetes.io/instance=gitea --field-selector=status.phase=Running -o name |
+       head -n 1)
+     [ -n "$pod" ]
+     kubectl --context admin@ai -n gitea exec "${pod#pod/}" -c gitea -- \
+       git -C /data/git/gitea-repositories/chifor/reviewer-coord.git cat-file blob "$BLOB" > policy.json.new
+     [ "$(wc -c < policy.json.new)" = "$BYTES" ]
+     [ "$(sha256sum < policy.json.new | cut -d' ' -f1)" = "$SUM" ]
+     mv policy.json.new policy.json
+     printf 'blob %s\nreviewer-coord main %s\nbytes %s\nsha256 %s\nkept %s\n' \
+       "$BLOB" "$COMMIT" "$BYTES" "$SUM" "$(date -u +%FT%TZ)" > NOTE
+     echo KEPT
+   )
+   ```
+
+   Only a last line `KEPT` means the copy was replaced. A step that fails stops the subshell, with `NOT KEPT` or the
+   shell's own error (a variable not set), and nothing is written outside that directory. After a size or sum that
+   differs, `policy.json.new` stays beside the old copy: read again. This copy was not kept for the changes before the
+   one of 2027-01-01 (the three workflows); it is kept from that change on.
 
 **To stop a run**, press Ctrl-C once. The tool answers at once: with `stopped`, or after `EXECUTE` with `the run is
 stopping`. If no answer comes, the signal did not arrive: send it from another window with
