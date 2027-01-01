@@ -44,7 +44,7 @@ the role's files ([What is fixed, and how it moves](#what-is-fixed-and-how-it-mo
 | Playwright's OS libraries (no browser, no npm package) | the role's own list, see below | `playwright.yml` |
 | Everything a relay release brings: its units and the links that enable them, its programs in `/opt/relay`, the command `/opt/relay/bin/relay-turn`, its tmpfiles rule, and the preset with which the first boot enables no unit that the image did not | the release's guest artifact, pinned by one digest. See [The relay release](#the-relay-release) | `guest_units.yml` |
 | A PATH drop-in for the two units the harness runs below | the role | `guest_units.yml` |
-| `/opt/relay/etc/hub-ca.pem`, the certificates the guest trusts for the hub and the Router | `hub.ca_file` of `kubernetes/infra/relay-agent-identity/site.yaml` | `guest_units.yml` |
+| `/opt/relay/etc/hub-ca.pem`, the certificates the guest trusts for the hub | `hub.ca_file` of `kubernetes/infra/relay-agent-identity/site.yaml` | `guest_units.yml` |
 | `fd` and `rg`, which Pi needs and may not download (`PI_OFFLINE=1`) | Ubuntu's `fd-find`; the manifest | `packages.yml`, `harness.yml` |
 | `/etc/netplan/60-relay-agent-vm.yaml`: DHCP for IPv4 on `en*`, no address | the role (cloud-init is purged) | `network.yml` |
 | Ubuntu's own upgrades masked: `apt-daily` and `apt-daily-upgrade`, timer and service of each, and `unattended-upgrades.service`. See [How old an image gets](#how-old-an-image-gets) | the role | `own_upgrades.yml` |
