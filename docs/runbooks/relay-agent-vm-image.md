@@ -544,8 +544,10 @@ which the applier may not do.
 
 **To give one entry up without a delete** takes a pull request of its own. Nothing needs it today. OpenTofu takes no `removed` block for a
 single key. So a `moved` block takes that one file to a name of its own, a `removed` block with `destroy = false` gives up that name, and
-the digest leaves the list. The plan then says `0 to destroy, 1 to forget`, and the file stays on the storage. The test on the history has
-to be told of it in the same pull request. This was tried with OpenTofu 1.12.1 on stand-ins, and never on the estate.
+the digest leaves the list. The plan then says `0 to destroy, 1 to forget`, and the file stays on the storage. The module's tests have to be
+told of it in the same pull request: the one on the history, those that want an entry in the list, the one that knows no `moved` and no
+`removed` block, and the one that wants a single place that names the files. This was tried with OpenTofu 1.12.1 on stand-ins, and never on
+the estate.
 
 ## How the build job applies it (for S18a)
 

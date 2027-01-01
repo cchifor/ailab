@@ -553,38 +553,37 @@ class TemplateModule(unittest.TestCase):
         self.assertEqual(len(entries), len(set(entries)))
         return [entry[1:-2] for entry in entries]
 
-    def pinned_now(self):
-        import relay_agent_guest_units as guest
-        return yaml.safe_load(read(ROOT / guest.INPUTS))[guest.RELEASE_KEY]["rootfs"]
-
-    def not_named(self, text=None):
-        """The digests that the history of main has pinned and the module names no more."""
-        import relay_agent_guest_units as guest
-        import relay_agent_site as site
-        git = site.Git(ROOT)
-        git.require_history()
-        pinned = [(commit, yaml.safe_load(git.text(commit, guest.INPUTS))[guest.RELEASE_KEY]["rootfs"]) for commit in git.pins((guest.INPUTS,))]
-        named = {f"sha256:{digest}" for digest in self.former(text)} | {self.pinned_now()}
+    def not_named(self, pinned, now, text=None):
+        """Which digests of PINNED, [(commit, rootfs)], the module names no more. NOW is the one that is pinned: it needs no entry."""
+        named = {f"sha256:{digest}" for digest in self.former(text)} | {now}
         return [f"{rootfs} (pinned by {commit[:10]})" for commit, rootfs in pinned if rootfs and rootfs not in named]
 
     def test_the_file_of_every_release_that_main_has_pinned_stays(self):
         """The applier may not delete a file of the image storage. A digest that the module does not name any more is planned for
         deletion, and then every apply of the workspace fails. So whoever moves the pin adds the digest that it leaves. What main has
         pinned says its history: each job that runs this has all of it, and without it nobody knows, so this is red and not skipped."""
+        import relay_agent_guest_units as guest
+        import relay_agent_site as site
+        git = site.Git(ROOT)
+        git.require_history()
+        pinned = [(commit, yaml.safe_load(git.text(commit, guest.INPUTS))[guest.RELEASE_KEY]["rootfs"]) for commit in git.pins((guest.INPUTS,))]
+        now = yaml.safe_load(read(ROOT / guest.INPUTS))[guest.RELEASE_KEY]["rootfs"]
         self.assertIn("  relay_files = distinct(concat(local.relay_pinned, local.former_rootfs))\n", self.main)
-        self.assertEqual(self.not_named(), [], "add it to `former_rootfs` of kubernetes/infra/relay-agent-template/main.tf, without `sha256:`")
+        self.assertEqual(self.not_named(pinned, now), [],
+                         "add it to `former_rootfs` of kubernetes/infra/relay-agent-template/main.tf, without `sha256:`")
 
     def test_a_former_release_that_is_commented_out_is_not_named(self):
-        text = read(TEMPLATE / "main.tf")
-        # One that is not pinned now: after a pin that went back the list names that one too, and the module needs no list for it.
-        digest = next(digest for digest in self.former() if f"sha256:{digest}" != self.pinned_now())
+        """With pins of its own: what the main of a checkout has pinned is another thing in each of them."""
+        text, digest = read(TEMPLATE / "main.tf"), self.former()[0]
+        pinned, now = [("a" * 40, f"sha256:{digest}")], "sha256:" + "0" * 64
+        self.assertEqual(self.not_named(pinned, now, text), [])
         entry = next(line for line in self.former_block(text)[1].splitlines() if line.startswith(f'    "{digest}",'))
         for comment in ("    # {}", "    // {}", "    /* {} */", "    /*\n{}\n    */"):
             with self.subTest(comment):
                 broken = text.replace(entry, comment.format(entry))
                 self.assertNotEqual(broken, text)
                 self.assertNotIn(digest, self.former(broken))
-                self.assertEqual({row.split(" ")[0] for row in self.not_named(broken)}, {f"sha256:{digest}"})  # the test above is red for it
+                self.assertEqual(self.not_named(pinned, now, broken), [f"sha256:{digest} (pinned by aaaaaaaaaa)"])
 
     def relay_rootfs(self, inputs, what="relay_rootfs"):
         """What OpenTofu makes of the inputs file: the module's own expressions, with no provider and no state."""
