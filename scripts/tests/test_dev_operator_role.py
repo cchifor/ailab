@@ -349,10 +349,12 @@ class RelayConnector(unittest.TestCase):
             self.assertIn(word, check["ansible.builtin.shell"])
 
     def test_the_check_reads_the_groups_of_running_processes_too(self):
-        """The check up to the places, run on a made-up /proc: this test's user is the account, uid 1 is somebody else."""
+        """The check up to the places, run on a made-up /proc and with a made-up `id`: the account has the numbers below, and
+        uid 1 is somebody else. Who runs this test does not matter."""
         script = self.tasks[-1]["ansible.builtin.shell"]
-        me, own = os.getuid(), os.getgid()
-        fine = {"10": ("systemd", f"{me} {me} {me} {me}", f"{own} {own} {own} {own}", ""),
+        me, own = 801, 802
+        fine = {"1": ("systemd", "0 0 0 0", "0 0 0 0", ""),
+                "10": ("systemd", f"{me} {me} {me} {me}", f"{own} {own} {own} {own}", ""),
                 "11": ("(sd-pam)", f"{me} {me} {me} {me}", f"{own} {own} {own} {own}", str(own)),
                 "12": ("somebody's", "1 1 1 1", "1 1 1 1", "4 990"),
                 "13": None}  # it has ended: its folder was listed and has no status any more
@@ -381,6 +383,9 @@ class RelayConnector(unittest.TestCase):
         # With the account's own groups changed by hand, a restart would give the connector those: no such advice then.
         for groups in ("users", f"{self.ACCOUNT} extra", f"users {self.ACCOUNT}"):
             self.assertEqual(check({**fine, **bad}, groups), (1, [f"groups: {groups}"], ""))
+        # Without the status of process 1 the check could say nothing of the others: it stops.
+        for processes in ({}, {**fine, "1": None}, {**bad, "1": None}):
+            self.assertEqual(check(processes), (1, ["cannot read the status of process 1"], ""))
 
 
 class Inventory(unittest.TestCase):

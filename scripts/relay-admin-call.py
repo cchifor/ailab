@@ -714,17 +714,7 @@ CLUSTER_AGENT_FIELDS = ("workerId", "name", "state", "removed", "holdsStorage", 
 # connectors run as), `granted` and `notAfter`. It approves only while `granted` is true, and only until `notAfter`:
 # without either it approves nothing. It is taken out once all its hosts are approved; docs/runbooks/relay.md says what
 # was approved this way.
-APPROVE_DECISIONS: dict[str, dict] = {
-    "2027-01-01-dev-operator": {
-        "text": "the owner's approval of the request that brought this entry to main, ailab#3053, and nothing else: that "
-                "request asks for the account relay-connector on dev-operator and for the approval of this one host; the "
-                "date in the key is the day the entry was written",
-        "granted": True,
-        "notAfter": "2027-01-06T00:00:00Z",
-        "hosts": ("dev-operator",),  # a tuple: in a string every part of the name would count as a name
-        "account": "relay-connector",
-    },
-}
+APPROVE_DECISIONS: dict[str, dict] = {}
 APPROVE_MARGIN_S = 60  # approve-host refuses a request that ends sooner: this clock may be behind the hub's
 APPROVE_SOCKETS = {"default": [""]}  # --expect-sockets: metadata.sockets of a request for the default socket only
 APPROVE_FIELDS = ("id", "name", "access_state", "revoked", "revision", "lifecycle_owner", "owner_id", "requested_at",
