@@ -628,6 +628,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - .gitea/workflows/relay-agent-pairing-check.yaml
     - .gitea/workflows/relay-agent-pairing-review.yaml
     - .gitea/workflows/relay-agent-plan-review.yaml
+    - .gitea/workflows/relay-agent-relay-release.yaml
     - .gitea/workflows/relay-agent-sdn.yaml
     - .gitea/workflows/relay-agent-site-render.yaml
     - .gitea/workflows/relay-agent-vm-build-trial.yaml
@@ -667,6 +668,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/relay_agent_pairing.py
     - scripts/relay_agent_pairing_collector.py
     - scripts/relay_agent_plan_review.py
+    - scripts/relay_agent_relay_release.py
     - scripts/relay_agent_report.py
     - scripts/relay_agent_runtime.py
     - scripts/relay_agent_sdn.py
@@ -714,6 +716,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/tests/test_relay_agent_owner_bootstrap.py
     - scripts/tests/test_relay_agent_pairing.py
     - scripts/tests/test_relay_agent_plan_review.py
+    - scripts/tests/test_relay_agent_relay_release.py
     - scripts/tests/test_relay_agent_release_manifests.py
     - scripts/tests/test_relay_agent_runtime.py
     - scripts/tests/test_relay_agent_sdn.py

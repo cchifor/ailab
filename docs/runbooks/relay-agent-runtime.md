@@ -4,10 +4,8 @@ The VM-per-agent provider (relay issue 1051), gate R2. **Everything here ships o
 ([The switches](#the-switches)); `python3 scripts/relay_agent_runtime.py check` says what is on. It needs a hub release that knows
 VM sites: see [Which Relay release](#which-relay-release).
 
-**Two programs that this page names come with the next request**: `scripts/relay_agent_chart_contract.py`, and
-`scripts/relay_agent_relay_release.py` with its workflow, which opens the pull request `relay-agent/relay-release`. Until then, and
-while no VM site is on, a release of the hub goes as [relay.md](relay.md) says, and
-[a person moves the pin](relay-agent-vm-image.md#the-relay-release) of the Relay release.
+**One program that this page names is still to come**, `scripts/relay_agent_chart_contract.py`. Until then, and while no VM site is on, a
+release of the hub goes as [relay.md](relay.md) says.
 
 One fleet agent runs in one Proxmox VM. For that, two programs run in the cluster:
 
@@ -500,7 +498,7 @@ If the hub still does not start after this change, the reason is not on this pag
 
 ## At each Relay release
 
-**Not yet:** the program of this section comes with the next request. Until then, and while no VM site is on, a
+**Not yet:** the programs and the checks of this section come with the next requests. Until then, and while no VM site is on, a
 release of the hub goes as [relay.md](relay.md) says, without this step.
 
 The live hub is not the chart, so the two could drift. `scripts/relay-agent-chart-contract.json` holds a digest for each part of what the

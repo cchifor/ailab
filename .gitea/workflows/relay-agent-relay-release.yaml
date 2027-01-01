@@ -1,0 +1,69 @@
+# DRAFT (relay VM-per-agent provider, relay issue 1051). This workflow has never run.
+#
+# THE RELAY RELEASE THAT THE NEXT AGENT VM IMAGE IS BUILT FROM BECOMES A PULL REQUEST. Nobody copies a digest out of a receipt:
+# scripts/relay_agent_relay_release.py finds the newest signed release in the estate's registry, and what follows from it is in the
+# same commit. Which release, when it waits and when it fails: that file.
+#
+# WHEN: the merge that moves the hub's image starts it, and that is the moment at which a newer release can be used. A person can
+# start it too, and can tell it nothing. The two lines of the schedule are a comment, because off is no job at all: a run every hour
+# that can find nothing takes a runner. They go on with the hub's VM sites (docs/runbooks/relay-agent-runtime.md, "Switch 1"): from
+# then on a release whose signature comes after the hub is found by itself.
+#
+# IT READS NO SECRET. The registry lets anyone read; the forge access is the job's own token, which can open a pull request and
+# cannot merge one: main is protected. The pull request carries the label `no-automerge`, which the review bots never pass.
+#
+# UNTIL A RELEASE HAS A GUEST ARTIFACT a run says so and succeeds. The runs do not touch the cluster, a host or Proxmox.
+#
+# ONE job, no `needs:`, no matrix, no `continue-on-error`, no `|| true`, and a timeout.
+#
+# UNPROVED until the first run: what relay-agent-guest-units.yaml lists (a runner reaches the registry, and its Docker pulls the
+# pinned cosign and reaches the registry from a container), that the registry gives anyone its list of tags, and that the job
+# token may push a branch and open a pull request on this forge.
+name: relay-agent-relay-release
+
+on:
+  workflow_dispatch:
+  # schedule:
+  #   - cron: "25 * * * *"
+  push:
+    branches: [main]
+    paths:
+      - "ansible/relay-agent-vm-image-inputs.yml"
+      - "ansible/roles/relay_agent_vm/vars/main.yml"
+      # the hub's release, which bounds this one while VM sites are on
+      - "kubernetes/apps/apps/relay/relay.yaml"
+      # NOT its own two files: a run may push a branch and open a pull request that moves the pin,
+      # and the merge that brings or changes this program is no reason to look for a release.
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  # One at a time, and none cut off between a push and its pull request.
+  group: relay-agent-relay-release
+  cancel-in-progress: false
+
+jobs:
+  relay-agent-relay-release:
+    name: relay-agent-relay-release
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 30
+    env:
+      REPOSITORY: ${{ github.repository }}
+      API_URL: ${{ github.api_url }}
+    steps:
+      # main as it is now, not as it was when a queued run was created. The whole history: suites of the tree read it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Propose the newest signed Relay release
+        shell: bash
+        env:
+          FORGE_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml, jinja2'
+          printf '%s\n' "$FORGE_TOKEN" | python3 scripts/relay_agent_relay_release.py --api "${API_URL}" --repo "${REPOSITORY}"

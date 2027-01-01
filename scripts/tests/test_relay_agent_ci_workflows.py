@@ -368,7 +368,8 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
                     self.assertEqual(action, f"actions/checkout@{checkout} # v7", path.name)
                 elif not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40} # v\d[\w.]*", action):
                     by_tag.append((path.stem, action))
-        self.assertEqual(writing, ["relay-agent-host-release", "relay-agent-pairing-review", "relay-agent-plan-review", "relay-agent-site-render"])
+        self.assertEqual(writing, ["relay-agent-host-release", "relay-agent-pairing-review", "relay-agent-plan-review", "relay-agent-relay-release",
+                                   "relay-agent-site-render"])
         self.assertEqual(by_tag, [])
 
     def test_the_same_opentofu_comes_from_the_same_action_everywhere(self):
