@@ -70,9 +70,11 @@ def interrupt(name="TERM"):
     """To the script and not to this one: `timeout` gave it a process group of its own."""
     os.killpg(os.getsid(0), signal.Signals["SIG" + name])
 def called(kind):
-    """Wait until a call of this kind is written down, ten seconds at most."""
+    """Wait until a call of this kind is written down. After ten seconds the test fails, and this program does nothing more."""
     end = time.monotonic() + 10
-    while f"\n{kind}" not in open(D + "/calls").read() and time.monotonic() < end: time.sleep(0.02)
+    while f"\n{kind}" not in open(D + "/calls").read():
+        if time.monotonic() > end: log("LATE", kind); done(99)
+        time.sleep(0.02)
 def done(code=0, out="", err=""):
     if KIND in SC.get("interrupted", {}): interrupt(SC["interrupted"][KIND])  # its work is done, and the script does not know it yet
     sys.stderr.write(err); sys.stdout.write(out); sys.exit(code)
@@ -92,7 +94,7 @@ if tool == "gitea-owner-op.sh":
 if tool == "sleep":
     log("SLEEP", line)
     if SC.get("signal"): called("MADE")  # as long as a slow mint takes
-    done()
+    done(SC.get("slept", 0))
 if tool == "bao":
     if args[:2] == ["token", "lookup"]: done(SC.get("login", 0))
     if args[:3] == ["kv", "metadata", "get"]:
@@ -183,10 +185,11 @@ class WithFakes(unittest.TestCase):
         finally:
             database.close()
 
-    def start(self, command, *, before=(), stored=False, env=(), deaf=False, **scenario):
+    def start(self, command, *, before=(), stored=False, env=(), deaf=None, **scenario):
         """Run COMMAND. BEFORE: statements that make the forge as it is found. STORED: OpenBao holds the newest token.
         The caller has the login of `bao` in its environment, by both names, unless ENV says another (None: not there). Each fake looks
-        whether it has one: only `bao` may, and by the first name. DEAF: no message can be written, as on a terminal that is gone."""
+        whether it has one: only `bao` may, and by the first name. DEAF: no message can be written. "/dev/full" refuses each, as a terminal
+        that is gone; "pipe" has no reader any more, as `2>&1 | tee` after Ctrl+C, and there a write is a signal to the script as well."""
         for name in ("forge.db", "other"):
             (self.dir / name).unlink(missing_ok=True)
         self.forge(*filter(str.strip, TABLES.split(";")), *before)
@@ -201,9 +204,16 @@ class WithFakes(unittest.TestCase):
         (self.dir / "calls").write_text("")
         found = subprocess.run(["bash", "-c", "command -v " + " ".join(TOOLS)], env=env, capture_output=True, text=True).stdout
         self.assertEqual(found.split(), [str(self.dir / "bin" / name) for name in TOOLS])
-        with open("/dev/full" if deaf else os.devnull, "w") as gone:
-            result = subprocess.run(["bash", *command], env=env, stdout=subprocess.PIPE, stderr=gone if deaf else subprocess.PIPE, text=True,
-                                    timeout=120, start_new_session=True)
+        if deaf == "pipe":
+            reader, messages = os.pipe()
+            os.close(reader)
+        else:
+            messages = os.open(deaf, os.O_WRONLY) if deaf else subprocess.PIPE
+        try:
+            result = subprocess.run(["bash", *command], env=env, stdout=subprocess.PIPE, stderr=messages, text=True, timeout=120, start_new_session=True)
+        finally:
+            if deaf:
+                os.close(messages)
         result.stderr = result.stderr or ""
         end = time.monotonic() + 10  # a program that goes on after the script
         while scenario.get("signal") and "MADE" not in (self.dir / "calls").read_text() and time.monotonic() < end:
@@ -215,7 +225,7 @@ class WithFakes(unittest.TestCase):
         self.held = bool(self.forge("select 1 from access_token where value = (select value from document order by version desc limit 1)"))
         self.assertEqual(len(self.forge("select 1 from access_token where uid = 2")), 1, "somebody else's")
         self.assertNotRegex(result.stdout + result.stderr, r"[0-9a-f]{40}")
-        self.assertFalse([c for c in every if re.search(r"^(other )?(LEAK|UNKNOWN)|WITHOUT$|WRONG", c)], every)
+        self.assertFalse([c for c in every if re.search(r"^(other )?(LEAK|UNKNOWN|LATE)|WITHOUT$|WRONG", c)], every)
         return result
 
 
@@ -357,15 +367,23 @@ class TrialBot(WithFakes):
         self.assertEqual(self.kinds()[-5:], ["MINT", "DELETE", "SLEEP", "MADE", "DELETE"])
         self.assertIn("SLEEP 35", self.calls)  # the whole time of `timeout -k 5 30`, from the end of the script's own work on
         self.assertRegex(result.stderr, r"can still make relay-trial-\S+\. Its time is over in 35 s: waiting")
+        self.assertIn("is deleted again", result.stderr)
+        # A wait that fails is none: the second deletion is tried all the same, and nobody is told that the token is gone.
+        result = self.run_it("--execute", signal=True, slept=1)
+        self.assertEqual((result.returncode, self.kinds()[-5:]), (143, ["MINT", "DELETE", "SLEEP", "MADE", "DELETE"]), result.stderr)
+        self.assertNotIn("is deleted again", result.stderr)
+        self.assertRegex(result.stderr, r"DELETE THE TOKEN relay-trial-\S+ of ")
 
     def test_a_terminal_that_is_gone_changes_nothing(self):
         """A message that cannot be written ends neither the decision which token lives, nor the wait for one that comes late."""
-        result = self.run_it("--rotate", "--execute", deaf=True, store="silent", stored=True, tokens=[OLD])
-        self.assertEqual((result.returncode, len(self.tokens), self.held), (0, 1, True))
-        self.assertNotIn(OLD, self.tokens)
-        result = self.run_it("--execute", deaf=True, signal=True)
-        self.assertEqual((result.returncode, self.tokens), (143, []))
-        self.assertEqual(self.kinds()[-5:], ["MINT", "DELETE", "SLEEP", "MADE", "DELETE"])
+        for deaf in ("/dev/full", "pipe"):
+            with self.subTest(deaf):
+                result = self.run_it("--rotate", "--execute", deaf=deaf, store="silent", stored=True, tokens=[OLD])
+                self.assertEqual((result.returncode, len(self.tokens), self.held), (0, 1, True))
+                self.assertNotIn(OLD, self.tokens)
+                result = self.run_it("--execute", deaf=deaf, signal=True)
+                self.assertEqual((result.returncode, self.tokens), (143, []))
+                self.assertEqual(self.kinds()[-5:], ["MINT", "DELETE", "SLEEP", "MADE", "DELETE"])
 
     def test_a_signal_while_openbao_has_the_token(self):
         """After it has stored the token, or given it back, and before the script knows: the signal does nothing. After that it ends the
@@ -476,10 +494,12 @@ class TrialBot(WithFakes):
     def test_an_address_that_changes_meanwhile_hides_no_token(self):
         """The number of the account that was looked at counts, for the stop button and for a new token that does not pass."""
         change = "update \"user\" set email = 'somebody@example.invalid' where id = 3"
-        result = self.run_it("--revoke", "--execute", tokens=[OLD, "whose"], somebody={"DELETE": change})
-        self.assertEqual((result.returncode, self.tokens), (0, []), result.stderr)
-        result = self.run_it("--execute", foreign=own(push=False), somebody={"ASK": change})
-        self.assertEqual((result.returncode, self.tokens), (1, []), result.stderr)
+        for args, more, code, kinds in ((("--revoke", "--execute"), {"tokens": [OLD, "whose"], "somebody": {"DELETE": change}}, 0, ["WHOSE", "DELETE", "TOKENS"]),
+                                        (("--execute",), {"foreign": own(push=False), "somebody": {"ASK": change}}, 1, ["MINT", "ASK", "ASK", "ASK", "DELETE"])):
+            with self.subTest(args):
+                result = self.run_it(*args, **more)
+                self.assertEqual((result.returncode, self.tokens, self.kinds()[-len(kinds):]), (code, [], kinds), result.stderr)
+                self.assertEqual(self.forge('select email from "user" where id = 3'), [("somebody@example.invalid",)])
 
     def test_the_stop_button_leaves_the_account_of_somebody_else_alone(self):
         """Another address is another account. The one command that it prints is for a person who has looked."""

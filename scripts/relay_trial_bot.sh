@@ -174,21 +174,21 @@ LAST=$(sql "select case when count(case when name='$NAME' then 1 end)=0 then coa
   [[ "$LAST" =~ ^[0-9]+$ ]] || stop 1 "the tokens of $BOT could not be read, or one is named $NAME already. Run it again."
 undo() { # a token that is not in use must not stay
   local rc=$? gone=1
-  trap '' INT TERM HUP; set +e # nor does a message that cannot be written end it, when the terminal is gone
+  trap '' INT TERM HUP PIPE; set +e # nor does a message that cannot be written end it: the terminal is gone, or a `tee` that Ctrl+C ended
   TOKEN=""
   [ -z "$KEEP" ] || exit "$rc"
   drop "name='$NAME'" || gone=""
   if [ -n "$MINTING" ]; then # 30 s and 5 s, as in `forge`, from now: when it began is not known here
     echo "the program in the forge's pod did not say that it ended, and can still make $NAME. Its time is over in 35 s: waiting, then deleting once more" >&2
-    sleep 35
-    gone=1; drop "name='$NAME'" || gone=""
+    gone=""; sleep 35 && gone=1 # without the whole time it can still come after the second deletion
+    drop "name='$NAME'" || gone=""
   fi
   if [ -n "$gone" ]; then echo "the new token $NAME is deleted again" >&2
   else echo "DELETE THE TOKEN $NAME of $BOT by hand, or run --revoke --execute" >&2; fi
   [ -z "$ASKED" ] || echo "but OpenBao af/$DOC can hold it. Unless another run stored one after it: run --rotate --execute" >&2
   exit "$rc"
 }
-signals() { trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; }
+signals() { trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; trap - PIPE; }
 trap undo EXIT; signals
 MINTING=1
 TOKEN=$(forge generate-access-token --username "$BOT" --token-name "$NAME" --scopes "$SCOPES" --raw 2>/dev/null | tr -d '\r\n') ||
@@ -219,7 +219,7 @@ expect "/repos/$FOREIGN" 404
 # printf and [ are the shell's own: the value is in no process's arguments. -cas: only over the version that was read above, 0 is none.
 # Once OpenBao said that it took the token, nothing here deletes it. Without that answer, which can be lost, what it gives back decides.
 ASKED=1
-trap '' INT TERM HUP # until it is decided which token lives, a signal does nothing. Each `bao` ends after 65 s at most
+trap '' INT TERM HUP PIPE # until it is decided which token lives, a signal does nothing. Each `bao` ends after 65 s at most
 if printf %s "$TOKEN" | bao kv put -cas="$VERSION" -mount=af "$DOC" "$FIELD=-" >/dev/null; then KEEP=1
 else echo "OpenBao did not say that it took the token. Reading what it holds" >&2 || :; fi
 if [ "$(bao kv get -mount=af -field="$FIELD" "$DOC")" != "$TOKEN" ]; then

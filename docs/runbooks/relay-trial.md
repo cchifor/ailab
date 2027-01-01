@@ -18,7 +18,7 @@ request of it with relay's `scripts/report-to-pr.mjs`, and that program acts as 
 
 It needs an up-to-date `main` of this repository, the context `admin@ai` and, with `--execute`, an admin login of `bao`. That stands in
 front of the one command and is not exported, as in [openbao-estate-credentials.md](openbao-estate-credentials.md), "Reading a value":
-`BAO_TOKEN="$(...)" scripts/relay_trial_bot.sh --execute`. The script hands it to `bao`, which runs under `timeout`, and to no other program.
+`BAO_TOKEN="$(...)" scripts/relay_trial_bot.sh --execute`. The script hands it to `bao` and to the `timeout` that ends it, and to no other program.
 
 ```bash
 scripts/relay_trial_bot.sh             # prints what it would do, and calls nothing
