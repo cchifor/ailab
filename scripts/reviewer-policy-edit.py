@@ -5,8 +5,7 @@ The policy is private (`main` of chifor/reviewer-coord). This file holds only th
   - NEW_PATHS join the paths of cchifor/ailab that need the owner's approval, as the last entries (the role's
     pr_reviewer_owner_approval_paths_by_repo names them too); a file that has one already, in this or another spelling, is refused.
 The change before it is live and part of `before`: scripts/relay-operator.py and scripts/relay-admin-call.py are two of
-those paths. A reviewed pull request
-gives this file each new start and change.
+those paths. A reviewed pull request gives this file each new start and change.
 It knows two files: `before`, the one the operator read (BEFORE_BLOB), and `after`, the same with the change. It gets the
 first from the forge's git repository, which keeps it, and makes the second itself. While any other policy.json is live, it
 refuses to do anything.
@@ -55,7 +54,8 @@ BEFORE_SHA256 = "59c46c8479be38da66206eafba9224bcfb17f74c41fab37f5c4963595a3f1dc
 LISTS, PATHS_OF = "owner_approval_paths_by_repo", "cchifor/ailab"
 NEW_PATHS = [".gitea/workflows/s2s-phase4.yaml", ".gitea/workflows/edge-runtime.yaml",
              ".gitea/workflows/workbricks-c1-provision.yaml"]
-MESSAGE = f"{' and '.join(NEW_PATHS)} join the owner's paths of {PATHS_OF}"
+# The paths are in the commit itself: the message names them by what they are.
+MESSAGE = f"the workflows of the three suites split out of manifests.yaml join the owner's paths of {PATHS_OF}"
 REPOSITORY = "/data/git/gitea-repositories/chifor/reviewer-coord.git"  # in the forge's pod
 STOPS = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)]
 STOP_BOUND = 400  # seconds: the longest call and the deletion, with every call at the time limit it has in gitea-owner-op.sh

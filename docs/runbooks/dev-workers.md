@@ -2347,7 +2347,10 @@ apply main to either host. Recheck before each play. Keep suspension across
 scheduled runs until G or H permits release. Leave both inventory PRs
 unmerged. Complete steps 1–3, capturing the
 following snapshot during step 1. Use the
-owner-verified v2 `policy.json` from coordination main in escrow. In a separate
+owner-verified v2 `policy.json` from coordination main in escrow: on dev-operator,
+`~/escrow/reviewer-policy/policy.json`, which step 5 of "A decided change of
+`policy.json`" (below) keeps with a `NOTE` of its blob and commit. It is the
+`$ESCROW/policy.json` of the commands here. In a separate
 private output directory per pass, run
 
 ```bash
@@ -3015,11 +3018,12 @@ paths, so list any case variant that exists in the tree, or keep such a PR vetoe
 **A decided change of `policy.json`** goes in as one commit that the operator sends with
 `scripts/reviewer-policy-edit.py`. The policy is private, so this repository holds only the change, in the code of that
 tool. The present one adds three more paths to the owner's paths of `cchifor/ailab` (`owner_approval_paths_by_repo`):
-`.gitea/workflows/s2s-phase4.yaml`, `.gitea/workflows/edge-runtime.yaml` and `.gitea/workflows/workbricks-c1-provision.yaml`,
-as the role's `pr_reviewer_owner_approval_paths_by_repo` names them. They hold three suites that were steps of the
-owner-only `manifests.yaml` until #3071 (2027-01-01). It starts from the commit of `chifor/reviewer-coord` `main` that the
-tool names (`BEFORE_COMMIT`). The one before it, which that commit holds, added `scripts/relay-operator.py` and
-`scripts/relay-admin-call.py` to the same list. `epoch` and `v` stay: a reviewer that sees another epoch stops until it is restarted.
+`.gitea/workflows/s2s-phase4.yaml`, `.gitea/workflows/edge-runtime.yaml` and
+`.gitea/workflows/workbricks-c1-provision.yaml`, as the role's `pr_reviewer_owner_approval_paths_by_repo` names them.
+They hold three suites that were steps of the owner-only `manifests.yaml` until #3071 (2027-01-01). It starts from the
+commit of `chifor/reviewer-coord` `main` that the tool names (`BEFORE_COMMIT`). The one before it, which that commit
+holds, added `scripts/relay-operator.py` and `scripts/relay-admin-call.py` to the same list. `epoch` and `v` stay: a
+reviewer that sees another epoch stops until it is restarted.
 
 The tool knows two files, the one before and the one after the change, and does nothing while another one is live. It
 finds both itself, through git in the forge's pod, so nobody copies the policy or builds a request. It starts a write only
@@ -3036,9 +3040,9 @@ Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes 
    python3 scripts/reviewer-policy-edit.py write
    ```
 
-   It prints exactly three lines with `+` and none with `-`: `+ owner_approval_paths_by_repo > cchifor/ailab: "…"`, one for
-   each path above. If the list has one of them already, or in another spelling (another letter case, a `/` in front), the
-   tool refuses and says which, and nothing is sent.
+   It prints exactly three lines with `+` and none with `-`: `+ owner_approval_paths_by_repo > cchifor/ailab: "…"`,
+   one for each path above. If the list has one of them already, or in another spelling (another letter case, a `/` in
+   front), the tool refuses and says which, and nothing is sent.
 3. The same with `--execute`. It ends with `LIVE`, the digest that both reviewers must report, and the ids of the new
    commit and file. After `NOT LIVE` its last lines say why, and what comes next: no write was sent, the forge refused it, or
    the answer was lost. After `NOT KNOWN` run `reviewer-policy-edit.py verify` first. The same command may always run again:
@@ -3051,7 +3055,29 @@ Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes 
    /opt/reviewer/"${SHA:?}"/bin/reviewer policy gitea -c /etc/reviewer/config.toml | jq -cS . | sha256sum
    ```
 
-5. Put the new file into the escrow in place of the old copy.
+5. Keep the new file in the escrow, in place of the old copy: on dev-operator, where the operator's owner steps run
+   (not the workstation), as `~/escrow/reviewer-policy/policy.json`. This is the `$ESCROW/policy.json` that the reviewer
+   window reads ("Window conditions" under "Full reviewer cutover", above). The directory has mode 700 and the file is
+   written with umask 077, by the same read-only blob read the tool uses: no token. `BLOB` and `COMMIT` are the new
+   file's and the new commit's ids from step 3; `BYTES` and `SUM` are the size and sha256 on the `new:` line of step 2.
+   The file holds no credential, but it is private: it stays in that directory.
+
+   ```bash
+   # dev-operator, in a login shell (it sets KUBECONFIG)
+   umask 077 && mkdir -p ~/escrow/reviewer-policy && chmod 700 ~/escrow/reviewer-policy && cd ~/escrow/reviewer-policy
+   pod=$(kubectl --context admin@ai -n gitea get pod -l app.kubernetes.io/name=gitea,app.kubernetes.io/instance=gitea \
+     --field-selector=status.phase=Running -o name | head -n 1)
+   kubectl --context admin@ai -n gitea exec "${pod#pod/}" -c gitea -- \
+     git -C /data/git/gitea-repositories/chifor/reviewer-coord.git cat-file blob "${BLOB:?}" > policy.json.new
+   [ "$(wc -c < policy.json.new)" = "${BYTES:?}" ] &&
+     [ "$(sha256sum < policy.json.new | cut -d' ' -f1)" = "${SUM:?}" ] &&
+     mv policy.json.new policy.json &&
+     printf 'blob %s\nreviewer-coord main %s\nbytes %s\nsha256 %s\nkept %s\n' \
+       "$BLOB" "${COMMIT:?}" "$BYTES" "$SUM" "$(date -u +%FT%TZ)" > NOTE
+   ```
+
+   A size or sum that differs leaves `policy.json.new` and the old copy as they were: read again. This copy was not kept
+   for the changes before the one of 2027-01-01 (the three workflows); it is kept from that change on.
 
 **To stop a run**, press Ctrl-C once. The tool answers at once: with `stopped`, or after `EXECUTE` with `the run is
 stopping`. If no answer comes, the signal did not arrive: send it from another window with
