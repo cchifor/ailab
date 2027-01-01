@@ -819,8 +819,21 @@ class FluxUnit(unittest.TestCase):
         for field in ("nodeSelector", "affinity", "tolerations"):  # the inline values reach the render
             self.assertEqual(CHART_POD[field], values[field], field)
         self.assertEqual(values["networkPolicy"], {"allowDns": False})  # and so the render has no DNS egress
+        env = {e["name"]: e.get("value") for e in CHART_POD["containers"][0]["env"]}
+        self.assertEqual(env["NIBE_ALLOW_WRITES"], str(values.get("config", {}).get("allowWrites", False)).lower())
         self.assertEqual(CHART_NETPOL["egress"], [{"to": [{"ipBlock": {"cidr": "192.168.30.250/32"}}],
                                                    "ports": [{"protocol": "TCP", "port": 8443}]}])
+
+    def test_hardware_writes_are_the_owners_decision(self):
+        # The one write value this repo sets is the switch, on; the rate limit and the safety confirmations stay the
+        # values files' (the render), and the runbook records the owner's words.
+        values = one(APP / "helmrelease.yaml", "HelmRelease", "nibe")["spec"]["values"]
+        self.assertEqual(values.get("config"), {"allowWrites": True})
+        env = {e["name"]: e.get("value") for e in CHART_POD["containers"][0]["env"]}
+        self.assertEqual([env[k] for k in ("NIBE_ALLOW_WRITES", "NIBE_WRITE_RATE_LIMIT_PER_MIN",
+                                           "NIBE_CONFIRM_SAFETY_ACTIONS")], ["true", "10", "true"])
+        self.assertIn('"2027-01-01, owner to networking: Allow writes now"',
+                      (ROOT / "docs/runbooks/nibe.md").read_text(encoding="utf-8"))
 
     def test_the_pods_run_only_where_the_firewall_admits(self):
         # Networking's rule to the heat pump admits only the three agent nodes (heat-pump-egress.yaml), so the app's
@@ -1260,7 +1273,7 @@ CHART_POD = {"serviceAccountName": "nibe",
                              "env": [{"name": "NIBE_ENV", "value": "production"},
                                      {"name": "NIBE_DATA_DIR", "value": "/data"},
                                      {"name": "NIBE_FRONTEND_DIST", "value": "/app/frontend/dist"},
-                                     {"name": "NIBE_ALLOW_WRITES", "value": "false"},
+                                     {"name": "NIBE_ALLOW_WRITES", "value": "true"},
                                      {"name": "NIBE_WRITE_RATE_LIMIT_PER_MIN", "value": "10"},
                                      {"name": "NIBE_DEVICE_ID", "value": "0"},
                                      {"name": "NIBE_POLL_INTERVAL_SEC", "value": "5"},
@@ -1591,6 +1604,15 @@ class NamespaceFence(unittest.TestCase):
         self.assertEqual(verdicts(annotated, HELM, "UPDATE", suspended), {})
         self.assertEqual(verdicts(hr, FLUX, "UPDATE", suspended), {})  # the unit clears it
 
+    def test_the_write_switch_turns_off_without_a_guard_change(self):
+        # Writes off is allowWrites: false, or no config at all (the values files' false): both admitted as they stand.
+        for what, change in (("false", lambda v: v.update(config={"allowWrites": False})),
+                             ("no config", lambda v: v.pop("config", None))):
+            hr = helmrelease()
+            change(hr["spec"]["values"])
+            with self.subTest(what):
+                self.assertEqual(verdicts(hr, FLUX), {})
+
     def test_no_other_chart_values_or_post_render(self):
         # Refused, with the source and the identity unchanged: another chart, values file, value or post-render.
         changes = {
@@ -1615,14 +1637,18 @@ class NamespaceFence(unittest.TestCase):
             "the chart's DNS rule back": lambda s: s["values"].update(networkPolicy={"allowDns": True}),
             "no networkPolicy values": lambda s: s["values"].pop("networkPolicy"),
             "another networkPolicy value": lambda s: s["values"]["networkPolicy"].update(allowKeycloak=True),
+            "the write rate limit inline": lambda s: s["values"]["config"].update(writeRateLimitPerMin=1000),
+            "the safety confirmations off inline": lambda s: s["values"]["config"].update(confirmSafetyActions=False),
+            "the write switch as a string": lambda s: s["values"]["config"].update(allowWrites="true"),
+            "an empty config": lambda s: s["values"].update(config={}),
         }
         for what, change in changes.items():
             hr = helmrelease()
             change(hr["spec"])
             with self.subTest(what):
                 self.assertIn("nibe-helmrelease-scope", verdicts(hr, FLUX))
-        pin = ("The inline values of HelmReleases in nibe are exactly those of kubernetes/apps/nibe: the agent-node pin "
-               "and networkPolicy.allowDns: false.")
+        pin = ("The inline values of HelmReleases in nibe are exactly those of kubernetes/apps/nibe: the agent-node pin, "
+               "networkPolicy.allowDns: false and, at most, config.allowWrites (true or false) as the only config key.")
         mutated = list(_mutations(helmrelease()["spec"]["values"]))
         self.assertGreater(len(mutated), 20)
         for values in mutated:

@@ -241,3 +241,18 @@ which the owner accepts then:
 
 Accepted by the owner on 2027-01-01, relayed: "unblock teh nibe agent, I approve all!" (about 12:59Z), for (a), (d),
 (e), (f) and (g), and (f) as worded above the same day.
+
+## Hardware writes
+
+On from the app's activation (PR #3070): `kubernetes/apps/nibe/helmrelease.yaml` sets the chart's server-side write
+switch, `config.allowWrites: true` (env `NIBE_ALLOW_WRITES`), over the app's two values files, which both ship `false`.
+Everything else that holds a write is the app's, as it ships it: only the realm role `admin` writes, with CSRF; only
+the registers in the app's allowlist, within their bounds; at most `config.writeRateLimitPerMin` (10) a minute; every
+attempt in the app's JSON audit log on stdout (`kubectl --context admin@ai -n nibe logs deploy/nibe`). The heat pump's
+credential is entered by the owner in the app's settings and kept there (encrypted on the app's volume), not in SOPS
+or OpenBao.
+
+The owner's decision, relayed: "2027-01-01, owner to networking: Allow writes now".
+
+Writes off: a PR that sets `config.allowWrites: false` there, or removes `config`; `nibe-helmrelease-scope` admits
+both as it stands, and the Helm upgrade rolls the pod with the switch off.

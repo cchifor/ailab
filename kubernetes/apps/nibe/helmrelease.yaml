@@ -50,6 +50,13 @@ spec:
     # id.chifor.me alone. The chart's NetworkPolicy keeps its ingress and the heat pump's egress.
     networkPolicy:
       allowDns: false
+    # HARDWARE WRITES ON, by the owner's decision of 2027-01-01 (docs/runbooks/nibe.md, "Hardware writes"). The chart's
+    # server-side write switch is config.allowWrites (env NIBE_ALLOW_WRITES; both values files ship false). Helm merges
+    # this one key over them; everything else that holds a write stays as the app ships it: the admin role and CSRF, the
+    # register allowlist with its bounds, the rate limit (config.writeRateLimitPerMin, 10 a minute) and the audit log.
+    # Writes off again: allowWrites: false here, or the key removed (admission-guards.yaml admits true, false or none).
+    config:
+      allowWrites: true
   install:
     remediation:
       retries: 3
