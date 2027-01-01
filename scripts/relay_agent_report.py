@@ -9,6 +9,8 @@ VM-per-agent provider (relay issue 1051). docs/runbooks/relay-agent-automation.m
         the message of the signature tag of release tag TAG; waits until the in-cluster signer has made it
     python scripts/relay_agent_report.py public-key --out FILE
     python scripts/relay_agent_report.py approvals --out FILE
+    python scripts/relay_agent_report.py policy-key --out FILE
+        the public half of the key that signs the policy of Relay's agents, for `scripts/relay_agent_runtime.py on --policy-key FILE`
 
 NOTHING ABOUT THE SERVER IS TYPED HERE. The port is the `nodePort` of the Service, the name its certificate must
 carry is the first name of the Certificate (both in report-server.yaml), the CA is the committed
@@ -36,6 +38,7 @@ SERVER = "kubernetes/apps/relay-agent-release/report-server.yaml"
 NODES = "ansible/roles/openbao_agent/defaults/main.yml"
 CA_FILE = "ansible/roles/openbao_agent/files/ailab-root-ca.crt"
 MAX_BYTES = 2 * 1024 * 1024
+POLICY_KEY = "/v1/fleet-policy-key.pem"
 USER_AGENT = "relay-agent-report/1"
 
 
@@ -142,7 +145,7 @@ def main(argv=None, where=None):
     one = sub.add_parser("signature")
     one.add_argument("--tag", required=True)
     one.add_argument("--wait", type=float, default=0.0)
-    for each in (one, sub.add_parser("public-key"), sub.add_parser("approvals")):
+    for each in (one, sub.add_parser("public-key"), sub.add_parser("policy-key"), sub.add_parser("approvals")):
         each.add_argument("--out", required=True)
     args = parser.parse_args(argv)
     try:
@@ -150,6 +153,8 @@ def main(argv=None, where=None):
             body = signature(args.tag, args.wait, where).encode("ascii")
         elif args.command == "public-key":
             body = fetch("/v1/public-key.pem", where)
+        elif args.command == "policy-key":
+            body = fetch(POLICY_KEY, where)
         else:
             body = json.dumps(fetch_json("/v1/approvals.json", where), sort_keys=True).encode("utf-8")
     except (Problem, UnicodeEncodeError) as error:

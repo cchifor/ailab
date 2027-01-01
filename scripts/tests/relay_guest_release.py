@@ -230,5 +230,23 @@ def policy(epoch=4, by=1, **more):
     return json.dumps({"policy": said, "signature": signature.hex()}, indent=2) + "\n"
 
 
+def seed(site, tenant, installation, profile):
+    """The members that Relay's `vm seed` prints (its scripts/fleet-funding.ts, at its commit c3c8e7bc0) for a site file SITE with a local
+    model only. The values are made up, but for those that come from SITE and the number that stands for no token limit."""
+    return {"tenantId": tenant, "installationId": installation, "revision": 1, "leaseSeconds": 900, "maxLifetimeSeconds": 86400, "sizeProfile": profile,
+            "templateId": "22222222-2222-4222-8222-222222222222", "templateDigest": "a" * 64, "inferenceDigest": "b" * 64,
+            "runtimeDigest": site["release"]["runtimeDigest"], "runtimeImage": "registry.example.invalid/relay/worker@sha256:" + "c" * 64,
+            "tokenLimit": 1000000000}
+
+
+def hub_says(command, **_):
+    """In the place of `docker run` of the hub's image with that program: it reads the two files that are mounted, and nothing else."""
+    work = pathlib.Path(command[command.index("--volume") + 1].removesuffix(":/work:ro"))
+    if not isinstance(json.loads((work / "connections.json").read_text(encoding="utf-8")), list):
+        raise AssertionError("the Router's connections are not a list")
+    said = seed(json.loads((work / "site.json").read_text(encoding="utf-8")), *command[-3:])
+    return subprocess.CompletedProcess(command, 0, json.dumps(said, indent=2) + "\n", "")
+
+
 if __name__ == "__main__":
     print(write(sys.argv[1], make()))

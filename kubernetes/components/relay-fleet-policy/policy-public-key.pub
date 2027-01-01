@@ -1,1 +1,1 @@
-OWNER-FILLS: the public half of the key the owner signs fleet policies with, one PEM block. Never the private half.
+OWNER-FILLS: the public half of the key that the cluster signs fleet policies with, one PEM block. Never a private half.

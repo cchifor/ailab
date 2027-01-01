@@ -1,6 +1,6 @@
-# The two results that are published. Flux makes each ONCE, empty (ssa: IfNotPresent), and never writes it
+# The three results that are published. Flux makes each ONCE, empty (ssa: IfNotPresent), and never writes it
 # again; its one writer replaces the data. So no writer needs `create`, and a reconcile erases nothing.
-# EVERYTHING IN THEM IS PUBLIC: signatures, a public key, the hosts' public facts, and plans the applier's own code made from this
+# EVERYTHING IN THEM IS PUBLIC: signatures, public keys, the hosts' public facts, and plans the applier's own code made from this
 # repository. The writer of the approvals refuses a text that holds a credential
 # (kubernetes/apps/relay-agent-jobs/relay_agent_vm_job.py, refuse_secrets).
 #
@@ -8,6 +8,8 @@
 #                                  written by the signer. ALSO ITS MEMORY (namespace.yaml), so Flux never prunes it;
 #                                  the signer keeps these annotations when it writes
 #   relay-agent-approval-report    approvals.json; written by the change-notice CronJob of relay-agent-jobs
+#   relay-agent-fleet-policy-signed   signature.json, public-key.pem, refused.json, read-at; written by the policy signer. ALSO ITS
+#                                  MEMORY of the highest epoch that was signed, so Flux never prunes it either
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -27,4 +29,15 @@ metadata:
   labels:
     app.kubernetes.io/part-of: relay-agent-release
   annotations:
+    kustomize.toolkit.fluxcd.io/ssa: IfNotPresent
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: relay-agent-fleet-policy-signed
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
     kustomize.toolkit.fluxcd.io/ssa: IfNotPresent

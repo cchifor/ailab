@@ -6,7 +6,7 @@ kind: Component
 #   policy-public-key.pub   the public half of the policy key. It comes with "R2 on": the site input holds it, so the agent checks
 #                           the signature too
 #   policy-request.json     the policy as the owner merged it, not signed yet. It names the paired site, so it comes with the
-#                           site's approval. NOTHING IN THE CLUSTER READS IT, and it is in no ConfigMap below
+#                           site's approval. THE SIGNER READS IT FROM MAIN, and it is in no ConfigMap below
 #   policy.json             the same policy with its signature. It comes last
 #
 # All three are PLACEHOLDERS that Relay refuses. deployment.yaml's epoch, and the copy of the policy that the agent's namespace

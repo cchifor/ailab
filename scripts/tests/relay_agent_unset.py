@@ -4,6 +4,7 @@
     unset.gate(root)         no run of the R1 gate and no image of it
     unset.vm_site(root)      no Relay release pinned, none that runs, no value of a person for the VM site, every switch off
     unset.agents_rules(root) the three rules over the VM agent refuse, as they do before its switch; or they do what the caller says
+    unset.limits(root)       and back: the owner's limits for the agents, as an example
 
 THE COMMITTED TREE MOVES: the automation pins a commit, the owner unsuspends a unit, approves a plan, clears it, tears a
 workspace down. Each is a merge, and a test that takes the committed files for "nothing is on yet" turns red with it;
@@ -11,6 +12,7 @@ then `script-tests` is red on main and no host release is published. So a test t
 its copy. What must hold in every state is asserted of the committed files themselves: which values belong together, never
 that one of them is not set yet. scripts/tests/relay_agent_path_of_merges.py runs these tests after every merge.
 """
+import json
 import re
 
 import relay_agent_guards as guards
@@ -89,6 +91,17 @@ def agents_rules(root, actions="Deny"):
     _edit(root / guards.AGENT_GUARDS, (r"(?m)^  validationActions: \[.*\]$", f"  validationActions: [{actions}]", 3))
 
 
+#: The owner's limits for the agents, as a test says them. The owner's id is invented.
+LIMITS = {"owner": "11111111-1111-4111-8111-111111111111", "starts_for_days": 14, "runs_on_days": 1, "max_lifetime_seconds": 28800, "turn_minutes": 120,
+          "max_uses": 40, "max_replacements": 3, "allow_new_bus": True, "max_buses": 20}
+
+
+def limits(root, **over):
+    """The other way round, for one section: site.yaml of ROOT says the owner's limits, or null where OVER says None."""
+    import relay_agent_site as tool
+    _edit(root / tool.INPUTS, *((rf"(?m)^  {name}: \S+$", f"  {name}: {json.dumps(value)}", 1) for name, value in {**LIMITS, **over}.items()))
+
+
 OURS = ("relay-vm-sites", "relay-vm-site-approvals", "relay-fleet-policy")  # the hub's components (relay-agent-runtime.md)
 
 
@@ -102,8 +115,9 @@ def vm_site(root):
     for unit in (tool.UNIT, tool.APPLIER_UNIT, pairing.SWITCH):
         _edit(root / unit, (r"(?m)^  suspend: \w+$", "  suspend: true", 1))
     _edit(root / pairing.HUB, (r"(chifor\.me/release: relay-)[0-9.]+-", r"\g<1>0.29.0-", 1))
+    limits = tool.site_values.INPUT_SHAPES[tool.site_values.MAY_WAIT]
     _edit(root / tool.site_values.INPUTS, (r"(?m)^  (attempt|run): [0-9]+$", r"  \1: 1", 2),
-          (r"(?m)^  no_token_limit: \w+$", "  no_token_limit: false", 1))
+          (r"(?m)^  no_token_limit: \w+$", "  no_token_limit: false", 1), (rf"(?m)^  ({'|'.join(limits)}): \S+$", r"  \1: null", len(limits)))
     _edit(root / tool.guest_units.INPUTS, (r"(?m)^  relay_artifact: \S+$", "  relay_artifact: null", 1),
           (r"(?m)^# relay artifact: \S+$", "# relay artifact: none", 1),
           (rf"(?m)^  ({'|'.join(tool.guest_units.FIELDS)}): .*$", r"  \1: null", len(tool.guest_units.FIELDS)))

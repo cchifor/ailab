@@ -6,6 +6,11 @@
 # hub would get with the reviewed file, and runs the hub's own reader, `vm-site-approvals.js check` of the image that
 # kubernetes/apps/apps/relay/relay.yaml pins. Both run in a container without a network.
 #
+# THE SAME FOR THE POLICY of the agents that a change brings (scripts/relay_agent_policy_request.py `check`): its limits are those of
+# site.yaml, its pins are what the hub's own program prints for the approved site, and at least half of its time is left. And what only
+# main and the cluster can say: an older signed policy stays main's file, and a key is main's. The first key has to be the one in the
+# cluster's public report. That change is the only one for which the report is asked, and without an answer it is red.
+#
 # ONE job, no `needs:`, no matrix, no `continue-on-error`, no `|| true`, a timeout, and no secret.
 name: relay-agent-pairing-check
 
@@ -20,6 +25,8 @@ on:
       - "kubernetes/apps/apps/**"
       - "scripts/relay_agent_pairing.py"
       - "scripts/relay_agent_pairing_collector.py"
+      - "scripts/relay_agent_policy_request.py"
+      - "scripts/relay_agent_fleet_policy.py"
       - ".gitea/workflows/relay-agent-pairing-check.yaml"
   push:
     branches: [main]
@@ -43,6 +50,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the policy of the change is compared with the one of main
 
       - name: The reviewed approvals are what the hub reads
         shell: bash
@@ -50,3 +59,11 @@ jobs:
           set -euo pipefail
           python3 -c 'import yaml'
           python3 scripts/relay_agent_pairing.py check --with-the-hub
+
+      # On main its dates pass by themselves, and main must not turn red for that: so only before the merge.
+      - name: A new policy says what site.yaml and the hub's own program say
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/relay_agent_policy_request.py check --with-the-hub

@@ -4,7 +4,10 @@
 #                             relay-agent-verified), nothing else of that namespace. Its token is also its OpenBao
 #                             login: k8s-auth role relay-agent-host-signer, bound to exactly this ServiceAccount in
 #                             this namespace (relay-agent-iac/openbao-provision-job.yaml);
-#   relay-agent-report        the server. No permission and no mounted token: it reads two mounted ConfigMaps;
+#   relay-agent-policy-signer the CronJob that signs the policy of Relay's agents. The same two rights, on its own ConfigMap. Its
+#                             OpenBao login (k8s-auth role relay-agent-policy-signer) takes a token of another audience, which
+#                             the pod gets beside this one;
+#   relay-agent-report        the server. No permission and no mounted token: it reads mounted ConfigMaps;
 #   relay-agent-change-notice of namespace relay-agent-vm (relay-agent-jobs) may write the ONE ConfigMap that
 #                             holds the plans waiting for approval.
 apiVersion: v1
@@ -15,6 +18,15 @@ metadata:
   labels:
     app.kubernetes.io/part-of: relay-agent-release
 automountServiceAccountToken: false # the pod asks for the token itself
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relay-agent-policy-signer
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+automountServiceAccountToken: false # the pod asks for its two tokens itself
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -81,6 +93,52 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: relay-agent-host-signer
+    namespace: relay-agent-release
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-agent-policy-signer
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-agent-fleet-policy-signed]
+    verbs: [get, update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-agent-policy-signer
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-agent-policy-signer
+subjects:
+  - kind: ServiceAccount
+    name: relay-agent-policy-signer
+    namespace: relay-agent-release
+---
+# The same right as the host signer's: `get` on the one source. A binding of its own, so that it goes without the other.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-agent-policy-signer-source
+  namespace: flux-system
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-agent-host-signer-source
+subjects:
+  - kind: ServiceAccount
+    name: relay-agent-policy-signer
     namespace: relay-agent-release
 ---
 apiVersion: rbac.authorization.k8s.io/v1

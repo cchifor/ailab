@@ -1,4 +1,4 @@
-# The read-only report: scripts/relay_agent_host_signer.py `serve`. The files of the two ConfigMaps in
+# The read-only report: scripts/relay_agent_host_signer.py `serve`. The files of the three ConfigMaps in
 # results.yaml, and of the one in ../relay-agent-pairing/results.yaml, over TLS, to the LAN. It is how the forge's workflows learn what the cluster decided WITHOUT a
 # credential in either direction: the cluster holds none of the forge's, the forge none of the cluster's.
 #
@@ -7,6 +7,10 @@
 #   /v1/refused.json      the release tags the signer refused, and why
 #   /v1/approvals.json    the plans that wait for approval, their text, the change-notice record, and the built VM image
 #   /v1/site-approval-request.json   what a VM site asks to be approved with; HTTP 503 while pairing by a commit is off
+#   /v1/fleet-policy-signature.json  the signature of the merged policy of Relay's agents, its epoch and the digest of what was signed;
+#                                    epoch 0 while none was
+#   /v1/fleet-policy-key.pem         the public half of the key it was made with
+#   /v1/fleet-policy-refused.json    why the merged policy is not signed; HTTP 503 while there is no such reason
 #
 # WHY IT MAY BE READ BY THE WHOLE LAN: every byte is public by nature (results.yaml). WHAT MAKES IT
 # TRUSTWORTHY: the certificate. A client verifies it against the committed CA
@@ -14,7 +18,7 @@
 # dialled (scripts/relay_agent_report.py). A signature is verified again under the committed public key, and a
 # plan is only shown to the person who approves; nothing is approved by a report.
 #
-# The pod has no ServiceAccount token, no egress, and mounts the three ConfigMaps read only.
+# The pod has no ServiceAccount token, no egress, and mounts the four ConfigMaps read only.
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
@@ -88,6 +92,7 @@ spec:
             - { name: signatures, mountPath: /reports/signatures, readOnly: true }
             - { name: approvals, mountPath: /reports/approvals, readOnly: true }
             - { name: pairing, mountPath: /reports/pairing, readOnly: true }
+            - { name: policy, mountPath: /reports/policy, readOnly: true }
           resources:
             requests: { cpu: 5m, memory: 32Mi }
             limits: { cpu: 200m, memory: 128Mi }
@@ -115,6 +120,8 @@ spec:
         # Of another unit, which ships suspended: the report serves the rest without it.
         - name: pairing
           configMap: { name: relay-agent-pairing-report, optional: true }
+        - name: policy
+          configMap: { name: relay-agent-fleet-policy-signed }
 ---
 apiVersion: v1
 kind: Service

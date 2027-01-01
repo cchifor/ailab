@@ -65,6 +65,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest import mock
 
 import yaml
 
@@ -76,6 +77,7 @@ import relay_agent_forge_key as forge_key  # noqa: E402
 import relay_agent_guest_units as guest_units  # noqa: E402
 import relay_agent_host_facts as host_facts  # noqa: E402
 import relay_agent_plan_review as review  # noqa: E402
+import relay_agent_policy_request as policy_request  # noqa: E402
 import relay_agent_runtime as runtime  # noqa: E402
 import relay_agent_site as site  # noqa: E402
 import relay_agent_unset as unset  # noqa: E402
@@ -334,6 +336,7 @@ def begin(estate):
             estate.host(node, switch, "off")
     estate.drill("false")
     estate.release(False)
+    policy_signer("true")(estate)
     (estate.root / review.KEY_FILE).unlink(missing_ok=True)
     estate.write(host_facts.FILE, host_facts.text({**dict.fromkeys(host_facts.KEYS, ""), "corosync_link_networks": [],
                                                    "migration_networks": []}))
@@ -526,15 +529,15 @@ def hub_release(version):
     return change
 
 
-def components(*names):
-    """The hub's overlay as text, so that it stays the file a person wrote."""
-    return lambda estate: estate.write(runtime.pairing.HUB_OVERLAY, estate.read(runtime.pairing.HUB_OVERLAY)
-                                       + "".join(f"- ../../../components/{name}\n" for name in names))
+def policy_signer(suspended):
+    return lambda estate: estate.put(runtime.SIGNER, r"(?m)^  suspend: (?P<v>true|false)$", suspended)
 
 
 def r2_on(estate):
-    """The operator's one command, after the other one that names the approver."""
+    """The owner's limits for the agents, and the operator's one command, after the other one that names the approver. It refuses while the
+    signer of the policy is suspended, so the merge before this one is needed."""
     approver_named(estate)
+    unset.limits(estate.root)
     key = estate.elsewhere / "policy-key.pem"
     key.write_bytes(made.owner()[1].encode("ascii"))
     estate.tool("relay_agent_runtime", "on", "--policy-key", key)
@@ -554,45 +557,39 @@ def approver_named(estate):
         [], 0, yaml.safe_dump(encrypted, sort_keys=False), ""))
 
 
-def policy_text(estate, epoch):
-    """The policy of that epoch for the site that is approved, as it is signed."""
-    sites = [{"tenantId": runtime.tenant(estate.root), "installationId": runtime.installation_of(row["publicKey"])}
-             for row in runtime.approvals(estate.root)]
-    return made.policy(epoch, installations=sites)
-
-
-def the_hubs_program(command, **_):
-    """In the place of the hub's image: what its program writes for the one site of this estate."""
+def the_hubs_program(command, **more):
+    """In the place of the hub's image: what its two programs say for the one site of this estate."""
+    if "seed" in command:
+        return made.hub_says(command, **more)
     work = pathlib.Path(command[command.index("--volume") + 1].removesuffix(":/work"))
     entry = {**json.loads((work / "request.json").read_bytes()), "approvedBy": command[-2]}
     (work / "approvals.json").write_bytes(runtime.pretty({"version": 1, "approvals": [entry]}).encode("utf-8"))
     return subprocess.CompletedProcess(command, 0, '{"event":"proposed"}\n', "")
 
 
-def site_approved(key, epoch):
-    """The automation proposes the entry, and beside it what the site was, as relay-agent/site-approval. A person starts from that and adds the
-    policy to be signed, which names what follows from the key. The owner merges the two as one."""
+def site_approved(key):
+    """What the automation puts into the pull request relay-agent/site-approval: the entry, the policy to be signed, and what the site was."""
     def change(estate):
         request = {**runtime.entry_of(runtime.documents(estate.root)[2]), "publicKey": key * 43}
         try:
-            _, late = runtime.pairing.propose_into(estate.root, request, runtime.pairing.approver(estate.root), the_hubs_program)
+            # No signer runs here: Git holds every epoch of this path, because no step takes a merged request back.
+            with mock.patch.object(policy_request, "last_signed", lambda _: 0):
+                runtime.pairing.propose_into(estate.root, request, runtime.pairing.approver(estate.root), run=the_hubs_program)
         except runtime.pairing.Problem as error:
             raise Stuck(f"the automation does not propose the site: {error}") from None
-        if len(late) != (epoch > 1):
-            raise Stuck(f"before policy {epoch} is there the proposal says that this is missing: {late}")
-        estate.write(runtime.REQUEST, runtime.pretty(json.loads(policy_text(estate, epoch))["policy"]))
-        wrong = runtime.request_of_another_site(estate.root)
-        if wrong:
-            raise Stuck("; ".join(wrong))
     return change
 
 
-def policy_signed(epoch):
-    return lambda estate: estate.write(f"{runtime.POLICY}/policy.json", policy_text(estate, epoch))
+def policy_signed(estate):
+    """What the pull request relay-agent/fleet-policy holds, with the signature that the cluster would report. The first one switches the
+    hub's side of the policy on, and run 2."""
+    request = runtime.policy_request(estate.root)
+    signed = made.policy(**{name: value for name, value in request.items() if name != "schema"})
+    policy_request.put_signed(estate.root, request, json.loads(signed)["signature"])
 
 
-def run_two(on):
-    return lambda estate: estate.write(runtime.AGENT_OVERLAY, runtime.recovery(estate.read(runtime.AGENT_OVERLAY), on))
+def run_two_over(estate):
+    estate.write(runtime.AGENT_OVERLAY, runtime.recovery(estate.read(runtime.AGENT_OVERLAY), False))
 
 
 def vm_sites_off(estate):
@@ -691,17 +688,18 @@ PATH = (
     ("clear the approval of the protection", clear("template")),
     ("R2: the hub's release", hub_release(made.VERSION)),
     ("agents run from the built image", agents_image),
+    ("R2: the signer of the policy runs", policy_signer("false")),
     ("R2: on", r2_on),
     ("R2: on, taken back by one revert", last_merge_reverted),
     ("R2: on again", last_merge_reverted),
-    ("R2: approve the site and its policy", site_approved("k", 1)),
-    ("R2: the signed policy, and run 2", both(policy_signed(1), components("relay-fleet-policy"), run_two(True))),
-    ("R2: run 2 is over", run_two(False)),
+    ("R2: approve the site and its policy", site_approved("k")),
+    ("R2: the signed policy, and run 2", policy_signed),
+    ("R2: run 2 is over", run_two_over),
     ("R2: a later release of the hub", hub_release(LATER)),
     ("R2: its agent runs from the VM image that stands", newer_agent),
     ("R2: the site is to be paired anew", lambda estate: estate.decide("agent_site", "attempt", "3")),
-    ("R2: approve its new key and the policy for it", site_approved("n", 2)),
-    ("R2: the policy for its new key, signed", policy_signed(2)),
+    ("R2: approve its new key and the policy for it", site_approved("n")),
+    ("R2: the policy for its new key, signed", policy_signed),
     ("R2: everything of the VM site off", vm_sites_off),
     ("teardown: the pool's destroy stage", teardown_path("vm")),
     ("teardown: approve the pool's destroy", approve("pool")),

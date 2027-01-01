@@ -4,6 +4,7 @@
 #
 #   owner's release tag -> mirror -> signer (this tree) -> report -> release workflow -> <tag>.sig -> hosts
 #   pending plan -> change-notice CronJob (relay-agent-jobs) -> report -> plan-review workflow -> pull request
+#   merged policy of Relay's agents -> policy signer (this tree) -> report -> pairing-review workflow -> pull request with its signature
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
@@ -14,6 +15,7 @@ resources:
   - networkpolicy.yaml
   - results.yaml
   - host-signer-cronjob.yaml
+  - policy-signer-cronjob.yaml
   - report-server.yaml
 configMapGenerator:
   # Content-hashed name: a changed script is a changed pod. Byte-identical COPIES of scripts/ (kustomize cannot
@@ -25,6 +27,8 @@ configMapGenerator:
       - relay_agent_host_signer.py
       - relay_agent_host_release.py
       - relay_agent_host_facts.py
+      - relay_agent_policy_signer.py
+      - relay_agent_fleet_policy.py
 replacements:
   - source: { kind: ConfigMap, name: relay-agent-release-site, fieldPath: data.signing_key_name }
     targets:
@@ -39,5 +43,8 @@ replacements:
   - source: { kind: ConfigMap, name: relay-agent-release-site, fieldPath: data.release_mirror_url }
     targets:
       - select: { kind: CronJob, name: relay-agent-host-signer }
+        fieldPaths:
+          - spec.jobTemplate.spec.template.spec.containers.[name=sign].env.[name=RELEASE_MIRROR_URL].value
+      - select: { kind: CronJob, name: relay-agent-policy-signer }
         fieldPaths:
           - spec.jobTemplate.spec.template.spec.containers.[name=sign].env.[name=RELEASE_MIRROR_URL].value

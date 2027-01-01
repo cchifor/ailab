@@ -604,6 +604,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - kubernetes/apps/infrastructure/monitoring/relay-agent-host-heat-rules.yaml
     - kubernetes/apps/infrastructure/monitoring/relay-agent-host-pull-rules.yaml
     - kubernetes/apps/infrastructure/monitoring/relay-agent-image-rules.yaml
+    - kubernetes/apps/infrastructure/monitoring/relay-agent-policy-signer-rules.yaml
     - kubernetes/apps/infrastructure/monitoring/relay-agent-store-rules.yaml
     - kubernetes/apps/infrastructure/monitoring/relay-agent-vm-guard-rules.yaml
     #   the three checks the merge rule of main waits for, the scripts that ARE two of them, and the machines every check
@@ -653,6 +654,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/relay_agent_chart_contract.py
     - scripts/relay_agent_final_cut.py
     - scripts/relay_agent_firewall.py
+    - scripts/relay_agent_fleet_policy.py
     - scripts/relay_agent_forge.py
     - scripts/relay_agent_guards.py
     - scripts/relay_agent_guards_measure.py
@@ -669,6 +671,8 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/relay_agent_pairing.py
     - scripts/relay_agent_pairing_collector.py
     - scripts/relay_agent_plan_review.py
+    - scripts/relay_agent_policy_request.py
+    - scripts/relay_agent_policy_signer.py
     - scripts/relay_agent_relay_release.py
     - scripts/relay_agent_report.py
     - scripts/relay_agent_runtime.py
@@ -699,6 +703,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/tests/test_relay_agent_ci_workflows.py
     - scripts/tests/test_relay_agent_final_cut.py
     - scripts/tests/test_relay_agent_firewall.py
+    - scripts/tests/test_relay_agent_fleet_policy.py
     - scripts/tests/test_relay_agent_guards.py
     - scripts/tests/test_relay_agent_guest_units.py
     - scripts/tests/test_relay_agent_host_heat.py
@@ -720,6 +725,8 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/tests/test_relay_agent_owner_bootstrap.py
     - scripts/tests/test_relay_agent_pairing.py
     - scripts/tests/test_relay_agent_plan_review.py
+    - scripts/tests/test_relay_agent_policy_request.py
+    - scripts/tests/test_relay_agent_policy_signer.py
     - scripts/tests/test_relay_agent_relay_release.py
     - scripts/tests/test_relay_agent_release_manifests.py
     - scripts/tests/test_relay_agent_runtime.py

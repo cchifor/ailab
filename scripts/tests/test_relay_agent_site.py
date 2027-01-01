@@ -53,6 +53,7 @@ INPUTS = {
     "relay": {"slot_width": 2, "agent_holders_from": 9160, "gate_from": 9180, "gate_holders_from": 9194,
               "gate_site_id": "5c000000-0000-4000-8000-000000000001", "workspace_disk_gb": 50},
     "agent_site": {"name": "sample-vm-1", "slots": 1, "attempt": 1, "run": 1, "no_token_limit": False, "starts_per_day": 20},
+    "agent_policy": dict.fromkeys(site.INPUT_SHAPES["agent_policy"]),
     "runs": {"probe": "r0-1", "gate": site.GATE_RUN_UNSET, "gate_image": site.GATE_IMAGE_UNSET},
 }
 FACTS = {"captured_at": "2026-01-02T11:00:00Z", "proxmox_ca_certificate": CA, "corosync_link_networks": ["192.0.2.0/25"],
@@ -364,15 +365,26 @@ class Generate(Tree):
 
     def test_no_value_may_be_null(self):
         for section, rows in INPUTS.items():
-            if section == "version":
+            if section in ("version", site.MAY_WAIT):
                 continue
             for key in rows:
                 self.decide(**{section: {**rows, key: None}})
                 found = site.values(self.root, FakeGit())[-1]
                 self.assertTrue(any(f"{section}.{key} is null" in line for line in found), (section, key, found))
         inputs = yaml.safe_load((ROOT / site.INPUTS).read_text(encoding="utf-8"))
-        nulls = [(s, k) for s, rows in inputs.items() if s != "version" for k, v in rows.items() if v is None]
+        nulls = [(s, k) for s, rows in inputs.items() if s not in ("version", site.MAY_WAIT) for k, v in rows.items() if v is None]
         self.assertEqual(nulls, [])
+
+    def test_the_limits_of_the_agents_may_wait_but_have_their_form(self):
+        self.decide()
+        self.assertEqual((site.values(self.root, FakeGit())[-1], site.not_said(self.root)), ([], list(site.INPUT_SHAPES[site.MAY_WAIT])))
+        fine = {"owner": "11111111-1111-4111-8111-111111111111", "starts_for_days": 14, "runs_on_days": 1, "max_lifetime_seconds": 28800,
+                "turn_minutes": 120, "max_uses": 40, "max_replacements": 3, "allow_new_bus": True, "max_buses": 20}
+        self.decide(agent_policy=fine)
+        self.assertEqual((site.values(self.root, FakeGit())[-1], site.not_said(self.root)), ([], []))
+        for key, value in (("owner", "somebody"), ("max_uses", 0), ("max_uses", True), ("allow_new_bus", 1), ("starts_for_days", 32), ("max_buses", "20")):
+            self.decide(agent_policy={**fine, key: value})
+            self.assertTrue(any(f"agent_policy.{key} " in line for line in site.values(self.root, FakeGit())[-1]), (key, value))
 
     def test_no_commit_and_no_address_is_named_before_the_api_is_decided(self):
         self.decide(proxmox={"insecure": None})

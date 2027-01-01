@@ -31,7 +31,7 @@ TREES = tuple(f"{APPS}/{name}" for name in ("relay-agent-iac", "relay-agent-rele
 #: The files of those trees that hold a workload. A test finds one that is not here.
 WORKLOADS = tuple(f"{APPS}/{rel}.yaml" for rel in (
     "relay-agent-iac/controller-sdn", "relay-agent-iac/controller-vm",
-    "relay-agent-release/host-signer-cronjob", "relay-agent-release/report-server",
+    "relay-agent-release/host-signer-cronjob", "relay-agent-release/policy-signer-cronjob", "relay-agent-release/report-server",
     "relay-agent-jobs/change-notice-cronjob", "relay-agent-jobs/image-build-job", "relay-agent-jobs/parity-probe-job",
     "relay-agent-jobs/r1-gate-job", "relay-agent-pairing/collector-cronjob", "relay-agent-runtime/installer",
     "relay-agent-runtime/recovery/recovery"))

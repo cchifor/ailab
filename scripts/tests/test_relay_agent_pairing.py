@@ -10,7 +10,7 @@ Kubernetes API. Held:
     their form and nothing else;
   * the switch cannot be on without an approver and without the approvals in the hub's overlay;
   * what a site asks for becomes ONE pull request that changes the approvals file, by the hub's own program, and nothing
-    else, with the label the review bots never merge;
+    else but the record and the policy for that site, with the label the review bots never merge;
   * no request, a request that is approved already, or a report that is old closes an open one;
   * the hub mounts the whole directory, not optionally, under a fixed name.
 """
@@ -318,14 +318,14 @@ class Clone(unittest.TestCase):
         self.git("init", "-q", "-b", "main")
         self.git("config", "core.autocrlf", "false")
         self.git("remote", "add", "origin", str(origin))
-        for rel in (*FILES, pairing.KUSTOMIZE, pairing.SITE_FILE):
+        for rel in (*FILES, pairing.KUSTOMIZE, pairing.SITE_FILE, pairing.REQUEST):
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.root / rel).write_bytes((ROOT / rel).read_bytes().replace(b"\r\n", b"\n"))
         (self.root / RECORD).write_text("{}\n", encoding="utf-8")
         self.by = f"{pairing.hub(self.root)[1]}|{pairing.STAND_IN}"
         self.turn_on()
         self.commit()
-        self.fake, self.ran, self.left, self.late = FakeForge(), [], [], []
+        self.fake, self.ran, self.left, self.late, self.fits = FakeForge(), [], [], [], True
 
     def git(self, *args, at=None):
         return subprocess.run(["git", "-C", str(at or self.root), *args], check=True, capture_output=True, text=True).stdout.strip()
@@ -409,8 +409,15 @@ class Clone(unittest.TestCase):
         # What the record says is scripts/relay_agent_runtime.py's (test_relay_agent_runtime.py); that it goes along is this one's.
         def record(tree):
             (tree / RECORD).write_text('{"recorded": true}\n', encoding="utf-8", newline="\n")
-            return self.left, self.late
-        with mock.patch.object(pairing, "record", record), \
+            return self.left, [] if self.fits and (tree / pairing.REQUEST).read_text(encoding="utf-8") == policy_text else self.late
+
+        # And what the policy says is scripts/relay_agent_policy_request.py's (test_relay_agent_policy_request.py).
+        def policy(tree, now, run, where):
+            self.assertIn(ENTRY["publicKey"], (tree / pairing.APPROVALS).read_text(encoding="utf-8"), "it is made for the site that is approved")
+            (tree / pairing.REQUEST).write_text(policy_text, encoding="utf-8", newline="\n")
+            return "THE POLICY SAYS THIS\n"
+        policy_text = '{"epoch": 1}\n'
+        with mock.patch.object(pairing, "record", record), mock.patch.object(pairing, "policy", policy), \
                 mock.patch.object(report_api, "fetch_json", side_effect=[given] if isinstance(given, dict) else given), \
                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
             code = pairing.main(["review", *(args or ("--api", "https://forge.invalid/api/v1", "--repo", "owner/name"))],
@@ -432,7 +439,8 @@ class Review(Clone):
             self.assertIn(f"`{value}`", pull["body"])
         self.assertIn("A change of a row there without a new key in `approvals.json` is never merged", pull["body"])
         self.git("fetch", "-q", "origin", pairing.BRANCH)
-        self.assertEqual(self.git("diff", "--name-only", "main", "FETCH_HEAD").split(), sorted([pairing.APPROVALS, RECORD]))
+        self.assertEqual(self.git("diff", "--name-only", "main", "FETCH_HEAD").split(), sorted([pairing.APPROVALS, pairing.REQUEST, RECORD]))
+        self.assertIn("\nTHE POLICY SAYS THIS\n", pull["body"])
         self.assertEqual(json.loads(self.git("show", f"FETCH_HEAD:{pairing.APPROVALS}")),
                          {"version": 1, "approvals": [{**ENTRY, "approvedBy": self.by}]})
         # The program is the hub's own, of the pinned image, and reaches nothing.
@@ -506,20 +514,17 @@ class Review(Clone):
         self.assertEqual((code, self.fake.open_branches()), (1, []))
         self.assertIn("one too many", said)
 
-    def test_a_key_whose_policy_is_still_missing_is_proposed_as_half_a_merge(self):
-        """The policy names what follows from the key, and the key is in this proposal alone. So whoever makes the policy starts from it, and the
-        proposal goes away once both are merged."""
-        self.review(report(ENTRY))
-        (pull,) = self.fake.pulls.values()
-        self.assertNotIn("half of a merge", pull["body"])
-        self.late = ["policy-request.json is not for the site"]
+    def test_the_policy_for_a_new_key_comes_with_the_key_or_nothing_is_proposed(self):
+        """Main's policy is for the key before, and the proposal brings the one for the new key. One that is not for it is no second half."""
+        self.late, self.fits = ["policy-request.json is not for the site"], False
         code, said = self.review(report(ENTRY))
-        self.assertEqual((code, self.fake.open_branches(), len(self.fake.pulls)), (0, [pairing.BRANCH], 1), said)
-        self.assertIn("**This is half of a merge: `check` refuses it as it is.** policy-request.json is not for the site. Start a branch of your own "
-                      "from this one, ", pull["body"])
+        self.assertEqual((code, self.fake.open_branches()), (1, []))
+        self.assertIn("policy-request.json is not for the site", said)
+        self.fits = True
+        code, said = self.review(report(ENTRY))
+        self.assertEqual((code, self.fake.open_branches()), (0, [pairing.BRANCH]), said)
         self.git("fetch", "-q", "origin", pairing.BRANCH)
         self.git("merge", "-q", "FETCH_HEAD")
-        (self.root / "policy-request.json").write_text("{}\n", encoding="utf-8")
         self.commit()
         self.assertIn("in the file already", self.review(report(ENTRY))[1])
         self.assertEqual(self.fake.open_branches(), [])

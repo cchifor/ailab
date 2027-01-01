@@ -240,6 +240,19 @@ INPUT_SHAPES = {
         "no_token_limit": (bool, None),  # the owner's statement
         "starts_per_day": (int, (1, 100)),
     },
+    # Not written by this tool either: scripts/relay_agent_policy_request.py makes the policy from it. Its bounds are those of
+    # scripts/relay_agent_fleet_policy.py, and a test compares them.
+    "agent_policy": {
+        "owner": (str, re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")),
+        "starts_for_days": (int, (1, 31)),
+        "runs_on_days": (int, (0, 7)),
+        "max_lifetime_seconds": (int, (300, 604800)),
+        "turn_minutes": (int, (1, 720)),
+        "max_uses": (int, (1, 1_000_000)),
+        "max_replacements": (int, (0, 255)),
+        "allow_new_bus": (bool, None),
+        "max_buses": (int, (0, 256)),
+    },
     "runs": {
         "probe": (str, RUN),
         "gate": (str, RUN),
@@ -247,6 +260,9 @@ INPUT_SHAPES = {
                                        + re.escape(GATE_IMAGE_UNSET))),
     },
 }
+
+# The one section that may hold null: nothing needs it before the pairing goes on (scripts/relay_agent_runtime.py asks for it then).
+MAY_WAIT = "agent_policy"
 
 # The applier's site values, in the order of the file, each with the comment the file carries.
 SITE_KEYS = (
@@ -520,6 +536,11 @@ def _text(value):
     return str(value)
 
 
+def not_said(root):
+    """The owner's limits for the agents that are still null."""
+    return [name for name, value in _load(root, INPUTS)[MAY_WAIT].items() if value is None]
+
+
 def _inputs(root, problems):
     doc = _load(root, INPUTS)
     if doc.get("version") != 1 or set(doc) != {"version", *INPUT_SHAPES}:
@@ -531,7 +552,8 @@ def _inputs(root, problems):
         for key, (kind, rule) in shapes.items():
             value, where = rows[key], f"{INPUTS}: {section}.{key}"
             if value is None:
-                problems.append(f"{where} is null: every value of this file is decided")
+                if section != MAY_WAIT:
+                    problems.append(f"{where} is null: every value of this file is decided")
                 continue
             if type(value) is not kind:  # bool is not an int here, and "true" is not a bool
                 problems.append(f"{where} must be a {kind.__name__}")

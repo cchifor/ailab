@@ -1,0 +1,82 @@
+# `promtool test rules` fixtures for relay-agent-policy-signer-rules.yaml. Run by scripts/rules-lint.sh on every PR.
+# `rule_files` is the extracted spec name (rules-lint.sh hands promtool each PrometheusRule's `spec:` body under the manifest's
+# basename). promtool's clock starts at 0, so a series of timestamps of 0 means "at the start of the fixture".
+rule_files:
+  - relay-agent-policy-signer-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    name: a signer that stopped to succeed warns after two hours and a half, and not in an outage of a node
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="relay-agent-release", cronjob="relay-agent-policy-signer"}'
+        values: "0x400"
+      - series: 'kube_cronjob_created{namespace="relay-agent-release", cronjob="relay-agent-policy-signer"}'
+        values: "0x400"
+      - series: 'kube_cronjob_spec_suspend{namespace="relay-agent-release", cronjob="relay-agent-policy-signer"}'
+        values: "0x400"
+    alert_rule_test:
+      - eval_time: 2h25m
+        alertname: RelayAgentPolicyNotSigned
+        exp_alerts: []
+      - eval_time: 2h40m
+        alertname: RelayAgentPolicyNotSigned
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: relay-agent-release
+              cronjob: relay-agent-policy-signer
+            exp_annotations:
+              summary: "The policy of Relay's agents may have no signature: its signer has not succeeded for two hours"
+              description: "CronJob relay-agent-release/relay-agent-policy-signer has not completed a run for over 2h. A merged policy that is refused looks like this, and so do a key that is not the committed one, and an OpenBao or a mirror that does not answer. The log of the last Job says which it is, and a refusal is in the cluster's report too (/v1/fleet-policy-refused.json). The agents keep the policy they have. Runbook: docs/runbooks/relay-agent-runtime.md \"Who signs the policy\"."
+
+  - interval: 1m
+    name: one that never succeeded warns too, counted from its creation
+    input_series:
+      - series: 'kube_cronjob_created{namespace="relay-agent-release", cronjob="relay-agent-policy-signer"}'
+        values: "0x400"
+      - series: 'kube_cronjob_spec_suspend{namespace="relay-agent-release", cronjob="relay-agent-policy-signer"}'
+        values: "0x400"
+    alert_rule_test:
+      - eval_time: 2h25m
+        alertname: RelayAgentPolicyNotSigned
+        exp_alerts: []
+      - eval_time: 2h40m
+        alertname: RelayAgentPolicyNotSigned
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: relay-agent-release
+              cronjob: relay-agent-policy-signer
+            exp_annotations:
+              summary: "The policy of Relay's agents may have no signature: its signer has not succeeded for two hours"
+              description: "CronJob relay-agent-release/relay-agent-policy-signer has not completed a run for over 2h. A merged policy that is refused looks like this, and so do a key that is not the committed one, and an OpenBao or a mirror that does not answer. The log of the last Job says which it is, and a refusal is in the cluster's report too (/v1/fleet-policy-refused.json). The agents keep the policy they have. Runbook: docs/runbooks/relay-agent-runtime.md \"Who signs the policy\"."
+
+  - interval: 1m
+    name: a suspended signer, one that succeeds, and another CronJob say nothing
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="relay-agent-release", cronjob="relay-agent-policy-signer"}'
+        values: "0x400"
+      - series: 'kube_cronjob_spec_suspend{namespace="relay-agent-release", cronjob="relay-agent-policy-signer"}'
+        values: "1x400"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="relay-agent-release", cronjob="relay-agent-host-signer"}'
+        values: "0x400"
+    alert_rule_test:
+      - eval_time: 6h
+        alertname: RelayAgentPolicyNotSigned
+        exp_alerts: []
+
+  - interval: 1m
+    name: a run that succeeds every five minutes says nothing
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="relay-agent-release", cronjob="relay-agent-policy-signer"}'
+        values: "0+60x400"
+      - series: 'kube_cronjob_created{namespace="relay-agent-release", cronjob="relay-agent-policy-signer"}'
+        values: "0x400"
+      - series: 'kube_cronjob_spec_suspend{namespace="relay-agent-release", cronjob="relay-agent-policy-signer"}'
+        values: "0x400"
+    alert_rule_test:
+      - eval_time: 6h
+        alertname: RelayAgentPolicyNotSigned
+        exp_alerts: []

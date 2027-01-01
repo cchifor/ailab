@@ -23,7 +23,8 @@ site.yaml, identity.yaml, vnets.yaml, inventory
 | --- | --- |
 | `kubernetes/components/relay-vm-sites/` | The hub's side: the site file, the setting that lets the agent vouch for its own VM, the container that links the site's files, the hub's certificate as a client of the agent, the installer's right in the hub's namespace, the hub's way out to the agent |
 | `kubernetes/components/relay-vm-site-approvals/` | The reviewed approvals ([Pairing a site by a commit](relay-agent-automation.md#pairing-a-site-by-a-commit)) |
-| `kubernetes/components/relay-fleet-policy/` | The owner's signed fleet policy and the key that checks it |
+| `kubernetes/components/relay-fleet-policy/` | The fleet policy as the owner merged it, the same with its signature, and the key that checks it |
+| `kubernetes/apps/relay-agent-release/policy-signer-cronjob.yaml` | [The signer of that policy](#who-signs-the-policy) |
 | `kubernetes/apps/relay-agent-runtime/` | The agent's side: the namespace, the installer's Job and rights, the Proxmox token out of OpenBao, the network policies. In `recovery/`, the Job of [run 2](#run-2) |
 | `kubernetes/apps/relay-agent-guards/vm-agent.yaml` | What may be created in that namespace, and by whom. Active before the token is there |
 | `kubernetes/apps/clusters/ai/relay-agent-runtime.yaml` | The Flux unit of the agent's side, suspended |
@@ -43,11 +44,12 @@ and the hub must not be older than the release of the part.
 | File | The one place for |
 | --- | --- |
 | `kubernetes/infra/relay-agent-identity/site.yaml`, section `agent_site` | The site's name, its one slot, the number of the pairing (`attempt`), the number of the installer's run, and the owner's statement about [the token limit](#no-token-limit) |
+| The same file, section `agent_policy` | The owner's limits for the agents, and the owner's id at the hub. Null until they are said; the pairing waits for them |
 | `kubernetes/infra/relay-agent-identity/vm-agent-release.yaml` | The Relay release that runs, as one piece: the VM image an agent is cloned from, the agent's and the installer's image, the turn driver. Generated: [the pull request `relay-agent/vm-image`](relay-agent-automation.md#the-relay-release-and-the-image-built-from-it) changes it |
 | `kubernetes/infra/relay-agent-identity/vm-agent-pair.yaml` | [An agent that is newer than its image](#an-agent-that-is-newer-than-its-image): the one pair of releases that the owner said yes to, or none |
 | `kubernetes/infra/relay-agent-identity/vm-agent-release-part.json` | What that release says of any VM site: the runtime manifest, the digests of the harness, the smallest version of the agent. Printed by the release's own installer, and moved by the same pull request |
 | `kubernetes/components/relay-fleet-policy/policy-public-key.pub` | The public half of the owner's policy key |
-| `kubernetes/components/relay-fleet-policy/policy-request.json` | The policy as the owner merges it, before it is signed. Nothing in the cluster reads it |
+| `kubernetes/components/relay-fleet-policy/policy-request.json` | The policy as the owner merges it, before it is signed. The signer in the cluster reads it from main, and it is in no object there |
 | `kubernetes/components/relay-fleet-policy/policy.json` | The same policy with its signature |
 
 Everything else has its place already, and `show` names it. **Nothing is typed twice**: a test looks for each value of the
@@ -103,19 +105,14 @@ the pin instead and says why, and a new image is built. The pair ends by itself 
 | The site's public key | The installer | Pull request `relay-agent/site-approval` |
 | The approver's subject | The hub has it. The operator, once, with `approver` | An encrypted Secret |
 | The comparison with Relay's chart | [`generate`](#at-each-relay-release), from a private checkout | **By hand: the chart's part once for each hub release, the installer's once for each release that the VM agent comes from.** Open: see below |
-| The policy to sign | Its pins by Relay's program `vm seed`, in the hub's image; its limits, its dates and the owner's id at the hub **by a decision of the owner** | `policy-request.json`, in a pull request that starts from the one with the approval. **By hand, once for each pairing.** Open: see below |
-| The policy's signature | The policy key | `policy.json`, in merge E |
+| The owner's limits, and the owner's id at the hub | **The owner decides them.** The operator reads the id once, from the row of the hub that also has [the approver's subject](relay-agent-automation.md#the-approver) (table `users`, column `id`) | Section `agent_policy` of `site.yaml`, in merge C |
+| The policy to sign | `scripts/relay_agent_policy_request.py`: the pins by Relay's program `vm seed` in the hub's image, the limits from that section, the site from its key, the dates from the day | `policy-request.json`, in the pull request with the approval; a later one in `relay-agent/policy-request` |
+| The policy's signature, and the public half of its key | [The signer in the cluster](#who-signs-the-policy) | `policy.json`, in the pull request `relay-agent/fleet-policy`, merge E; `policy-public-key.pub`, in merge C |
 | `no_token_limit` | **The owner decides it** | One word in a pull request, before the pairing |
 
-**Two open points, each with the smallest proposal. Neither is built, and only the first is needed before switch 4.**
-
-1. *The comparison.* CI may not read Relay's repository, and the result holds digests only. Relay's release could print the
-   hub's part of the chart for a given input, as it prints the release part; the pull request `relay-agent/relay-release` would
-   then carry the comparison. It needs a command in Relay's installer, and no credential.
-2. *The policy to sign.* `vm seed` prints the pins alone: the tenant, the installation, the template, the runtime and the token limit.
-   The pairing workflow can run it from the hub image that main pins, without a network: it knows the tenant from the hub's manifests
-   and the installation from the site's key. A small program puts the limits, the dates and the owner's id around the pins, and refuses
-   while one of them is not decided. The result goes into the pull request with the approval. It needs no credential.
+**One open point, with the smallest proposal. It is not built.** *The comparison:* CI may not read Relay's repository, and the result holds
+digests only. Relay's release could print the hub's part of the chart for a given input, as it prints the release part; the pull request
+`relay-agent/relay-release` would then carry the comparison. It needs a command in Relay's installer, and no credential.
 
 ## What the installer does
 
@@ -148,15 +145,16 @@ the site is [paired anew](#pairing-anew).
 
 ## The merges of R2
 
-Five, in this order. The owner merges each, and nobody types a value into one. What can go back together is one merge.
+Five, in this order. The owner merges each, and nobody types a value into one. What can go back together is one merge. Before C a small one
+switches [the signer of the policy](#who-signs-the-policy) on.
 
 | | Merge | Made by | It waits for | The way back |
 | --- | --- | --- | --- | --- |
 | A | **The hub's release** (switch 0) | The operator, as each hub release | [That release](#which-relay-release), signed; no other hub work in that hour | None by the image: it migrates the database. A newer release repairs. So it is alone |
 | B | **What agents run from**: `relay-agent/vm-image`, with the VM image that was built from the hub's release. When the image that stands is of an older one, `relay-agent/relay-release` comes before it. With the same guest that one is enough, by [the pair](#an-agent-that-is-newer-than-its-image); otherwise it has a new image built | The automation. For a new pin or a pair the operator makes a branch from its proposal and adds [the installer's part](#at-each-relay-release) | A, and a finished VM image | A revert, while C is off. It is alone because a machine writes its digests from what the registry and the cluster say |
-| C | **R2 on** (switches 1, 2 and 3), with the policy key and [the statement](#no-token-limit) | The operator, with [two commands](#merge-c-r2-on) | A and B; the R1 gate passed; the line `auth/kubernetes/role/af-app-relay-vm-agent written` in the log of the provision Job ([switch 2](#switch-2-the-agents-side)), which nothing here can see | One revert, until D is merged. Afterwards [switch by switch](#going-back) |
-| D | **The site**, as `relay-agent/site-approval` has it, **and the policy for it**, not signed yet | The automation proposes the site, from what it asks for. The operator makes a branch from that and adds the policy ([why](#pairing-anew)); the automation closes its own | C has run, and the site's key is there | A revert, before E. The site then has no policy, and no agent |
-| E | **The signed policy** (switch 4), and [run 2](#run-2) on | See [switch 4](#switch-4-the-policy) | D, the signature, and that nobody works with the hub | [Going back](#going-back), row 4 |
+| C | **R2 on** (switches 1, 2 and 3), with the policy key, [the statement](#no-token-limit) and [the owner's limits](#what-the-policy-says) | The operator, with [three commands](#merge-c-r2-on) | A and B; [the signer runs](#merge-c-r2-on); the R1 gate passed; the line `auth/kubernetes/role/af-app-relay-vm-agent written` in the log of the provision Job ([switch 2](#switch-2-the-agents-side)), which nothing here can see | One revert, until D is merged. Afterwards [switch by switch](#going-back) |
+| D | **`relay-agent/site-approval`**: the site, and the policy for it, not signed yet | The automation, from what the site asks for | C has run, and the site's key is there | A revert, before E. The site then has no policy, and no agent. It still asks, so the automation opens D again. When the policy was signed in between, the new one has the next epoch: the signer keeps the one that it signed |
+| E | **`relay-agent/fleet-policy`**: the signed policy (switch 4), and [run 2](#run-2) on | The automation, from the signature that the cluster reports | D, the signature, and that nobody works with the hub | [Going back](#going-back), row 4 |
 
 **Why D cannot be part of C:** the approval names a key that the site makes after C. **Why E cannot be part of D:** the signature is over
 what the owner has merged, and its merge is a rollout of the hub, whose moment is chosen. `check` compares the two, so E adds nothing to
@@ -167,12 +165,20 @@ site's key: `check` refuses a policy for another key than the one in the approva
 
 ### Merge C: R2 on
 
+**The signer runs before it.** CronJob `relay-agent-policy-signer` comes suspended. When the log of the provision Job has the line
+`auth/kubernetes/role/relay-agent-policy-signer written`, one merge sets `suspend: false` in
+`kubernetes/apps/relay-agent-release/policy-signer-cronjob.yaml`. The first run after it publishes two things in one write: the public half of
+the key, and that no epoch was signed yet. The second command below takes the half from there, and fails before. The third refuses while the
+CronJob is suspended in this tree. So the report has its answer when the automation makes the first policy, which comes only after C.
+
 ```bash
 python3 scripts/relay_agent_pairing.py approver                      # once: whose name an approval carries. It asks, and encrypts
+python3 scripts/relay_agent_report.py policy-key --out <file>        # the public half of the policy's key, as the cluster reports it
 python3 scripts/relay_agent_runtime.py on --policy-key <file>        # everything else, or a refusal that says what is missing
 ```
 
-The second one writes nothing as long as `check` would refuse the result. The pull request says how to go back, in this order:
+The last one writes nothing as long as `check` would refuse the result, so [the owner's limits](#what-the-policy-says) come into `site.yaml`
+before it. The pull request says how to go back, in this order:
 
 1. **Before D is merged**: one revert of this merge. Nothing runs yet that needs an order. The unit is suspended by it, so the
    installer's Job stays where it is. It finds no VM sites at the hub, can do nothing, and ends after seven days at the latest.
@@ -263,13 +269,79 @@ explains. `vm_site_release_unavailable` means that the hub refuses the site file
 
 ### Switch 4: the policy
 
-`policy-request.json` is the policy as the owner merged it, in merge D. Relay's runbook `vm-fleet-budget.md` says what is in it (a budget
-is not part of it here), and a signature over it makes `policy.json`. That comes in a pull request, together with the component. `check`
-verifies the signature with `policy-public-key.pub`, and refuses a policy that says anything else than the merged request of its epoch.
-CI writes the epoch, the copy for the agent and a new run of the installer.
+`policy-request.json` is the policy as the owner merged it, in merge D, and a signature over it makes `policy.json`. The automation
+brings that in the pull request `relay-agent/fleet-policy`, the first time together with the component and [run 2](#run-2), and always with the
+epoch, the copy for the agent and a new run of the installer. `check` verifies the signature with `policy-public-key.pub`, and refuses a
+policy that says anything else than the merged request of its epoch. **Merging it rolls the hub.**
 
 **It is right when** the container `vm-binding-link` says `vm_binding_linked` with the installation of switch 3, Deployment
 `relay-vm-agent` is ready, the Job is complete, and the hub shows the site as connected.
+
+### What the policy says
+
+One site, one fleet, one agent, and every limit written out. Nobody writes the file: `scripts/relay_agent_policy_request.py` makes it, in the
+workflow that proposes the approval.
+
+| Member | From |
+| --- | --- |
+| The tenant | The hub's manifests |
+| The installation | The site's key in the approval |
+| The template, the inference, the runtime image, the token limit | `vm seed` of the hub's own image, which reads the site file and the Router's connections, without a network and without a secret |
+| The owner's id, the longest life, the length of a turn, the starts, the replacements, the buses | `agent_policy` of `kubernetes/infra/relay-agent-identity/site.yaml` |
+| The dates | The first day is the day on which the automation makes the file, from 00:00 UTC; the length is in the same section |
+| The epoch | One more than the highest in Git and than the last one that was signed, which the cluster's report says (0 before the first). Without that answer no policy is proposed, and the workflow is red and says so |
+
+**Two limits are easily read for something else.** `max_uses` counts every start for the whole life of the policy, replacements included,
+and a start never comes back. `max_buses` counts every bus that this site ever made, those of deleted fleets too. Left out, Relay would fill
+the first one in with four, so a policy without one of them is refused.
+
+The workflow opens `relay-agent/policy-request` by itself when less than half of the time is left, when a limit in `site.yaml` changed,
+when the hub's program prints other pins, or when the cluster's report says that the epoch of the merged policy was signed for another one.
+`.gitea/workflows/relay-agent-pairing-check.yaml` compares each new policy with that section and with a fresh `vm seed`. It asks that before
+the merge only: on main the dates pass by themselves.
+
+### Who signs the policy
+
+**The owner's word is the merge of the unsigned policy. A program in the cluster signs exactly that, and no person holds the key.**
+CronJob `relay-agent-policy-signer` (`scripts/relay_agent_policy_signer.py`) looks every five minutes:
+
+1. It asks source-controller which commit of `main` has the forge's signature. Without one it ends there.
+2. It reads `policy-request.json` of that commit from the public mirror, by the commit's id. **The text comes from nowhere else**: no
+   argument, no setting and no ConfigMap can hold one, so a Job that somebody starts of it by hand signs the merged policy or nothing.
+3. It refuses, with the reason in the report: a policy of another form than `scripts/relay_agent_fleet_policy.py` knows (one site, one agent,
+   every limit written out); one for another site than the approved one; one that has ended, or of which less than half is left; **an epoch
+   below the highest that was signed, and another policy under an epoch that was**.
+4. It logs in to OpenBao for ten minutes or two requests, with one right: to sign with the key `relay-fleet-policy` and to read its public
+   half. When that half is not the committed `policy-public-key.pub`, or the key has another setting than the provision Job gave it, or was
+   imported and not made there, nothing is signed.
+5. It checks its own signature with the committed half, and publishes it. The workflow that proposes the approvals takes it from the report,
+   checks it again, and opens [merge E](#the-merges-of-r2).
+
+Every run also compares the committed half with the one it published, so a wrong half is in the report before a policy is merged. It reads
+that one from OpenBao again when it is older than an hour, and in every run while no half is committed. So a key that was made anew, for
+example after OpenBao lost its storage, is seen by itself: before merge C the report has the new half, and after it the run fails with
+"another public half" within an hour. A merged policy that is refused comes first: then the report has that reason, and no half is read.
+
+It writes nothing into the hub, and nothing is taken from it on trust: `check` compares the signed policy with the merged one in every pull
+request, and verifies the signature again with another program.
+
+**A later policy** is a new `policy-request.json` with a higher epoch, and so is a return to an older one: the old content under a new number.
+The agents go on with the policy they have until the new one is signed and merged. An older signed policy is never put back: its signature is
+still good, and the hub remembers no epoch. The check of a pull request takes one below the request's epoch only as the file that main has.
+
+**Another key is an act of its own that does not exist yet.** The check of a pull request refuses to change a committed public half, and
+compares the first one with the half in the cluster's report. While the report gives no answer, that check is red.
+
+**It runs on any node.** Its memory of the highest epoch is ConfigMap `relay-agent-fleet-policy-signed` in the cluster's store, and the signed
+policy in Git is the second one. A run that is cut off leaves nothing behind, and the next one makes the same signature: an Ed25519 signature
+of the same text is the same 64 bytes.
+
+**When `RelayAgentPolicyNotSigned` fires**, no run has succeeded for more than two hours. The log of the last Job says why, and a refusal is in the
+report too, as `/v1/fleet-policy-refused.json`. A refused policy is repaired by a new pull request, never at the key. Nothing here turns the key,
+and a key that somebody turned signs nothing.
+
+**To stop it**: `suspend: true` in `spec` of the CronJob, by a commit. What is signed already stays valid until its end;
+[Going back](#going-back) is what ends an agent.
 
 ### Run 2
 
@@ -390,11 +462,10 @@ the same pull request raises the number. The pull request `relay-agent/vm-image`
    has no effect: the hub logs `replaced_site_in_use`, and the old site goes on. After a restore the hub waits for nothing here: the old installation
    is revoked already, so go to step 2.
 2. Merge the pull request with the higher number. The installer makes the new key and publishes it.
-3. The automation proposes the approval. It takes the place of the old entry. The site has another installation now, so it also needs a policy
-   for the new key, not signed yet, and `check` refuses the one without the other. The text of the proposal names the
-   installation. (Under the number that is approved already, another key is not proposed: the run of `relay-agent-pairing-review` is red.) Start a branch from that proposal, put the new `policy-request.json` there, and merge that pull request. (A commit on
-   the automation's own branch would be gone with its next run.) With the merge the new site is approved, and at the same moment the old one
-   is revoked. The automation closes its own proposal, which main then holds.
+3. The automation proposes the approval. It takes the place of the old entry. With the merge the new site is approved, and at the same
+   moment the old one is revoked. The same pull request holds the policy for the new key, not signed yet, because the site has another
+   installation now: `check` refuses the one without the other. (Under the number that is approved already, another key is not proposed: the
+   run of `relay-agent-pairing-review` is red.)
 4. The signed form of it comes in the next pull request. With it the installer replaces the agent.
 
 **After a restore, look at the node for a VM that is left.** An agent that ran meanwhile is unknown to the new site, which

@@ -178,7 +178,7 @@ The limits of these rules are recorded with the owner and the operator.
 
 **Measured** on 2027-01-01 against the API server of the cluster's version (v1.35.9), started alone on a workstation with
 `scripts/relay_agent_guards_measure.py`: every object of the five trees and every known writer was admitted, and every
-case above was refused by the guard that is meant for it (1179 answers, none of them not as expected).
+case above was refused by the guard that is meant for it (@@MEASURE@@ answers, none of them not as expected).
 `.gitea/workflows/relay-agent-guards.yaml` repeats it on a change. The rules on live parts were also run once, on 2026-12-26,
 with the real controller manager of that version, kustomize-controller v1.8.5, helm-controller v1.5.5, Flux's committed
 manifest and the chart 2.7.0 of External Secrets. The controllers applied the guards and all seven Deployments, upgraded them,
@@ -573,7 +573,7 @@ of the guards, and that is the owner's decision.
 | OpenBao policy, and Kubernetes-auth role for the hours of the bootstrap, until the provision Job takes it away | `relay-agent-iac-bootstrap` | the ten-minute login that writes the four tokens and the host facts | provision Job | ServiceAccount of that name, namespace `relay-agent-bootstrap`: a ten-minute token for the bootstrap script |
 | OpenBao policy, and Kubernetes-auth role for the same hours | `relay-agent-release-key-read` | read on the public half of the release key, one request | provision Job | ServiceAccount of that name, the same way, for `host` of the bootstrap script |
 | OpenBao transit | key named by `RELAY_AGENT_HOST_SIGNING_KEY`; policy and Kubernetes-auth role `relay-agent-host-signer` | host release signing | provision Job | ServiceAccount `relay-agent-host-signer`, namespace `relay-agent-release` |
-| OpenBao transit | key `relay-fleet-policy`; policy and Kubernetes-auth role `relay-agent-policy-signer` | the signature of the policy of Relay's agents | provision Job | ServiceAccount `relay-agent-policy-signer`, namespace `relay-agent-release`: ten minutes, two requests |
+| OpenBao transit | key `relay-fleet-policy`; policy and Kubernetes-auth role `relay-agent-policy-signer` | the signature of the policy of Relay's agents ([relay-agent-runtime.md](relay-agent-runtime.md#who-signs-the-policy)) | provision Job | ServiceAccount `relay-agent-policy-signer`, namespace `relay-agent-release`: ten minutes, two requests |
 | Kubernetes | `relay-agent-iac-pve-sdn`, `relay-agent-iac-pve-vm` | the tokens, key `pve_api_token` | ESO | the Terraform objects (`varsFrom`) |
 | Kubernetes | `relay-agent-iac-state-encryption` (both workspace namespaces) | `TF_ENCRYPTION` | ESO | runner pods (environment) |
 | Kubernetes | `tfstate-default-<name>`, `tfplan-default-<name>` | state and plan, encrypted client-side | runner pods | runner pods |

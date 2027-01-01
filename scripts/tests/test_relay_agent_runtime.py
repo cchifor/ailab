@@ -35,6 +35,7 @@ import relay_agent_runtime as tool  # noqa: E402
 import relay_agent_runtime_input as completing  # noqa: E402
 import relay_agent_unset as unset  # noqa: E402
 import relay_guest_release as made  # noqa: E402
+import test_relay_agent_fleet_policy as sample  # noqa: E402
 
 COMPONENTS = (tool.SITES, tool.POLICY)
 # What a person wrote here. The generated files are the other half.
@@ -437,10 +438,11 @@ class Tree:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.tmp.name)
         hub_ca = yaml.safe_load((ROOT / tool.site_values.INPUTS).read_text(encoding="utf-8"))["hub"]["ca_file"]
-        for rel in {*tool.SOURCES, *tool.RENDERED, tool.UNIT, tool.APPLIER_UNIT, pairing.SWITCH, hub_ca, tool.site_values.VNETS,
+        for rel in {*tool.SOURCES, *tool.RENDERED, tool.UNIT, tool.APPLIER_UNIT, tool.SIGNER, pairing.SWITCH, hub_ca, tool.site_values.VNETS,
                     pairing.KUSTOMIZATION, tool.guards.AGENT_GUARDS, *tool.LOOKING.values()}:
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / rel, self.root / rel)
+        self.suspend(tool.SIGNER, True)
         self.looking(False)
         unset.agents_rules(self.root)
         self.reset()
@@ -508,7 +510,12 @@ class Tree:
         self.pin()
         self.take(IMAGE)
         self.write(f"{tool.POLICY}/policy-public-key.pub", made.owner()[1])
+        self.limits()
         self.render()
+
+    def limits(self, **over):
+        """The owner's limits for the agents, or null for a name that OVER gives as None."""
+        unset.limits(self.root, **over)
 
     def manifest(self, version="0.29.0", managed=1, digest="9" * 64, **over):
         """Another worker runtime manifest in the part of the release that is pinned and runs."""
@@ -559,13 +566,14 @@ class Tree:
         return late
 
     def everything_on(self):
-        """Switch 1 to 4 and run 2, as text edits, so that the overlay stays the file a person wrote."""
+        """Switch 1 to 4 and run 2, as text edits, so that the overlay stays the file a person wrote. The signer runs since before."""
         self.state()
         self.fill()
         self.write(pairing.HUB_OVERLAY, self.read(pairing.HUB_OVERLAY) + "# VM sites (docs/runbooks/relay-agent-runtime.md).\n"
                    + "".join(f"- ../../../components/{name}\n" for name in OURS))
         self.network(True)
-        self.suspend(tool.APPLIER_UNIT, False)
+        for rel in (tool.APPLIER_UNIT, tool.SIGNER):
+            self.suspend(rel, False)
         for unit in (tool.UNIT, pairing.SWITCH):
             self.swap(unit, ("  suspend: true\n", "  suspend: false\n"))
         self.looking(True)
@@ -576,8 +584,10 @@ class Tree:
 
     def sign(self, **over):
         """The policy for the sites that the tree approves, as it was merged and as it is signed."""
-        sites = [{"tenantId": tool.tenant(self.root), "installationId": tool.installation_of(row["publicKey"])} for row in tool.approvals(self.root)]
-        signed = made.policy(**{"installations": sites, **over})
+        whole = sample.request(epoch=4)
+        sites = [{**whole["installations"][0], "tenantId": tool.tenant(self.root), "installationId": tool.installation_of(row["publicKey"])}
+                 for row in tool.approvals(self.root)]
+        signed = made.policy(**{**whole, "installations": sites, **over})
         self.write(tool.REQUEST, tool.pretty(json.loads(signed)["policy"]))
         self.write(f"{tool.POLICY}/policy.json", signed)
 
@@ -1118,6 +1128,13 @@ class Switches(unittest.TestCase):
             tree.state(False)
             self.refused(tree, "switch `pairing` is on", "does not say `no_token_limit`")
 
+    def test_no_site_is_paired_while_a_limit_is_not_said(self):
+        """The approval comes with the policy, and the policy is made of these."""
+        with Tree() as tree:
+            tree.everything_on()
+            tree.limits(owner=None, max_uses=None)
+            self.refused(tree, "switch `pairing` is on", "does not say agent_policy.owner, agent_policy.max_uses")
+
     def test_the_statement_waits_for_a_hub_and_an_installer_that_know_it(self):
         with Tree() as tree:
             tree.fill()
@@ -1417,6 +1434,8 @@ class ThePolicyIsForTheSite(unittest.TestCase):
                     tree.sign(installations=named)
                     tree.render()
                     code, said = tree.run("check")
+                    # What is no such policy at all is said beside it.
+                    said = "".join(line + "\n" for line in said.splitlines() if f"{tool.POLICY}/policy.json: " not in line)
                     self.assertEqual((code, said.count("\n")), (1, 1), said)
                     self.assertIn(f"{tool.REQUEST} is not for the site that", said)
                     self.assertIn(fine["installationId"], said)
@@ -1428,7 +1447,7 @@ class ThePolicyIsForTheSite(unittest.TestCase):
             signed = tree.read(f"{tool.POLICY}/policy.json")
             tree.swap(tool.site_values.INPUTS, ("  attempt: 1\n", "  attempt: 2\n"))
             tree.render()
-            # The automation proposes the key all the same, because it is nowhere else. Its text says what is missing, and CI holds the merge.
+            # The policy for the new key can only be made once the key is there: `propose_into` of relay_agent_pairing.py writes it next.
             (late,) = tree.approve(key="n")
             self.assertIn(f"{tool.REQUEST} is not for the site that", late)
             self.assertIn(tool.installation_of("n" * 43), late)
@@ -1468,6 +1487,7 @@ class ThePolicyIsForTheSite(unittest.TestCase):
                     tree.render()
                     tree.write(pairing.APPROVALS, approved.replace("k" * 43, "n" * 43))
                     left, late = pairing.record(tree.root)
+                    left = [line for line in left if f"{tool.POLICY}/policy.json: " not in line]  # what is no such policy at all is said beside it
                     self.assertEqual((len(left), len(late)), (0, 1) if proposed else (1, 0), left)
                     self.assertIn(f"{tool.REQUEST} is not for the site that", *left, *late)
 
@@ -1475,13 +1495,18 @@ class ThePolicyIsForTheSite(unittest.TestCase):
         with Tree() as tree:
             tree.everything_on()
             request, signed = tree.read(tool.REQUEST), tree.read(f"{tool.POLICY}/policy.json")
-            for epoch, over, fine in ((4, {}, True), (4, {"note": "x"}, False), (3, {}, True), (3, {"note": "x"}, True), (5, {}, False)):
+            other, wrong = {"runExpiresAt": json.loads(request)["runExpiresAt"] + 1}, "is not the policy that was merged"
+            # An older one with another content is good here: main's own file is one, until the new signature is merged. That it is main's file
+            # and nothing else is asked where main can be read: scripts/tests/test_relay_agent_policy_request.py, AgainstMain.
+            for epoch, over, why in ((4, {}, None), (4, other, wrong), (3, {}, None), (3, other, None), (5, {}, wrong),
+                                     (3, {"note": "x"}, "policy.json: the policy has note, which no policy of this estate has")):
                 with self.subTest(epoch=epoch, over=over):
                     tree.sign(epoch=epoch, **over)
                     tree.write(tool.REQUEST, request)
                     tree.render()
                     code, said = tree.run("check")
-                    self.assertEqual((code, "is not the policy that was merged" in said), (0, False) if fine else (1, True), said)
+                    self.assertEqual(code, 1 if why else 0, said)
+                    self.assertIn(why or "OK", said)
             tree.write(f"{tool.POLICY}/policy.json", signed)
             tree.render()
             # The order of the members and the white space are no difference: the signature is over neither.
@@ -1595,6 +1620,11 @@ class R2On(unittest.TestCase):
             tree.write(pairing.APPROVER, ENCRYPTED)
             tree.swap(pairing.KUSTOMIZATION, ("\nresources: []\n", "\nresources:\n- approver.yaml\n- approver.sops.yaml\n"))
             before = self.files(tree)
+            code, said = tree.run("on", "--policy-key", str(key))
+            self.assertEqual((code, self.files(tree)), (1, before), said)
+            self.assertIn(f"nothing was written: {tool.SIGNER} is suspended", said, "the one thing that is missing now")
+            tree.suspend(tool.SIGNER, False)
+            before = self.files(tree)
             code, said = tree.run("on")
             self.assertEqual((code, "policy_owner_key" in said, self.files(tree)), (1, True, before), said)
             unset.agents_rules(tree.root, "Warn, Audit")
@@ -1612,6 +1642,8 @@ class R2On(unittest.TestCase):
             self.assertEqual({name for name, value in tool.switches(tree.root).items() if value}, {"hub", "approvals", "agent", "pairing"})
             self.assertEqual(tree.run("check")[0], 0)
             self.assertEqual(tree.run("on"), (0, ""), "a second time there is nothing to do")
+            tree.suspend(tool.SIGNER, True)
+            self.assertEqual(tree.run("check")[0], 0, "to stop the signer is a change that the check takes")
 
     def test_a_key_that_is_none_is_refused(self):
         with Tree() as tree, tempfile.TemporaryDirectory() as directory:

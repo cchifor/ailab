@@ -74,13 +74,13 @@ import subprocess
 import sys
 import tempfile
 import urllib.parse
-import uuid
 
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import relay_agent_firewall as firewall  # noqa: E402
+import relay_agent_fleet_policy as fleet  # noqa: E402
 import relay_agent_guards as guards  # noqa: E402
 import relay_agent_guest_units as guest_units  # noqa: E402
 import relay_agent_host_facts as host_facts  # noqa: E402
@@ -96,11 +96,11 @@ CLUSTER = "kubernetes/apps/relay-researcher/agent/config.json"
 AILAB_CA = "ansible/roles/openbao_agent/files/ailab-root-ca.crt"
 
 SITES = "kubernetes/components/relay-vm-sites"
-POLICY = "kubernetes/components/relay-fleet-policy"
+POLICY = fleet.COMPONENT
 RUNTIME = "kubernetes/apps/relay-agent-runtime"
 SITE_FILE, GENERATED = f"{SITES}/site.json", f"{RUNTIME}/generated.yaml"
 POLICY_PATCH = f"{POLICY}/deployment.yaml"
-REQUEST = f"{POLICY}/policy-request.json"  # the policy as the owner merges it, which the cluster signs
+REQUEST = fleet.REQUEST  # the policy as the owner merges it, which the cluster signs
 ALERT = f"{SITES}/alert.yaml"
 CHART = "scripts/relay-agent-chart-contract.json"  # scripts/relay_agent_chart_contract.py writes it, from a Relay checkout
 APPROVED = f"{pairing.COMPONENT}/approved-input.json"
@@ -112,6 +112,7 @@ SOURCES = (RELEASE, RELEASE_PART, GUEST_RELEASE, HUB_RELEASE, CLUSTER, AILAB_CA,
 AGENT_OVERLAY = SOURCES[-1]  # the line of run 2
 UNIT = "kubernetes/apps/clusters/ai/relay-agent-runtime.yaml"
 APPLIER_UNIT = "kubernetes/apps/clusters/ai/relay-agent-iac.yaml"
+SIGNER = "kubernetes/apps/relay-agent-release/policy-signer-cronjob.yaml"  # of the policy: it runs before the site is paired
 SITE_COMPONENTS = tuple(pathlib.PurePosixPath(rel).name for rel in (SITES, pairing.COMPONENT))  # the hub's side: both or none
 #: The workflow that looks by itself while a switch is on. The same pull request turns both.
 LOOKING = {"hub": ".gitea/workflows/relay-agent-relay-release.yaml", "pairing": ".gitea/workflows/relay-agent-pairing-review.yaml"}
@@ -141,9 +142,6 @@ ISSUER = {"kind": "ClusterIssuer", "name": "ailab-ca"}
 # every hub and installer that is older than the statement (CHART says since which release they know it).
 STATEMENT = "the only model is the estate's own, without a token limit"
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
-# An Ed25519 key, the one kind that Relay takes for a policy: the first 12 of its 44 bytes say so.
-PUBLIC_KEY = re.compile(r"-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA[A-Za-z0-9+/]{43}=\n-----END PUBLIC KEY-----\n")
-SIGNATURE, SIGNED_AS = re.compile(r"[0-9a-f]{128}"), "relay.standard-fleets/v1"  # Relay's form of a signed fleet policy
 DIGEST = r"[0-9a-f]{64}"
 # vm-agent-release.yaml: every value of the release that runs, with its form.
 RELEASE_SHAPES = {
@@ -158,15 +156,14 @@ RELEASE_SHAPES = {
     "guest_image.release": re.compile("v" + VERSION.pattern),  # what the image was built from: `relay`, or the older one of a named pair
     "guest_image.artifact": re.compile("sha256:" + DIGEST),
 }
-PLACEHOLDER = "OPERATOR-FILLS"
+PLACEHOLDER = fleet.PLACEHOLDER
 NO_IMAGE = guards.UNSET.format(guards.INSTALL_JOB)
 
 Problem = site_values.Problem
 
 
-def canonical(value):
-    """The bytes a digest of Relay is taken over: members in name order, no spaces."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+# The signer in the cluster reads the same two, so that the two cannot differ.
+canonical, installation_of = fleet.canonical, fleet.installation_of
 
 
 def content_digest(domain, value):
@@ -255,11 +252,7 @@ def signed(key, message, signature):
 def policy_of(root):
     """(the policy's file text, its epoch, the owner's public key), each None while it is a placeholder."""
     document, key = json_of(root, f"{POLICY}/policy.json"), text_of(root, f"{POLICY}/policy-public-key.pub")
-    if "PRIVATE" in key:
-        raise Problem(f"{POLICY}/policy-public-key.pub is not a public key")
-    key = None if key.startswith("OWNER-FILLS") else key
-    if key is not None and not PUBLIC_KEY.fullmatch(key):
-        raise Problem(f"{POLICY}/policy-public-key.pub is not one PEM public key")
+    key = fleet.key_of(key)
     if set(document) == {PLACEHOLDER}:
         return None, None, key
     epoch = document.get("policy", {}).get("epoch") if isinstance(document.get("policy"), dict) else None
@@ -268,8 +261,7 @@ def policy_of(root):
     if key is None:
         raise Problem(f"{POLICY}: a signed policy without the key that verifies it")
     signature = document["signature"]
-    if not (isinstance(signature, str) and SIGNATURE.fullmatch(signature)) or not signed(
-            key, (SIGNED_AS + "\0" + canonical(document["policy"])).encode("utf-8"), signature):
+    if not (isinstance(signature, str) and fleet.SIGNATURE.fullmatch(signature)) or not signed(key, fleet.message(document["policy"]), signature):
         raise Problem(f"{POLICY}/policy.json: its signature over this policy does not verify with policy-public-key.pub. The hub would take it for none")
     return text_of(root, f"{POLICY}/policy.json"), epoch, key
 
@@ -397,7 +389,7 @@ def sources(root):
 
 
 # What a source that is wrong raises, here and in the readers of the files that others own.
-PROBLEMS = (Problem, pairing.Problem, host_facts.Problem, guest_units.Problem)
+PROBLEMS = (Problem, pairing.Problem, host_facts.Problem, guest_units.Problem, fleet.Problem)
 LATER = ("policy", "policy_epoch")
 
 
@@ -570,20 +562,12 @@ def tenant(root):
     return next((row["value"] for row in container["env"] if row["name"] == "RELAY_TENANT_ID"), TENANT)
 
 
-def installation_of(public_key):
-    """The id of a site's installation, which Relay makes of the site's public key (`clusterInstallationId`). Relay's own answer for one key
-    is in CHART, and scripts/relay_agent_chart_contract.py compares it with this."""
-    half = bytearray(hashlib.sha256(f"relay.cluster/v1/installation-id\0{public_key}".encode("ascii")).digest()[:16])
-    half[6], half[8] = half[6] & 0x0F | 0x40, half[8] & 0x3F | 0x80
-    return str(uuid.UUID(bytes=bytes(half)))
-
-
 def policy_request(root):
     """The policy that the owner merged and the cluster signs, or None while it is the placeholder."""
     document = json_of(root, REQUEST)
     if set(document) == {PLACEHOLDER}:
         return None
-    if document.get("schema") != SIGNED_AS or type(document.get("epoch")) is not int or not 0 < document["epoch"] < 10**15:
+    if document.get("schema") != fleet.SCHEMA or type(document.get("epoch")) is not int or not 0 < document["epoch"] < 10**15:
         raise Problem(f"{REQUEST} is not a fleet policy")
     return document
 
@@ -628,7 +612,8 @@ def problems_of_the_policy(root):
                                      or signed_one["epoch"] == request["epoch"] and canonical(signed_one) != canonical(request)):
         found.append(f"{POLICY}/policy.json, of epoch {signed_one['epoch']}, is not the policy that was merged as {REQUEST}, of epoch "
                      f"{request['epoch']}")
-    return found
+    # Of an older one only the form can be asked here. Whether it is main's: scripts/relay_agent_policy_request.py, `check`.
+    return found + [f"{POLICY}/policy.json: {line}" for line in (fleet.problems_of_the_form(signed_one) if signed_one is not None else ())]
 
 
 def entry_of(whole):
@@ -1016,6 +1001,8 @@ def problems_of_the_switches(root, rows):
     need("pairing", on["agent"], "the agent's unit is off: the namespace that it reads does not exist")
     need("pairing", v["no_token_limit"], f"{site_values.INPUTS} does not say `no_token_limit`: a site keeps what it was paired with, and "
          "one without a budget and without that statement runs no agent")
+    need("pairing", not site_values.not_said(root), f"{site_values.INPUTS} does not say " + ", ".join(
+        f"{site_values.MAY_WAIT}.{name}" for name in site_values.not_said(root)) + ": the approval comes with the policy, which is made of them")
     need("policy", v["policy"] is not None, f"{POLICY}/policy.json is the placeholder")
     need("policy", on["hub"] and v["name"] in approved, "the site is not approved: the policy names the paired site")
     need("recovery", on["agent"] and on["policy"], "switch `agent` or switch `policy` is off: run 2 needs an agent that makes VMs")
@@ -1070,7 +1057,7 @@ def written(root, texts, wrong):
 def on(root, key=None):
     """R2 on, in one change: KEY as the public half of the policy key, no token limit, the hub's side, the agent's unit, and the pairing,
     with the two workflows that look by themselves. -> the paths written. Nothing is written while `check` would refuse the result."""
-    if key is not None and not PUBLIC_KEY.fullmatch(key):  # before the first write: the wrong half of a key gets into no file and no message
+    if key is not None and not fleet.PEM.fullmatch(key):  # before the first write: the wrong half of a key gets into no file and no message
         raise Problem("the file of --policy-key is not one PEM public key of type Ed25519. Nothing was written, and nothing of it is shown")
     overlay, inputs = text_of(root, pairing.HUB_OVERLAY), text_of(root, site_values.INPUTS)
     names = [name for name in SITE_COMPONENTS if name not in included(root)]
@@ -1084,9 +1071,12 @@ def on(root, key=None):
         texts[unit] = re.sub(r"(?m)^  suspend: true$", "  suspend: false", text_of(root, unit))
     for rel in LOOKING.values():
         texts[rel] = schedule(text_of(root, rel), True)
+    # The signer is asked for here alone: later the same line is how one stops it.
+    stopped = yaml.safe_load(text_of(root, SIGNER))["spec"].get("suspend")
     return written(root, texts, lambda: [
         *check(root)[0], *pairing.problems(root),
-        *(f"switch `{name}` is still off" for name in ("hub", "approvals", "agent", "pairing") if not switches(root)[name])])
+        *(f"switch `{name}` is still off" for name in ("hub", "approvals", "agent", "pairing") if not switches(root)[name]),
+        *([f"{SIGNER} is suspended, and the first policy is proposed only when its signer has run"] if stopped else [])])
 
 
 def off(root):

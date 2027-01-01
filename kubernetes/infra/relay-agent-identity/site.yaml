@@ -25,8 +25,8 @@
 # main when one is stale, and prints the patch for the pull request's branch. `agent_site` below has a generator of its own,
 # scripts/relay_agent_runtime.py, which the same workflow runs.
 #
-# NO VALUE MAY BE NULL: the generator refuses one (scripts/relay_agent_site.py). Which relay release the agent VMs are
-# built from is not in this file: that is `relay_artifact` of ansible/relay-agent-vm-image-inputs.yml, the digest of the
+# NO VALUE MAY BE NULL, but for section `agent_policy`: the generator refuses one (scripts/relay_agent_site.py). Which relay
+# release the agent VMs are built from is not in this file: that is `relay_artifact` of ansible/relay-agent-vm-image-inputs.yml, the digest of the
 # release's guest artifact, and a pull request there names it. A value here is a decision or a public fact with its
 # source; NOTHING HERE IS A SECRET, and nothing may become one.
 #
@@ -156,6 +156,27 @@ agent_site:
   no_token_limit: false
   # Agents that the site may start in 24 hours, since no fund counts them. It ends a loop of failed starts.
   starts_per_day: 20
+
+agent_policy:
+  # THE OWNER'S LIMITS for the agents of that site. scripts/relay_agent_policy_request.py makes the policy from them, the owner
+  # merges that, and the cluster signs it (docs/runbooks/relay-agent-runtime.md, "Who signs the policy"). Null is "not said yet":
+  # nothing needs them before the pairing goes on, and that is refused while one is null. One fleet with one agent is not a
+  # line here: no other policy can be written.
+  # The id of the person at the hub who owns the fleets: an id of the hub's own, and no credential. PUBLIC FROM THE MERGE ON: it is
+  # written here, into the policy and into its pull requests, and this repository has a public mirror.
+  owner: null
+  # Days from the first to the last start, and then until the last agent has ended.
+  starts_for_days: null
+  runs_on_days: null
+  # How long one agent lives at most, and one turn of it.
+  max_lifetime_seconds: null
+  turn_minutes: null
+  # Starts in all, replacements included, for the whole life of ONE policy. A start never comes back.
+  max_uses: null
+  max_replacements: null
+  # Whether a fleet may make its own bus, and how many. It counts every bus that this site ever made, those of deleted fleets too.
+  allow_new_bus: null
+  max_buses: null
 
 runs:
   # The R0 run. A new value runs the probe again. The host that is drilled knows the name only from a host release, so the

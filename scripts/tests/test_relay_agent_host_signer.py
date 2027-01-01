@@ -418,7 +418,7 @@ class Report(unittest.TestCase):
 
     def serve(self, leaf="good"):
         directory = pathlib.Path(tempfile.mkdtemp(dir=self.dir))
-        for sub in ("signatures", "approvals"):
+        for sub in ("signatures", "approvals", "policy"):
             (directory / sub).mkdir()
         server = signer.make_server(str(directory), str(self.dir / f"{leaf}.crt"), str(self.dir / f"{leaf}.key"),
                                     ("127.0.0.1", 0))
@@ -427,7 +427,7 @@ class Report(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return directory, (["127.0.0.1"], server.server_address[1], self.name, self.dir / "ca.crt")
 
-    def test_a_file_is_read_and_nothing_but_the_six_is_served(self):
+    def test_a_file_is_read_and_nothing_but_the_nine_is_served(self):
         directory, where = self.serve()
         (directory / "approvals/approvals.json").write_text('{"version": 1}', encoding="ascii")
         self.assertEqual(report.fetch_json("/v1/approvals.json", where), {"version": 1})
@@ -435,7 +435,16 @@ class Report(unittest.TestCase):
         for path in ("/v1/signatures.json", "/v1/site-approval-request.json", "/", "/v1/../secret", "/secret", "/v1/approvals.json?x"):
             with self.assertRaises(report.Problem, msg=path):
                 report.fetch(path, where)
-        self.assertEqual(len(signer.REPORTS), 6)
+        self.assertEqual(len(signer.REPORTS), 9)
+
+    def test_the_public_half_of_the_policys_key_is_read_from_its_own_file(self):
+        directory, where = self.serve()
+        for sub, text in (("signatures", "the host releases' key"), ("policy", "the policy's key")):
+            (directory / sub / "public-key.pem").write_text(text, encoding="ascii")
+        for command, text in (("public-key", b"the host releases' key"), ("policy-key", b"the policy's key")):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(report.main([command, "--out", str(self.dir / command)], where), 0)
+            self.assertEqual((self.dir / command).read_bytes(), text)
 
     def test_another_name_or_another_ca_is_refused(self):
         _, where = self.serve("wrong")

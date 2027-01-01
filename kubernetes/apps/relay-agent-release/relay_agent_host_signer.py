@@ -396,7 +396,7 @@ def sign(environ, mirror=None, bao=None):
 
 # ---- the report ------------------------------------------------------------------------------------------------------
 
-# What is served, and nothing else: path -> file below REPORT_DIR (three ConfigMaps, mounted read only).
+# What is served, and nothing else: path -> file below REPORT_DIR (four ConfigMaps, mounted read only).
 REPORTS = {
     "/v1/signatures.json": "signatures/signatures.json",
     "/v1/refused.json": "signatures/refused.json",
@@ -404,6 +404,10 @@ REPORTS = {
     "/v1/host-facts.json": "signatures/host-facts.json",
     "/v1/approvals.json": "approvals/approvals.json",
     "/v1/site-approval-request.json": "pairing/pairing.json",
+    # Of scripts/relay_agent_policy_signer.py.
+    "/v1/fleet-policy-signature.json": "policy/signature.json",
+    "/v1/fleet-policy-key.pem": "policy/public-key.pem",
+    "/v1/fleet-policy-refused.json": "policy/refused.json",
 }
 
 

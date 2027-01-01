@@ -27,7 +27,8 @@ WHERE AN ENTRY COMES FROM: the installer of the site made the key in the cluster
 cluster's read-only report (scripts/relay_agent_report.py, over verified TLS), and THE RELAY REPOSITORY'S OWN PROGRAM writes
 it into the file: `vm-site-approvals.js propose` of the hub's image, the digest that kubernetes/apps/apps/relay/relay.yaml
 pins, in a container without a network. This tool then proves that the file gained that entry and nothing else, and adds the
-record of what the site is at this moment (scripts/relay_agent_runtime.py, approved-input.json).
+record of what the site is at this moment (scripts/relay_agent_runtime.py, approved-input.json), and the policy for this site,
+not signed yet (scripts/relay_agent_policy_request.py): one merge says yes to both, and neither is of use without the other.
 
 MERGING IS THE APPROVAL, AND THIS TOOL CANNOT MERGE: its token opens a pull request, the file is on the list of owner-only
 paths (docs/runbooks/relay-agent-automation.md, "Who may approve"), and the pull request carries the label `no-automerge` from its first moment. The hub approves in the name of the
@@ -74,6 +75,7 @@ FILES = (APPROVALS, FILLED, MOUNT, KUSTOMIZATION, SWITCH, HUB, HUB_OVERLAY)
 KUSTOMIZE = "scripts/manifest-lint.sh"  # pins the image that builds every overlay in CI
 REPORT = "/v1/site-approval-request.json"
 SITE_FILE = "kubernetes/components/relay-vm-sites/site.json"  # generated (scripts/relay_agent_runtime.py)
+REQUEST = "kubernetes/components/relay-fleet-policy/policy-request.json"  # the policy that comes with the approval
 BRANCH = "relay-agent/site-approval"
 HOLD = "no-automerge"  # the review bots' absolute hold (ansible/roles/pr_reviewer)
 MAX_AGE = datetime.timedelta(minutes=30)
@@ -332,8 +334,9 @@ def requested(where=None, now=None):
         raise Problem(f"the site's request: {error}") from None
 
 
-def propose_into(tree, request, by, run=subprocess.run):
-    """Let the hub's program write REQUEST into TREE's file, and prove that it did that and only that."""
+def propose_into(tree, request, by, now=None, run=subprocess.run, where=None):
+    """Let the hub's program write REQUEST into TREE's file, and prove that it did that and only that. Beside it comes the policy for that
+    site. -> (the entries that it replaces, what is said of the policy)."""
     path = tree / APPROVALS
     before = approvals_of(path.read_bytes())
     with _scratch(tree) as tmp:
@@ -350,17 +353,31 @@ def propose_into(tree, request, by, run=subprocess.run):
     if wanted not in after or [row for row in after if row != wanted] != kept:
         raise Problem("the hub's program changed something else than the site's entry")
     path.write_bytes(raw)
-    left, late = record(tree)
+    left = record(tree)[0]  # what it still waits for is the policy, which comes now
     left = problems(tree) + left
     if left:
         raise Problem("; ".join(left))
-    return [row for row in before if row not in kept], late
+    said = policy(tree, now, run, where)
+    left, late = record(tree)
+    if left + late:
+        raise Problem("; ".join(left + late))
+    return [row for row in before if row not in kept], said
+
+
+def policy(tree, now=None, run=subprocess.run, where=None):
+    """Write the policy for the site that TREE approves, not signed. -> what the pull request says of it. A site without one could start
+    nothing, and the one yes is for both."""
+    import relay_agent_policy_request as policy_request  # it reads this module
+    try:
+        return policy_request.write(tree, now or datetime.datetime.now(datetime.timezone.utc), policy_request.last_signed(where), run)[1]
+    except policy_request.PROBLEMS as error:
+        raise Problem(str(error)) from None
 
 
 def record(tree):
     """Write what the site is when it is approved. -> (what is wrong with the tree then, what the merge still waits for). A site that is
     paired anew on purpose has a policy for its key before. The new key is in this proposal and nowhere else, so a policy for it cannot be
-    there earlier: it is the other half of the same merge, and `check` is red until it has come. Any other key that does not fit is refused."""
+    there earlier: it is the other half of the same merge, and `policy` writes it next. Any other key that does not fit is refused."""
     import relay_agent_runtime as runtime  # it reads this module
     try:
         before = runtime.json_of(tree, runtime.APPROVED)
@@ -373,14 +390,11 @@ def record(tree):
         return [str(error)], []
 
 
-def body_of(request, by, replaced, unlimited=None, late=()):
+def body_of(request, by, replaced, unlimited=None, policy_says=""):
     lines = [f"**Merging this approves the VM site `{request['name']}`: the hub then admits the holder of the key below, in the "
-             "name of the approver. Closing it, or leaving it open, approves nothing.**", ""]
-    if late:
-        lines += [f"**This is half of a merge: `check` refuses it as it is.** {'; '.join(late)}. Start a branch of your own from this one, put "
-                  "the policy for that installation there, and merge that pull request: it approves the site and its policy together. The automation then closes this one (docs/runbooks/relay-agent-runtime.md, \"Pairing anew\").", ""]
-    lines += ["Compare each value with the reviewed site input. The installer made the key in the cluster and published this "
-              "entry; nobody copied it.", "", "| Member | Value |", "|---|---|"]
+             "name of the approver. Closing it, or leaving it open, approves nothing.**", "",
+             "Compare each value with the reviewed site input. The installer made the key in the cluster and published this "
+             "entry; nobody copied it.", "", "| Member | Value |", "|---|---|"]
     lines += [f"| `{member}` | `{value}` |" for member, value in {**request, "approvedBy": by}.items()]
     if unlimited:
         lines += ["", f"**The agents of this site have NO TOKEN LIMIT.** Their one model is `{unlimited['model']}`, and the site file says that "
@@ -395,6 +409,8 @@ def body_of(request, by, replaced, unlimited=None, late=()):
                   + ".** A site that is paired anew has another key, and the hub revokes the old installation in the same moment. "
                     "It does so only when the old site has no agent and no workspace left (docs/runbooks/relay-agent-runtime.md, "
                     "\"Pairing anew\")."]
+    if policy_says:
+        lines += ["", policy_says.rstrip("\n")]
     lines += ["", f"`{STAND_IN}` stands for the approver's subject, which is encrypted in `{APPROVER}` and is not published. The entry "
               "approves its site once, and only a request that equals it in every member. The file was written by "
               f"`{PROGRAM}` of the hub's own image. docs/runbooks/relay-agent-automation.md, \"Pairing a site by a commit\"."]
@@ -427,10 +443,10 @@ def review(root, forge, where=None, now=None, run=subprocess.run, push=None):
         tree = pathlib.Path(tmp) / "tree"
         forge_api.git(root, "worktree", "add", "--quiet", "--detach", str(tree), "HEAD")
         try:
-            replaced, late = propose_into(tree, request, by, run)
+            replaced, said = propose_into(tree, request, by, now, run, where)
             unlimited = json.loads((root / SITE_FILE).read_bytes()).get("release", {}).get("localModel")
-            result = forge_api.propose(forge, tree, BRANCH, f"approve(site): {request['name']}", body_of(request, by, replaced, unlimited, late),
-                                       [APPROVALS, f"{COMPONENT}/approved-input.json"], push, (HOLD,))
+            result = forge_api.propose(forge, tree, BRANCH, f"approve(site): {request['name']}", body_of(request, by, replaced, unlimited, said),
+                                       [APPROVALS, REQUEST, f"{COMPONENT}/approved-input.json"], push, (HOLD,))
         finally:
             forge_api.git(root, "worktree", "remove", "--force", str(tree))
     return f"{BRANCH}: {result}"

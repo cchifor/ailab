@@ -1,4 +1,4 @@
-"""kubernetes/apps/relay-agent-release: the release signer and the read-only report (relay issue 1051).
+"""kubernetes/apps/relay-agent-release: the two signers and the read-only report (relay issue 1051).
 
     python3 -m unittest scripts.tests.test_relay_agent_release_manifests -v
 
@@ -20,7 +20,9 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import relay_agent_built as built  # noqa: E402
+import relay_agent_fleet_policy as fleet  # noqa: E402
 import relay_agent_host_signer as signer  # noqa: E402
+import relay_agent_policy_signer as policy_signer  # noqa: E402
 
 TREE = ROOT / "kubernetes/apps/relay-agent-release"
 CLUSTER = ROOT / "kubernetes/apps/clusters/ai"
@@ -35,6 +37,9 @@ KUSTOMIZATION = documents(TREE / "kustomization.yaml")[0]
 ALL = [d for name in KUSTOMIZATION["resources"] for d in documents(TREE / name)]
 
 
+SIGNERS = {"signer": "relay-agent-host-signer", "policy": "relay-agent-policy-signer"}
+
+
 def of_kind(kind):
     return [d for d in ALL if d["kind"] == kind]
 
@@ -45,8 +50,8 @@ def named(kind, name):
 
 
 def pods():
-    cron, deployment = of_kind("CronJob")[0], of_kind("Deployment")[0]
-    return {"signer": cron["spec"]["jobTemplate"]["spec"]["template"], "report": deployment["spec"]["template"]}
+    crons = {key: named("CronJob", name)["spec"]["jobTemplate"]["spec"]["template"] for key, name in SIGNERS.items()}
+    return {**crons, "report": of_kind("Deployment")[0]["spec"]["template"]}
 
 
 class Tree(unittest.TestCase):
@@ -58,6 +63,7 @@ class Tree(unittest.TestCase):
         # The right to read the one source, which lives where Flux is (Access holds what it says), and the two accounts of the
         # bootstrap's logins (test_relay_agent_guards.py).
         self.assertEqual(elsewhere, {(kind, "flux-system", "relay-agent-host-signer-source") for kind in ("Role", "RoleBinding")}
+                         | {("RoleBinding", "flux-system", "relay-agent-policy-signer-source")}
                          | {("ServiceAccount", "relay-agent-bootstrap", name) for name in ("relay-agent-iac-bootstrap", "relay-agent-release-key-read")})
         self.assertEqual(of_kind("Secret") + of_kind("ExternalSecret"), [], "no credential is stored here")
 
@@ -79,7 +85,8 @@ class Tree(unittest.TestCase):
 
 
 class Pods(unittest.TestCase):
-    def test_both_are_unprivileged_and_pinned(self):
+    def test_all_are_unprivileged_and_pinned(self):
+        self.assertEqual({d["metadata"]["name"] for d in of_kind("CronJob")}, set(SIGNERS.values()))
         for name, template in pods().items():
             spec = template["spec"]
             self.assertIs(spec["securityContext"]["runAsNonRoot"], True)
@@ -108,16 +115,55 @@ class Pods(unittest.TestCase):
                          (source["metadata"]["namespace"], source["metadata"]["name"]))
         self.assertEqual(signer.SOURCES, "gitrepositories." + source["apiVersion"].split("/")[0])
 
-    def test_the_signer_makes_its_own_directory_below_the_volume(self):
+    def test_the_signer_of_the_policy_gets_names_and_nothing_that_is_signed(self):
+        """No setting and no argument is a word of what it signs: a Job that somebody starts of it signs the same bytes or none."""
+        spec, host = pods()["policy"]["spec"], pods()["signer"]["spec"]
+        (container,), (other,) = spec["containers"], host["containers"]
+        env, theirs = ({e["name"]: e["value"] for e in c["env"]} for c in (container, other))
+        self.assertEqual(sorted(env), sorted(policy_signer.SETTINGS))
+        self.assertEqual(container["command"], ["python3", "-u", "-B", "/scripts/relay_agent_policy_signer.py"])
+        self.assertNotIn("args", container)
+        self.assertNotIn("envFrom", container)
+        self.assertEqual({name for name, value in env.items() if not value}, {"RELEASE_MIRROR_URL"}, "the kustomization writes it")
+        for name in ("OPENBAO_ADDR", "OPENBAO_CA", "RESULT_NAMESPACE", "SOURCE_NAMESPACE", "SOURCE_NAME"):
+            self.assertEqual(env[name], theirs[name], "the same vault and the same source as the host release's signer")
+        self.assertEqual(env["RESULT_CONFIGMAP"], "relay-agent-fleet-policy-signed")
+        self.assertEqual(container["image"], other["image"])
+
+    def test_the_login_of_the_policys_signer_is_the_one_that_the_provision_job_makes(self):
+        spec = pods()["policy"]["spec"]
+        env = {e["name"]: e["value"] for e in spec["containers"][0]["env"]}
+        script = (ROOT / "kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml").read_text(encoding="utf-8")
+        (tokens,) = [v["projected"]["sources"] for v in spec["volumes"] if v["name"] == "openbao"]
+        ((source,),) = [[t["serviceAccountToken"] for t in tokens]]
+        self.assertEqual(env["OPENBAO_ROLE"], spec["serviceAccountName"])
+        self.assertIn(f"\n    FLEET_KEY={fleet.KEY}\n    FLEET_POLICY={env['OPENBAO_ROLE']}\n", script)
+        self.assertIn(f'\n    short_login "$FLEET_POLICY" {NAMESPACE} {source["audience"]} 2 || {{\n', script)
+        self.assertNotEqual(source["audience"], "", "an ordinary token of the account is of no use at OpenBao")
+        (mount,) = [m["mountPath"] for m in spec["containers"][0]["volumeMounts"] if m["name"] == "openbao"]
+        self.assertEqual(env["OPENBAO_TOKEN_FILE"], f"{mount}/{source['path']}")
+
+    def test_a_run_of_the_policys_signer_outlives_no_node(self):
+        """Nothing of it is on one node, and a run that does not end is replaced by the next: its memory is in the API server."""
+        cron = named("CronJob", "relay-agent-policy-signer")["spec"]
+        self.assertEqual(cron["concurrencyPolicy"], "Replace")
+        self.assertEqual(cron["jobTemplate"]["spec"]["backoffLimit"], 0)
+        self.assertLess(cron["jobTemplate"]["spec"]["activeDeadlineSeconds"], 300, "the pause between two runs")
+        spec = pods()["policy"]["spec"]
+        self.assertFalse({"nodeName", "nodeSelector", "affinity"} & set(spec))
+        self.assertEqual({next(key for key in v if key != "name") for v in spec["volumes"]}, {"configMap", "secret", "projected", "emptyDir"})
+
+    def test_each_signer_makes_its_own_directory_below_the_volume(self):
         """The root of an emptyDir belongs to root, fsGroup changes only its group, and git stops in a repository of another
         owner."""
-        spec = pods()["signer"]["spec"]
-        (container,) = spec["containers"]
-        (work,) = [pathlib.PurePosixPath(e["value"]) for e in container["env"] if e["name"] == "WORK_DIR"]
-        empty = {v["name"] for v in spec["volumes"] if "emptyDir" in v}
-        mounts = {pathlib.PurePosixPath(m["mountPath"]) for m in container["volumeMounts"] if m["name"] in empty}
-        self.assertNotIn(work, mounts)
-        self.assertTrue(set(work.parents) & mounts, work)
+        for key in SIGNERS:
+            spec = pods()[key]["spec"]
+            (container,) = spec["containers"]
+            (work,) = [pathlib.PurePosixPath(e["value"]) for e in container["env"] if e["name"] == "WORK_DIR"]
+            empty = {v["name"] for v in spec["volumes"] if "emptyDir" in v}
+            mounts = {pathlib.PurePosixPath(m["mountPath"]) for m in container["volumeMounts"] if m["name"] in empty}
+            self.assertNotIn(work, mounts)
+            self.assertTrue(set(work.parents) & mounts, work)
 
     def test_the_server_holds_no_identity_and_reads_the_results(self):
         spec = pods()["report"]["spec"]
@@ -133,27 +179,32 @@ class Pods(unittest.TestCase):
             # The third belongs to a unit that ships suspended (test_relay_agent_pairing.py): its absence stops nothing.
             self.assertIn((source["name"], source.get("optional", False)),
                           (("relay-agent-host-signatures", False), ("relay-agent-approval-report", False),
-                           ("relay-agent-pairing-report", True)))
+                           ("relay-agent-pairing-report", True), ("relay-agent-fleet-policy-signed", False)))
+        served = {path.partition("/")[2] for path in signer.REPORTS.values() if path.startswith("policy/")}
+        self.assertEqual(served, {policy_signer.SIGNATURE, policy_signer.HALF, policy_signer.REFUSED}, "every name that the signer publishes")
         self.assertTrue(all(m.get("readOnly") for m in container["volumeMounts"]))
 
 
 class Access(unittest.TestCase):
-    def test_each_writer_may_write_its_one_result_and_the_signer_reads_the_one_source(self):
+    def test_each_writer_may_write_its_one_result_and_the_signers_read_the_one_source(self):
         roles = {(r["metadata"]["namespace"], r["metadata"]["name"]): r["rules"] for r in of_kind("Role")}
         rule = {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "update", "patch"]}
         group, plural = signer.SOURCES.partition(".")[2], signer.SOURCES.partition(".")[0]
         self.assertEqual(roles, {
             (NAMESPACE, "relay-agent-host-signer"): [{**rule, "resourceNames": ["relay-agent-host-signatures"]}],
+            (NAMESPACE, "relay-agent-policy-signer"): [{**rule, "resourceNames": ["relay-agent-fleet-policy-signed"]}],
             (NAMESPACE, "relay-agent-approval-report"): [{**rule, "resourceNames": ["relay-agent-approval-report"]}],
             ("flux-system", "relay-agent-host-signer-source"): [
                 {"apiGroups": [group], "resources": [plural], "resourceNames": ["relay-agent-verified"], "verbs": ["get"]}]})
         self.assertEqual({b["roleRef"]["kind"] for b in of_kind("RoleBinding")}, {"Role"})
-        subjects = {(b["metadata"]["namespace"], b["roleRef"]["name"]): [(s["namespace"], s["name"]) for s in b["subjects"]]
+        subjects = {(b["metadata"]["namespace"], b["metadata"]["name"], b["roleRef"]["name"]): [(s["namespace"], s["name"]) for s in b["subjects"]]
                     for b in of_kind("RoleBinding")}
         self.assertEqual(subjects, {
-            (NAMESPACE, "relay-agent-host-signer"): [(NAMESPACE, "relay-agent-host-signer")],
-            (NAMESPACE, "relay-agent-approval-report"): [("relay-agent-vm", "relay-agent-change-notice")],
-            ("flux-system", "relay-agent-host-signer-source"): [(NAMESPACE, "relay-agent-host-signer")]})
+            (NAMESPACE, "relay-agent-host-signer", "relay-agent-host-signer"): [(NAMESPACE, "relay-agent-host-signer")],
+            (NAMESPACE, "relay-agent-policy-signer", "relay-agent-policy-signer"): [(NAMESPACE, "relay-agent-policy-signer")],
+            (NAMESPACE, "relay-agent-approval-report", "relay-agent-approval-report"): [("relay-agent-vm", "relay-agent-change-notice")],
+            ("flux-system", "relay-agent-host-signer-source", "relay-agent-host-signer-source"): [(NAMESPACE, "relay-agent-host-signer")],
+            ("flux-system", "relay-agent-policy-signer-source", "relay-agent-host-signer-source"): [(NAMESPACE, "relay-agent-policy-signer")]})
         self.assertEqual(of_kind("ClusterRole") + of_kind("ClusterRoleBinding"), [])
         jobs = documents(ROOT / "kubernetes/apps/relay-agent-jobs/rbac.yaml")
         self.assertIn(("relay-agent-vm", "relay-agent-change-notice"),
@@ -162,15 +213,17 @@ class Access(unittest.TestCase):
                   if d["metadata"]["name"] == "relay-agent-jobs-config"][0]
         notice = json.loads(config["data"]["jobs.json"])["notice"]
         self.assertEqual((notice["report_namespace"], notice["report_configmap"]), (NAMESPACE, "relay-agent-approval-report"))
-        for doc in (named("ConfigMap", "relay-agent-host-signatures"), named("ConfigMap", "relay-agent-approval-report")):
+        for doc in (named("ConfigMap", name) for name in ("relay-agent-host-signatures", "relay-agent-approval-report",
+                                                          "relay-agent-fleet-policy-signed")):
             self.assertEqual(doc["metadata"]["annotations"]["kustomize.toolkit.fluxcd.io/ssa"], "IfNotPresent")
             self.assertNotIn("data", doc)
 
     def test_the_signers_memory_is_not_pruned(self):
-        """The one record of the highest signed sequence, and of the commit that each tag was signed for. Its namespace says the
-        same word as those of the applier, until stage 4 of the teardown (test_relay_agent_guards.py, Admission)."""
-        word = named("ConfigMap", "relay-agent-host-signatures")["metadata"]["annotations"]["kustomize.toolkit.fluxcd.io/prune"]
-        self.assertEqual(word, "disabled")
+        """The one record of the highest signed sequence, and of the commit that each tag was signed for; and the one of the highest epoch
+        of the agents' policy. Their namespace says the same word as those of the applier, until stage 4 of the teardown
+        (test_relay_agent_guards.py, Admission)."""
+        for name in ("relay-agent-host-signatures", "relay-agent-fleet-policy-signed"):
+            self.assertEqual(named("ConfigMap", name)["metadata"]["annotations"]["kustomize.toolkit.fluxcd.io/prune"], "disabled", name)
 
     def test_default_deny_and_what_each_pod_opens(self):
         (deny,) = of_kind("NetworkPolicy")
@@ -179,6 +232,9 @@ class Access(unittest.TestCase):
         for spec, key in ((sign, "signer"), (report, "report")):
             labels = pods()[key]["metadata"]["labels"]
             self.assertLessEqual(spec["endpointSelector"]["matchLabels"].items(), labels.items())
+        policy = named("CiliumNetworkPolicy", "relay-agent-policy-signer")["spec"]
+        self.assertLessEqual(policy["endpointSelector"]["matchLabels"].items(), pods()["policy"]["metadata"]["labels"].items())
+        self.assertEqual({**policy, "endpointSelector": None}, {**sign, "endpointSelector": None}, "the two signers reach the same")
         self.assertNotIn("ingress", sign)
         self.assertNotIn("egress", report)
         identity = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-identity/identity.yaml").read_text(encoding="utf-8"))
@@ -228,14 +284,16 @@ class Render(unittest.TestCase):
     def test_the_site_values_reach_the_signer_and_the_site_object_is_not_applied(self):
         docs = kustomized(ROOT, "kubernetes/apps/relay-agent-release")
         self.assertFalse([d for d in docs if d["metadata"]["name"] == "relay-agent-release-site"])
-        (cron,) = [d for d in docs if d["kind"] == "CronJob"]
-        spec = cron["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        crons = {d["metadata"]["name"]: d["spec"]["jobTemplate"]["spec"]["template"]["spec"] for d in docs if d["kind"] == "CronJob"}
+        spec, other = crons[SIGNERS["signer"]], crons[SIGNERS["policy"]]
         env = {e["name"]: e.get("value", "") for e in spec["containers"][0]["env"]}
         site = named("ConfigMap", "relay-agent-release-site")["data"]
         self.assertEqual((env["SIGNING_KEY_NAME"], env["RELEASE_TAG_PATTERN"], env["RELEASE_MIRROR_URL"]),
                          (site["signing_key_name"], site["release_tag_pattern"], site["release_mirror_url"]))
         (scripts,) = [v["configMap"]["name"] for v in spec["volumes"] if v["name"] == "scripts"]
         self.assertRegex(scripts, r"^relay-agent-release-scripts-[a-z0-9]+$")
+        self.assertEqual([v["configMap"]["name"] for v in other["volumes"] if v["name"] == "scripts"], [scripts])
+        self.assertIn({"name": "RELEASE_MIRROR_URL", "value": site["release_mirror_url"]}, other["containers"][0]["env"])
 
 
 if __name__ == "__main__":
