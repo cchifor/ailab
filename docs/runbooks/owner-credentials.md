@@ -13,7 +13,7 @@ any re-accumulation. Until B6 (below) the old credentials still exist and four a
 
 | Identity | What it is | Credential and where it lives | Can |
 | --- | --- | --- | --- |
-| `workstation-bot` (uid 90) | The owner workstation's routine identity (B1, D10). Non-admin, team `automation` (id 37, write, never admin). | Token `ws-20261007` (`write:repository,write:issue,read:organization,read:user`) in the workstation's git credential helper. Used through `scripts/gitea-api.sh`, which refuses any identity but a non-admin `workstation-bot`, and which appends a `<!-- worker: workstation run: <id> -->` line to comment and review bodies when the session exports `AILAB_RUN_ID`. Second token `ws-converge-20261011` (`read:repository` only), used solely by the daily converge clone in WSL (`~/.ailab-converge/repo`) through a get-only credential helper in that clone's `.git/config`. It replaced the clone's `store` credential, which git erased on a 401 during a Gitea database blip on 2026-10-09 (as in #1199), so the converge had hung silently every day since. | Push branches, open and comment on PRs in every org repo. It is a merge author (`pr_reviewer_merge_authors`), so its PRs automerge on both bots' approval. It cannot push `main`, merge owner-protected files (405 "Changed protected files"), or call admin APIs (403). `ws-converge-20261011` can only read. |
+| `workstation-bot` (uid 90) | The owner workstation's routine identity (B1, D10). Non-admin, team `automation` (id 37, write, never admin). | Token `ws-20270101` (`write:repository,write:issue,read:organization,read:user`) in the workstation's git credential helper. It replaced `ws-20261007` on 2027-01-01 (§ "Rotating the workstation token", below the table). Used through `scripts/gitea-api.sh`, which refuses any identity but a non-admin `workstation-bot`, and which appends a `<!-- worker: workstation run: <id> -->` line to comment and review bodies when the session exports `AILAB_RUN_ID`. Second token `ws-converge-20261011` (`read:repository` only), used solely by the daily converge clone in WSL (`~/.ailab-converge/repo`) through a get-only credential helper in that clone's `.git/config`. It replaced the clone's `store` credential, which git erased on a 401 during a Gitea database blip on 2026-10-09 (as in #1199), so the converge had hung silently every day since. | Push branches, open and comment on PRs in every org repo. It is a merge author (`pr_reviewer_merge_authors`), so its PRs automerge on both bots' approval. It cannot push `main`, merge owner-protected files (405 "Changed protected files"), or call admin APIs (403). `ws-converge-20261011` can only read. |
 | `dev-worker-bot` | The dev workers' SHARED identity (2026-10-06, D1). Non-admin, team `automation`. Being replaced by the per-slot bots below; retired in Phase 5 of `plans/2026-10-11-worker-identities-plan.md`. | Three tokens, `dev-workers-20261006`, `dev-workers-repo-create-20261006` and `dev-workers-package-20261006`, in OpenBao `af/dev-workers/common` (`gitea_pat`, `gitea_repo_pat`, `gitea_package_pat`), seeded from `devworker-seeds.sops.yaml`. Each worker's bao agent renders `gitea_pat` into `~/.git-credentials` (`openbao-dev-workers.md`). The second copy of `gitea_pat` in `ansible/secrets/dev-worker.sops.yaml` (`dev_worker_gitea_token`) and the SOPS git-credential path that read it are removed by the companion dev_worker PR (`feat/worker-identities-dev-worker`): `git_forge.yml` now only asserts `dev_worker_enable_openbao: true`. | As `workstation-bot`. It is also in platform's `OWNER_ACK_USERS` (the owner's 2026-10-05 delegation), so it may post `approve-pin` under the timing and hold rules in platform `docs/runbooks/owner-ack.md` § "When the automation acknowledges, and when it holds". It stays a merge author until no open PR is authored by it. |
 | `dev-worker-1-bot` … `dev-worker-4-bot` (ids 91–94) | One identity per dev-worker slot (2026-10-11, `plans/2026-10-11-worker-identities-plan.md`). Non-admin, team `automation` only; email `<login>@noreply.git.chifor.me`. | Per slot, three tokens `dw<N>-git-20261011`, `dw<N>-repo-20261011` and `dw<N>-pkg-20261011` (same scopes as the shared three) in OpenBao `af/dev-workers/dev-worker-N`, seeded from `dev-worker-N.json` (#1248). Unused until the slot's cut-over (plan Phase 4). | As `dev-worker-bot`, per slot. Merge authors since 2026-10-11. Platform's `OWNER_ACK_USERS` is changed outside this repository (plan Phase 3, D3). Unlike `dev-worker-bot` they hold **no** admin collaboration on `dsh-acp-plus` (see the note below the table). |
 | `org-ops-bot` | Org automation. Non-admin member of the org Owners team. | Three tokens: `org-ops-watchdog-20261006` (read), `org-ops-cloud-power-20261006` (`write:organization`), `org-ops-hookcheck-20261006` (`read:organization`). See `s2s-identity.md` § D2. | Org metadata; `write:organization` can also manage teams (accepted residual). |
@@ -31,6 +31,35 @@ explicit collaborator on `cchifor/dsh-acp-plus` with mode 3 (**admin**). The wor
 that grant to each slot bot; it was not copied (2026-10-11), because a repository admin can edit that repository's
 reviewer-only branch protection, and team `automation` already gives the slot bots write there. That follow-up
 is done: `dev-worker-bot` is no longer a collaborator on `dsh-acp-plus` (checked 2026-11-06).
+
+### Rotating the workstation token
+
+The workstation holds one routine token, the one the `workstation-bot` row names. Replace it only with the owner's
+yes, in this order, and print no token: each value goes from the command into a variable or a file, and only its
+length or an HTTP status is shown.
+
+1. Mint the new token in the Gitea pod (cluster-admin `kubectl exec`, as in § "Break-glass (B0)" step 2) under a
+   new dated name, with the same four scopes: `gitea admin user generate-access-token --username workstation-bot
+   --token-name ws-<YYYYMMDD> --scopes write:repository,write:issue,read:organization,read:user --raw`. Check
+   that `GET /api/v1/user` answers 200 with it.
+2. First keep the old token: read it with `git credential fill` into a shell variable (not printed), and check that
+   it is not empty and that `GET /api/v1/user` answers 200 with it. `git credential approve` replaces the stored
+   entry for the host and user, and Gitea never shows a token again, so this variable is the only copy for steps 3
+   and 4. Then store the new token with `git credential approve`. Check that `git credential fill` returns the new
+   value (compare it, do not print it) and that `scripts/gitea-api.sh GET /user` answers 200 as `workstation-bot`.
+3. If a check in step 1 fails, nothing was stored: delete the new token as in step 4 and stop. If a check in step 2
+   fails, put the old token back from the variable with `git credential approve`, check that
+   `scripts/gitea-api.sh GET /user` answers 200 again, delete the new one as in step 4, `unset` the variable and stop:
+   the old token is still valid.
+4. Only then delete the old token by its id and name on the infra-pg primary, database `gitea`: select it first
+   (`select id, name from access_token where uid=90 and name='<old name>'`), then
+   `delete from access_token where id=<id> and name='<old name>'`. Check with the variable that the old token's next
+   use answers 401, then `unset` the variable. Gitea re-reads a token's row on every use, so the delete takes effect
+   at once.
+5. Change the name in the `workstation-bot` row. Other runbooks point at that row and do not name the token.
+
+The read-only `ws-converge-*` token of the WSL converge clone is separate and not part of this. The last rotation:
+`ws-20261007` to `ws-20270101` on 2027-01-01, with the owner's yes.
 
 ## The owner's merge override
 

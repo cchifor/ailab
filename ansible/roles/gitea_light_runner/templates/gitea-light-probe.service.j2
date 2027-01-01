@@ -1,0 +1,15 @@
+# {{ ansible_managed }}
+# The acceptance probe of light slot {{ n }}. It runs with the slot's OWN sandbox (the same include) and the
+# slot's uid. The play starts it before the slots, and it must pass: every reach the design refuses must be
+# refused, and what a job needs must work. Run by hand: `sudo systemctl start gitea-light-probe-{{ n }}` and
+# read `journalctl -u gitea-light-probe-{{ n }}`.
+[Unit]
+Description=Acceptance probe of Gitea light runner slot {{ n }}
+After=network-online.target gitea-light-nft.service
+Requires=gitea-light-nft.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/gitea-light-probe {{ n }}
+TimeoutStartSec=180
+{% include 'sandbox.conf.j2' %}

@@ -978,6 +978,192 @@ cloudlab, wait > 2 h, `DELETE /api/v1/orgs/cchifor/actions/runners/<id>` (else i
 as `ci-runner-8` did), drop its Endpoints address + IPAM row. The tier: all of the above ×N, remove
 `ci-runners-cloud*.yaml`, the inventory group and playbook, release the IPs.
 
+## 10. Light pool (`self-hosted-light` on ci-runner-2)
+
+**What it is for.** More than half of all tasks run for two minutes or less. These are mostly platform's
+pull-request micro jobs: path filters, guards and bypass-trailer detection. Together they are 2.9 % of runner
+time, yet each waited for a heavy slot behind jobs of an hour. From 48 h of runs (to 2027-01-01 13:16Z):
+
+- The platform jobs that move (below) ran 635 tasks, p50 15 s, p90 54 s, max 247 s.
+- They waited for a heavy slot p50 3.2, p90 15.3 and max 52 minutes, 59 job-hours of waiting.
+- Replayed on six light slots from the moment each became ready, they wait p50 7 s, p90 20 s, max 63 s.
+
+CI's `changes` is one of them, and every heavy job of a platform pull request waits for it. So its wait
+also came off the front of every platform run.
+
+**The cost.** ci-runner-2 leaves the heavy pool: six on-prem heavy slots become five, and about 21 become 20 in
+the day. The moved jobs gave back about 0.1 slot of heavy time on average.
+
+### The design: a VM to itself
+
+- The pool has the VM to itself. On ci-runner-2 the heavy act_runner is drained, stopped, disabled and
+  masked, and so are docker and containerd. The light role deletes the heavy registration, work trees, caches,
+  docker client config, and what trusted jobs left in /tmp, /var/tmp and /dev/shm. No trusted heavy push job
+  runs on that kernel any more. The heavy role refuses a host with `gitea_light_runner_enabled: true`, and the
+  light role refuses one with `gitea_runner_enabled: true`. The chunked trim timer keeps running: it reads
+  "no job" from the masked heavy unit (MainPID 0).
+- The conversion runs only from `just gitea-light-runners`, which passes `gitea_light_runner_convert=true`.
+  Any other run, a plain `just gitea-runners` too, leaves an unconverted VM as it is. The role refuses while
+  the heavy act_runner has a job (a child of its main process) and changes nothing. The heavy unit file lives
+  in /etc/systemd/system, where a mask must go, so the role deletes it first and masks after. A marker,
+  `/etc/gitea-light/converted`, then lets every later run keep the pool current without the flag.
+- There are six slots (`gitea-light-1..6.service` in `gitea-light.slice`). Each runs as its own system user
+  `gitea-light-N` (uid and gid 59100+N, pinned), with no other group (no docker, runner, sudo or adm), no
+  login and no home on disk.
+- **Registration.** Every start registers the slot anew as an **ephemeral** org runner, named
+  `ci-runner-2-light-N-<utc stamp>`, with the one label `self-hosted-light:host`. The root
+  `ExecStartPre=+gitea-light-prepare` does this. Gitea (v1.26.1) enforces the one job on the server:
+  - `PickTask` gives an ephemeral runner nothing while it holds a task.
+  - When that task is done, `UpdateTask` deletes the row, and the runner's token is then refused.
+  - So the `.runner` a job can read (it shares the daemon's uid) cannot fetch a second job, or declare the
+    heavy label to get one.
+
+  The registration token is the org token of `ansible/secrets/gitea-runner.sops.yaml`. It stays on the VM as
+  root 0600 in `/etc/gitea-light/registration`. No slot can read it, or see the root process that uses it
+  (ProtectProc=invisible).
+- **One job per start.** `act_runner daemon --once` polls until it gets one task, runs it and exits. Then
+  `KillMode=control-group` kills every process left in the slot's cgroup, and `Restart=always` starts the next
+  one.
+- **Filesystem.** HOME, the work tree and act's action and tool caches live in a tmpfs (2G) that each start
+  creates empty and each stop discards. /tmp (1G), /var/tmp (256M) and /dev/shm (256M) are tmpfs mounts of the
+  slot's own, so nothing a job writes reaches the VM's disk, and the slot's 3G MemoryMax caps them all together. The rest of the system is read-only
+  (ProtectSystem=strict), /home is hidden (ProtectHome=tmpfs), and the docker, containerd, system bus and snapd
+  paths are inaccessible, along with the heavy instance's state. Also set: no capabilities, NoNewPrivileges,
+  RestrictSUIDSGID and RestrictNamespaces. Each slot's config in `/etc/gitea-light` is root 0644, so a job
+  cannot change the label its next start declares.
+- **Egress.** The nft table `inet gitea_light` is loaded by `gitea-light-nft.service`, and every slot
+  `BindsTo=` it. For the slot uids only, it:
+  - allows the resolved stub;
+  - refuses broadcast and multicast;
+  - refuses the VM's own addresses, except loopback ports outside `gitea_light_host_ports` (22, 53, 9100), so
+    jobs' own test servers work;
+  - refuses every interface but the uplink;
+  - refuses the runners' cache port 8088 on every address.
+
+  The LAN and the internet are reachable as from any runner.
+- **Fail closed.** Before every start, prepare checks three things:
+  - the table is loaded and holds this slot's uid (a table written for a smaller pool does not);
+  - `kernel.yama.ptrace_scope` is at least 1 (pinned by the role), so a job cannot read act_runner's memory;
+  - no host listener that a slot could reach is on a port outside `gitea_light_host_ports`. A slot reaches the
+    VM's own addresses through loopback only, so this counts the listeners on a wildcard or loopback address
+    with no interface but lo. Slot units run in `gitea-light.slice`, which systemd places under `gitea.slice`,
+    so a job's own server is in `/gitea.slice/gitea-light.slice/` and is skipped.
+
+  If any check fails, the slot does not start. After any failure, of prepare or of the run,
+  `gitea-light-release` waits 20 s before the restart, so a broken slot does not register a runner every second.
+  A clean end of a job restarts the slot after 1 s.
+- **Acceptance at every converge.** Before the slots start, the play runs `gitea-light-probe-N.service` for
+  every slot, with the slot's own uid and the same sandbox include. First it checks as root that every target a
+  probe must be refused really listens, so a refusal proves the rule. A probe counts only ECONNREFUSED, EPERM or
+  EACCES as refused, and a timeout fails. A path hidden with `InaccessiblePaths=` is still visible, so the probe
+  tries to open it (list, read or connect) instead of asking whether it exists.
+  - It must be refused: node-exporter and ssh on loopback and on the LAN address, another runner's cache
+    server, a LAN broadcast, the docker socket, /home/runner, the registration token, the other slots' dirs,
+    any write outside the tmpfs, /tmp and /dev/shm, and any other user's process in /proc.
+  - It must work: a server of its own on loopback, DNS, TLS to the forge, and the internet.
+  - Any surprise fails the play.
+
+**What replaces the heavy reaper.** On a heavy runner the reaper guarantees that nothing a finished job
+started is still running when the next job begins. For a slot:
+
+- every job is a new act_runner process, and systemd kills the slot's whole cgroup in between;
+- every job gets a new tmpfs;
+- every job has a new registration;
+- the slots are separate uids with private /tmp, /dev/shm, IPC and mount namespaces.
+
+**What it does not change.**
+
+- Gitea gives EVERY non-fork task all org-level and repo-level secrets, not only the ones its workflow names
+  (models/secret/secret.go, `GetSecretsOfTask`). A light task therefore holds them in its act_runner's memory,
+  as a task on any runner does. "Needs no secrets" limits what a job's steps use, and the light pool changes
+  nothing about who can reach the secrets. A job reads them through its workflow file, as on every runner.
+- The slots share the VM's network namespace. Loopback and abstract unix sockets are open between light jobs.
+  That is accepted: they are the same class of job, with one exception below.
+- The job token is whatever Gitea gives the run.
+
+### What moves
+
+- **platform** (a repo variable `STATIC_RUNNER_LABEL=self-hosted-light` on cchifor/platform). The routing
+  expression `github.event_name == 'pull_request' && STATIC || RUNNER` keeps these to pull_request events:
+  - the AI attribution guard;
+  - in ci.yml: changes, python-coverage-floor, weld-namespace-guard, keycloak-seed-scope-guard,
+    url-namespace-guard, runner-reclaim-guard, docs-guard, eval-lane-evidence, keycloak-sync and owner-ack;
+  - in contract.yml: detect-bypass-trailer and changes;
+  - in e2e.yml: detect-bypass-trailer, scope and smoke.
+
+  None references a secret. owner-ack uses the job token and a user-list variable. None runs docker: their
+  first step, a continue-on-error "reclaim workspace" `docker run`, has nothing to clean on a slot.
+
+  First, a platform CI-files-only PR moves the STATIC-routed jobs that do need docker or a secret to
+  `RUNNER_LABEL`: platform-guards and e2e-static-checks (testcontainers), contract consumer, coverage-report
+  (a Gitea token secret) and merge-reports (S3 secrets).
+- **ailab.** relay's `relay-agent-plan-review` (every 15 minutes, on push and on dispatch) runs 8 s of work
+  but waited 25-27 minutes. It has no secret and no docker. It uses the job token (contents: write,
+  pull-requests: write, on ailab) to post its review status, so it is the one trusted job among PR jobs. It
+  opens no listener, which should be confirmed once with `sudo ss -xlp; sudo ss -ltnp` during one of its runs.
+  The routing line is in relay's file, so relay makes it:
+  `runs-on: ${{ vars.LIGHT_RUNNER_LABEL || vars.RUNNER_LABEL || 'self-hosted-hv' }}`, with the ailab repo
+  variable `LIGHT_RUNNER_LABEL=self-hosted-light`.
+- **Not moving:** platform's orphaned-push-guard (a forge token secret) and eval-evidence trusted-evidence
+  (pull_request_target, two secrets). None of ailab's own short jobs moves either: each runs a docker image.
+
+### Apply (owner or operator, from dev-operator, never the workstation)
+
+1. Merge the platform PR that routes its docker and secret jobs to `RUNNER_LABEL` (a no-op today).
+2. Drain ci-runner-2. Pause it in Gitea (Org settings, Actions, Runners, or `PATCH
+   /api/v1/admin/actions/runners/<id>` with `{"disabled": true}`). Then wait for its job to end:
+   `pgrep -P "$(systemctl show -p MainPID --value gitea-act-runner)"` prints nothing.
+3. Check that the org registration token in `ansible/secrets/gitea-runner.sops.yaml` is the current one.
+   Reading it in the UI ("Create new runner") or with `GET /api/v1/orgs/cchifor/actions/runners/registration-token`
+   does not rotate it. Creating a new one does, and then this file must be updated at once. If it is stale,
+   put the current one in with `sops` on dev-operator. The owner-op tool has no mode that carries a response
+   into SOPS.
+4. `just gitea-light-runners -e gitea_light_slots=1`: one slot first. This is the run that converts the VM, and
+   it refuses while the heavy act_runner still has a job. Before the conversion it tries the heavy runners'
+   cache servers (port 8088) from the host and keeps the first that answers, as the probe's refused target;
+   if none answers it stops, with nothing converted (`-e gitea_light_probe_cache_peer=ADDRESS` names one).
+   The play fails before any slot starts if a probe or an assert does not hold. Read slot 1 back (below),
+   then run `just gitea-light-runners` for the whole pool.
+   Afterwards `journalctl -u gitea-light-1 -n 20` shows `registered ci-runner-2-light-1-… (ephemeral, …)`, and
+   Gitea lists six `ci-runner-2-light-*` runners online.
+5. Dispatch `light-pool-canary` (ailab, Actions, Run workflow) and wait for green. It covers checkout, a node
+   action, uv with a downloaded Python, pytest, a loopback server, and no docker.
+6. Delete the heavy `ci-runner-2` runner row in Gitea. It is offline, and its token is gone from the VM.
+7. Switch: on cchifor/platform set the repo variable `STATIC_RUNNER_LABEL=self-hosted-light` (Settings,
+   Actions, Variables). The org variable stays `self-hosted-hv` for every other repo.
+8. relay: its one-line change and the ailab repo variable above, when relay wants it.
+
+**Rollback.** Delete the platform repo variable, and the jobs go back to the org's `self-hosted-hv` at
+once. To give the VM back to the heavy pool:
+
+1. `systemctl disable --now gitea-light-{1..6} gitea-light-nft`, then `rm -rf /etc/gitea-light` (the
+   registration token and the conversion marker).
+2. `systemctl unmask docker.socket docker.service containerd.service gitea-act-runner`.
+3. Take the host out of `gitea_light_runners` and drop the two lines of its host_vars.
+4. `just runners && just gitea-runners`. The heavy role writes its unit file again, and its registration is
+   created anew, since its `.runner` is gone.
+
+### Operations
+
+- **The other runner recipes on this VM.** It stays in `github_runners` and `gitea_runners`. `just runners`
+  still converges the toolchain the light jobs run on (node, uv, k6, the job packages); on a VM with
+  `gitea_light_runner_enabled` its github_runner role neither starts nor restarts docker, so docker stays
+  masked. The first play of `just gitea-runners` skips the heavy role here and applies lan_direct_dns, whose
+  resolver stub binds with IP_FREEBIND and needs no docker0.
+- **Orphan rows.** A slot stopped while idle (a converge, a reboot) leaves its registration offline in Gitea,
+  with no token on the VM. The alert rules count `<vm>-light-*` rows as the VM, so these rows neither page nor
+  count as orphans. The preflight neither gates on them nor warns. Delete them in the UI now and then.
+- **A new host service** on a port outside `gitea_light_host_ports` stops the slots at their next start
+  (prepare logs which listener). Stop the service, or add its port: slots are then refused that port on
+  loopback too.
+- **A converge that changes a slot** restarts the slots that were running, before any new slot starts. A
+  running job gets 25 s to end and is then cancelled: re-run it.
+- **A smaller pool** (a lower `gitea_light_slots`): the converge stops the slots above the new number and
+  deletes their units, configs and directories, all before it narrows the egress table. Their users stay,
+  with nothing to run.
+- **All slots offline** fires `CIRunnerOfflineInGitea` for ci-runner-2 after 15 minutes. Read
+  `journalctl -u 'gitea-light-*'`: prepare says why a slot does not start.
+
 ## Disk cache mode (`cache=unsafe`, ADR 0042)
 
 The on-prem runner root disks run `cache=unsafe` (`var.runner_disk_cache` in `kubernetes/infra/runners`). So do the two
