@@ -240,7 +240,8 @@ which the owner accepts then:
   no pod policy governs.
 
 Accepted by the owner on 2027-01-01, relayed: "unblock teh nibe agent, I approve all!" (about 12:59Z), for (a), (d),
-(e), (f) and (g), and (f) as worded above the same day.
+(e), (f) and (g), and (f) as worded above the same day. (f) together with hardware writes on from the first start
+was confirmed first-hand the same day ("Hardware writes" below).
 
 ## Hardware writes
 
@@ -252,12 +253,45 @@ attempt in the app's JSON audit log on stdout (`kubectl --context admin@ai -n ni
 credential is entered by the owner in the app's settings and kept there (encrypted on the app's volume), not in SOPS
 or OpenBao.
 
-The owner's decision, relayed: "2027-01-01, owner to networking: Allow writes now".
+The owner's decisions:
+
+- Relayed: "2027-01-01, owner to networking: Allow writes now" (about 14:28Z, the owner's answer to networking's
+  question on app writes).
+- First-hand, owner, operator chat, 2027-01-01 about 15:30Z: "Nibe yes". It answers the operator's question of about
+  15:17Z on the combination. It confirms both at once: `nibe.chifor.me` public without Cloudflare Access (the
+  Keycloak sign-in, writes for the `admin` role only) AND hardware writes on from the first start, within the app's
+  allowlist, value ranges, rate limit (10 a minute) and confirmations.
 
 Writes off: a PR that sets `config.allowWrites: false` there, or removes `config`, and in the same PR sets
 `NIBE_ALLOW_WRITES` to `"false"` in `CHART_POD` (`scripts/tests/test_nibe_manifests.py`, the copy of the chart's
 render; `test_the_chart_copies_are_of_the_pinned_commit` holds the two together, and no other test changes).
 `nibe-helmrelease-scope` admits both forms as it stands, and the Helm upgrade rolls the pod with the switch off.
+
+## Stopping writes at once
+
+That PR is the durable step. To stop writes at once, before it, take these steps in this order:
+
+1. **The owner or the operator, in Keycloak:** take the realm role `admin` from every user of realm `nibe` who holds
+   it, and end their Keycloak sessions (the `kc` wrapper of `docs/runbooks/keycloak.md`):
+   ```sh
+   kc get roles/admin/users -r nibe --fields id,username
+   kc remove-roles -r nibe --uid <id> --rolename admin                  # each id above
+   kc create users/<id>/logout -r nibe -s realm=nibe -s user=<id>
+   ```
+   The app checks each session with Keycloak again at least every 240 seconds (a refresh-token renewal,
+   `backend/app/auth.py` at the pinned commit). It takes the role from the answer, and it ends the session when
+   Keycloak refuses. Within 4 minutes no session is admin, and a new sign-in gets the viewer role at most.
+2. **The owner or the operator, at once:** delete the app's pod. The app keeps its sessions in the pod's memory, so
+   every session ends now. The ReplicaSet starts a new pod, in which step 1 leaves nobody admin. The nibe guards
+   match deletes of the two CiliumNetworkPolicies alone, so this delete is admitted.
+   ```sh
+   kubectl --context admin@ai -n nibe delete pod -l app.kubernetes.io/name=nibe,app.kubernetes.io/instance=nibe
+   ```
+3. **Networking:** disable the firewall rule Infra -> IoT to `192.168.30.250` TCP 8443 (sources `192.168.2.47`,
+   `.48` and `.49`). It stops the app's reads and writes alike, at once.
+
+Then merge the writes-off PR above. Give the role back (`kc add-roles -r nibe --uid <id> --rolename admin`), and let
+networking enable the rule again, once it has merged or the cause is understood.
 
 ## The heat pump's wired interface (an option)
 
