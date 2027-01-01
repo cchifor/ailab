@@ -1,0 +1,142 @@
+# Who may write to Loki and who may read it. The policy admits the callers named below, each with the requests it makes:
+# the collector and, for now, the reviewer machines push; Grafana, Gatus, Homepage, the platform's failure reader and
+# log-store-check read, and, for now, readers on the LAN query; Loki reaches its own gRPC and memberlist ports.
+# Another pod needs a rule of its own here.
+#
+# NO RULE FOR PROMETHEUS, ON PURPOSE: nothing scrapes Loki's /metrics. loki.yaml enables no ServiceMonitor, and on
+# 2027-01-01 Prometheus had no target and no series of Loki's, and 15 minutes of flows to the pod had no Prometheus in
+# them. A scrape added later needs a rule here for the Prometheus pod with `GET /metrics` only.
+#
+# WHY A CiliumNetworkPolicy AND NOT THE NetworkPolicy tempo.yaml USES: Tempo takes writes and queries on
+# different ports, Loki takes both on 3100. Only the method and the path tell them apart, and a
+# networking.k8s.io NetworkPolicy knows neither. Cilium's HTTP rules do; these are the first in this repository.
+# log-store-check tries every 5 minutes, with requests of its own, that they are in force.
+#
+# CHANGING THIS FILE takes two edits: log-store-check compares the policy in force with its reviewed copy
+# (../log-store-check/expected-policy.json) and stops renewing the attestation when they differ.
+# scripts/tests/test_log_store_check.py holds the two equal; docs/runbooks/log-store.md has the command.
+# Every rule for the Loki pod belongs into this one object: the check also stops at a second policy for that pod.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: loki
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: loki
+    app.kubernetes.io/component: network-policy
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: loki
+      app.kubernetes.io/instance: loki
+  ingress:
+    # ---- write -------------------------------------------------------------------------------------
+    # The collector: the node log DaemonSet of alloy.yaml. The match names its labels
+    # and its service account.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: monitoring
+            k8s:io.cilium.k8s.policy.serviceaccount: alloy
+            app.kubernetes.io/name: alloy
+            app.kubernetes.io/instance: alloy
+      toPorts:
+        - ports:
+            - { port: "3100", protocol: TCP }
+          rules:
+            http:
+              - { method: "POST", path: "/loki/api/v1/push" }
+    # INTERIM, until the gateway replaces loki-lan.yaml: the journals of the two reviewer machines. Push only.
+    # While this rule exists log-store-check does not write the attestation.
+    # Their pushes reach the pod through the NodePort as `world` (Hubble, 2027-01-01). NOT `host`: the node's
+    # own traffic, the kubelet's readiness probe (GET /ready) among it, is admitted by Cilium outside these
+    # rules; naming `host` in an HTTP rule would send the probe through the proxy, which admits only what the
+    # rule names.
+    - fromEntities: [world, remote-node]
+      toPorts:
+        - ports:
+            - { port: "3100", protocol: TCP }
+          rules:
+            http:
+              - { method: "POST", path: "/loki/api/v1/push" }
+    # ---- read --------------------------------------------------------------------------------------
+    # INTERIM, for as long as loki-lan.yaml exists: reading from the LAN, the two query paths only.
+    # scripts/relay_agent_trial_check.py (the record of the agent VM's acceptance run) reads the agent's log
+    # here; the operator's machine reads through the same port. Before loki-lan goes, those readers need
+    # another way in. This rule admits no push, so it changes nothing for the attestation.
+    - fromEntities: [world, remote-node]
+      toPorts:
+        - ports:
+            - { port: "3100", protocol: TCP }
+          rules:
+            http:
+              - { method: "GET", path: "/loki/api/v1/query(_range)?(\\?.*)?" }
+    # Grafana: dashboards and Explore. The data source sends GET only; live tail is a GET that upgrades.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: monitoring
+            app.kubernetes.io/name: grafana
+      toPorts:
+        - ports:
+            - { port: "3100", protocol: TCP }
+          rules:
+            http:
+              - { method: "GET", path: "/loki/api/v1/.*" }
+              - { method: "GET", path: "/ready" }
+    # Gatus: the `Loki` endpoint (/ready) and `sp-deferred` (an instant query).
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: gatus
+            app.kubernetes.io/name: gatus
+      toPorts:
+        - ports:
+            - { port: "3100", protocol: TCP }
+          rules:
+            http:
+              - { method: "GET", path: "/loki/api/v1/query(\\?.*)?" }
+              - { method: "GET", path: "/ready" }
+    # Homepage's siteMonitor: HEAD first, GET only when HEAD answers above 403, so HEAD has to be admitted.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: homepage
+            app.kubernetes.io/name: homepage
+      toPorts:
+        - ports:
+            - { port: "3100", protocol: TCP }
+          rules:
+            http:
+              - { method: "HEAD", path: "/ready" }
+              - { method: "GET", path: "/ready" }
+    # The platform's failure reader (cchifor/platform docs/specs/failure-records): fixed queries, no tail.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: strive-ailab
+            strive.io/service: mcp-worker
+      toPorts:
+        - ports:
+            - { port: "3100", protocol: TCP }
+          rules:
+            http:
+              - { method: "GET", path: "/loki/api/v1/query(_range)?(\\?.*)?" }
+    # log-store-check. It reads like the others; its push is meant to be refused with 403, which is what it checks.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: log-store-check
+            k8s:io.cilium.k8s.policy.serviceaccount: log-store-check
+            app.kubernetes.io/name: log-store-check
+      toPorts:
+        - ports:
+            - { port: "3100", protocol: TCP }
+          rules:
+            http:
+              - { method: "GET", path: "/loki/api/v1/query(_range)?(\\?.*)?" }
+              - { method: "GET", path: "/ready" }
+    # ---- Loki itself (single binary: gRPC to its own Service, memberlist) ------------------------------
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: monitoring
+            app.kubernetes.io/name: loki
+            app.kubernetes.io/instance: loki
+      toPorts:
+        - ports:
+            - { port: "9095", protocol: TCP }
+            - { port: "7946", protocol: TCP }

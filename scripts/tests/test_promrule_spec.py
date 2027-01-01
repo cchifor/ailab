@@ -199,5 +199,49 @@ class WorkflowTriggers(unittest.TestCase):
             assert_pr_and_main_push_triggers(self, f"on:\n  push:\n    branches: [main]\n  pull_request:\n{good}permissions:\n")
 
 
+class SuitesBesideManifests(unittest.TestCase):
+    """Three suites that were steps of manifests.yaml run beside it since 2027-01-01, each a workflow of one job.
+
+    The merge rule names manifests, rules-lint and script-tests; the pattern `* (pull_request)` holds every other check
+    only when it reports, and waits for none that never does. So this test, which runs inside the named check
+    script-tests, is what turns red when one of the three is removed, renamed, filtered, unparseable, or no longer runs
+    its suite, or when manifests.yaml runs it a second time."""
+
+    SUITES = {  # file: (workflow name, job name, every command the job runs, one line each)
+        "s2s-phase4.yaml": ("s2s-phase4", "S2S Phase 4 probe logic (offline)", (
+            "python3 -m unittest scripts.s2s.test_phase4_probes scripts.s2s.test_phase4_job scripts.s2s.test_flux_resume",)),
+        "edge-runtime.yaml": ("edge-runtime", "Edge registry, Caddyfile and proxy runtime", (
+            "python3 scripts/edge/render.py --check",
+            "python3 -m unittest scripts.tests.test_edge_render scripts.tests.test_edge_gateway "
+            "scripts.tests.test_estate_provision_matrix",
+            "python3 scripts/tests/edge_runtime.py")),
+        "workbricks-c1-provision.yaml": ("workbricks-c1-provision", "Workbricks c1 OpenBao provision", (
+            "bash scripts/tests/test-workbricks-c1-provision.sh",)),
+    }
+
+    def test_each_suite_runs_on_every_pr_as_one_named_job(self) -> None:
+        import yaml  # as test_script_tests_workflow.py; the runner has PyYAML
+
+        manifests = (RULES_LINT_WORKFLOW.parent / "manifests.yaml").read_text(encoding="utf-8")
+        for name, (workflow, job, commands) in self.SUITES.items():
+            with self.subTest(workflow=name):
+                path = RULES_LINT_WORKFLOW.parent / name
+                self.assertTrue(path.is_file(), f"{path} missing")
+                text = path.read_text(encoding="utf-8")
+                assert_pr_and_main_push_triggers(self, text)
+                doc = yaml.safe_load(text)
+                self.assertEqual(doc["name"], workflow)
+                (only,) = doc["jobs"].values()
+                self.assertEqual(only["name"], job)
+                self.assertNotIn("if", only)
+                (step,) = [s for s in only["steps"] if "run" in s]
+                self.assertNotIn("if", step)
+                self.assertNotIn("continue-on-error", step)
+                lines = [line.strip() for line in step["run"].splitlines()]
+                for command in commands:  # each a command line of its own, not a comment or a word in one
+                    self.assertIn(command, lines)
+                    self.assertNotIn(command, manifests, "run once, beside manifests, not in it too")
+
+
 if __name__ == "__main__":
     unittest.main()

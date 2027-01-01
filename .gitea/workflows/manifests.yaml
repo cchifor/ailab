@@ -11,6 +11,14 @@
 # `if:` conditions, no `|| true`, no soft skips — every step is `set -euo pipefail` internally
 # (scripts/manifest-lint.sh) or a bare non-zero-exits-the-job command.
 #
+# THREE SUITES RUN BESIDE THIS JOB, not in it (2027-01-01): the S2S Phase 4 probes (s2s-phase4.yaml), the
+# edge registry and proxy runtime fixture (edge-runtime.yaml) and Workbricks c1's OpenBao provision
+# (workbricks-c1-provision.yaml). None reads what kustomize builds here, and together they were 14 of this
+# job's 27 minutes (48 h to 2027-01-01, p50 5.7 + 4.7 + 3.6 min), which every ailab pull request, each deploy
+# pin included, waited for one after the other. Each is a workflow of its own with the same triggers, no path
+# filter, one job and the same fail-closed rules; the merge rule's `* (pull_request)` requires its check as it
+# required this job's. This job keeps its name: the rule names it (owner-credentials.md).
+#
 # WHY .gitea/ AND NOT .github/: Gitea reads .gitea/workflows and, once that directory exists,
 # ignores .github/workflows entirely. This repo already has five workflows here.
 name: manifests
@@ -140,21 +148,6 @@ jobs:
       - name: Router CI rollout acceptance fails on missing or failed evidence
         run: python3 -m unittest scripts.tests.test_router_rollout
 
-      # Edge ingress (ADR 0040, docs/standards/edge-ingress.md). The registry's schema, its parity
-      # with the frozen cloudflared routing, the Authelia rules it implies and the committed
-      # Caddyfile; then the pinned Caddy itself runs the rendered config against echo backends on
-      # trusted / untrusted / tunnel docker networks (header provenance, private and restricted
-      # paths, the Keycloak guard, the tunnel's CF-Connecting-IP checks, log redaction, the
-      # certificate reloader). Rendered text alone proves none of that; this does. Fail closed:
-      # a stale Caddyfile, a schema error or any runtime case is a non-zero exit.
-      - name: Edge registry, generated Caddyfile and proxy runtime fixture
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/edge/render.py --check
-          python3 -m unittest scripts.tests.test_edge_render scripts.tests.test_edge_gateway scripts.tests.test_estate_provision_matrix
-          python3 scripts/tests/edge_runtime.py
-
       # Renovate never fails a run on these: a duplicate config key drops rules, and a bad name
       # only logs a lookup failure. The validator accepts both.
       - name: Renovate config keeps its lookup fixes (single hostRules key, tagless pins off)
@@ -171,28 +164,6 @@ jobs:
       # skip on a runner without it; scripts/tests/specpulse-backup-rehearsal.sh runs them all in Docker.
       - name: Hosted SpecPulse backup mechanics keep their contract
         run: python3 -m unittest scripts.tests.test_specpulse_hosted_backup scripts.tests.test_specpulse_backup_offsite
-
-      # The S2S Phase 4 probes (scripts/s2s/, docs/runbooks/s2s-identity.md): the in-pod verdict
-      # logic against fabricated JWTs and canned gatekeeper answers, then phase4-probes.sh end to end
-      # against stub kubectl/curl and a gatekeeper emulator per replica: every mandatory refusal, the
-      # D3 403s, a fallback or registry drift on ONE replica fails and prints DARKEN, no token is ever
-      # printed, no cluster write is made, --dry-run makes no call at all; the revocation drill
-      # watches until the held token's exp and never counts a missing answer as a refusal; drill 1's
-      # backup lines, run from the runbook, delete nothing without a saved copy; flux-resume.sh resumes
-      # nothing before the source carries the target commit, and gates the Kustomization and the
-      # HelmRelease on it, against a stateful fake Flux. No cluster: the test
-      # refuses to run unless kubectl and curl resolve to its stubs, and points KUBECONFIG at an
-      # empty file and every proxy at a closed port. bash and python3 only (PyYAML optional).
-      #
-      # test_phase4_job: the in-cluster probe Job (kubernetes/apps/infrastructure/s2s-phase4-probe/):
-      # Endpoints -> replicas (a roll in flight or a short fleet mints nothing), the three
-      # TokenRequests, every replica probed at its pod IP against an emulator, one bad replica fails
-      # the Job and is named, base_sha agreement, no token or API error body in the log; the stdlib
-      # extras reader against the live document; the vendored copies byte-identical; each Role is
-      # exactly its rules; the NetworkPolicy admits exactly the Job's pod on 5000; gatekeeper's
-      # namespace is one manifest line equal to GK_NS in phase4-probes.sh (the A.2 cutover).
-      - name: S2S Phase 4 probe logic and orchestration (offline)
-        run: python3 -m unittest scripts.s2s.test_phase4_probes scripts.s2s.test_phase4_job scripts.s2s.test_flux_resume
 
       # scripts/lxc-fstrim-chunked.sh (the registry LXC's weekly, host-side-only trim on ai-node1,
       # plans/2026-10-07-etcd-leader-churn-plan.md step E) against stubbed pct/pvesm/stat/tune2fs/mount/
@@ -390,16 +361,6 @@ jobs:
           set -euo pipefail
           bash scripts/tests/test-relay-internal-tls-render.sh
           python3 scripts/tests/relay_internal_tls_runtime.py
-
-      # The Workbricks cell c1's OpenBao provision script (transit engine, three non-exportable
-      # ecdsa-p256 keys, four policies, four k8s-auth roles, the signing-role retirement) under its Job image against a real
-      # `bao server -dev`: create, keep, role drift, least privilege (no export/backup/rotate, KV read
-      # on af/workbricks/c1/* only), policy drift, a foreign engine at transit/, an exportable key.
-      - name: Workbricks c1 OpenBao provision under its Job image
-        shell: bash
-        run: |
-          set -euo pipefail
-          bash scripts/tests/test-workbricks-c1-provision.sh
 
       # Every dev-worker slot enumeration in the repo (AppRoles, both credential syncs, the per-slot
       # ServiceAccounts in three trees, tofu, inventory) must name the same live and retired slots —

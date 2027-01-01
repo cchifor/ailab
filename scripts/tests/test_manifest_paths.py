@@ -80,6 +80,8 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # ADR 0028 — the dev-worker platform access plane (per-slot observer SAs + the
         # openbao-platform-pg-sync CronJob). Added deliberately, same reason as helmtest above.
         "./kubernetes/apps/infrastructure/platform-access",
+        # 2026-12-27 — verifies who may write to Loki and renews the attestation the platform mounts.
+        "./kubernetes/apps/infrastructure/log-store-check",
         # 2026-10-05 — the harness service's strive-pg role + database (ESO password + bootstrap Job).
         "./kubernetes/apps/infrastructure/strive-pg-harness",
         # 2026-10-06 — the S2S Phase 4 probe Job (TokenRequest RBAC + an additive gatekeeper netpol).
