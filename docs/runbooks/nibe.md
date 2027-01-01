@@ -254,5 +254,17 @@ or OpenBao.
 
 The owner's decision, relayed: "2027-01-01, owner to networking: Allow writes now".
 
-Writes off: a PR that sets `config.allowWrites: false` there, or removes `config`; `nibe-helmrelease-scope` admits
-both as it stands, and the Helm upgrade rolls the pod with the switch off.
+Writes off: a PR that sets `config.allowWrites: false` there, or removes `config`, and in the same PR sets
+`NIBE_ALLOW_WRITES` to `"false"` in `CHART_POD` (`scripts/tests/test_nibe_manifests.py`, the copy of the chart's
+render; `test_the_chart_copies_are_of_the_pinned_commit` holds the two together, and no other test changes).
+`nibe-helmrelease-scope` admits both forms as it stands, and the Helm upgrade rolls the pod with the switch off.
+
+## The heat pump's wired interface (an option)
+
+The heat pump also has a wired interface, reserved at `192.168.30.10` on the IoT network (100 Mb/s). If its local
+API answers there too, that path is steadier than its Wi-Fi at `192.168.30.250`. Moving to it is one change, with the
+owner's yes, made together with networking's firewall rule (its destination). Here that is `heat-pump-egress.yaml`'s
+CIDR, the heat pump's address in `admission-guards.yaml` (`nibe-fence-objects`' NetworkPolicy shape and
+`nibe-heat-pump-probe-hosts`' CIDR) and their tests. In the app it is the chart's `networkPolicy.heatPumpCidr` (its
+values files, a `ref.commit` bump with the render step) and the heat pump's address in the app's settings, which the
+owner enters.

@@ -54,7 +54,8 @@ spec:
     # server-side write switch is config.allowWrites (env NIBE_ALLOW_WRITES; both values files ship false). Helm merges
     # this one key over them; everything else that holds a write stays as the app ships it: the admin role and CSRF, the
     # register allowlist with its bounds, the rate limit (config.writeRateLimitPerMin, 10 a minute) and the audit log.
-    # Writes off again: allowWrites: false here, or the key removed (admission-guards.yaml admits true, false or none).
+    # Writes off again: allowWrites: false here, or the key removed (admission-guards.yaml admits true, false or none),
+    # with the render's copy in scripts/tests/test_nibe_manifests.py (CHART_POD) in the same PR.
     config:
       allowWrites: true
   install:

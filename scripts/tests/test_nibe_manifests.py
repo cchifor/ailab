@@ -824,16 +824,21 @@ class FluxUnit(unittest.TestCase):
         self.assertEqual(CHART_NETPOL["egress"], [{"to": [{"ipBlock": {"cidr": "192.168.30.250/32"}}],
                                                    "ports": [{"protocol": "TCP", "port": 8443}]}])
 
-    def test_hardware_writes_are_the_owners_decision(self):
-        # The one write value this repo sets is the switch, on; the rate limit and the safety confirmations stay the
-        # values files' (the render), and the runbook records the owner's words.
+    def test_the_write_switch_is_the_only_write_value_here(self):
+        # The one write value this repo may set is the switch, a boolean, on or off (no config: the values files' false).
+        # Whichever it is, the render's copy follows it, the rate limit and the safety confirmations stay the values
+        # files', and while writes are on the runbook records the owner's words.
         values = one(APP / "helmrelease.yaml", "HelmRelease", "nibe")["spec"]["values"]
-        self.assertEqual(values.get("config"), {"allowWrites": True})
+        config = values.get("config", {})
+        self.assertLessEqual(set(config), {"allowWrites"})
+        on = config.get("allowWrites", False)
+        self.assertIsInstance(on, bool)
         env = {e["name"]: e.get("value") for e in CHART_POD["containers"][0]["env"]}
         self.assertEqual([env[k] for k in ("NIBE_ALLOW_WRITES", "NIBE_WRITE_RATE_LIMIT_PER_MIN",
-                                           "NIBE_CONFIRM_SAFETY_ACTIONS")], ["true", "10", "true"])
-        self.assertIn('"2027-01-01, owner to networking: Allow writes now"',
-                      (ROOT / "docs/runbooks/nibe.md").read_text(encoding="utf-8"))
+                                           "NIBE_CONFIRM_SAFETY_ACTIONS")], [str(on).lower(), "10", "true"])
+        if on:
+            self.assertIn('"2027-01-01, owner to networking: Allow writes now"',
+                          (ROOT / "docs/runbooks/nibe.md").read_text(encoding="utf-8"))
 
     def test_the_pods_run_only_where_the_firewall_admits(self):
         # Networking's rule to the heat pump admits only the three agent nodes (heat-pump-egress.yaml), so the app's
@@ -1604,9 +1609,10 @@ class NamespaceFence(unittest.TestCase):
         self.assertEqual(verdicts(annotated, HELM, "UPDATE", suspended), {})
         self.assertEqual(verdicts(hr, FLUX, "UPDATE", suspended), {})  # the unit clears it
 
-    def test_the_write_switch_turns_off_without_a_guard_change(self):
-        # Writes off is allowWrites: false, or no config at all (the values files' false): both admitted as they stand.
-        for what, change in (("false", lambda v: v.update(config={"allowWrites": False})),
+    def test_the_write_switch_turns_either_way_without_a_guard_change(self):
+        # On, off (allowWrites: false) or no config at all (the values files' false): each admitted as the guard stands.
+        for what, change in (("true", lambda v: v.update(config={"allowWrites": True})),
+                             ("false", lambda v: v.update(config={"allowWrites": False})),
                              ("no config", lambda v: v.pop("config", None))):
             hr = helmrelease()
             change(hr["spec"]["values"])
@@ -1637,9 +1643,13 @@ class NamespaceFence(unittest.TestCase):
             "the chart's DNS rule back": lambda s: s["values"].update(networkPolicy={"allowDns": True}),
             "no networkPolicy values": lambda s: s["values"].pop("networkPolicy"),
             "another networkPolicy value": lambda s: s["values"]["networkPolicy"].update(allowKeycloak=True),
-            "the write rate limit inline": lambda s: s["values"]["config"].update(writeRateLimitPerMin=1000),
-            "the safety confirmations off inline": lambda s: s["values"]["config"].update(confirmSafetyActions=False),
-            "the write switch as a string": lambda s: s["values"]["config"].update(allowWrites="true"),
+            # built whole, so they hold whatever the switch in kubernetes/apps/nibe is (on, off or no config)
+            "the write rate limit inline": lambda s: s["values"].update(config={"allowWrites": True,
+                                                                                "writeRateLimitPerMin": 1000}),
+            "the safety confirmations off inline": lambda s: s["values"].update(config={"allowWrites": True,
+                                                                                        "confirmSafetyActions": False}),
+            "another config key alone": lambda s: s["values"].update(config={"writeRateLimitPerMin": 10}),
+            "the write switch as a string": lambda s: s["values"].update(config={"allowWrites": "true"}),
             "an empty config": lambda s: s["values"].update(config={}),
         }
         for what, change in changes.items():
