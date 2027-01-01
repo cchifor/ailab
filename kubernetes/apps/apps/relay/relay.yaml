@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.31.4-release-222561
-        chifor.me/source-commit: 150875903af55755443610dd9a1a8a6919f037e8
+        chifor.me/release: relay-0.31.5-release-223035
+        chifor.me/source-commit: 5d2da074e29578671562bb47c54b988d53853ff7
         backup.velero.io/backup-volumes: data,dumps,archive-backup
     spec:
       automountServiceAccountToken: false
@@ -134,7 +134,30 @@ spec:
           mountPath: /tmp
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
-      # Rollback from v0.31.4: a HUB-ONLY revert, without a restore. A reviewed revert of this pin is enough, and the
+      # Rollback from v0.31.5: a HUB-ONLY revert, without a restore. A reviewed revert of this pin is enough, and the
+      #   hub is not held down for it. It takes the three CP image pins, both hub annotations (chifor.me/release,
+      #   chifor.me/source-commit) and the observer hub.receipts entry together back to v0.31.4: run 222561,
+      #   ailab #3057/372b76ee, sha256:ad2528d63a485b47e21dfda26bad7af2cd628017319b04b0a215ed5329c4ce42,
+      #   source 150875903af55755443610dd9a1a8a6919f037e8. Never revert an image alone.
+      # Same schema 149 (no migration in v0.31.5), release file, bundled Buses artifact and pinned worker images.
+      #   v0.31.4 starts on it: its own schema is 149 (server/schema.ts:6), and its session-release-floor init
+      #   (server/session-release-floor.ts:10-14) refuses only a candidate below the installed schema (line 12) or
+      #   below 122 once the installed schema is 118 or later (line 13). Keep the release floor. v0.31.5 stores nothing
+      #   that v0.31.4 does not store itself: of the hub's code only the terminals (server/broker.ts,
+      #   server/connector-status.ts, one optional field of a request in server/main.ts, web/src/TerminalTile.tsx), the
+      #   version in server/config.ts and web/src/fleet/Environments.tsx differ.
+      #   The connector does not move with this pin: that of v0.31.5 has the code of v0.31.4's. After a revert the hub
+      #   gives out the connector of v0.31.4 again.
+      #   Every hub restart, a revert's too, ends the tmux clients of watched panes and of Full tmux views, and that can
+      #   end a machine's tmux server with every session on it. The newer connectors wait for tmux's answer first, but
+      #   for at most two seconds. So before EVERY restart, with any connector, and on every older way back below too, all
+      #   Full tmux views are closed in the browser and all watched panes are left.
+      # Pre-roll backup SET for v0.31.5: REQUIRED, as for v0.31.4. A coordinated set with its Velero copy, VERIFIED,
+      #   taken before this pin merges; its ID, completedAt and Velero backup name are recorded on this pin's request
+      #   (its merge commit has the number). Every hub Pod start also runs the backup-database init (backup.yaml),
+      #   and migrate runs only on its marker.
+      # The older v0.31.4 rollback below applies only when going further back.
+      # Rollback from v0.31.4: a HUB-ONLY revert, without a restore. A reviewed revert of its pin is enough, and the
       #   hub is not held down for it. It takes the three CP image pins, both hub annotations (chifor.me/release,
       #   chifor.me/source-commit) and the observer hub.receipts entry together back to v0.31.3: run 221360,
       #   ailab #3031/0a710479, sha256:3f7f7cd5c63eb91a88914722aea8eb292dcbdc6871614353746d4d1ec6281938,
@@ -148,14 +171,10 @@ spec:
       #   Connectors of v0.31.4 work with a hub of v0.31.3, but for one "0" and one invisible character too many in the
       #   text of a screen that the Assistant reads. Without these: the connectors go back first. After a revert that
       #   hub gives out the connector of v0.31.3 again.
-      #   Every hub restart, a revert's too, ends the tmux clients of watched panes and of Full tmux views, and that can
-      #   end a machine's tmux server with every session on it. The newer connectors wait for tmux's answer first, but
-      #   for at most two seconds. So before EVERY restart, with any connector, and on every older way back below too, all
-      #   Full tmux views are closed in the browser and all watched panes are left.
+      #   Full tmux views and watched panes: before every restart as in the block for v0.31.5 above.
       # Pre-roll backup SET for v0.31.4: REQUIRED, as for v0.31.3. A coordinated set with its Velero copy, VERIFIED,
-      #   taken before this pin merges; its ID, completedAt and Velero backup name are recorded on this pin's request
-      #   (its merge commit has the number). Every hub Pod start also runs the backup-database init (backup.yaml),
-      #   and migrate runs only on its marker.
+      #   taken before its pin merged; its ID, completedAt and Velero backup name are recorded on ailab #3057. Every
+      #   hub Pod start also runs the backup-database init (backup.yaml), and migrate runs only on its marker.
       # The older v0.31.3 rollback below applies only when going further back.
       # Rollback from v0.31.3: a HUB-ONLY revert, without a restore. A reviewed revert of its pin is enough, and the
       #   hub is not held down for it. It takes the three CP image pins, both hub annotations (chifor.me/release,
@@ -169,7 +188,7 @@ spec:
       #   that v0.31.2 does not store itself: of the hub's code only server/assistant-tools.ts and the version in
       #   server/config.ts differ, and the key by which Auto knows a change is computed, never stored. Connectors of
       #   v0.31.3 work with a hub of v0.31.2. After a revert that hub gives out the connector of v0.31.2 again.
-      #   Full tmux views and watched panes: before every restart as in the block for v0.31.4 above.
+      #   Full tmux views and watched panes: before every restart as in the block for v0.31.5 above.
       # Pre-roll backup SET for v0.31.3: REQUIRED, as for v0.31.2. A coordinated set with its Velero copy, VERIFIED,
       #   taken before its pin merged; its ID, completedAt and Velero backup name are recorded on ailab #3031. Every
       #   hub Pod start also runs the backup-database init (backup.yaml), and migrate runs only on its marker.
@@ -881,15 +900,20 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.31.4, source 150875903af55755443610dd9a1a8a6919f037e8.
-      # release v0.31.4 / run 222561; HUB; no migration, the schema stays 149.
-      # New in v0.31.4 (relay #1117), for the hub: Fleet > Environments is one list of the Kubernetes environments, the
-      # managed runtimes and the machines that connect by themselves (#1114). A viewer on a slow connection gets a
-      # pane's screen again by itself, as soon as there is room for it, and the line drawing of a screen leaves no "0"
-      # in the text that the Assistant reads (#1116). /install.sh, /downloads/connector/ and the connect skill are those
-      # of v0.31.4: with its connector a detach or a suspend inside a Full tmux view no longer ends the host's tmux
-      # server (#1112). A machine that is already connected keeps the connector that it has. What else is new in this
-      # release is in the connector, in worker-runtime and in worker-runtime-pi, not in the hub.
+      # Relay v0.31.5, source 5d2da074e29578671562bb47c54b988d53853ff7.
+      # release v0.31.5 / run 223035; HUB; no migration, the schema stays 149.
+      # New in v0.31.5 (relay #1121), all of it in the hub: an open terminal goes on by itself when its machine connects
+      # again before the hub has noticed the break; until now its picture stood still. A Full tmux view is opened anew
+      # then, at the window that it last showed, and its control ends. "Take control" waits until the terminal has drawn.
+      # A terminal that is left right after it was opened ends on the machine too (#1119). One whose machine or pane is
+      # gone says so (#1122). Fleet > Environments calls a bookmarked machine or cluster missing only after it has read
+      # the list, and shows a part of the ID behind equal names (#1118, #1120). The connector, the VM guest and the
+      # worker images have v0.31.4's code, so nothing else is pinned for this release: the machines keep v0.31.4.
+      # Carried from v0.31.4 (relay #1117): Fleet > Environments is one list of the Kubernetes environments, the managed
+      # runtimes and the machines that connect by themselves (#1114). A viewer on a slow connection gets a pane's screen
+      # again by itself, as soon as there is room for it, and the line drawing of a screen leaves no "0" in the text
+      # that the Assistant reads (#1116). With the connector of v0.31.4 a detach or a suspend inside a Full tmux view no
+      # longer ends the host's tmux server (#1112).
       # Carried from v0.31.3 (relay #1110): before the connector ends the client of a watched pane, it waits for tmux's
       # answer, for at most two seconds (#1109); where tmux takes longer, that can still end the host's tmux server. And
       # Auto no longer asks once too often when an administrator gave a bus the id of an agent (#1105).
@@ -937,7 +961,7 @@ spec:
       # End-event retention unchanged: no retention env is pinned, approved default 30 days.
       # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
-      # v0.31.4's seven images are signed (receipt: ailab #2124, comment 226548), and a second host verifies all seven
+      # v0.31.5's seven images are signed (receipt: ailab #2124, comment 227013), and a second host verifies all seven
       # before this pin merges (results on this pin's request; its merge commit has the number). They are not pinned;
       # v0.26.0's stay (fleets are dormant).
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
@@ -951,10 +975,10 @@ spec:
       # egress-proxy, worker-runtime-pi) SIGNED 2026-12-20 20:34Z at v0.26.0 (relay #1000#issuecomment-191346); all four independently verified with the active key (cosign v2.6.5), not with standby: registry.chifor.me/relay/worker-runtime@sha256:26617ce7dba8112fb62909ef56b47052b6f3b3223f831edeee8ae8d240642b26, registry.chifor.me/relay/infrastructure-agent@sha256:9f181eae446139aae439e9503456bd2f79b1fe16962d46f5639533f5dcb232ba, registry.chifor.me/relay/egress-proxy@sha256:e888e0cf026d3e94e294bbe0ad99fea94a99b7bd08dba9b5631191a0dd8f1985, registry.chifor.me/relay/worker-runtime-pi@sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34; Acceptance part 1 PASS on worker-runtime-pi sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34, runsc on relay-worker-1, run 200142, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 7d666fafa299c397cd969dcd67de56978031a2fa4ee82cab085650d21a4a2d63 (operator, 2026-12-20 20:40Z, receipt relay #1000 comment 191555);
       # The control plane is not signed.
       # Init 1, session-release-floor: refuses any image whose own schema is below the installed one, and anything
-      # below 122 once the installed schema is 118 or later (server/session-release-floor.ts): v0.31.0 to v0.31.4
+      # below 122 once the installed schema is 118 or later (server/session-release-floor.ts): v0.31.0 to v0.31.5
       # (all 149) start on 149, v0.30.0 (142) is refused from 143 on. Init 2, migrate: the pinned image's migrations
       # and bootstrap, gated on the backup marker.
-      - image: registry.chifor.me/relay/control-plane@sha256:ad2528d63a485b47e21dfda26bad7af2cd628017319b04b0a215ed5329c4ce42
+      - image: registry.chifor.me/relay/control-plane@sha256:b394ae42302f89b35756f7faa6346b97b65dee82a50289848509f60692fde01d
         workingDir: /app
         envFrom:
         - secretRef:
@@ -998,7 +1022,7 @@ spec:
           limits:
             cpu: '1'
             memory: 512Mi
-      - image: registry.chifor.me/relay/control-plane@sha256:ad2528d63a485b47e21dfda26bad7af2cd628017319b04b0a215ed5329c4ce42
+      - image: registry.chifor.me/relay/control-plane@sha256:b394ae42302f89b35756f7faa6346b97b65dee82a50289848509f60692fde01d
         workingDir: /app
         envFrom:
         - secretRef:
@@ -1050,15 +1074,20 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.31.4, source 150875903af55755443610dd9a1a8a6919f037e8.
-      # release v0.31.4 / run 222561; HUB; no migration, the schema stays 149.
-      # New in v0.31.4 (relay #1117), for the hub: Fleet > Environments is one list of the Kubernetes environments, the
-      # managed runtimes and the machines that connect by themselves (#1114). A viewer on a slow connection gets a
-      # pane's screen again by itself, as soon as there is room for it, and the line drawing of a screen leaves no "0"
-      # in the text that the Assistant reads (#1116). /install.sh, /downloads/connector/ and the connect skill are those
-      # of v0.31.4: with its connector a detach or a suspend inside a Full tmux view no longer ends the host's tmux
-      # server (#1112). A machine that is already connected keeps the connector that it has. What else is new in this
-      # release is in the connector, in worker-runtime and in worker-runtime-pi, not in the hub.
+      # Relay v0.31.5, source 5d2da074e29578671562bb47c54b988d53853ff7.
+      # release v0.31.5 / run 223035; HUB; no migration, the schema stays 149.
+      # New in v0.31.5 (relay #1121), all of it in the hub: an open terminal goes on by itself when its machine connects
+      # again before the hub has noticed the break; until now its picture stood still. A Full tmux view is opened anew
+      # then, at the window that it last showed, and its control ends. "Take control" waits until the terminal has drawn.
+      # A terminal that is left right after it was opened ends on the machine too (#1119). One whose machine or pane is
+      # gone says so (#1122). Fleet > Environments calls a bookmarked machine or cluster missing only after it has read
+      # the list, and shows a part of the ID behind equal names (#1118, #1120). The connector, the VM guest and the
+      # worker images have v0.31.4's code, so nothing else is pinned for this release: the machines keep v0.31.4.
+      # Carried from v0.31.4 (relay #1117): Fleet > Environments is one list of the Kubernetes environments, the managed
+      # runtimes and the machines that connect by themselves (#1114). A viewer on a slow connection gets a pane's screen
+      # again by itself, as soon as there is room for it, and the line drawing of a screen leaves no "0" in the text
+      # that the Assistant reads (#1116). With the connector of v0.31.4 a detach or a suspend inside a Full tmux view no
+      # longer ends the host's tmux server (#1112).
       # Carried from v0.31.3 (relay #1110): before the connector ends the client of a watched pane, it waits for tmux's
       # answer, for at most two seconds (#1109); where tmux takes longer, that can still end the host's tmux server. And
       # Auto no longer asks once too often when an administrator gave a bus the id of an agent (#1105).
@@ -1106,7 +1135,7 @@ spec:
       # End-event retention unchanged: no retention env is pinned, approved default 30 days.
       # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
-      # v0.31.4's seven images are signed (receipt: ailab #2124, comment 226548), and a second host verifies all seven
+      # v0.31.5's seven images are signed (receipt: ailab #2124, comment 227013), and a second host verifies all seven
       # before this pin merges (results on this pin's request; its merge commit has the number). They are not pinned;
       # v0.26.0's stay (fleets are dormant).
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
@@ -1118,7 +1147,7 @@ spec:
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
       # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-20 20:34Z at v0.26.0 (relay #1000#issuecomment-191346); all four independently verified with the active key (cosign v2.6.5), not with standby: registry.chifor.me/relay/worker-runtime@sha256:26617ce7dba8112fb62909ef56b47052b6f3b3223f831edeee8ae8d240642b26, registry.chifor.me/relay/infrastructure-agent@sha256:9f181eae446139aae439e9503456bd2f79b1fe16962d46f5639533f5dcb232ba, registry.chifor.me/relay/egress-proxy@sha256:e888e0cf026d3e94e294bbe0ad99fea94a99b7bd08dba9b5631191a0dd8f1985, registry.chifor.me/relay/worker-runtime-pi@sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34; Acceptance part 1 PASS on worker-runtime-pi sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34, runsc on relay-worker-1, run 200142, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 7d666fafa299c397cd969dcd67de56978031a2fa4ee82cab085650d21a4a2d63 (operator, 2026-12-20 20:40Z, receipt relay #1000 comment 191555);
       # The control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:ad2528d63a485b47e21dfda26bad7af2cd628017319b04b0a215ed5329c4ce42
+      - image: registry.chifor.me/relay/control-plane@sha256:b394ae42302f89b35756f7faa6346b97b65dee82a50289848509f60692fde01d
         workingDir: /app
         envFrom:
         - secretRef:
