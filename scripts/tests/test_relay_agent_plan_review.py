@@ -1092,16 +1092,21 @@ class PlanReview(Case):
         notice.setUp()
         self.addCleanup(notice.doCleanups)
         notice.terraform, days = {}, review.days_wanted(self.root)  # no plan waits
-        notice.image = {job.IMAGE_STATE: "template", job.IMAGE_RELEASE: HOST_RELEASE, job.IMAGE_UBUNTU: days["ubuntu"],
-                        job.IMAGE_PACKAGES: days["packages"]}
-        for record, code in ((dict(IMAGE), None), ({**IMAGE, "image_digest": "sha256:" + IMAGE["image_digest"]}, "image_record_invalid"),
-                             ({"template_name": IMAGE["template_name"]}, "image_record_invalid"), ({}, None), (None, "configmap_read_failed")):
+        labels = {job.IMAGE_RELEASE: HOST_RELEASE, job.IMAGE_UBUNTU: days["ubuntu"], job.IMAGE_PACKAGES: days["packages"]}
+        stands = {**labels, job.IMAGE_STATE: "template"}
+        self.assertEqual(set(review.IMAGE_STATES), {"none", *job.IMAGE_STATES})
+        for record, notice.image, code in (
+                (dict(IMAGE), stands, None), ({**IMAGE, "image_digest": "sha256:" + IMAGE["image_digest"]}, stands, "image_record_invalid"),
+                ({"template_name": IMAGE["template_name"]}, stands, "image_record_invalid"), ({}, stands, None),
+                (None, stands, "configmap_read_failed"),
+                ({**IMAGE, "relay_commit": IMAGE["relay_commit"] + "\n"}, stands, "image_record_invalid"),
+                (dict(IMAGE), labels, "image_record_invalid"), (dict(IMAGE), {**labels, job.IMAGE_STATE: "bogus"}, "image_record_invalid")):
             notice.published, notice.reported, said = record, None, None
             try:
                 job.notice(notice.config)
             except job.Failure as failure:
                 said = failure.code
-            with self.subTest(record=record):
+            with self.subTest(record=record, labels=notice.image):
                 self.assertEqual(said, code)
                 self.assertIsNotNone(notice.reported, "a report of this round")
                 ended, out = self.run_main({**notice.reported, "updated_at": self.report()["updated_at"]})
