@@ -361,9 +361,10 @@ that it took, and the next one makes the same signature: an Ed25519 signature of
 report too, as `/v1/fleet-policy-refused.json`. A refused policy is repaired by a new pull request, never at the key. Nothing here turns the key.
 The signer asks for a signature by the version that it compared with the committed half, so a version that somebody makes later signs nothing.
 
-**To stop it**: `suspend: true` in `spec` of the CronJob, by a commit that Flux has applied. A run that has begun goes on: its Job ends within five
-minutes, and its login at most ten minutes later. What is signed already stays valid until its end; [Going back](#going-back) is what ends an
-agent, and says how far the signer itself goes back.
+**To stop it**: `suspend: true` in `spec` of the CronJob, by a commit that Flux has applied. That ends no run that has begun. So look then, until
+every Job `relay-agent-policy-signer-...` is complete or failed and no pod of one is running or pending (finished ones are kept for a day):
+`kubectl -n relay-agent-release get jobs,pods`. Ten minutes after that no login of it is good any more. What is signed already stays valid until
+its end; [Going back](#going-back) is what ends an agent, and says how far the signer itself goes back.
 
 ### Run 2
 
@@ -532,10 +533,10 @@ up, and a VM would be left that nobody ends.
 
 | From | Do | It is done when |
 | --- | --- | --- |
-| 4 | Stop and remove the agent at the hub, and **wait until the hub shows no agent of the site and the VM is gone from the pool**. The pull request takes the policy from the agent's pod, which cannot start again without it, and nothing else ends the VM. Only then, in one pull request, take `relay-fleet-policy` out, put the placeholder back into `policy.json`, as it was before switch 4, and make the line of [run 2](#run-2) a comment again if it is none: `check` refuses the first two without each other, because the installer would go on with that policy, and both without the third. While nothing has changed these files since, the revert of merge E is that change. `policy-request.json` stays, in row 3 too: the next policy counts on from its epoch. **The automation then opens `relay-agent/fleet-policy` again**, with the same signature and with run 2 switched on. **Nobody merges it** | the hub is ready without the policy |
-| 3 | Revoke the installation at the hub; take its entry out of `approvals.json`; suspend the pairing unit. Then close `relay-agent/fleet-policy`: with the pairing off the automation closes nothing and opens nothing | the hub refuses the agent |
+| 4 | Stop and remove the agent at the hub, and **wait until the hub shows no agent of the site and the VM is gone from the pool**. The pull request takes the policy from the agent's pod, which cannot start again without it, and nothing else ends the VM. Only then, in one pull request, take `relay-fleet-policy` out, put the placeholder back into `policy.json`, as it was before switch 4, and make the line of [run 2](#run-2) a comment again if it is none: `check` refuses the first two without each other, because the installer would go on with that policy, and both without the third. While nothing has changed these files since, the revert of merge E is that change. `policy-request.json` stays, in row 3 too: the next policy counts on from its epoch. **The automation then opens one or both of these again**: `relay-agent/fleet-policy`, with the same signature and with run 2 switched on, as long as the policy has not ended, and `relay-agent/policy-request`, when less than half of its time is left or it has ended. **Nobody merges them** | the hub is ready without the policy |
+| 3 | Revoke the installation at the hub. Then, in one pull request: take its entry out of `approvals.json`, and run `python3 scripts/relay_agent_runtime.py render`, which takes its record out of `approved-input.json`; suspend the pairing unit; and make the two lines of the schedule in `.gitea/workflows/relay-agent-pairing-review.yaml` a comment again, because CI takes unit and schedule only together. The revert of merge D is not that change: it takes `policy-request.json` away too, and leaves the pairing on. After the merge close both requests of row 4, whichever is open: with the pairing off the automation closes nothing and opens nothing | the hub refuses the agent |
 | 2 | Suspend the unit. **That stops nothing that runs**: the agent's Deployment stays | see below |
-| 1 | Take both components out, together. `check` refuses it while a site is approved | the hub is ready without `vm-binding-link` |
+| 1 | Take both components out, together, and make the two lines of the schedule in `.gitea/workflows/relay-agent-relay-release.yaml` a comment again. `check` refuses it while a site is approved | the hub is ready without `vm-binding-link` |
 
 `RELAY_VM_AGENT_ASSERTED_BINDING` stays on while a site is paired, because it goes only with switch 1. A VM that lost its proof
 would end after its lease.
@@ -545,9 +546,9 @@ the highest epoch.
 
 | How far it has come | The way back |
 | --- | --- |
-| It was never on | Revert the merge that brought it |
-| It is on, and `main` has no policy | `suspend: true` first, in a change of its own. Fifteen minutes after Flux has applied it, no run and no login of it is left. The merge that brought it can be reverted then, but not while [R2 is on](#merge-c-r2-on): the files that it brought have the site's values by then |
-| The site is approved, and its policy is signed | Rows 4 and 3 of the table above, then the row before this one |
+| It was never on | Revert the merge that brought it. Once `scripts/reviewer-policy-edit.py` names its files, that merge stays: a suspended signer does nothing |
+| It is on, and `main` has no policy | [Stop it](#who-signs-the-policy): `suspend: true`, in a change of its own. The merge that brought it stays. Later merges rest on it, and from [merge C](#merge-c-r2-on) on its files have the site's values |
+| The site is approved, and its policy is signed | Rows 4 and 3 of the table above, then the row before this one. The merge stays here too |
 
 **The agent's namespace is not pruned** (`prune: disabled`), because the site's keys are in it and nowhere else. To remove
 the agent for good, do rows 4 and 3, and then, **with the unit still on** (Flux carries no change of a suspended unit into the cluster, and
