@@ -1276,20 +1276,36 @@ with 6.
 3. It is there: the task was sent, and nothing more is to do. Wait for the answer. It is not there: run the command with the same
    file and a **new** operation id. That is a first try, which needs an agent that starts a turn now.
 
-`--ask-relay` has the tool ask Relay instead. It is only for a release of the hub for which the order of the hub's checks has been
-proven against a running hub: **v0.31.6, and no other**. After an upgrade of the hub the order is proven again before the option is
-used. So read the live hub's release before each use. This has to print one line, and it starts with `relay-0.31.6-`:
+`--ask-relay` has the tool ask Relay instead. That rests on the order of the hub's checks, so the option is only for a release for
+which the order has been proven: **v0.31.6, and no other**. The proof ran the whole server of that release from its source, with a
+database of its own, outside the estate, without the sign-in and without the proxy in front of the hub. The hub that runs here was
+not asked. After any change of the hub's release, also one back, the release that runs then needs the same proof before the option
+is used. It has to show, with the tool's own question and an agent that takes tasks:
+
+- an operation id that Relay has a message of gets 409 `operation_reused`, also while the agent is busy and after the deadline;
+- an operation id that it has no message of gets 404 `reply_unavailable`;
+- no question writes anything, and Relay still takes a task with an id that it was only asked for.
+
+Before each use, read which hub serves:
 
 ```bash
 kubectl --context admin@ai -n relay get pods -l app=relay \
-  -o jsonpath='{range .items[*]}{.metadata.annotations.chifor\.me/release}{"\n"}{end}'
+  -o jsonpath='{range .items[*]}{.metadata.annotations.chifor\.me/release} {.status.phase} {.status.containerStatuses[?(@.name=="relay")].imageID}{"\n"}{end}'
 ```
+
+It has to print exactly this one line. The image is the one that the hub's container runs, by the pod's status:
+
+```text
+relay-0.31.6-release-224620 Running registry.chifor.me/relay/control-plane@sha256:d499905de9de7b2e775d8cc73f1da7c0f546b2aa2f325cbd45d9a725acec9009
+```
+
+With anything else, such as another line, two lines or none, the option is not used: the three steps above are the way.
 
 With the option the same command, unchanged and with the **same** operation id, first asks Relay whether it has the task, with a
 request that cannot become a message. Relay has it: the command gets the first receipt, also when the agent is busy. Relay has not:
 the command needs what a first try needs, an agent that starts a turn now and a deadline that has not passed, and ends with 2 when
-one is missing. Any other answer, or an agent that is gone, leaves it at 6. The proof does not include the proxy in front of the hub.
-A page that the proxy answers with, also one with 404, is such another answer.
+one is missing. Any other answer, or an agent that is gone, leaves it at 6. A 404 without Relay's own word
+is such another answer, for example a page from the proxy in front of the hub.
 
 A follow-up is a task of its own, with a new file and a new operation id, and `--answer-to <uuid>`: the `messageId` of the
 agent's answer that `read-report` printed. The agent can still be busy for some seconds after its answer. Then the tool refuses
