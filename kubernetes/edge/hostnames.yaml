@@ -44,7 +44,8 @@
 #   uri_guard     refuse dot segments, ';' and encoded dots/slashes/backslashes/percents in the raw path
 #   routes        ordered path rules; the first match wins: {match: {path_regexp: ...}, to: default|"404"|<url>}
 #                 ("404" answers at the edge; path_regexp sees the decoded path with repeated slashes merged);
-#                 optional max_body: <n>KiB|<n>MiB on a proxied route, a request-body cap on that route alone (413)
+#                 optional max_body: <n>KiB|<n>MiB (at most 1024MiB) on a proxied route, a request-body cap on that
+#                 route alone (413)
 #   routes_default  backend | 404 (what happens when routes are defined and none matched)
 #   restricted_paths  [{path_regexp: ..., exposure: access_gated | private}] (admin tier on the direct
 #                 listener; through the tunnel access_gated is served, Access gating it, private is 404)
@@ -382,7 +383,9 @@ hosts:
       - match: { path_regexp: "^/api/(state|refresh|history|points|events|aidmode|smartmode|notifications|reports/(trends|export\\.csv)|diagnostics/test(/(start|abort))?|ui-preferences/[a-z0-9_]+|settings(/(reset|test|tls-probe|nibe(/reset)?|share(/(link|revoke|download))?|history(/export)?))?)$" }
         to: default
       # The admin history import (v0.1.2; admin and CSRF in the app), the one route with a request-body cap: the app's
-      # own limit (backend/app/history.py MAX_IMPORT_COMPRESSED_BYTES, 25 MiB), so a larger body is refused here.
+      # own limit (backend/app/history.py MAX_IMPORT_COMPRESSED_BYTES, 25 MiB), so a larger body is refused here. The
+      # SPA sends the file as the raw body (application/octet-stream) and the app counts that body, so both count the
+      # same bytes.
       - { match: { path_regexp: "^/api/settings/history/import$" }, to: default, max_body: 25MiB }
       # A signed, read-only technician report (v0.1.1): one path segment in the token's alphabet, at least the app's
       # minimum length. The app checks the signature, the expiry and its own sharing switch (off until an admin turns it

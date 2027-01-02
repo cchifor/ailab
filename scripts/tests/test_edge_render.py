@@ -226,11 +226,16 @@ class RegistrySchema(unittest.TestCase):
 
     def test_route_max_body_shape(self):
         # a size in KiB or MiB, on a route the app is proxied on; no other key on a route
-        for bad in ("25MB", "25", "0MiB", "25 MiB", 26214400, "1GiB"):
-            self.assert_rejected(lambda r, v=bad: r["hosts"]["id"]["routes"][0].update(to="default", max_body=v),
-                                 "max_body: <n>KiB or <n>MiB, on a proxied route")
-        self.assert_rejected(lambda r: r["hosts"]["id"]["routes"][0].update(to="404", max_body="1MiB"),
-                             "max_body: <n>KiB or <n>MiB, on a proxied route")
+        msg = "max_body: <n>KiB or <n>MiB, at most 1024MiB, on a proxied route"
+        for bad in ("25MB", "25", "0MiB", "25 MiB", 26214400, "1GiB", "25MiB\n", "\n25MiB", "1025MiB", "25000MiB",
+                    "1048577KiB", "01MiB"):
+            self.assert_rejected(lambda r, v=bad: r["hosts"]["id"]["routes"][0].update(to="default", max_body=v), msg)
+        self.assert_rejected(lambda r: r["hosts"]["id"]["routes"][0].update(to="404", max_body="1MiB"), msg)
+        for good in ("1KiB", "25MiB", "1024MiB", "1048576KiB"):
+            reg = raw()
+            reg["hosts"]["id"]["routes"][0].update(to="default", max_body=good)
+            self.assertEqual([e for e in render.validate(reg) if "max_body" in e], [], good)
+        self.assertEqual(render.route_max_body_bytes("25MiB"), 26214400)
         self.assert_rejected(lambda r: r["hosts"]["id"]["routes"][0].update(body="1MiB"),
                              "{match: {path_regexp}, to[, max_body]}")
 

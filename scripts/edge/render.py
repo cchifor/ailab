@@ -156,8 +156,17 @@ LOG_URI_REWRITES = [
     (r"(?i)^(?:[^?]*%25[^?]*[a-z0-9_.%-]{48}|[^?]*[a-z0-9_.%-]{48}[^?]*%25)[^?]*", "/REDACTED"),
     (r"\?.*$", "?REDACTED"),
 ]
-# A route's request-body cap (hosts.<name>.routes[].max_body), in Caddy's binary units.
-ROUTE_MAX_BODY = r"^[1-9][0-9]{0,5}(KiB|MiB)$"
+# A route's request-body cap (hosts.<name>.routes[].max_body), in Caddy's binary units, the whole string (fullmatch:
+# no trailing newline); at most 1024MiB, since a cap above that is in effect none.
+ROUTE_MAX_BODY = r"([1-9][0-9]{0,6})(KiB|MiB)"
+ROUTE_MAX_BODY_CEILING = 1024 * 1024 * 1024
+
+
+def route_max_body_bytes(value):
+    """The cap in bytes, or None when `value` is not one validate accepts."""
+    m = re.fullmatch(ROUTE_MAX_BODY, value) if isinstance(value, str) else None
+    size = m and int(m.group(1)) * (1024 if m.group(2) == "KiB" else 1024 * 1024)
+    return size if m and size <= ROUTE_MAX_BODY_CEILING else None
 
 
 def _log_uri_filter(w) -> None:
@@ -573,9 +582,8 @@ def validate(reg: dict) -> list[str]:
                     _regex(r["match"]["path_regexp"], f"{where}.routes[{i}]", errors)
                     # max_body: a request-body cap on this route alone (Caddy request_body max_size), for one the app
                     # proxies; no route has one otherwise
-                    if "max_body" in r and (r["to"] == "404" or not (
-                            isinstance(r["max_body"], str) and re.match(ROUTE_MAX_BODY, r["max_body"]))):
-                        errors.append(f"{where}.routes[{i}].max_body: <n>KiB or <n>MiB, on a proxied route")
+                    if "max_body" in r and (r["to"] == "404" or route_max_body_bytes(r["max_body"]) is None):
+                        errors.append(f"{where}.routes[{i}].max_body: <n>KiB or <n>MiB, at most 1024MiB, on a proxied route")
                     # "404" answers at the edge (an explicit refusal, e.g. a health endpoint); the string, not 404
                     if r["to"] not in ("default", "404") and not (
                             isinstance(r["to"], str) and re.match(r"^https?://[A-Za-z0-9.-]+(:[0-9]+)?$", r["to"])):
