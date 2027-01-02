@@ -106,7 +106,7 @@ test_vm:
   # are elsewhere, on the root disk. An agent's workspace is relay.workspace_disk_gb below.
   workspace_disk_gb: 20
   # true: the test VM exists. false: the next approved plan destroys it.
-  enabled: true
+  enabled: false
 
 hub:
   # The public CA certificates an agent VM trusts for the hub and the Router, a file of this repository. The image role
@@ -169,5 +169,5 @@ runs:
   # run": the gate Job is committed suspended with them, and `.invalid` never resolves (RFC 2606).
   # BEFORE A NEW VALUE IS MERGED HERE THE HOST HAS SAID THAT THE TEST VM IS GONE and that the template is protected: the gate's token
   # sees the test VM, and the gate fails beside it (docs/runbooks/relay-agent-jobs.md, "Before a run of the gate").
-  gate: r1-3
+  gate: r1-4
   gate_image: registry.chifor.me/relay/vm-provider-cli@sha256:966717b550d9067dca427196d3281444cf9ab1cbdf98e2466cb3e990383af6f3
