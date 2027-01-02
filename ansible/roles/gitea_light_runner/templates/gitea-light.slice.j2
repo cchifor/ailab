@@ -1,0 +1,12 @@
+# {{ ansible_managed }}
+# Every light runner slot and probe, together: one memory, CPU and task budget for the whole pool.
+[Unit]
+Description=Gitea light runner slots
+
+[Slice]
+MemoryAccounting=yes
+MemoryHigh={{ gitea_light_slice_memory_high }}
+MemoryMax={{ gitea_light_slice_memory_max }}
+CPUAccounting=yes
+CPUQuota={{ gitea_light_slice_cpu_quota }}
+TasksMax={{ gitea_light_slice_tasks_max }}

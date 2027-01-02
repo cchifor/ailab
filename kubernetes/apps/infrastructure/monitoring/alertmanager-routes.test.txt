@@ -57,6 +57,17 @@ ntfy      alertname=NtfyUpstreamBudgetHigh severity=warning
 ntfy      alertname=VLLMContentProbeMissing severity=warning name=vllm-cloud2
 ntfy      alertname=SpecPulseProvisioningSignalMissing severity=warning namespace=specpulse-hosted name=sp-deferred group=SpecPulse
 ntfy      alertname=DevWorkerDiskCritical severity=critical job=dev-worker-node instance=192.168.0.10:9100 mountpoint=/workspace
+# CI left stopped or red, with the labels they really carry (both aggregate, so no namespace): a runner paused past
+# its resume deadline (the warning by name, the critical 4 hours later as every critical), and a red or cancelled
+# scheduled run of a listed workflow. The bookkeeping alerts beside them stay off the phone.
+ntfy      alertname=CIRunnerPausedPastDeadline severity=warning runner=ci-runner-3 deadline=default
+ntfy      alertname=CIRunnerPausedPastDeadline severity=warning runner=ci-runner-9 deadline=recorded
+ntfy      alertname=CIRunnerPausedPastDeadline severity=critical runner=ci-runner-3 deadline=default
+ntfy      alertname=CIScheduledRunFailed severity=warning repo=cchifor/platform workflow=ci.yml
+ntfy-low  alertname=CIRunnerPauseRecordUnused severity=warning runner=ci-runner-9 reason=ai-node3
+ntfy-low  alertname=CIScheduledRunOverdue severity=warning repo=cchifor/platform workflow=contract.yml
+ntfy-low  alertname=CIScheduledRunNeverFinished severity=warning repo=cchifor/platform workflow=ci.yml
+ntfy-low  alertname=CIScheduledRunStatusStale severity=warning repo=cchifor/platform workflow=contract.yml
 
 # RelayAgentSourceNotChecked is a max by (name), RelayAgentControllerStopped a min by (namespace). They go to both: the
 # operators' stream at any hour, the phone from 06:00 to 20:00 UTC, so at 10:00 and not at 03:00. The critical alert after them
@@ -73,6 +84,11 @@ ntfy-low       alertname=RelayAgentHostPullNotCurrent severity=warning job=proxm
 ntfy-low       alertname=RelayAgentVmImageOld severity=warning namespace=relay-agent-vm configmap=relay-agent-vm-image
 ntfy-low       alertname=RelayAgentVmImagePackagesOld severity=warning namespace=relay-agent-vm configmap=relay-agent-vm-image
 ntfy-low       alertname=RelayAgentVmImageAgeUnknown severity=warning namespace=relay-agent-vm cronjob=relay-agent-vm-image-build
+# For one image only: the template whose protection goes off for it is still not replaced after 24 hours. The same stream; it is for the day.
+# No route names this alert or the three before it: all four take the root's default receiver, `ntfy-low`. A warning rings the phone only by name.
+ntfy-low       alertname=RelayAgentVmTemplateNotReplaced severity=warning namespace=relay-agent-vm configmap=relay-agent-vm-image
+# The Workbricks signer's forge-token seed not stored for an hour: the store's Jobs already fail; the operators' stream.
+ntfy-low       alertname=WorkbricksReleaseForgeSeedStale severity=warning namespace=monitoring
 
 # A paging name is not enough: the named routes also require severity=warning.
 ntfy-low  alertname=KubeNodeNotReady

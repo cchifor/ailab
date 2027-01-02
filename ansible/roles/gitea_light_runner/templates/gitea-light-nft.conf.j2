@@ -1,0 +1,41 @@
+#!/usr/sbin/nft -f
+# {{ ansible_managed }}
+# The egress of the light runner slots. Only this table is touched, in one transaction: the empty declaration
+# makes the delete safe on the first load. Nothing here flushes the ruleset, and nftables.service must stay
+# disabled (its reload does flush it; the role asserts it is not enabled).
+table inet gitea_light {}
+delete table inet gitea_light
+table inet gitea_light {
+	# The slot users, by number. A packet without one of these socket owners never enters the light chain.
+	set light_uids {
+		type uid
+		elements = { {% for n in range(1, (gitea_light_slots | int) + 1) %}{{ gitea_light_uid_base + n }}{{ ", " if not loop.last else "" }}{% endfor %} }
+	}
+	# The ports of the VM's own services, refused on loopback.
+	set host_ports {
+		type inet_service
+		elements = { {{ gitea_light_host_ports | join(", ") }} }
+	}
+
+	chain output {
+		type filter hook output priority filter; policy accept;
+		meta skuid @light_uids jump light
+	}
+
+	chain light {
+		# The DNS stub. /etc/hosts carries the LAN-direct names.
+		ip daddr { 127.0.0.53, 127.0.0.54 } meta l4proto { tcp, udp } th dport 53 accept
+		fib daddr type { broadcast, multicast, anycast } reject
+		# Loopback is open between the slots (a job's own test servers), except for the VM's services.
+		ip daddr 127.0.0.0/8 meta l4proto { tcp, udp } th dport @host_ports reject
+		ip6 daddr ::1 meta l4proto { tcp, udp } th dport @host_ports reject
+		ip daddr 127.0.0.0/8 accept
+		ip6 daddr ::1 accept
+		# Any other address of the VM itself.
+		fib daddr type local reject
+		# Only the uplink: no bridge, veth or other interface.
+		oifname != "{{ gitea_light_uplink }}" reject
+		# No runner's cache server, on any address.
+		meta l4proto tcp th dport {{ gitea_light_cache_port }} reject
+	}
+}

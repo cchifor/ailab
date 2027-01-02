@@ -32,6 +32,15 @@
 		}
 		max_header_size 64KB
 	}
+	servers :8444 {
+		name apps
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			idle 5m
+		}
+		max_header_size 1MiB
+	}
 	servers :8080 {
 		name tunnel
 		protocols h1
@@ -283,6 +292,7 @@ https://:8443 {
 	@not_admin not remote_ip 192.168.0.38/32 192.168.0.57/32 192.168.0.58/31 192.168.0.60/30 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24
 	@not_lan_or_agent not remote_ip 192.168.0.0/32 192.168.0.5/32 192.168.0.6/31 192.168.0.8/29 192.168.0.16/28 192.168.0.32/29 192.168.0.40/32 192.168.0.44/31 192.168.0.46/32 192.168.0.50/31 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.2.13/32 192.168.3.0/24 192.168.50.0/24 192.168.99.0/24 192.168.2.2/32 192.168.2.3/32 192.168.2.4/32
 	@not_lan_or_cluster_or_agent not remote_ip 192.168.0.0/32 192.168.0.5/32 192.168.0.6/31 192.168.0.8/29 192.168.0.16/28 192.168.0.32/29 192.168.0.40/32 192.168.0.44/31 192.168.0.46/32 192.168.0.50/31 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.2.13/32 192.168.3.0/24 192.168.50.0/24 192.168.99.0/24 10.244.0.0/16 192.168.2.2/32 192.168.2.3/32 192.168.2.4/32
+	@agent remote_ip 192.168.2.2/32 192.168.2.3/32 192.168.2.4/32
 	@uri_unsafe vars_regexp {http.request.orig_uri} `(?i)^[^?]*(\.\.|/\./|/\.$|;|%2e|%2f|%5c|%25|%3b|\\)`
 	@h_alertmanager host alertmanager.chifor.me
 	@h_api host api.chifor.me
@@ -305,6 +315,12 @@ https://:8443 {
 	@h_k8s host k8s.chifor.me
 	@h_muse host muse.chifor.me
 	@h_nibe host nibe.chifor.me
+	@rt_nibe_0 path_regexp `(?i)^/api/health(/.*)?$`
+	@rt_nibe_1 path_regexp `^/$`
+	@rt_nibe_2 path_regexp `^/assets/[A-Za-z0-9._-]+$`
+	@rt_nibe_3 path_regexp `^/auth/(login|callback|logout|me)$`
+	@rt_nibe_4 path_regexp `^/api/(state|refresh|history|points|events|aidmode|smartmode|notifications|reports/(trends|export\.csv)|diagnostics/test(/(start|abort))?|ui-preferences/[a-z0-9_]+|settings(/(reset|test|tls-probe|nibe(/reset)?|share(/(link|revoke|download))?))?)$`
+	@rt_nibe_5 path_regexp `^/share/[A-Za-z0-9_-]{48,}$`
 	@h_ntfy host ntfy.chifor.me
 	@h_openbao host openbao.chifor.me
 	@h_pi host pi.chifor.me
@@ -535,9 +551,40 @@ https://:8443 {
 		}
 		handle @h_nibe {
 			route {
-				respond @not_admin 403
-				reverse_proxy http://nibe.nibe.svc.cluster.local:80 {
-					import edge_upstream
+				respond @agent 403
+				header >Cache-Control "no-store"
+				respond @not_lan 403
+				respond @uri_unsafe 404
+				handle @rt_nibe_0 {
+					respond 404
+				}
+				handle @rt_nibe_1 {
+					reverse_proxy http://nibe.nibe.svc.cluster.local:80 {
+						import edge_upstream
+					}
+				}
+				handle @rt_nibe_2 {
+					reverse_proxy http://nibe.nibe.svc.cluster.local:80 {
+						import edge_upstream
+					}
+				}
+				handle @rt_nibe_3 {
+					reverse_proxy http://nibe.nibe.svc.cluster.local:80 {
+						import edge_upstream
+					}
+				}
+				handle @rt_nibe_4 {
+					reverse_proxy http://nibe.nibe.svc.cluster.local:80 {
+						import edge_upstream
+					}
+				}
+				handle @rt_nibe_5 {
+					reverse_proxy http://nibe.nibe.svc.cluster.local:80 {
+						import edge_upstream
+					}
+				}
+				handle {
+					respond 404
 				}
 			}
 		}
@@ -694,9 +741,21 @@ https://:8443 {
 	}
 }
 
-# The other registry zones' :8443 sites (site-<certificate>.caddy beside this file): cert-reloader.sh writes
-# a zone's pointer here only after validating that zone's pair on its own and staging it. Until then the
-# catch-all site above answers the zone's names, with its own pair and a 404.
+# :8444 apps (the Apps VIP's :443): a name no active App zone's site serves gets a 404 and the policy.
+https://:8444 {
+	tls /certs/tls.crt /certs/tls.key
+	import edge_log
+	route {
+		header -Server
+		header Content-Security-Policy "default-src 'none'"
+		header +Content-Security-Policy "worker-src 'none'"
+		respond 404
+	}
+}
+
+# The other registry zones' sites (site-<certificate>.caddy beside this file; :8443, or :8444 for an App zone):
+# cert-reloader.sh writes a zone's pointer here only after validating that zone's pair on its own and staging
+# it. Until then the catch-all site of its listener answers the zone's names, with its own pair and a 404.
 import /certs-staged/sites/*.caddy
 
 http://:8080 {
@@ -725,6 +784,12 @@ http://:8080 {
 	@h_k8s host k8s.chifor.me
 	@h_muse host muse.chifor.me
 	@h_nibe host nibe.chifor.me
+	@rt_nibe_0 path_regexp `(?i)^/api/health(/.*)?$`
+	@rt_nibe_1 path_regexp `^/$`
+	@rt_nibe_2 path_regexp `^/assets/[A-Za-z0-9._-]+$`
+	@rt_nibe_3 path_regexp `^/auth/(login|callback|logout|me)$`
+	@rt_nibe_4 path_regexp `^/api/(state|refresh|history|points|events|aidmode|smartmode|notifications|reports/(trends|export\.csv)|diagnostics/test(/(start|abort))?|ui-preferences/[a-z0-9_]+|settings(/(reset|test|tls-probe|nibe(/reset)?|share(/(link|revoke|download))?))?)$`
+	@rt_nibe_5 path_regexp `^/share/[A-Za-z0-9_-]{48,}$`
 	@h_ntfy host ntfy.chifor.me
 	@h_openbao host openbao.chifor.me
 	@h_pi host pi.chifor.me
@@ -998,8 +1063,38 @@ http://:8080 {
 		}
 		handle @h_nibe {
 			route {
-				reverse_proxy http://nibe.nibe.svc.cluster.local:80 {
-					import edge_upstream
+				header >Cache-Control "no-store"
+				respond @uri_unsafe 404
+				handle @rt_nibe_0 {
+					respond 404
+				}
+				handle @rt_nibe_1 {
+					reverse_proxy http://nibe.nibe.svc.cluster.local:80 {
+						import edge_upstream
+					}
+				}
+				handle @rt_nibe_2 {
+					reverse_proxy http://nibe.nibe.svc.cluster.local:80 {
+						import edge_upstream
+					}
+				}
+				handle @rt_nibe_3 {
+					reverse_proxy http://nibe.nibe.svc.cluster.local:80 {
+						import edge_upstream
+					}
+				}
+				handle @rt_nibe_4 {
+					reverse_proxy http://nibe.nibe.svc.cluster.local:80 {
+						import edge_upstream
+					}
+				}
+				handle @rt_nibe_5 {
+					reverse_proxy http://nibe.nibe.svc.cluster.local:80 {
+						import edge_upstream
+					}
+				}
+				handle {
+					respond 404
 				}
 			}
 		}

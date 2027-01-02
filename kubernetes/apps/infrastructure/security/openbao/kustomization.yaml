@@ -33,6 +33,7 @@ resources:
   - openbao-snapshots-uploader.sops.yaml # SOPS: the nightly's write-only, bucket-scoped versitygw key (openbao-snapshots: PutObject + AbortMultipartUpload only)
   - versitygw-ca.yaml # versitygw self-signed CA (public), this namespace's copy, for the nightly's upload
   - retired-token-revoker.yaml # revokes + deletes the retired AgentForge provisioner token should a re-bootstrap re-mint it (every 15m; get/delete on that one Secret only)
+  - workbricks-release-forge-store.yaml # ADR 0051 C6: the operator's forge-token seed into af/workbricks/release/forge (every 10m; get/delete on that one Secret; create/update/read on that one document)
   - k8stoken-sync.yaml # TokenRequest -> per-worker kubeconfigs in af/dev-workers/* (k8s-auth, ADR 0021)
   - estate-seeds.sops.yaml # SOPS seed values for af/estate/* (proxmox/qnap/cloudflare/... — seed-wins)
   - estate-provision-job.yaml # seeds the af/estate/* operator-credential escrow (breakglass-auth)
@@ -48,6 +49,7 @@ resources:
   # A SEVENTH, the chatgpt shape with a GENERATED value: owns policy + k8s-auth role
   # af-app-strive-pg-harness OUTRIGHT, CREATES af/strive/pg-harness once with a random password, and
   # never writes it again (the harness service's strive-pg role; infrastructure/strive-pg-harness/).
+  - loki-push-provision-job.yaml # the same shape: policy + role af-app-loki-push, one password per reviewer machine that sends its journal (af/loki-push/<host>; infrastructure/loki-push-gateway)
   - strive-pg-harness-provision-job.yaml # policy + role + af/strive/pg-harness bootstrap (breakglass-auth)
   # An EIGHTH, and the first that is not KV at all: owns the `transit/` engine's three
   # workbricks-c1-* signing keys (created once, never changed, non-exportable) plus four policies and

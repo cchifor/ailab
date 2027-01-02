@@ -429,7 +429,7 @@ for health. C5's ExternalSecret joined that unit in the unsuspend PR.
 | Credential | Where |
 | --- | --- |
 | C5, registry login `workbricks-ci` | ExternalSecret `workbricks-release-registry`, from `af/workbricks/release/registry` `password` (the derived copy above), added by the unsuspend PR (held until then) |
-| C6, forge reader `workbricks-release-reader` (`read:repository` only, read collaborator on `cchifor/workbricks` only; the signer refuses a credential that can push to or administer that repository) | ExternalSecret `workbricks-release-forge`, from `af/workbricks/release/forge` `token`, which the operator writes |
+| C6, forge reader `workbricks-release-reader` (`read:repository` only, read collaborator on `cchifor/workbricks` only; the signer refuses a credential that can push to or administer that repository) | ExternalSecret `workbricks-release-forge`, from `af/workbricks/release/forge` `token`, written by CronJob `openbao/workbricks-release-forge-store` from the operator's seed (below) |
 | C7, the store's login | SecretStore `workbricks-release-store`, SA `release-secrets`, audience `openbao-workbricks-release-secrets` |
 
 **It ran suspended until all of these held; the unsuspend PR sets `suspend: false`, and merges only once they all
@@ -604,130 +604,264 @@ The release-publish workflow writes the release record and opens the deploy PR w
 
 The image signer reads `cchifor/workbricks` (release runs, their logs, the merged PR and its reviews) as
 its own Gitea user, `workbricks-release-reader`: restricted, `read` on that one repository, a token with
-`read:repository` only, kept in OpenBao `af/workbricks/release/forge` field `token` (read only through C7).
+`read:repository` only, kept in OpenBao `af/workbricks/release/forge` field `token` (read by the signer through C7;
+the store that writes it reads it back).
 Gitea answers the branch-protection API to repository admins only, so this user cannot read the `main`
-rule; the signer checks what `GET /repos/cchifor/workbricks/branches/main` says of it instead. Steps, run once by
-the owner (steps 3 and 4 again to rotate):
+rule; the signer checks what `GET /repos/cchifor/workbricks/branches/main` says of it instead.
 
-```bash
-K="kubectl --context admin@ai"; U=workbricks-release-reader
-GP=$($K -n gitea get pod -l app.kubernetes.io/name=gitea,app.kubernetes.io/instance=gitea \
-  --field-selector=status.phase=Running -o name | head -1); GP=${GP#pod/}
-# 1. The user. --random-password PRINTS the password: discard stdout, read only the exit status. The
-#    account never logs in by password. Check the flags against the running version first:
-$K -n gitea exec "$GP" -c gitea -- gitea admin user create --help | grep -E -- '--(restricted|random-password|must-change-password)'
-#    A failed create STOPS here: steps 2 and 3 run only after this one created the user (CREATED=1). An existing
-#    account of that name is never reused blindly: see "Reusing an existing reader account" below.
-CREATED=0
-if $K -n gitea exec "$GP" -c gitea -- gitea admin user create --username "$U" --email "$U@noreply.git.chifor.me" \
-  --random-password --must-change-password=false --restricted >/dev/null; then CREATED=1; echo created
-else echo "CREATE FAILED: stop; do not run steps 2 and 3"; fi
-# 2. Read on cchifor/workbricks, nothing else (dry run first, then --execute). Only after step 1 created the user.
-[ "$CREATED" = 1 ] && scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops
-[ "$CREATED" = 1 ] && scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops --execute
-# 3. Its token, straight into OpenBao (an admin `bao` login): never printed, never in a file, and checked
-#    BEFORE anything is written, so a failed generation leaves the stored token as it was. It needs CREATED=1:
-#    step 1 sets it on the first run; for a rotation, set it by hand only once check 1 of "Reusing an existing
-#    reader account" (below) holds for the account.
-W="put -cas=0"   # the first run: creates the document; OpenBao refuses it while any version of one exists
-# W=patch        # a document is there (a rotation, a reused or re-created account): replaces the token field only
-set +x
-#    What OpenBao holds now: new (the token last minted in this shell; H is its digest), other (another token, or none),
-#    unclear, or none minted. A write that failed may have been made all the same, or be made a little later, so only
-#    "other" lets step 4 revoke the new token, and only from SAFE_AT on, 120 s after step 3 gave up: OpenBao cancels a
-#    request after 90 s (default_max_request_duration, which our server does not change) and starts no commit for a
-#    cancelled one; 30 s are the margin.
-held() { local s; s=$(bao kv get -mount=af -field=token workbricks/release/forge 2>/dev/null)
-  if [ -z "$H" ]; then echo none minted
-  elif [[ $s =~ ^[0-9a-f]{40}$ ]]; then [ "$(printf %s "$s" | sha256sum)" = "$H" ] && echo new || echo other
-  elif bao kv get -mount=af workbricks/release/forge 2>&1 | grep -q '^No value found at '; then echo other
-  else echo unclear; fi; }
-#    Would OpenBao take the token? Asked BEFORE it is minted: refused afterwards, it stays live with nobody using it.
-#    A document whose current version is deleted or destroyed takes neither W. Deleted: bring that version back, which
-#    keeps the history (`bao kv undelete -mount=af -versions=<current_version> workbricks/release/forge`), then W=patch.
-#    Destroyed (undelete says Success and does nothing): remove the document whole, with every version it kept
-#    (`bao kv metadata delete -mount=af workbricks/release/forge`), then put -cas=0.
-D=$(bao kv metadata get -mount=af -format=json workbricks/release/forge 2>/dev/null | jq -r '.data
-  | .versions[.current_version | tostring] as $v | if .current_version == 0 then "none"
-    elif $v.deletion_time == "" and $v.destroyed == false then "live" elif $v.destroyed then "destroyed" else "deleted" end')
-[ -n "$D" ] || ! bao kv metadata get -mount=af workbricks/release/forge 2>&1 | grep -q '^No value found at ' || D=none
-if [[ ${N:-} == wbrr-* ]]; then echo "$N WAS MINTED AND NOT STORED, it may be live: run step 4 first"
-elif [ "$CREATED" != 1 ]; then echo "ACCOUNT NOT CONFIRMED (CREATED is not 1): stop"
-elif [[ "$W/$D" != "put -cas=0/none" && "$W/$D" != patch/live ]]; then
-  echo "NOTHING MINTED: W=$W does not fit the document (${D:-not readable})"
-elif ! R=$(openssl rand -hex 4); then echo "NOTHING MINTED: no random suffix for its name (openssl)"
-else
-  N="wbrr-$(date -u +%Y%m%d%H%M%S)-$R"   # step 4 revokes by this name, so two runs in one second must not share it
-  SAFE_AT=
-  T=$(set -o pipefail; $K -n gitea exec "$GP" -c gitea -- gitea admin user generate-access-token --username "$U" \
-    --token-name "$N" --scopes read:repository --raw 2>/dev/null | tr -d '\r\n'); rc=$?
-  H=$(printf %s "$T" | sha256sum); NEW8=${T: -8}
-  if [ "$rc" -ne 0 ] || ! printf %s "$T" | grep -Eqx '[0-9a-f]{40}'; then
-    echo "GENERATE FAILED (rc=$rc): OpenBao untouched; run step 4 in 2 minutes, it revokes $N if it was made"
-  elif printf %s "$T" | bao kv $W -mount=af workbricks/release/forge token=- >/dev/null || [ "$(held)" = new ]; then
-    N=; echo stored
-  elif [ "$(held)" = other ]; then
-    echo "STORE FAILED: OpenBao does not hold $N, which is live: run step 4 in 2 minutes, it looks again and revokes $N"
-  else echo "STORE UNCLEAR: the write failed and OpenBao does not say what it holds, so $N may be the stored token." \
-    "Revoke nothing by hand: see why (bao status, bao token lookup), then run step 4 in 2 minutes, which asks again"; fi
-  [ -z "$N" ] || SAFE_AT=$((SECONDS + 120))
-fi
-unset T
-bao kv get -mount=af -field=token workbricks/release/forge | grep -Eqx '[0-9a-f]{40}' && echo "a token is stored"
-# 4. A rotation only, once the new token passes the Check below: revoke every OTHER token of the user, so a
-#    rotated (perhaps leaked) token stops working. Run it 2 minutes after GENERATE FAILED, STORE FAILED or STORE
-#    UNCLEAR too: it asks OpenBao again, then revokes only $N, the token step 3 minted and did not store. Earlier, or
-#    without a clear answer, it revokes nothing. Gitea lists and deletes a user's tokens only under BASIC auth by that
-#    user or an admin, plus the X-Gitea-OTP header with 2FA (a code lasts about 30 s: run the block at once). Every
-#    credential goes to curl on stdin (-H @-), never in its argv.
-API=https://git.chifor.me/api/v1; read -rp 'admin login: ' AU; read -rsp 'admin password: ' AP; echo; read -rp 'OTP (empty without 2FA): ' OTP
-hdr() { printf 'Authorization: Basic %s\n' "$(printf '%s:%s' "$AU" "$AP" | base64 -w0)"; [ -z "$OTP" ] || printf 'X-Gitea-OTP: %s\n' "$OTP"; }
-#    list: the user's tokens where $1 ($n is $2), as jq's $3; prints nothing when the call fails. revoke: revokes those,
-#    then lists them again, since a failed call revokes nothing and says nothing; $3 is what the messages call them.
-list() { hdr | curl -sf -H @- "$API/users/$U/tokens" | jq -r --arg n "$2" "[.[] | select($1)] | $3"; }
-revoke() { list "$1" "$2" '.[].id' | while read -r id; do
-    hdr | curl -s -o /dev/null -w "revoke $id: %{http_code}\n" -X DELETE -H @- "$API/users/$U/tokens/$id"; done   # 204 each
-  case $(list "$1" "$2" length) in
-    0) echo "GONE: $3" ;;
-    "") echo "LIST FAILED (password? a fresh OTP?), so this may be live: $3. Run step 4 again"; return 1 ;;
-    *) echo "STILL LIVE: $3. Run step 4 again"; return 1 ;;
-  esac; }
-if [[ $N == wbrr-* && $SECONDS -lt ${SAFE_AT:=$((SECONDS + 120))} ]]; then S=early; else S=$(held); fi
-case "$S/$N" in
-  early/*) echo "NOTHING REVOKED: the write of $N may still be made. Run step 4 again in $((SAFE_AT - SECONDS)) s" ;;
-  new/) revoke '.token_last_eight != $n' "$NEW8" "every other token of $U"
-    echo "the stored token is listed: $(list '.token_last_eight == $n' "$NEW8" length)" ;;   # 1
-  new/*) echo "NOTHING REVOKED: $N IS STORED after all. Run the Check, then step 4 again"; N= ;;
-  other/wbrr-*) revoke '.name == $n' "$N" "$N" && N= ;;
-  other/ | none*) echo "NOTHING REVOKED: what OpenBao holds was not minted in this shell" ;;
-  *) echo "NOTHING REVOKED: OpenBao does not say what it holds${N:+, and $N may be live}: see why (bao status, bao token" \
-    "lookup), then run step 4 again" ;;
-esac
-unset AP OTP
-V=$(bao kv metadata get -mount=af -format=json workbricks/release/forge | jq .data.current_version)
-if [ "${V:-0}" -gt 1 ]; then   # at version 1, V - 1 is 0, which reads the LATEST token
-  bao kv get -mount=af -version=$((V - 1)) -field=token workbricks/release/forge | sed '1s/^/Authorization: token /' |
-    curl -s -o /dev/null -w 'previous token: %{http_code}\n' -H @- "$API/repos/cchifor/workbricks"   # 401
-else echo "NO PREVIOUS TOKEN CHECKED (current version: ${V:-not read}): right after a first run, wrong after a rotation"; fi
+The first run and every rotation are one script, `scripts/workbricks-release-reader-seed.sh`, and a CronJob that
+stores what it seeds. Neither needs an OpenBao login of the operator's. The script writes nothing to Gitea's database
+itself; the grant's owner operation (`gitea-owner-op.sh`) deletes its own owner token there, as every owner operation
+does. Every run rotates the token, the new one first: the tokens made before it are deleted only once the signer's
+Secret holds the new one. After any failure, run the script again.
+
+Gitea 28.4.0's tokens have no expiry: neither its CLI nor its API sets one. A token lives until a run deletes it, so
+the rotation is a rerun of the script.
+
+### The seed and the store
+
+The CronJob `openbao/workbricks-release-forge-store` (`security/openbao/workbricks-release-forge-store.yaml`) writes
+`af/workbricks/release/forge`, fields `token`, `name` (the token's name) and `generation` (the lock's generation of
+the run that seeded it, an integer). Its OpenBao role and policy,
+`workbricks-release-forge-store` in `workbricks-c1-provision-job.yaml`, grant `create`, `update` and `read` on that one
+document, and revoke-self: no delete, no destroy, no metadata, no other document, no list. Each write is a new version,
+and the earlier versions stay, holding tokens that later runs deleted. The store takes the token from the seed, Secret
+`workbricks-release/workbricks-release-forge-seed`. Its ServiceAccount holds get and delete on that one Secret name
+(Role `workbricks-release-forge-store` in the credentials unit) and nothing else in that namespace. The signer's
+ExternalSecret `workbricks-release-forge` refreshes every 5 minutes.
+
+The operator runs the script from a clean worktree of current main. Three things must be in place first: the forge's
+in-cluster TLS listener (Service `gitea/gitea-tls`, port 3443); the PR that added the store, merged and applied by
+Flux; and a provision Job that has run with it. Then:
+
+```sh
+scripts/workbricks-release-reader-seed.sh                 # dry run: the read-only checks, nothing is written
+scripts/workbricks-release-reader-seed.sh --execute
+scripts/workbricks-release-reader-seed.sh --recover-lock  # only for a lock a run left (below)
 ```
 
-Check: `GET /api/v1/repos/cchifor/workbricks` with that token answers 200, `GET /api/v1/repos/cchifor/ailab`
-answers 404, and a `PATCH` of the repository answers 403. To retire it, and only once check 1 below holds for the
-account, delete the collaborator, the user (`gitea admin user delete --username workbricks-release-reader`) and the
-KV document (`bao kv metadata delete -mount=af workbricks/release/forge`; a plain `kv delete` keeps its versions).
+### The reader's record
 
-**Reusing an existing reader account** (step 1 said CREATE FAILED because the name exists). It may be somebody
-else's account. Until check 1 holds, change nothing on it: no grant, no token, no revoke, no delete.
+The name `workbricks-release-reader` is reserved for this script: nobody else creates the user, signs in as it or
+gives it a key. The lock (below) carries the record, four annotations:
 
-1. **Whose it is.** The owner confirms, from the instance's audit or their own record, that this operation created
-   it as its reader. If nobody can confirm that, or it is somebody else's, stop and leave it as it is: escalate the
-   name conflict to the owner, or pick another reader name in a reviewed change (`U` above and the preset name it).
-2. **Its state**, checked as an admin after check 1: it is restricted and not an admin (`gitea admin user list` and
-   the admin UI); its sign-in is not disabled (Gitea would refuse its token too); it has no repository access but
-   `read` on `cchifor/workbricks` and no team (`GET /users/{u}/repos`, the org's teams); and it holds no token the
-   owner can't account for (step 4's token list; revoke the rest).
+- `ailab.io/reader-id` and `ailab.io/reader-created`: the account's id and its created time;
+- `ailab.io/live-token` and `ailab.io/live-token-id`: the name and id of the token that the last complete run left.
 
-When both hold, set `CREATED=1` by hand in that shell and run steps 2 and 3. If check 1 holds but check 2 does not,
-the owner may delete the account, once they confirm that nothing else uses it, and start at step 1. Its tokens go with
-it, but the KV document stays. Either way, if a token is already stored, step 3 needs `W=patch`; with the wrong `W` it
-stops before it mints.
+A record is whole or it is refused: none, the id alone (a first run that stopped after recording it), or all four.
+The lock also carries `ailab.io/generation`, which every take of the lock counts up by one (below). A lock without
+one is refused too. The release, on every exit, writes the record as the lock's last write carried it, so a run that
+stops between two of the record's changes never leaves it half-written.
+
+The first run creates the account and records its id from the Gitea CLI's user list, before it mints anything. Its
+last step records the created time (`GET /user`). The script records only an account it created itself: when the
+user is there and the record names none, it refuses, and a create that does not answer 0 records nothing. The
+script cannot tell who made such a user: the create may have failed because someone else had just made it. Delete it
+only on evidence from outside the script that the run before created it and stopped before the record, such as the
+forge's own record of who made the account and when, or the operator's. Then it has no token and no grant yet: delete
+it in Gitea (`gitea admin user delete --username workbricks-release-reader` in the Gitea pod), and run the script
+again. Without that evidence, the name is someone else's: stop, and take it to the owner. A record that is missing
+for a reader the script did record does not show that the account has no working token either: find out what removed
+it, and retire the reader (the end of this section). Every run checks the account three times:
+
+- before the mint, the CLI's row: the recorded id, the reader's email, active, not an admin, no 2FA, type `User`;
+- after the mint, before the seed, the same row again: the grant and the mint name the user, so an account replaced
+  meanwhile shows another id, and its token is not seeded;
+- in the last step, before any delete, `GET /user`: the login, `is_admin` false, `restricted` true, the email,
+  `source_id` 0, the recorded id and the recorded created time; and `GET /user/keys`: no key.
+
+Gitea never reuses a user id, so an account that was deleted and created again under the name does not pass. A
+mismatch stops the run before the mint, before the seed, or in the last step before any delete, and says which field.
+Find out who changed the account before anything else. To start over with a new reader, retire the old one (the end
+of this section), which includes the lock.
+
+These checks catch an account that was changed or replaced between runs or between the steps of one. They do not
+protect against Gitea's admins: deleting and creating a user is an admin's act, and an admin can mint a token for any
+user and grant any repository anyway. In particular, the first run records the id it reads from the CLI's list just
+after its create; an admin who replaced the user between the two is not detected. Gitea's admins are inside this
+boundary.
+
+### What the script does
+
+- **Refuses before any write** unless all of these hold:
+  - the checkout has no local changes;
+  - the live signature refusal is proven at the checkout's commit (`live_gate.py --require-pass`, item 10 above);
+  - the forge's TLS listener has a ready address;
+  - the store's CronJob, Role and RoleBinding are there, and the CronJob is not suspended;
+  - the provision Job succeeded with the live script;
+  - the Gitea container has the helper's tools, and its clock is within 10 seconds of the workstation's;
+  - the workstation's shell has `/proc` (the lock names its holder by host, pid and process start);
+  - the lock is free, and its record has the script's form and is whole;
+  - the reader's row in the CLI's list is the recorded account (above). When there is no reader and no record, the
+    run creates it; a reader that is there while the record names none is refused.
+- **Takes the lock**, Lease `workbricks-release/workbricks-release-forge-seed-lock`: it creates the Lease, or replaces
+  a released one, by its resourceVersion. The holder is `RUN/HOST/PID/START`: the run's id (its start time and a
+  random suffix), the host, the shell's pid and that process's start time. The take also counts the generation up by
+  one: the take is a create, or a replace by the resourceVersion read, so no two takes get the same generation, and
+  every later write of the run carries it. If the take does not answer as taken, the script reads the lock: when it
+  names this run, the run goes on; when another run holds it or changed it, the script refuses; otherwise the take
+  may still land, and the script stops with exit 4. A take cut short by a signal is released when it landed. Before
+  each change below, and on each poll
+  of the wait, it renews the lock the same way, with the record. If a renewal fails, the run stops at once: a run
+  whose lock was changed makes no further change and reports nothing as its own. A held lock is never taken over,
+  expired or not. Two runs therefore do not overlap as long as only the script and `--recover-lock` change the
+  Lease. A run whose Lease is changed by hand stops at its next renewal, before its next change; the call it is in
+  completes. The store's order rests on the generation only counting up, so the Lease is never edited by hand except
+  to release it as below, with its annotations kept. Deleting the Lease deletes the record with it, so the next run
+  refuses the reader (it has no record) until the reader is retired, and retiring deletes the document and the lock
+  together (below).
+- **Makes sure of the reader**: it creates the user when it is absent and the record names no account (restricted;
+  the random password is discarded unread), then checks its row as above. It never deletes the user.
+- **Grants** `read` on `cchifor/workbricks` (`workbricks-release-reader.ops`), under a shell whose command line names
+  the run. The grant is the same PUT for a new and an existing collaborator.
+- **Mints the new read token**, `wbrr-RUN` (`read:repository` only), with the Gitea CLI in the pod, into a shell
+  variable, and checks the reader's row again (above).
+- **Writes the seed** by server-side apply (created, or replaced), labelled `velero.io/exclude-from-backup=true`, with
+  the token's name (not its value) in annotation `ailab.io/token-name`, and the run's generation in
+  `ailab.io/generation`. The store orders seeds by that generation, not by any clock (below).
+- **Waits**, up to 30 minutes in all, for three things in turn:
+  1. the store takes the seed. The store deletes a seed only once OpenBao holds its value;
+  2. the signer's Secret `workbricks-release-forge` holds the new token. The script compares the sha256 of its value
+     with the seed's; neither is printed;
+  3. no signer pod is Pending, Running or Unknown, since one that started earlier may hold the previous token.
+- **The last step** is ONE exec in the Gitea container: the helper, a shell script run against Gitea's API on
+  localhost. It mints a token of the reader's own, `wbrh-RUN`, with scope `write:user` only, which lives only in that
+  process's memory. With it, as the reader, the helper:
+  1. checks the account (above);
+  2. reads the reader's token list whole, page by page. Gitea's token ids only grow, so every token made before the
+     new read token has a lower id. When a token with a higher id is listed (other than the helper's own), made by a
+     later run or since, it deletes no token and stops; the run fails. The next complete run's token is newer still,
+     so that run deletes it, once its own token is synced. Otherwise it deletes each older token and logs it with what
+     it was: the recorded predecessor, a helper token an interrupted run left, or a token the record does not name. A
+     name not of the script's form is logged as `another name`. It reads at most 20 pages of 50, and a list ends at a
+     page that is not full, so it handles fewer than 1,000 tokens. A reader with more stops the helper before any
+     delete, and its tokens are deleted by hand (or the reader is retired);
+  3. checks that the tokens are exactly the new read token and itself;
+  4. deletes itself and checks that its token answers 401.
+
+  Only then does it hand over the account's id and created time and the new token's id. It starts no step after the
+  exec's start plus 150 seconds, and each of its calls ends within 20 seconds, so it has finished well before the
+  exec's bound of 240 seconds.
+- **Records** the created time (the first time), the new token's name and id on the lock, and **releases** it
+  (holder `released`).
+
+After a run that succeeds, the reader has exactly one token, the one the signer's Secret holds. A run cut short
+anywhere leaves the signer's token in place and at most two tokens of its own:
+
+| Cut short | The reader's tokens | The signer's token |
+| --- | --- | --- |
+| before the mint | those before the run | unchanged |
+| after the mint, before the store took the seed | those before, and the run's read token | unchanged |
+| after the store took the seed | the same | the new one, from its next sync; the old one until then |
+| in the last step | the run's read token, possibly its helper token, and those not deleted yet | the new one |
+| after the last step | the run's read token only | the new one |
+
+The next complete run deletes all of them but its own new token. When a run stops with a lock still held, the next
+run refuses until `--recover-lock` has freed it. An exec (the mint or the last step) that does not answer as ended
+(0, or one of the helper's own exit codes) may still run in the pod; so may a write that does not answer 0. The
+release then waits: for the exec, up to 2 minutes until no process of the run is in the pod; for the write, out its
+bound.
+
+### A lock a run left
+
+A run that is killed, or whose host is lost, keeps the lock. So does a run whose exec did not answer as ended and
+whose process in the pod did not end within 2 minutes (exit 4). If the release itself fails, the lock is kept too.
+`--recover-lock` frees it (holder `released`, the record kept) only when all of these hold:
+
+- it runs on the same host as the run;
+- the run's process is gone: its pid is free, or now names a process that started at another time. A process that is
+  listed but whose start cannot be read refuses;
+- no process on this host has the run's id in its command line (the grant's shell, or the `timeout` and kubectl of
+  an exec);
+- the last renewal is older than 600 seconds. The bound is fixed, whatever the recovering shell's settings. A
+  renewal's time is set before its request, and the next call starts only once the renewal has answered, so the bound
+  covers a renewal and the call after it: a write takes at most 300 seconds (the renewal's 120, the write's 120, then
+  the API server's own 60 for a request it already has), and the last step about 340 (the renewal's 120, then 150
+  seconds to its last step, about 60 more, and the clock skew). `SEED_KUBECTL_TIMEOUT` is at most 120 for that reason;
+- no process in any running Gitea pod has the run's id in its command line, and each pod's list was read whole.
+
+These are checks of what is left, not a proof that nothing of the run remains: an exec that the kubelet starts late
+is not listed yet, and a lost host or a hand edit of the Lease bypasses them. Three things make a late call harmless.
+The last step starts no step after its deadline, and no last step deletes a token newer than its own read token. A
+late mint leaves a token that makes the next last step stop before any delete, and the run after that deletes it. A
+late seed carries its run's generation, and the store never writes it over a later run's token.
+
+Anything else refuses and says which. If the host is lost, or the holder is not a run of this script, check the same
+by hand: the process is gone, the renewal is older than 600 seconds, and no Gitea pod's process names the run
+(`kubectl --context admin@ai -n gitea exec <pod> -c gitea -- ps -o pid,args`). Then set the Lease's
+`spec.holderIdentity` to `released`, and keep its annotations (the record).
+
+It prints names, ids, steps and fixed diagnostics, never a token or any part of it. The grant is the exception: the
+owner operation prints its own lines (its calls and their codes, the owner's token names, a failed call's status and
+the start of its body with its token cut out, and the delete to run if its token's deletion is not confirmed), and it
+never holds the read token. Its exit codes:
+
+- 0: rotated (with `--no-wait`: seeded; with `--recover-lock`: freed, or nothing to free);
+- 2: refused, nothing written;
+- 3: a step failed, or the lock was changed, or the last step found a token newer than the run's own: run it again;
+- 4: the lock is kept, or may be (a process of the run may still run in the Gitea pod, the release failed, or the take
+  did not answer and may still land): `--recover-lock`
+  once it has ended;
+- 6: not stored, not synced, or a signer pod still running, within the wait: run it again later. The signer's token
+  works meanwhile, and the tokens before the run stay.
+
+The store runs every 10 minutes. With no seed, it does nothing. With a seed:
+
+1. It checks the seed's token name (`wbrr-` and the run's id) and the token against the forge over TLS
+   (`gitea-tls.gitea.svc.cluster.local:3443`, the ailab CA). The checks, each by its HTTP answer:
+   - read on `cchifor/workbricks`, with no push and no admin;
+   - `cchifor/ailab` answers 404;
+   - a `PATCH` of the repository answers 403;
+   - `cchifor/workbricks` is the only repository it lists;
+   - `GET /user` answers 403;
+   - the main branch and the runs list answer 200.
+
+   A token that fails a check, or a check with no answer, is not written.
+2. It logs in with its own audience (a 5-minute token with four uses and no `default` policy) and reads the
+   document's version, name and generation. It never writes over a document that is anything but the three fields
+   it writes, a token, a token name of the script's form and an integer generation, and nothing else (such as one
+   written by hand, or one with other fields), even when it holds this token. Nor does it write when the current
+   version is deleted or destroyed (OpenBao answers that read with 404 and the version; a plain `bao kv delete` does
+   this): undelete a deleted version (`bao kv undelete -mount=af -versions=<N> workbricks/release/forge`, with an admin
+   login), or retire the document and the lock together (below). When the
+   document already holds this token, it writes nothing. It never writes over a token of the same or a later
+   generation than the seed's: the generation is the lock's count of takes, so a seed of an earlier run never replaces
+   a later run's token, whatever the clocks of the hosts the runs ran on. Otherwise it writes the token, its name and
+   its generation with check-and-set on the version it read, and reads the document back, whatever the write answered.
+3. It deletes the seed only when the document it read back is the one this seed writes: the sha256 of the stored
+   value equals the seed's, and its name and generation are the seed's. The delete carries the uid and resourceVersion
+   it read as the preconditions. A seed that was replaced meanwhile stays, for the next run. If the delete's answer is
+   lost, the log says the delete is not confirmed; the seed may be gone or not.
+4. It revokes its own token.
+
+When a seed stays, the Job fails (`KubeJobFailed`) and its log says why. After an hour the log says
+`SEED OLDER THAN 1 HOUR`, and `WorkbricksReleaseForgeSeedStale` fires. Such a seed is not stored yet, or it is stored
+and only its delete failed, or the store refused it: the document holds a token of the same or a later generation,
+or one written by hand, or its current version is deleted. Read the log first
+(`kubectl --context admin@ai -n openbao logs -l app.kubernetes.io/name=workbricks-release-forge-store --tail=-1`), and
+fix what it names outside the script: the forge or OpenBao, or a document written by hand, which is deleted with an
+admin login as for retiring below (the signer keeps the token it synced until the rerun's is stored). Then run the
+script again with `--execute`. A rerun replaces the seed and deletes the tokens made before it. A seed refused for a
+later generation needs nothing more: a later run's token is stored, and the rerun's generation is later still. The
+one exception is a lock that was deleted while the document stayed: delete them together (retiring, below).
+
+Check after a run: the ExternalSecret `workbricks-release-forge` is Ready, and the signer's next run reads
+`cchifor/workbricks`. To retire the reader, delete four things:
+
+- the collaborator;
+- the user (`gitea admin user delete --username workbricks-release-reader` in the Gitea pod), which deletes its tokens;
+- the KV document, with an admin login (`bao kv metadata delete -mount=af workbricks/release/forge`). A plain
+  `kv delete` keeps its versions;
+- the lock, with its record (`kubectl --context admin@ai -n workbricks-release delete lease
+  workbricks-release-forge-seed-lock`), when no run holds it.
+
+Delete the document and the lock together. A lock created again counts from generation 1, and the store refuses
+each seed whose generation is not later than the document's.
+
+While a seed waits, these can read it: cluster-admins, the cluster-wide controllers that can read every Secret, and
+the store's account (that one Secret). The label keeps it out of Velero backups, but not out of the control plane's
+encrypted etcd snapshots (talos-backup), which hold every Secret. The namespace has no other RoleBinding. Its
+admission guards admit a Pod only from the job-controller, for a Job that it controls; a Job only from Flux, or from
+the cronjob-controller for a CronJob that it controls; and a CronJob only from Flux. The store's ServiceAccount,
+`openbao/workbricks-release-forge-store`, may get and delete that one Secret; its OpenBao role may create, update
+and read the one document, and revoke its own token.

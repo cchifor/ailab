@@ -14,14 +14,20 @@ Held here:
   * nothing is written while a source has a problem.
 """
 import datetime
+import gzip
+import hashlib
+import io
 import json
 import pathlib
+import random
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
+from unittest import mock
 
 import yaml
 
@@ -50,6 +56,7 @@ INPUTS = {
     "hub": {"ca_file": "kubernetes/sample/hub-ca.crt"},
     "relay": {"slot_width": 2, "agent_holders_from": 9160, "gate_from": 9180, "gate_holders_from": 9194,
               "gate_site_id": "5c000000-0000-4000-8000-000000000001", "workspace_disk_gb": 50},
+    "agent_site": {"name": "sample-vm-1", "slots": 1, "attempt": 1, "run": 1, "no_token_limit": False, "starts_per_day": 20},
     "runs": {"probe": "r0-1", "gate": site.GATE_RUN_UNSET, "gate_image": site.GATE_IMAGE_UNSET},
 }
 FACTS = {"captured_at": "2026-01-02T11:00:00Z", "proxmox_ca_certificate": CA, "corosync_link_networks": ["192.0.2.0/25"],
@@ -226,7 +233,7 @@ class Generate(Tree):
     def test_a_decided_site_is_written_to_every_copy_from_its_one_source(self):
         self.decide()
         git = FakeGit()
-        # The two controllers follow another change's files (Controllers below), and the guards the workloads.
+        # The two controllers follow another change's files (Controllers below), and the applier's guards the workloads.
         self.assertEqual(sorted(site.render(self.root, git)),
                          sorted(set(site.GENERATED) - set(site.CONTROLLERS) - {site.guards.GUARDS}))
         self.assertEqual(site.stale(self.root, git), ([], []))
@@ -281,9 +288,11 @@ class Generate(Tree):
         site.render(self.root, git)
         node = yaml.safe_load((self.root / site.IDENTITY).read_text(encoding="utf-8"))["node"]
         self.edit(site.INVENTORY, lambda doc: self.pve_hosts(doc)[node].update(ansible_host="192.0.2.11", relay_agent_lan_address="192.0.2.11"))
-        # The address reaches the vars of the three workspaces, so the hash of each committed spec moves too.
+        # The address reaches the vars of the three workspaces, so the hash of each committed spec moves too, and the guard of the
+        # VM agent's way to Proxmox.
         self.assertEqual(sorted(site.stale(self.root, git)[0]), sorted(
-            [site.SITE_VALUES, site.PROBE_CONFIG, *site.TERRAFORM_FILES.values(), *site.TEARDOWNS.values(), site.RELAY_SITE]))
+            [site.SITE_VALUES, site.PROBE_CONFIG, *site.TERRAFORM_FILES.values(), *site.TEARDOWNS.values(), site.RELAY_SITE,
+             site.guards.AGENT_GUARDS]))
         site.render(self.root, git)
         self.edit(site.INPUTS, lambda doc: doc["release"].update(signing_key="another-key"))
         self.assertEqual(site.stale(self.root, git)[0], [site.SITE_VALUES, site.RELEASE_VALUES], "no plan depends on it")
@@ -418,14 +427,13 @@ class RelayFiles(Tree):
         self.assertEqual({key: told[key] for key in told if key != "proxmox"}, {
             "version": 1, "kind": "relay-vm-agent-site", "namespace": "relay-vm-agent",
             "hub": {"origin": "https://relay.chifor.me", "guestUrl": "https://relay.chifor.me"},
-            "site": {"release": {"version": 1, "kind": "vm", "minAgent": "0.1.0", "sizeProfiles": [gate["size"]]},
+            "site": {"release": {"sizeProfiles": [gate["size"]]},
                      "egress": gate["egress"], "enrolment": "delivered-secret",
                      "workspace": {"sizeGiB": 50}}})  # an agent's, not the test VM's 20
         # The installer writes these itself. The largest workspace is the site's own, and the size the approval's.
         self.assertNotIn("policy", told)
         self.assertEqual(list(told["proxmox"]["profiles"]), [told["site"]["release"]["sizeProfiles"][0]["profile"]])
         self.assertNotIn("templates", told["proxmox"]["profiles"]["standard"])
-        self.assertLessEqual(tuple(map(int, told["site"]["release"]["minAgent"].split("."))), (0, 1, 0))
 
     def test_the_committed_site_input_is_of_this_estate(self):
         told = json.loads((ROOT / site.RELAY_SITE).read_text(encoding="utf-8"))
@@ -773,6 +781,131 @@ class Controllers(Tree):
         self.reviewed()
         site.render(self.root, FakeGit())
         self.assertEqual(site.stale(self.root, FakeGit()), ([], []))
+
+
+class ThePatch(unittest.TestCase):
+    """What CI's job prints when a file is stale. test_relay_agent_ci_workflows.py runs its own step and the command of the runbook."""
+
+    def test_it_comes_out_of_the_log_whole_or_not_at_all(self):
+        patch = "".join(f"+{hashlib.sha256(bytes([number])).hexdigest()}\n" for number in range(99)).encode("ascii")
+        packed = gzip.compress(patch).hex()
+        rows = [packed[at:at + 160] for at in range(0, len(packed), 160)]
+        total = hashlib.sha256(patch).hexdigest()
+        begin = f"----- BEGIN PATCH: {len(rows)} rows, sha256 {total} -----"
+        # The runner prints the text of the step before it runs it.
+        whole = ['  echo "----- BEGIN PATCH: ${ROWS} rows, sha256 ${SUM%% *} -----"', begin, *rows, "----- END PATCH -----", "Cleaning", "Job failed"]
+        self.assertEqual(site.patch_of("\n".join(whole)), patch)
+        self.assertEqual(site.patch_of("\r\n".join(f"2027-01-01T18:32:30.7410547Z {line}" for line in whole)), patch)
+        self.assertEqual(site.patch_of("\n".join([*whole[:4], "  a line of the runner", *whole[4:-3]])), patch, "the sum decides, not the last line")
+        for what, lines, said in (
+                ("the last row", whole[:len(rows) + 1], f"{len(rows) - 1} of {len(rows)} rows"), ("a row", whole[:3] + whole[4:], "NOT WHOLE"),
+                ("the order", [*whole[:2], rows[1], rows[0], *whole[4:]], "NOT WHOLE"), ("every row", whole[:2], f"0 of {len(rows)} rows"),
+                ("a word", [*whole[:2], rows[0][:9] + "***" + rows[0][11:], *whole[3:]], "NOT WHOLE"),
+                ("the sum", [whole[0], begin.replace(begin[-20:], "0" * 14 + " -----"), *whole[2:]], "NOT WHOLE"),
+                ("its first line", [whole[0], begin[:-30], *whole[2:]], "begins the patch in this log is NOT WHOLE"),
+                ("no patch", ["a line of the step"], "0 lines that begin a patch"), ("two", whole + whole, "2 lines that begin a patch"),
+                # A whole attempt, and a second one that is not: the first is not what this run ended with.
+                ("a second, cut", [*whole, begin[:-30]], "2 lines that begin a patch"), ("a second, cut early", [*whole, begin[:18]], "2 lines"),
+                ("a second, with a sum that is none", [*whole, begin.replace(total, total.upper()), *rows], "2 lines that begin a patch")):
+            with self.subTest(what=what), self.assertRaisesRegex(site.Problem, said):
+                site.patch_of("\n".join(lines))
+
+    @staticmethod
+    def log_of(patch, packed):
+        digits = packed.hex()
+        rows = [digits[at:at + site.ROW] for at in range(0, len(digits), site.ROW)]
+        return "\n".join([f"----- BEGIN PATCH: {len(rows)} rows, sha256 {hashlib.sha256(patch).hexdigest()} -----", *rows, "----- END PATCH -----", ""])
+
+    def command(self, log):
+        """The command of the runbook, on a log of these bytes: its exit, and what it prints on both."""
+        with tempfile.TemporaryDirectory() as tmp:
+            pathlib.Path(tmp, "job.log").write_bytes(log)
+            done = subprocess.run([sys.executable, "-B", site.__file__, "patch", f"{tmp}/job.log"], capture_output=True, timeout=60)
+        return done.returncode, done.stdout, done.stderr.decode("utf-8")
+
+    def test_a_log_of_any_size_is_not_read(self):
+        """It is refused and not cut, so a second attempt at its end is found as before."""
+        patch = b"+a line\n" * 9
+        one = self.log_of(patch, gzip.compress(patch)).encode("ascii")
+        for what, log, wanted, said in (
+                ("the longest", one + b"x" * (site.LONGEST_LOG - len(one)), (0, patch), ""),
+                ("a byte more", one + b"x" * (site.LONGEST_LOG + 1 - len(one)), (1, b""), "this log is larger than 16 MiB"),
+                ("the longest, with a second attempt", one + b"x" * (site.LONGEST_LOG - 2 * len(one) - 1) + b"\n" + one, (1, b""), "2 lines that begin")):
+            with self.subTest(what=what):
+                code, out, err = self.command(log)
+                self.assertEqual((code, out), wanted, err)
+                self.assertIn(said, err)
+        asked = []
+
+        class Log(io.BytesIO):
+            """It keeps what it was asked for: a limit that only looks at the result has read everything by then."""
+            def read(self, most=-1):
+                asked.append(most)
+                return super().read(most)
+
+        with mock.patch.object(site.pathlib.Path, "open", lambda path, mode: Log(one)):
+            self.assertEqual(site.patch_of(site.log_at("job.log")), patch)
+        self.assertEqual(asked, [site.LONGEST_LOG + 1])
+
+    def test_no_row_and_no_number_of_rows_is_larger_than_the_job_prints(self):
+        """Each of the two is a whole patch with the right sum, so nothing but its limit refuses it."""
+        patch = random.Random(1).randbytes(1000)
+        first, second, *others = self.log_of(patch, gzip.compress(patch)).splitlines()
+        joined = "\n".join([first.replace(f" {len(others)} rows", f" {len(others) - 1} rows"), second + others[0], *others[1:], ""])
+        self.assertNotIn(first, joined)
+        big = random.Random(1).randbytes(site.ROWS * site.ROW // 2)
+        for what, log, said in (("a row", joined, "one of its rows is longer than the 160 digits that the job prints"),
+                                ("the rows", self.log_of(big, gzip.compress(big)), f"none of this job has more than {site.ROWS}")):
+            with self.subTest(what=what):
+                code, out, err = self.command(log.encode("ascii"))
+                self.assertEqual((code, out), (1, b""), err)
+                self.assertIn(said, err)
+        small = big[:-4096]
+        self.assertEqual(self.command(self.log_of(small, gzip.compress(small)).encode("ascii")), (0, small, ""))
+
+    def test_the_end_of_the_gzip_counts_beside_the_sum(self):
+        """Without its last eight bytes all of the patch comes out, and the sum is right: and the log has still lost something."""
+        patch = b"+a line\n" * 9
+        self.assertEqual(site.patch_of(self.log_of(patch, gzip.compress(patch))), patch)
+        self.assertEqual(zlib.decompressobj(wbits=31).decompress(gzip.compress(patch)[:-8]), patch)
+        with self.assertRaisesRegex(site.Problem, "NOT WHOLE"):
+            site.patch_of(self.log_of(patch, gzip.compress(patch)[:-8]))
+
+    def test_an_empty_patch_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pathlib.Path(tmp, "job.log").write_text(self.log_of(b"", gzip.compress(b"")), encoding="utf-8")
+            done = subprocess.run([sys.executable, "-B", site.__file__, "patch", f"{tmp}/job.log"], capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+        self.assertIn("the patch in this log is empty", done.stderr)
+
+    def test_a_few_rows_do_not_become_any_size(self):
+        given = []
+
+        class Unpack:
+            """zlib's own, and it keeps what it was asked for: a limit that only looks at the result has unpacked everything by then."""
+            def __init__(self, **kind):
+                self.real = made(**kind)
+
+            def decompress(self, packed, most=0):
+                given.append(most)
+                return self.real.decompress(packed, most)
+
+            @property
+            def eof(self):
+                return self.real.eof
+
+        made = zlib.decompressobj
+        for size in (site.LARGEST, site.LARGEST + 1):
+            patch = bytes(size)
+            packed = gzip.compress(patch)
+            self.assertLess(len(packed), 25_000)
+            with mock.patch.object(site.zlib, "decompressobj", Unpack):
+                if size == site.LARGEST:
+                    self.assertEqual(hashlib.sha256(site.patch_of(self.log_of(patch, packed))).hexdigest(), hashlib.sha256(patch).hexdigest())
+                else:
+                    with self.assertRaisesRegex(site.Problem, "larger than 16 MiB"):
+                        site.patch_of(self.log_of(patch, packed))
+        self.assertEqual(given, [site.LARGEST + 1] * 2)
 
 
 @unittest.skipUnless(GIT, "git is not installed")

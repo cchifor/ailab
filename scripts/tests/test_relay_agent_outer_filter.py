@@ -2484,7 +2484,26 @@ class RuleSets(unittest.TestCase):
                 text = path.read_text(encoding="utf-8")
                 if re.search(r"iptables(-nft|-legacy)?\b[^\n]*( -A | -I |-restore)|\$IPT |ansible.builtin.iptables|\bnft (add|insert|-f)", text):
                     writers.add(path.relative_to(ROOT / "ansible/roles").parts[0])
-        self.assertEqual({"storage_router", "relay_agent_outer_filter"}, writers)
+        # gitea_light_runner loads only its own table (inet gitea_light) on the light runner VMs, not on a Proxmox host: each
+        # play that names it is for gitea_light_runners and nothing else, which the second assertion holds.
+        self.assertEqual({"storage_router", "relay_agent_outer_filter", "gitea_light_runner"}, writers)
+
+        def names_the_light_role(node):
+            """A role of the play, or an include_role or import_role of a task in it, also inside a block."""
+            if isinstance(node, list):
+                return any(names_the_light_role(item) for item in node)
+            if not isinstance(node, dict):
+                return False
+            if node.get("role") == "gitea_light_runner" or "gitea_light_runner" in (node.get("roles") or []):
+                return True
+            if any(key.split(".")[-1] in ("include_role", "import_role") and isinstance(value, dict)
+                   and value.get("name") == "gitea_light_runner" for key, value in node.items()):
+                return True
+            return any(names_the_light_role(value) for value in node.values())
+
+        hosts = {str(play.get("hosts")) for path in sorted((ROOT / "ansible").glob("*.yml"))
+                 for play in yaml.safe_load(path.read_text(encoding="utf-8")) or [] if names_the_light_role(play)}
+        self.assertEqual({"gitea_light_runners"}, hosts)
 
     def test_the_document_shows_both_states_and_the_whole_table(self):
         text = rof.render_files(MODEL)[rof.RULE_SETS]

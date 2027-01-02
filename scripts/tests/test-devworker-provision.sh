@@ -205,9 +205,11 @@ for host in reviewer-1 reviewer-2; do
   pol="$(cat "$WORK/state/policy-$host")"
   expect "$pol" 'path "af/data/dev-workers/codex-auth" { capabilities = ["read"] }'
   expect "$pol" "path \"af/data/reviewers/$host\" { capabilities = [\"read\"] }"
+  expect "$pol" "path \"af/data/loki-push/$host\" { capabilities = [\"read\"] }"
+  forbid "$pol" "af/data/loki-push/$other"
   forbid "$pol" "af/data/reviewers/$other"
   forbid "$pol" "af/metadata/reviewers"
-  [ "$(grep -c '^path ' <<<"$pol")" = 2 ] || { echo "reviewer policy $host has extra grants" >&2; exit 1; }
+  [ "$(grep -c '^path ' <<<"$pol")" = 3 ] || { echo "reviewer policy $host has extra grants" >&2; exit 1; }
   expect "$calls" "bao write auth/approle/role/$host token_policies=$host token_period=72h token_explicit_max_ttl=720h secret_id_ttl=0 secret_id_num_uses=0"
 done
 forbid "$(grep -F 'auth/approle/role/reviewer-' <<<"$calls")" " token_max_ttl="   # reviewers: explicit cap only

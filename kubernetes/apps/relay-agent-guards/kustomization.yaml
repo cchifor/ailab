@@ -1,8 +1,9 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-# Who may run what in the namespaces of the Relay agent VM applier (guards.yaml), and the ways past that which lead through
-# live parts of the estate (estate.yaml). A tree and a Flux unit of its own (clusters/ai/relay-agent-guards.yaml), because
-# every unit that makes one of those namespaces waits for this one.
+# Who may run what in the namespaces of the Relay agent VM applier and in the VM agent's (guards.yaml), what is particular about
+# the last (vm-agent.yaml), and the ways past that which lead through live parts of the estate (estate.yaml). A tree and a Flux
+# unit of its own (clusters/ai/relay-agent-guards.yaml), because every unit that makes one of those namespaces waits for this one.
 resources:
   - guards.yaml
+  - vm-agent.yaml
   - estate.yaml

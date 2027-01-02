@@ -12,8 +12,9 @@
 # - TCP 443 to the addresses id.chifor.me resolves to, learnt from those answers (toFQDNs). They are Cloudflare's shared
 #   front addresses, so L3/L4 cannot tell id.chifor.me from another name on them; TLS names the host (the app verifies
 #   the certificate, auth.oidcVerifySsl).
-# The names are the app's at cchifor/nibe 5558f3a5 (clusters/ai/nibe.yaml): its server calls the issuer
-# (auth.oidcIssuer) and the heat pump, which it reaches by IP address, with no lookup.
+# The names are the app's at cchifor/nibe 22ed7c84 (v0.1.1, clusters/ai/nibe.yaml; restated from 5558f3a5, v0.1.0:
+# v0.1.1 adds no outbound call): its server calls the issuer (auth.oidcIssuer) and the heat pump, which it reaches by IP
+# address, with no lookup.
 #
 # THE ONLY DNS OF A nibe POD. Cilium's DNS proxy lets every name through for a port-53 allow that lists no names, even
 # beside this rule, so the chart's NetworkPolicy allows no DNS: kubernetes/apps/nibe/helmrelease.yaml sets
