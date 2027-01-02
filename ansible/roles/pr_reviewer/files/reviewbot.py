@@ -3408,6 +3408,138 @@ def guard_findings(author, paths):
                         "it is not approved automatically - a human must review and merge it.")}]
 
 
+# REQUIRED CHECKS NEED A REAL SUCCESS (2027-01-01). Gitea's combined state counts a `skipped`
+# status as a pass, even when every status is skipped, and a head that started no run gets exactly
+# that. On 2027-01-01 a platform PR head was pushed while the PR targeted another branch. Its base
+# became main a second later, and the required workflows (pull_request into main only) never ran.
+# Gitea wrote `skipped` for their contexts, and the gate merged on a combined `success`. A commit
+# that says [skip ci] gives the same head. So after a green combined state the gate reads the base
+# branch's rule: GET /repos/{r}/branches/{b}, which a writer may read (/branch_protections needs an
+# admin). Each `status_check_contexts` glob then needs one matching context whose own state is
+# `success`. Skipped stays a pass for every other context. Path-scoped workflows skip on most PRs
+# beside the jobs that ran, and ailab's single glob `* (pull_request)` covers both kinds. This is the
+# same rule as cchifor/reviewer 0.3.7 (its ADR 0022). Gitea matches with gobwas/glob; only `*` and
+# `?` mean the same in fnmatchcase (case-sensitive, as Gitea), so a glob with `[...]`, `{a,b}` or a
+# `\` escape is never met here and holds. The rule is read at every green check, not cached: this
+# gate has one CI read before its merge, and a cached rule could miss a protection just added.
+# Every status page is read at every green check, with or without a rule: Gitea computes the
+# combined `state` per page, so the first (unpaged, 30-row) read alone can miss a red status.
+STATUS_PAGES_MAX = 20
+STATUS_STATES = frozenset({"pending", "success", "error", "failure", "warning", "skipped"})
+_UNREAD_GLOB = re.compile(r"[\[\]{}\\]")
+
+
+def required_contexts(repo, branch):
+    """The status-check globs `branch` requires: () when it is unprotected, has the status check
+    off or names no context (`null` or `[]`, where Gitea's own merge check uses the combined state).
+    Raises ValueError on a reply it cannot read: a protected row without the field, and an unprotected
+    one that names a check (Gitea answers a branch without a rule with the check off and no
+    contexts), included. An HTTP failure propagates."""
+    row = api(f"/repos/{repo}/branches/{urllib.parse.quote(branch)}")
+    if not isinstance(row, dict) or row.get("name") != branch:
+        raise ValueError("invalid base branch")
+    if type(row.get("protected")) is not bool:
+        raise ValueError("invalid branch protection")
+    if not row["protected"]:
+        # identity, not equality: 0 == False
+        check, named = row.get("enable_status_check"), row.get("status_check_contexts")
+        if not (check is None or check is False) or not (named is None or (type(named) is list and not named)):
+            raise ValueError("inconsistent branch protection")
+        return ()
+    if type(row.get("enable_status_check")) is not bool or "status_check_contexts" not in row:
+        raise ValueError("invalid branch protection")
+    raw = row["status_check_contexts"]
+    # the shape is checked with the check off too: stored contexts, never garbage
+    if raw is not None and (type(raw) is not list or not all(isinstance(c, str) and c for c in raw)):
+        raise ValueError("invalid required status contexts")
+    if not row["enable_status_check"] or not raw:
+        return ()
+    return tuple(raw)
+
+
+def required_check_met(glob, rows):
+    """Whether one context `glob` names has a real `success`; never for syntax fnmatch reads
+    differently from Gitea (anything but `*` and `?`)."""
+    if _UNREAD_GLOB.search(glob):
+        return False
+    return any(r.get("status") == "success" and fnmatch.fnmatchcase(r["context"], glob) for r in rows)
+
+
+def _known(value, allowed):
+    return isinstance(value, str) and value in allowed
+
+
+def head_statuses(repo, head):
+    """Every status row of `head` (all pages of its combined status) and each page's own state.
+
+    Gitea counts the PAGE in `total_count` and computes `state` over that page's rows only; the
+    whole count is the X-Total-Count header (Gitea 28.4.0, checked live on 2027-01-01: a head with
+    34 statuses read `total_count=10, state=success` on page 1 of 10 while it was pending). Raises
+    ValueError when a page is for another commit, lacks a known state, does not count its own rows,
+    or has a row without a non-empty context and a known status, when a context repeats, or when
+    the pages do not add up to X-Total-Count."""
+    size = review_page_size()
+    rows, states, seen, total = [], [], set(), None
+    for page in range(1, STATUS_PAGES_MAX + 1):
+        data, headers = api(f"/repos/{repo}/commits/{head}/status?limit={size}&page={page}",
+                            with_headers=True)
+        if not isinstance(data, dict) or data.get("sha") != head:
+            raise ValueError(f"status page {page} is not for {head[:9]}")
+        batch, count = data.get("statuses"), data.get("total_count")
+        if not isinstance(batch, list) or type(count) is not int or count != len(batch) or len(batch) > size:
+            raise ValueError(f"status page {page} has no statuses or miscounts them")
+        if not _known(data.get("state"), STATUS_STATES):
+            raise ValueError(f"status page {page} has no known state")
+        # HTTPMessage.get() alone would silently accept the first of conflicting totals.
+        counts = [v for k, v in headers.items() if k.lower() == "x-total-count"]
+        if len(counts) != 1 or not isinstance(counts[0], str) or not re.fullmatch(r"[0-9]{1,9}", counts[0]):
+            raise ValueError(f"status page {page} has a missing or invalid X-Total-Count")
+        if total is not None and int(counts[0]) != total:
+            raise ValueError(f"status total changed from {total} to {int(counts[0])}")
+        total = int(counts[0])
+        for row in batch:
+            if not isinstance(row, dict) or not isinstance(row.get("context"), str) or not row["context"] \
+                    or row["context"] in seen or not _known(row.get("status"), STATUS_STATES):
+                raise ValueError(f"status page {page} has an invalid or repeated row")
+            seen.add(row["context"])
+            rows.append(row)
+        states.append(data["state"])
+        if len(rows) >= total or not batch:
+            break
+    if len(rows) != total:
+        raise ValueError(f"status pages hold {len(rows)} of {total} contexts")
+    return rows, states
+
+
+def unmet_required_checks(repo, head, base):
+    """Why `head` must not merge into `base` although its first combined read was green, as bounded
+    one-line reasons; [] when every status on every page is green (success or skipped) and each glob
+    `base` requires (none without a rule) has one context with a real `success`. Every page is read
+    on every base: the first read covers one page (30 rows by default) and its state that page only.
+    FAILS CLOSED: an unknown base or a read that fails gives one reason, so the caller holds."""
+    if not isinstance(base, str) or not base:
+        return ["the base branch is unknown"]
+    try:
+        globs = required_contexts(repo, base)
+        rows, states = head_statuses(repo, head)
+    except urllib.error.HTTPError as e:  # its body is not logged
+        return [f"the checks are unreadable (HTTP {e.code})"]
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        return [f"the checks are unreadable ({' '.join(str(e).split())[:120]})"]
+    red = [r for r in rows if r["status"] not in ("success", "skipped")]
+    if red or any(s != "success" for s in states):
+        named = ", ".join(f"{r['context'][:120]!r} is {r['status']}" for r in red[:3])
+        return [f"CI is not green on every status page ({named or 'a page state is not success'}"
+                + (f" and {len(red) - 3} more)" if len(red) > 3 else ")")]
+    unmet = []
+    for g in globs:
+        if _UNREAD_GLOB.search(g):
+            unmet.append(f"required check {g[:120]!r} uses glob syntax this gate cannot read (only * and ?)")
+        elif not required_check_met(g, rows):
+            unmet.append(f"required check {g[:120]!r} has no success (skipped or missing)")
+    return unmet
+
+
 def maybe_merge(repo, pr):
     """Merge authority (operator-directed 2026-09-02): the reviewer SYSTEM merges only when
     every configured persona's review at the CURRENT head is verdict=clean, CI is green,
@@ -3450,6 +3582,14 @@ def maybe_merge(repo, pr):
         # per sweep - bounded, since only marker-bearing mergeable allowlisted PRs get here.
         st = api(f"/repos/{repo}/commits/{head}/status")
         if st.get("state") != "success":
+            return
+        # A green combined state can be all skipped (the note above unmet_required_checks), and it
+        # covers the first page only. Held as CI, so a bare return as for a red check: not in the
+        # merge_blocked gauges.
+        unmet = unmet_required_checks(repo, head, (d.get("base") or {}).get("ref"))
+        if unmet:
+            log(f"merge {repo}#{pr} held at {head[:9]}: " + "; ".join(unmet[:5])
+                + (f"; and {len(unmet) - 5} more" if len(unmet) > 5 else ""))
             return
         labelled = CFG.get("owner_approval_label", "owner-approval").lower() in labels
         owner_paths = owner_approval_paths(repo, pr, head)

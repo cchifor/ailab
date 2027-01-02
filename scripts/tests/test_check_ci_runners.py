@@ -163,6 +163,17 @@ class EvaluateApi(unittest.TestCase):
         runners[0]["busy"] = True
         self.assertTrue(ccr.evaluate_api(runners, self.EXPECTED).ok)
 
+    def test_light_slot_rows_neither_gate_nor_warn(self):
+        # the light pool registers a fresh ephemeral row per slot start; an idle stop leaves one offline
+        runners = self.all_online() + [self.runner("ci-runner-2-light-1-20270101120000"),
+                                       self.runner("ci-runner-2-light-2-20270101110000", status="offline")]
+        r = ccr.evaluate_api(runners, self.EXPECTED)
+        self.assertTrue(r.ok, r.failures)
+        self.assertEqual(r.warnings, [])
+        # a lookalike still warns: the exemption is exactly ci-runner-<n>-light-<n>-<14 digits>
+        for lookalike in ("ci-runner-2-light-1", "ci-runner-2-light-1-2027", "x-ci-runner-2-light-1-20270101120000"):
+            r = ccr.evaluate_api(self.all_online() + [self.runner(lookalike)], self.EXPECTED)
+            self.assertTrue(any(lookalike in w for w in r.warnings), lookalike)
     def test_expected_offline_fails(self):
         runners = self.all_online()
         runners[2]["status"] = "offline"
@@ -325,10 +336,10 @@ class MainIntegration(unittest.TestCase):
         self.assertIn("unreachable", text)
 
     def test_full_pass_and_token_never_printed(self):
-        runners = [{"name": f"ci-runner-{i}", "status": "online"} for i in range(1, 6)]
+        runners = [{"name": f"ci-runner-{i}", "status": "online"} for i in (1, 3, 4, 5)]
         rc, text = self._run([], {"GITEA_TOKEN": TOKEN_SENTINEL}, runners=runners)
         self.assertEqual(rc, 0)
-        self.assertIn("5/5 expected runners online", text)
+        self.assertIn("4/4 expected runners online", text)
         self.assertNotIn(TOKEN_SENTINEL, text)  # token must never reach stdout
 
     def test_api_error_token_never_printed(self):
@@ -338,11 +349,13 @@ class MainIntegration(unittest.TestCase):
         self.assertNotIn(TOKEN_SENTINEL, text)
 
     def test_include_cloud_prints_info_and_still_passes(self):
-        runners = [{"name": f"ci-runner-{i}", "status": "online"} for i in range(1, 6)]
+        runners = [{"name": f"ci-runner-{i}", "status": "online"} for i in (1, 3, 4, 5)]
         runners.append({"name": "cloud-ci-1", "status": "offline"})
+        runners.append({"name": "ci-runner-2-light-3-20270101120000", "status": "offline"})
         rc, text = self._run(["--include-cloud"], {"GITEA_TOKEN": TOKEN_SENTINEL}, runners=runners)
         self.assertEqual(rc, 0)
         self.assertIn("[INFO] api: cloud runner cloud-ci-1 status=offline", text)
+        self.assertIn("[INFO] api: light slot ci-runner-2-light-3-20270101120000 status=offline", text)
         self.assertNotIn("[WARN]", text)
 
     def test_api_subpool_still_gates_full_pool(self):

@@ -10,8 +10,9 @@
 # HOW: promtool reads a plain `groups:` document, not the CRD wrapper, so scripts/promrule-spec.py
 # (stdlib only — the CI runner has no PyYAML) first cuts each manifest's `spec:` into a scratch
 # directory, failing closed on anything it cannot extract exactly; then ONE docker run checks them
-# all. The prometheus image is distroless (no shell): the file list is expanded HERE and passed as
-# explicit /rules/<name> arguments, and `--entrypoint promtool` replaces the server binary.
+# all (the unit tests below run one container per fixture). The prometheus image is distroless (no shell):
+# the file list is expanded HERE and passed as explicit /rules/<name> arguments, and `--entrypoint promtool`
+# replaces the server binary.
 #
 # FAIL CLOSED, in the idiom of manifest-lint.sh / broker-inventory.yaml: `set -euo pipefail`, no
 # `|| true`, no soft skips. No python, no docker, zero rules files, an extraction that fails, or a
@@ -184,9 +185,76 @@ if [ "${#TEST_FILES[@]}" -gt 0 ]; then
     done <<< "$refs"
   done
 
-  echo "== promtool test rules over ${#CONTAINER_TESTS[@]} fixture(s) =="
-  docker run --rm -v "$OUT_DIR:/rules:ro" --entrypoint promtool "$PROMETHEUS_IMAGE" \
-    test rules "${CONTAINER_TESTS[@]}"
+  # ONE PROMTOOL PER FIXTURE, SIDE BY SIDE (2027-01-01). One promtool over all of them took 381 s, one fixture after
+  # another, 225 of them backup-rules.test.yaml alone (67 groups, eval_time up to 216h at a 1m interval). Now the
+  # test phase is about as long as its longest fixture. The biggest fixture begins first, so that no long one is the
+  # last to begin. promtool evaluates a fixture on one processor: as many places as the runner has, at most 8.
+  # The verdict is the one of the single run: each fixture's output is printed whole (the failed ones last), and a
+  # fixture that fails, or one that reports no verdict at all, makes this script exit non-zero. On a 6-processor
+  # runner the 45 fixtures of 2027-01-01 took the node from 1.2 to at most 1.6 GiB in use.
+  # Names go from here to the workers NUL-separated, so a name is passed as it is, whatever it holds.
+  PLACES="$(nproc)"
+  if [ "$PLACES" -gt 8 ]; then
+    PLACES=8
+  fi
+  mapfile -d '' -t ORDERED < <(for f in "${CONTAINER_TESTS[@]}"; do
+    printf '%s\t%s\0' "$(( $(wc -c < "$OUT_DIR/${f#/rules/}") ))" "${f#/rules/}"
+  done | sort -z -t "$(printf '\t')" -k1,1nr -k2 | cut -z -f2-)
+  UNIQUE="$(printf '%s\0' "${ORDERED[@]}" | sort -zu | tr -cd '\0' | wc -c)"
+  if [ "${#ORDERED[@]}" -ne "${#CONTAINER_TESTS[@]}" ] || [ "$UNIQUE" -ne "${#CONTAINER_TESTS[@]}" ]; then
+    echo "ordered ${#ORDERED[@]} fixtures (${UNIQUE} names) of ${#CONTAINER_TESTS[@]}: two with one name, or one lost — failing closed" >&2
+    exit 1
+  fi
+
+  echo "== promtool test rules over ${#CONTAINER_TESTS[@]} fixture(s), ${PLACES} at a time =="
+  # $1 the specs, $2 the image, $3 the logs (a mktemp -d of this run), $4 the fixture. Its output goes to
+  # test.<fixture>, its verdict to ok.<fixture> or FAILED.<fixture>, and one line with its time to this log as soon
+  # as it is done.
+  # shellcheck disable=SC2016  # expanded by the bash that xargs starts for each fixture, not here
+  ONE='start=$SECONDS
+    if docker run --rm -v "$1:/rules:ro" --entrypoint promtool "$2" test rules "/rules/$4" >"$3/test.$4" 2>&1; then
+      verdict=ok
+    else
+      verdict=FAILED
+    fi
+    echo "$verdict $4 $((SECONDS - start))s" | tee "$3/$verdict.$4"
+    [ "$verdict" = ok ]'
+  XARGS=0
+  printf '%s\0' "${ORDERED[@]}" | xargs -0 -n 1 -P "$PLACES" bash -c "$ONE" rules-lint "$OUT_DIR" "$PROMETHEUS_IMAGE" "$LOG_DIR" || XARGS=$?
+  FAILED_TESTS=()
+  SILENT_TESTS=()
+  for name in "${ORDERED[@]}"; do
+    if [ -f "$LOG_DIR/ok.$name" ]; then
+      cat "$LOG_DIR/test.$name"
+    elif [ -f "$LOG_DIR/FAILED.$name" ]; then
+      FAILED_TESTS+=("$name")
+    else
+      SILENT_TESTS+=("$name")
+    fi
+  done
+  # What failed comes last, where a reader looks; a fixture with no verdict shows what its promtool wrote, if anything.
+  for name in "${FAILED_TESTS[@]}" "${SILENT_TESTS[@]}"; do
+    if [ -f "$LOG_DIR/FAILED.$name" ]; then
+      printf '\n=== FAILED %s\n' "$name"
+    else
+      printf '\n=== NO VERDICT %s\n' "$name"
+    fi
+    cat "$LOG_DIR/test.$name" 2>/dev/null || echo "(it wrote nothing)"
+  done
+  if [ "${#SILENT_TESTS[@]}" -ne 0 ]; then
+    echo "only $(( ${#ORDERED[@]} - ${#SILENT_TESTS[@]} )) of ${#ORDERED[@]} fixtures reported a verdict, none from: ${SILENT_TESTS[*]} — failing closed" >&2
+    exit 1
+  fi
+  if [ "${#FAILED_TESTS[@]}" -ne 0 ]; then
+    echo "promtool test rules failed: ${FAILED_TESTS[*]}" >&2
+    exit 1
+  fi
+  if [ "$XARGS" -ne 0 ]; then
+    echo "every fixture reported ok, but xargs ended with ${XARGS} — failing closed" >&2
+    exit 1
+  fi
+  REPORTED="${#ORDERED[@]}"
+  echo "promtool test rules: ${REPORTED} fixtures, every one SUCCESS"
 else
   echo "no <rule>.test.yaml fixtures beside any discovered PrometheusRule — skipping promtool test rules"
 fi

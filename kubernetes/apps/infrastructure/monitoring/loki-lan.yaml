@@ -8,25 +8,18 @@
 # say "something is failing"; only the log says "this PR, this reason".
 #
 # Loki is a ClusterIP service and these VMs are outside the cluster, so ingestion needs a LAN
-# endpoint. This mirrors prometheus-lan.yaml exactly — same shape, same trade-off, same
-# reasoning — rather than inventing a second pattern for the same problem.
+# endpoint. This mirrors the shape of prometheus-lan.yaml rather than inventing a second pattern.
 #
-# EXPOSURE TRADE-OFF (deliberate, and wider than prometheus-lan's): a NodePort cannot
-# path-scope, so this exposes Loki's whole HTTP API to the mgmt LAN — push AND query. Accepted
-# on the same grounds prometheus-lan documents: the mgmt LAN is single-operator/private and node
-# IPs have no WAN route (public ingress stays cloudflared-only, see apps/edge), and
-# every path-scoped alternative needs a moving part this cluster does not run (no LAN ingress
-# controller or LoadBalancer exists). Two differences worth stating plainly:
-#   * Loki here is single-binary with auth_enabled=false, so anything on the LAN can WRITE logs
-#     into any tenant as well as read them. Log injection is the new risk this adds over
-#     prometheus-lan's read+remote-write, and it is why the label set below is fixed by the
-#     shipper config rather than accepted from the sender.
-#   * The delete API (/loki/api/v1/delete) requires compactor.retention_enabled plus
-#     deletion_mode, which loki.yaml does not set — so log deletion is not reachable here.
-# If LAN trust ever changes, put an auth proxy in front and repoint this Service's selector;
-# the shipper side only knows a URL (journal_ship_loki_url in the ansible role).
+# WHAT THIS DOOR TAKES: loki-networkpolicy.yaml has two rules for callers from outside the cluster,
+# the push and, while this Service exists, the two query paths (scripts/relay_agent_trial_check.py
+# reads here). Every other request is refused. Reading from inside the cluster is Grafana's
+# (docs/runbooks/log-store.md). The label set is fixed by the shipper's config (roles/journal_ship),
+# which knows only a URL (journal_ship_loki_url).
 #
-# Reachable at http://<any-node-ip>:30310 (.41/.42/.43 — .40 is the API-server VIP only).
+# INTERIM: ../loki-push-gateway, which checks a credential, replaces this Service. It stays until both
+# machines have moved there (docs/runbooks/log-store.md, "Move the machines to the gateway"). While it
+# exists log-store-check does not write the attestation (../log-store-check/check.py).
+#
 # Selector matches the loki chart's own Service.
 apiVersion: v1
 kind: Service

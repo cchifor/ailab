@@ -15,6 +15,14 @@
   "kubernetes": {
     "managerFilePatterns": ["/kubernetes/apps/.+\\.ya?ml$/"]
   },
+  "flux": {
+    "description": "Renovate's flux manager reads only gotk-components.yaml by default (which ignorePaths drops), so it tracks no HelmRelease chart here. It reads the two releases of the grafana/alloy chart, so that the Alloy group (packageRules) gets the chart's update, and the grafana HelmRepository that resolves it (the same namespace as their sourceRef, and HTTP, so the chart's packageName is alloy). No other HelmRelease is tracked: adding one is a decision of its own. Pinned by scripts/tests/test_renovate_config.py (test_alloy_chart_and_gateway_image_move_as_one_group).",
+    "managerFilePatterns": [
+      "/^kubernetes/apps/infrastructure/monitoring/alloy\\.yaml$/",
+      "/^kubernetes/apps/infrastructure/observability/alloy-otlp\\.yaml$/",
+      "/^kubernetes/apps/infrastructure/sources/grafana\\.yaml$/"
+    ]
+  },
   "customManagers": [
     {
       "description": "Track the CloudNativePG Cluster's `imageName:`. Renovate's kubernetes manager only reads `image:` keys inside pod specs, so a CNPG `Cluster.spec.imageName` is INVISIBLE to it. That is why infra-pg sat at 17.10 while the four satellite tool containers drifted to 17.11, and why Renovate then proposed 18.6 for the tools alone (#649) -- a pg_dump major skew against a live 17 server. With the Cluster tracked here and grouped by the packageRule below, the server and its tools can only move together. The optional quotes are deliberate: YAML allows `imageName: \"ghcr.io/...\"`, and without them the quote would be captured into depName, the datasource lookup would fail, and the Cluster would drop out of tracking with no failure signal -- the exact blind spot this manager exists to close.",
@@ -32,6 +40,15 @@
       "matchStrings": [
         "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: versioning=(?<versioning>\\S+))?\\s+\\w+:\\s*\"?(?<currentValue>[^\"\\s#]+)\"?"
       ]
+    },
+    {
+      "description": "Track the images of log-store-check/expected-gateway.json, the reviewed copy of the loki-push-gateway pod that scripts/tests/test_log_store_check.py compares with loki-push-gateway/deployment.yaml. The kubernetes manager reads only YAML, so without this a gateway image bump changed the Deployment alone and failed that test. Each image here has the same name as in the Deployment, so its update lands in the same PR (and, for Alloy, in the group below).",
+      "customType": "regex",
+      "managerFilePatterns": ["/^kubernetes/apps/infrastructure/log-store-check/expected-gateway\\.json$/"],
+      "matchStrings": [
+        "\"[\\w-]+\": \"(?<depName>[a-z0-9][a-z0-9./-]*):(?<currentValue>[^@\"\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})\""
+      ],
+      "datasourceTemplate": "docker"
     }
   ],
   "packageRules": [
@@ -217,6 +234,19 @@
       "matchPackageNames": ["mcr.microsoft.com/playwright", "@playwright/test"],
       "groupName": "pi-web playwright (image and npm package)",
       "minimumGroupSize": 2
+    },
+    {
+      "description": "Alloy moves as ONE PR: the grafana/alloy chart of the node collector (kubernetes/apps/infrastructure/monitoring/alloy.yaml) and of the OTLP collector (observability/alloy-otlp.yaml, which says to keep it in lockstep with the node collector), and the loki-push-gateway's own Alloy image, with the log-store check's reviewed copy of that image (log-store-check/expected-gateway.json, tracked by the custom manager above). The gateway runs the collector's version, as the comment above its image says. Ungrouped, #3116 moved the gateway alone, six minor versions past the collector, and both reviewers held it. minimumGroupSize counts updates, one per file: with 4, Renovate waits until the chart (in both releases) and the image (in both files) have an update, so it never opens a PR with only one of the two. A group held short of that is listed on the Dependency Dashboard under Group Size Not Met, whose checkbox opens it. separateMajorMinor false keeps a major bump of one and a minor bump of the other in the same PR. The reviewers check that the chart's appVersion is the image's tag. Pinned by scripts/tests/test_renovate_config.py (test_alloy_chart_and_gateway_image_move_as_one_group).",
+      "matchFileNames": [
+        "kubernetes/apps/infrastructure/monitoring/alloy.yaml",
+        "kubernetes/apps/infrastructure/observability/alloy-otlp.yaml",
+        "kubernetes/apps/infrastructure/loki-push-gateway/deployment.yaml",
+        "kubernetes/apps/infrastructure/log-store-check/expected-gateway.json"
+      ],
+      "matchPackageNames": ["alloy", "docker.io/grafana/alloy"],
+      "groupName": "alloy (both chart releases and the loki-push-gateway image)",
+      "minimumGroupSize": 4,
+      "separateMajorMinor": false
     },
     {
       "description": "Move the bpg/proxmox OpenTofu provider in EVERY module at once, as one PR that a human merges: kubernetes/infra (Talos CPs), runners, dev-workers, agent-nodes, reviewers, registry-lxc and the root tofu/ module, with the committed lockfiles (agent-nodes, reviewers). The versions.tf comments require one shared pin. Ungrouped, Renovate split the 0.127 bump: the five lockfile-less modules merged on 2026-12-19 (75dc361d) and the two with lockfiles followed a day later as #2525, so for a day the modules disagreed, and the merged constraints ran ahead of the locks actually applied on the workstation. A provider bump is only complete once tofu has been applied by hand on every stack, so this PR never auto-merges: `automerge` false for Renovate, and the `no-automerge` label so the PR reviewers hold it for a human (they merge on clean verdicts otherwise). No allowedVersions cap on purpose: the grouped PR is where the upgrade is decided. Grouping only couples updates proposed in the same run: as the five lockfile-less modules already say ~> 0.127, the FIRST grouped PR carries only agent-nodes and reviewers (the content of #2525); from the next provider release on it moves all seven. The four Relay agent VM modules (kubernetes/infra/relay-agent-sdn, -template, -pool, -firewall; relay#1051) are in the group too; the in-cluster applier applies the first three, after the pull request that moves its pin and the approval of each plan, and nobody applies them by hand. Operator-directed 2026-12-20; pinned by scripts/tests/test_renovate_config.py (test_proxmox_provider_moves_as_one_reviewed_group).",

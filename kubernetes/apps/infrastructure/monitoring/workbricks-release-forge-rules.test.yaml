@@ -1,0 +1,53 @@
+# `promtool test rules` fixtures for workbricks-release-forge-rules.yaml. Run by scripts/rules-lint.sh on every PR,
+# after `promtool check rules`.
+#
+# `rule_files` is the extracted spec name, because rules-lint.sh hands promtool the `spec:` body of
+# each PrometheusRule under the manifest's basename.
+rule_files:
+  - workbricks-release-forge-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    name: a seed the store did not delete is reported after an hour; the namespace's other Secrets never are
+    input_series:
+      # The operator's script makes the seed at 5m and nothing deletes it.
+      - series: 'kube_secret_info{namespace="workbricks-release", secret="workbricks-release-forge-seed"}'
+        values: "_x4 1x80"
+      # The Secrets the namespace keeps, and a seed-named Secret elsewhere, stay silent.
+      - series: 'kube_secret_info{namespace="workbricks-release", secret="workbricks-release-forge"}'
+        values: "1x84"
+      - series: 'kube_secret_info{namespace="openbao", secret="workbricks-release-forge-seed"}'
+        values: "1x84"
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: WorkbricksReleaseForgeSeedStale
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: WorkbricksReleaseForgeSeedStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "workbricks-release/workbricks-release-forge-seed has existed for an hour"
+              description: >-
+                The Secret workbricks-release/workbricks-release-forge-seed has existed for an hour. The
+                openbao/workbricks-release-forge-store CronJob (every 10 minutes) deletes it once the token is
+                in af/workbricks/release/forge, so this one is not stored yet, or it is stored and the seed's
+                delete failed, or the store refused it (the document holds a token of the same or a later
+                generation, or one written by hand). Read the store's logs (`kubectl --context admin@ai -n openbao logs -l app.kubernetes.io/name=workbricks-release-forge-store --tail=-1`):
+                they name the token and say why, never its value. If they say the document was written by hand,
+                delete it first (the runbook says how). Then run
+                `scripts/workbricks-release-reader-seed.sh --execute` again (without it, the script only checks).
+                See docs/runbooks/workbricks-cell.md, "The seed and the store".
+
+  - interval: 1m
+    name: a seed the store deletes within its first runs is silent
+    input_series:
+      - series: 'kube_secret_info{namespace="workbricks-release", secret="workbricks-release-forge-seed"}'
+        values: "_x4 1x12 _x60"
+    alert_rule_test:
+      - eval_time: 75m
+        alertname: WorkbricksReleaseForgeSeedStale
+        exp_alerts: []

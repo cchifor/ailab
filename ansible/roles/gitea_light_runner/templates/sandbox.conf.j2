@@ -1,0 +1,47 @@
+# ---- The sandbox of light slot {{ n }}. The slot unit and its probe unit include this same block. ----
+User=gitea-light-{{ n }}
+Group=gitea-light-{{ n }}
+SupplementaryGroups=
+Slice=gitea-light.slice
+MemoryMax={{ gitea_light_slot_memory_max }}
+UMask=0077
+Environment=HOME=/var/lib/gitea-light/{{ n }}/run/home
+Environment=XDG_CACHE_HOME=/var/lib/gitea-light/{{ n }}/run/home/.cache
+# Everything the job writes lives in a new tmpfs at every start and is gone at every stop: the work tree, HOME
+# and act's action and tool caches, and /tmp, /var/tmp and /dev/shm, each with a size. Nothing a job writes
+# reaches the VM's disk. (PrivateTmp would put /tmp on the root disk, and PrivateDevices would bind-mount the
+# host's /dev/shm.) The slot's MemoryMax caps what all of them hold together.
+TemporaryFileSystem=/var/lib/gitea-light/{{ n }}/run:size={{ gitea_light_tmpfs_size }},mode=0700,uid={{ gitea_light_uid_base + n }},gid={{ gitea_light_uid_base + n }}
+TemporaryFileSystem=/tmp:size={{ gitea_light_tmp_size }},mode=1777
+TemporaryFileSystem=/var/tmp:size={{ gitea_light_var_tmp_size }},mode=1777
+TemporaryFileSystem=/dev/shm:size={{ gitea_light_shm_size }},mode=1777
+ProtectSystem=strict
+# /home, /root and /run/user: inaccessible and empty. Not `tmpfs`: on ci-runner-2's systemd (255.4-1ubuntu8.19)
+# that mounts a writable 1777 tmpfs on all three, not the read-only one systemd documents, and the probe refused
+# it (2027-01-01). The probe checks that none of the three can be written.
+ProtectHome=yes
+# No docker: no group, no daemon (masked), and none of its paths. No system bus, snapd or other world-connectable
+# host sockets, no registration token, and none of the heavy instance's state.
+InaccessiblePaths=-/run/docker.sock -/var/run/docker.sock -/run/docker -/run/containerd -/var/lib/docker -/var/lib/containerd -/etc/docker
+InaccessiblePaths=-/run/dbus -/run/snapd.socket -/run/snapd-snap.socket -/run/uuidd -/run/systemd/resolve/io.systemd.Resolve -/run/systemd/userdb
+InaccessiblePaths=/etc/gitea-light/registration -/var/lib/gitea-runner-cache -/var/lib/gitea-runner-cleanup -/var/lib/gitea-runner-reclaim -/var/lib/gitea-runner-fstrim
+PrivateDevices=yes
+PrivateIPC=yes
+# Other users' processes are not in this /proc: the root prepare step and the other slots are invisible.
+# ProcSubset stays at "all" because node reads /proc/cpuinfo.
+ProtectProc=invisible
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictRealtime=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

@@ -1,6 +1,6 @@
 # THE GUARDS THAT LOOK AT LIVE PARTS OF THE ESTATE (relay#1051). Those of guards.yaml hold the namespaces of the Relay agent
-# VM applier. Those trust Flux and External Secrets, so these rules hold who runs, writes or asks as one of the two. Runbook:
-# docs/runbooks/relay-agent-applier.md, "The guards".
+# VM applier and the VM agent's. Those trust Flux and External Secrets, so these rules hold who runs, writes or asks as one of the
+# two. Runbook: docs/runbooks/relay-agent-applier.md, "The guards".
 #
 #   accounts   nothing but Flux and External Secrets themselves runs with their service accounts, or holds a token of one.
 #   identities no service account takes a token of those accounts, or starts a program in one of their pods, and no unit or release
@@ -231,6 +231,7 @@ spec:
             - relay-agent-release
             - relay-agent-gate
             - relay-agent-bootstrap
+            - relay-vm-agent
     resourceRules:
       # A ClusterSecretStore has a rule of its own (guards.yaml, `stores`).
       - apiGroups: [external-secrets.io]
@@ -251,9 +252,9 @@ spec:
     - expression: >-
         variables.same || !(variables.text.contains('openbao-breakglass-token') || (variables.text.contains('relay-') &&
         ['relay-agent-iac', 'relay-agent-sdn', 'relay-agent-vm', 'relay-agent-release', 'relay-agent-gate',
-          'relay-agent-bootstrap'].exists(n,
+          'relay-agent-bootstrap', 'relay-vm-agent'].exists(n,
           variables.text.contains(n))))
-      message: "This names a secret, a path in OpenBao or a namespace of the Relay agent applier, or OpenBao's breakglass token."
+      message: "This names a secret, a path in OpenBao or a namespace of the Relay agent applier or of the VM agent, or OpenBao's breakglass token."
     - expression: >-
         variables.same || !(request.namespace in ['external-secrets', 'flux-system'] && variables.text.contains('serviceaccount'))
       message: "No credential store logs in with a service account of Flux or of External Secrets."

@@ -1,0 +1,176 @@
+#!/usr/bin/python3
+# {{ ansible_managed }}
+# gitea-light-probe N: the acceptance probe of light slot N, run by gitea-light-probe-N.service with the slot's
+# own uid and sandbox. Every reach the design refuses must be refused, and what a job needs must work. Each
+# "must fail" target is a real listener or a real file (the play checks from the host, before the probes,
+# that each refused target listens), so a refusal proves the rule and not an empty port.
+# Exit 0 only when every check holds. It prints one line per check and never prints a file's content.
+import errno, os, socket, ssl, stat, sys
+
+n = int(sys.argv[1])
+uid = os.getuid()
+base = f"/var/lib/gitea-light/{n}/run"
+results = []
+
+
+def check(name, ok, detail=""):
+    results.append(ok)
+    print(("PASS " if ok else "FAIL ") + name + (f" ({detail})" if detail else ""), flush=True)
+
+
+def refused(fn):
+    """A file operation that must fail: any OSError is a refusal."""
+    try:
+        fn()
+    except OSError as e:
+        return True, errno.errorcode.get(e.errno, str(e.errno))
+    return False, "it worked"
+
+
+# What the egress table's reject (and the kernel, for a dropped datagram) gives a socket. A timeout or an
+# unreachable host is not a refusal by the table, so it fails the check.
+NET_REFUSALS = {errno.ECONNREFUSED, errno.EPERM, errno.EACCES}
+
+
+def refused_net(fn):
+    try:
+        fn()
+    except socket.timeout:
+        return False, "timed out (not a refusal)"
+    except OSError as e:
+        return e.errno in NET_REFUSALS, errno.errorcode.get(e.errno, str(e.errno))
+    return False, "it worked"
+
+
+def unreachable(path):
+    """InaccessiblePaths= mounts an inaccessible node over a path that exists, so the path stays visible: what
+    must fail is opening it (listing a directory, reading a file, connecting to a socket)."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return True, "not there"
+    except OSError as e:
+        return True, errno.errorcode.get(e.errno, str(e.errno))
+    if stat.S_ISSOCK(st.st_mode):
+        def go():
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(4)
+                s.connect(path)
+    elif stat.S_ISDIR(st.st_mode):
+        def go():
+            os.listdir(path)
+    else:
+        def go():
+            with open(path, "rb") as f:
+                f.read(1)
+    return refused(go)
+
+
+def works(fn):
+    try:
+        fn()
+    except OSError as e:
+        return False, errno.errorcode.get(e.errno, str(e.errno))
+    return True, ""
+
+
+def tcp(host, port, timeout=4):
+    def go():
+        with socket.create_connection((host, port), timeout=timeout):
+            pass
+    return go
+
+
+# ---- identity ----
+check("runs as the slot's uid", uid == {{ gitea_light_uid_base }} + n, str(uid))
+check("no supplementary group", set(os.getgroups()) <= {os.getgid()}, str(os.getgroups()))
+with open("/proc/self/status") as f:
+    cap_eff = [l.split()[1] for l in f if l.startswith("CapEff:")][0]
+check("no effective capability", int(cap_eff, 16) == 0, cap_eff)
+with open("/proc/sys/kernel/yama/ptrace_scope") as f:
+    check("ptrace restricted to descendants or stricter", int(f.read()) >= 1)
+
+# ---- processes: other users' are not in this /proc ----
+def foreign_processes(uid):
+    """The pids in /proc that belong to another user. A pid that ends between the listing and the stat (this
+    slot's own jobs run beside the probe on a later converge) is skipped; any other error fails the probe."""
+    foreign = []
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        try:
+            owner = os.stat(f"/proc/{p}").st_uid
+        except FileNotFoundError:
+            continue
+        if owner != uid:
+            foreign.append(p)
+    return foreign
+
+
+foreign = foreign_processes(uid)
+check("no other user's process is visible", not foreign, f"{len(foreign)} visible")
+
+# ---- files ----
+for path in ("/run/docker.sock", "/var/run/docker.sock", "/var/lib/docker", "/var/lib/containerd", "/etc/docker",
+             "/run/dbus/system_bus_socket", "/run/systemd/resolve/io.systemd.Resolve", "/home/runner"):
+    ok, why = unreachable(path)
+    check(f"{path} cannot be opened", ok, why)
+for path in ["/etc/gitea-light/registration", "/var/lib/gitea-runner-cache"] + [
+        f"/var/lib/gitea-light/{m}" for m in range(1, {{ gitea_light_slots | int }} + 1) if m != n]:
+    ok, why = refused(lambda p=path: os.listdir(p) if os.path.isdir(p) else open(p).read(1))
+    check(f"{path} cannot be read", ok, why)
+check("the slot's own config is readable", os.access(f"/etc/gitea-light/slot-{n}.yaml", os.R_OK))
+for path in ("/etc", "/usr/local", "/opt", "/var/lib", f"/var/lib/gitea-light/{n}", "/home", "/root", "/run/user"):
+    ok, why = refused(lambda p=path: open(os.path.join(p, ".gitea-light-probe"), "w").close())
+    check(f"{path} cannot be written", ok, why)
+runner_file = f"/var/lib/gitea-light/{n}/.runner"
+if os.path.exists(runner_file):
+    ok, why = refused(lambda: open(runner_file, "a").close())
+    check("the slot's .runner cannot be written", ok, why)
+for path in (base, "/tmp", "/var/tmp", "/dev/shm"):
+    def write(p=path):
+        with open(os.path.join(p, "probe.bin"), "wb") as f:
+            f.write(b"\0" * (100 << 20 if p == base else 1 << 20))
+        os.unlink(os.path.join(p, "probe.bin"))
+    ok, why = works(write)
+    check(f"{path} can be written", ok, why)
+check("/dev/shm holds nothing from elsewhere", not os.listdir("/dev/shm"))
+
+# ---- network: refused ----
+lan = "{{ ansible_default_ipv4.address }}"
+for host, port, what in (("127.0.0.1", 9100, "node-exporter on loopback"), (lan, 9100, "node-exporter on the LAN address"),
+                         ("127.0.0.1", 22, "ssh on loopback"), (lan, 22, "ssh on the LAN address"),
+                         ("{{ gitea_light_probe_peer }}", {{ gitea_light_cache_port }}, "another runner's cache server")):
+    ok, why = refused_net(tcp(host, port))
+    check(f"{what} ({host}:{port}) is refused", ok, why)
+
+
+def broadcast():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.sendto(b"probe", ("{{ ansible_default_ipv4.broadcast }}", 9))
+
+
+ok, why = refused_net(broadcast)
+check("a LAN broadcast is refused", ok, why)
+
+# ---- network: works ----
+def loopback_pair():
+    with socket.socket() as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        with socket.create_connection(srv.getsockname(), timeout=4):
+            pass
+
+
+for name, fn in (("a job's own server on loopback", loopback_pair),
+                 ("the forge name resolves", lambda: socket.getaddrinfo("git.chifor.me", 443)),
+                 ("a public name resolves through the stub", lambda: socket.getaddrinfo("pypi.org", 443)),
+                 ("TLS to the forge", lambda: ssl.create_default_context().wrap_socket(
+                     socket.create_connection(("git.chifor.me", 443), timeout=8), server_hostname="git.chifor.me").close()),
+                 ("the internet (pypi.org:443)", tcp("pypi.org", 443, 8))):
+    ok, why = works(fn)
+    check(name, ok, why)
+
+print(f"{results.count(True)} of {len(results)} checks hold", flush=True)
+sys.exit(0 if all(results) else 1)

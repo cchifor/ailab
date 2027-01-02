@@ -422,6 +422,20 @@ data:
         alerts:
           - type: ntfy
             description: Loki is down - log ingestion and log-based investigation are unavailable
+      # The gateway for the reviewer machines' journals. A push without a credential has to get 401, so the probe is red
+      # both when the gateway is down and when it stops asking.
+      # insecure: the certificate is from the LAN CA (log-store-check verifies it).
+      - name: Loki push gateway
+        group: Observability
+        url: https://loki-push-gateway.loki-push.svc.cluster.local:8443/loki/api/v1/push
+        method: POST
+        interval: 60s
+        client:
+          insecure: true
+        conditions: ["[STATUS] == 401"]
+        alerts:
+          - type: ntfy
+            description: The Loki push gateway is down or does not ask for a credential - reviewer logs are not arriving (docs/runbooks/log-store.md)
       # --- Infrastructure ---
       # Public DNS and Cloudflare. GatusEndpointDown (prometheusrule.yaml) pages after 5m,
       # including planned windows. A native ntfy alert here would duplicate that notification.
@@ -459,6 +473,15 @@ data:
         conditions:
           - "[STATUS] == 200"
           - "[BODY].issuer == https://id.chifor.me/realms/llm-router"
+      - name: Keycloak (id.chifor.me) nibe realm discovery
+        group: Infrastructure
+        # The NIBE heat-pump app's sign-in (apps/keycloak/realm-nibe.json). The app reads this discovery at sign-in;
+        # an outage here blocks new sign-ins to nibe.chifor.me only.
+        url: https://id.chifor.me/realms/nibe/.well-known/openid-configuration
+        interval: 60s
+        conditions:
+          - "[STATUS] == 200"
+          - "[BODY].issuer == https://id.chifor.me/realms/nibe"
       - name: Registry (Zot)
         group: Infrastructure
         url: https://registry.chifor.me/v2/   # anon-readable OCI API; on the LXC (.36), public LE cert

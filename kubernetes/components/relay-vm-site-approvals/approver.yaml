@@ -1,0 +1,96 @@
+# WHO APPROVES A VM SITE BY MERGING, without publishing it: this repository is mirrored in public, and an entry must name the
+# person as the hub's sign-in service does (`<issuer>|<subject>`). So approvals.json has the words {{.approver_subject}} there,
+# and External Secrets puts the subject in, from the encrypted Secret of approver.sops.yaml beside this file:
+#
+#   approvals.json (Git) -> ConfigMap relay-vm-site-approvals -> this ExternalSecret -> Secret relay-vm-site-approvals -> hub
+#
+# THE OWNER SUPPLIES THE SUBJECT, ONCE: `scripts/relay_agent_pairing.py approver` encrypts it and lists the two files in
+# kustomization.yaml. They come together: the hub's Flux unit waits for its objects, and an ExternalSecret without its Secret
+# is never Ready.
+#
+# The account below may read that one Secret and nothing else. Relay's installer may write no Secret in the hub's namespace.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relay-vm-site-approver-eso
+  namespace: relay
+  labels:
+    app.kubernetes.io/part-of: relay
+    app.kubernetes.io/component: credential
+automountServiceAccountToken: false # ESO mints its own token; nothing else may use this SA
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-vm-site-approver-eso
+  namespace: relay
+  labels:
+    app.kubernetes.io/part-of: relay
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [relay-vm-site-approver]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-vm-site-approver-eso
+  namespace: relay
+  labels:
+    app.kubernetes.io/part-of: relay
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-vm-site-approver-eso
+subjects:
+  - kind: ServiceAccount
+    name: relay-vm-site-approver-eso
+    namespace: relay
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: relay-vm-site-approver
+  namespace: relay
+  labels:
+    app.kubernetes.io/part-of: relay
+spec:
+  provider:
+    kubernetes:
+      remoteNamespace: relay
+      server:
+        url: https://kubernetes.default.svc
+        caProvider: { type: ConfigMap, name: kube-root-ca.crt, key: ca.crt }
+      auth:
+        serviceAccount: { name: relay-vm-site-approver-eso }
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: relay-vm-site-approvals
+  namespace: relay
+  labels:
+    app.kubernetes.io/part-of: relay
+spec:
+  refreshInterval: 1m # a merged approval reaches the hub without a restart; the installer asks again meanwhile
+  secretStoreRef: { name: relay-vm-site-approver, kind: SecretStore }
+  target:
+    name: relay-vm-site-approvals
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      mergePolicy: Replace
+      metadata:
+        labels:
+          app.kubernetes.io/part-of: relay
+          velero.io/exclude-from-backup: "true"
+      templateFrom:
+        - target: Data
+          configMap:
+            name: relay-vm-site-approvals
+            items:
+              - { key: approvals.json, templateAs: Values }
+  data:
+    - secretKey: approver_subject
+      remoteRef: { key: relay-vm-site-approver, property: approver_subject }

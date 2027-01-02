@@ -49,6 +49,126 @@
   when: journal_ship_enabled
   notify: Restart alloy
 
+# Its own block and marker: roles/openbao_agent manages the vault's name in the same file.
+- name: Pin the log gateway's name to the node addresses (now, and in the cloud-init template for the next boot)
+  ansible.builtin.blockinfile:
+    path: "{{ item.path }}"
+    marker: "# {mark} ANSIBLE MANAGED - loki-push"
+    block: "{{ journal_ship_loki_hosts_entries | join('\n') }}"
+    create: "{{ item.create }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { path: /etc/hosts, create: true }
+    - { path: /etc/cloud/templates/hosts.debian.tmpl, create: false }
+  when: journal_ship_enabled
+
+# /run is empty after a boot, and the vault agent must not be the one to create this directory: it would be closed to
+# the alloy user. tmpfiles.d runs before both services.
+- name: Declare the directory of the log password
+  ansible.builtin.copy:
+    dest: /etc/tmpfiles.d/journal-ship.conf
+    content: "d {{ journal_ship_loki_password_file | dirname }} 0750 root alloy -\n"
+    owner: root
+    group: root
+    mode: "0644"
+  when: journal_ship_enabled
+
+- name: Create the directory of the log password
+  ansible.builtin.file:
+    path: "{{ journal_ship_loki_password_file | dirname }}"
+    state: directory
+    owner: root
+    group: alloy
+    mode: "0750"
+  when: journal_ship_enabled
+
+# A host that sends to another address is moved to the gateway only when the gateway is there: 401 to a push without a
+# credential, under a certificate the host trusts. It also needs its password: the vault has to give it to this host, and
+# the file the vault agent renders from it has to be there for alloy already. The agent is configured later in the play
+# (role pr_reviewer, tag openbao, on a host with pr_reviewer_packaged_secrets_from_openbao), so the converge that first
+# renders the file leaves the shipper as it is, and the next one moves it. With any other answer, or none, the shipper
+# keeps the configuration it has, the converge says so and goes on: the reviewer's role does not wait for a log gateway or
+# its password, and the next converge asks again. A host that has the address already is not asked; nor is a new host,
+# which has no configuration to keep and gets the CA only later in the play.
+- name: Read the address this host sends to now
+  ansible.builtin.command: "grep -F /loki/api/v1/push /etc/alloy/config.alloy"
+  register: journal_ship_now
+  changed_when: false
+  failed_when: journal_ship_now.rc not in [0, 1, 2]
+  check_mode: false
+  when: journal_ship_enabled
+
+- name: Ask the gateway before the first switch to it
+  ansible.builtin.uri:
+    url: "{{ journal_ship_loki_url }}"
+    method: POST
+    ca_path: "{{ journal_ship_loki_ca_file }}"
+    status_code: 401
+    timeout: 10
+  register: journal_ship_gateway
+  until: journal_ship_gateway is succeeded
+  retries: 3
+  delay: 5
+  ignore_errors: true
+  when:
+    - journal_ship_enabled
+    - journal_ship_now.rc == 0
+    - journal_ship_loki_url not in journal_ship_now.stdout
+
+- name: Ask the vault for the log password before the first switch
+  ansible.builtin.script: "{{ role_path }}/../openbao_agent/files/can-read-field.sh {{ journal_ship_loki_password_document | quote }} password"
+  environment:
+    BAO_ADDR: "{{ openbao_agent_addr }}"
+  register: journal_ship_password
+  changed_when: false
+  check_mode: false
+  ignore_errors: true
+  when:
+    - journal_ship_enabled
+    - journal_ship_now.rc == 0
+    - journal_ship_loki_url not in journal_ship_now.stdout
+    - journal_ship_gateway is not failed
+
+- name: Look for the log password file before the first switch
+  ansible.builtin.command:
+    argv: [runuser, -u, alloy, --, sh, -c, 'test -r "$1" && test -s "$1"', sh, "{{ journal_ship_loki_password_file }}"]
+  register: journal_ship_password_file
+  changed_when: false
+  failed_when: journal_ship_password_file.rc != 0
+  check_mode: false
+  ignore_errors: true
+  when:
+    - journal_ship_enabled
+    - journal_ship_now.rc == 0
+    - journal_ship_loki_url not in journal_ship_now.stdout
+    - journal_ship_gateway is not failed
+    - journal_ship_password is not failed
+
+# scripts/fleet-converge-daily.sh keeps the first item in its log by the words "the log shipper is left as it is". Ansible
+# folds a longer text, so the item is short.
+- name: Say that the shipper was not moved
+  vars:
+    journal_ship_why: >-
+      {{ 'no gateway' if journal_ship_gateway is failed else 'no password' if journal_ship_password is failed
+         else 'no password file' }}
+  ansible.builtin.debug:
+    msg:
+      - "{{ inventory_hostname }}: the log shipper is left as it is ({{ journal_ship_why }})"
+      - >-
+        {{ 'The log gateway did not answer 401 (' ~ (journal_ship_gateway.msg | default('no reason given')) ~ ')'
+             if journal_ship_gateway is failed else
+           'The vault did not give this host the field password of ' ~ journal_ship_loki_password_document ~ ' ('
+             ~ ((journal_ship_password.stderr | default('') | trim) or (journal_ship_password.msg | default('no reason given')))
+             ~ ')' if journal_ship_password is failed else
+           'Alloy cannot read ' ~ journal_ship_loki_password_file ~ ' yet. The vault agent renders it, later in the play'
+             ~ ' (role pr_reviewer, tag openbao)' }}.
+        Run -t logs,openbao again when that is repaired (docs/runbooks/log-store.md, "The gateway").
+  when:
+    - journal_ship_enabled
+    - journal_ship_gateway is failed or journal_ship_password is failed or journal_ship_password_file is failed
+
 - name: Render the Alloy river config
   ansible.builtin.template:
     src: config.alloy.j2
@@ -57,7 +177,11 @@
     group: alloy
     mode: "0640"
     validate: "alloy fmt %s"
-  when: journal_ship_enabled
+  when:
+    - journal_ship_enabled
+    - journal_ship_gateway is not failed
+    - journal_ship_password is not failed
+    - journal_ship_password_file is not failed
   notify: Restart alloy
 
 # The package's default is --server.http.listen-addr=127.0.0.1:12345, i.e. unscrapeable.

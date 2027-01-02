@@ -19,11 +19,22 @@ journal_ship_package: alloy
 journal_ship_service: alloy
 journal_ship_apt_key_url: https://apt.grafana.com/gpg.key
 journal_ship_apt_repo_uri: https://apt.grafana.com
-# Where to push. The LAN NodePort in front of Loki (monitoring/loki-lan.yaml) — Loki itself is a
-# ClusterIP and these hosts are outside the cluster. Any control-plane node IP works; a node's own
-# address is chosen over the API VIP because the VIP serves nothing on 30310. cp2's Infra address
-# since the zone move: cp1's Home address, 192.168.0.41, goes dark when cp1 leaves Home (S4).
-journal_ship_loki_url: "http://192.168.2.42:30310/loki/api/v1/push"
+# Where to push: the gateway in front of Loki (infrastructure/loki-push-gateway), which asks for a name and a
+# password. TLS from the estate's own CA, so the name in the URL has to be one the certificate carries; /etc/hosts
+# pins it to the three nodes (their Infra addresses since the zone move), and Alloy tries them in turn.
+journal_ship_loki_url: "https://loki.lan.chifor.me:30311/loki/api/v1/push"
+journal_ship_loki_hosts_entries:
+  - "192.168.2.41 loki.lan.chifor.me"
+  - "192.168.2.42 loki.lan.chifor.me"
+  - "192.168.2.43 loki.lan.chifor.me"
+# Installed by roles/openbao_agent, which every host that has a password from the vault runs.
+journal_ship_loki_ca_file: /usr/local/share/ca-certificates/ailab-root-ca.crt
+# The user name is inventory_hostname, and the gateway writes it as the `host` label. The password comes from OpenBao
+# af/loki-push/<inventory_hostname>, and this role never sees it: the host's vault agent renders the file
+# (pr_reviewer_extra_secret_files in group_vars/reviewers.yml). Alloy reads it at every request, so a new password
+# needs no restart. In /run, so it is never on the disk.
+journal_ship_loki_password_file: /run/journal-ship/loki-password
+journal_ship_loki_password_document: "af/data/loki-push/{{ inventory_hostname }}"
 # Static labels applied to every stream. Kept SMALL on purpose: Loki indexes labels, and one
 # high-cardinality label (a PR number, a job id) would cost far more than it is worth. The PR
 # and the reason live in the log LINE, which `|=` filters at query time.

@@ -1,0 +1,63 @@
+# What the check may do in the cluster: read the policies that decide who reaches the Loki pod, read that one pod's
+# labels, and write one time into one ConfigMap (attestation.yaml). What it reads of the gateway is in
+# ../loki-push-gateway/rbac.yaml. No Secret, no exec, no other write.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: log-store-check
+  namespace: log-store-check
+---
+# The check says whether the reviewed policy is the only one with a rule for the Loki pod, so it lists these kinds.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: log-store-check
+  namespace: monitoring
+rules:
+  - apiGroups: ["cilium.io"]
+    resources: ["ciliumnetworkpolicies"]
+    verbs: ["list"]
+  - apiGroups: ["cilium.io"]
+    resources: ["ciliumnetworkpolicies"]
+    resourceNames: ["loki"]
+    verbs: ["get"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    resourceNames: ["loki-0"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: log-store-check
+  namespace: monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: log-store-check
+subjects:
+  - { kind: ServiceAccount, name: log-store-check, namespace: log-store-check }
+---
+# The cluster-wide kind has no namespace to be bound in, hence a ClusterRole; read-only, this one kind.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: log-store-check
+rules:
+  - apiGroups: ["cilium.io"]
+    resources: ["ciliumclusterwidenetworkpolicies"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: log-store-check
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: log-store-check
+subjects:
+  - { kind: ServiceAccount, name: log-store-check, namespace: log-store-check }

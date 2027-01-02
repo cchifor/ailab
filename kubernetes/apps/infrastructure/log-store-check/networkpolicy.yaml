@@ -1,0 +1,63 @@
+# Default-deny both directions, then what check.py opens (the ci-rerun-watchdog shape).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: log-store-check-default-deny
+  namespace: log-store-check
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: log-store-check-allow
+  namespace: log-store-check
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: log-store-check } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Prometheus, for the ServiceMonitor. Both selectors in ONE `from` item (AND).
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } }
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+              app.kubernetes.io/instance: kube-prometheus-stack-prometheus
+      ports: [{ port: 8129, protocol: TCP }]
+  egress:
+    # Loki, on BOTH ports and with no limit on the method. This pod's own policy must not be what stops its push
+    # or its gRPC connection: the check is about the store's policy (monitoring/loki-networkpolicy.yaml).
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } }
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: loki
+              app.kubernetes.io/instance: loki
+      ports: [{ port: 3100, protocol: TCP }, { port: 9095, protocol: TCP }]
+    # The gateway, which the check tries without a credential and with a wrong one.
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: loki-push } }
+          podSelector: { matchLabels: { app.kubernetes.io/name: loki-push-gateway } }
+      ports: [{ port: 8443, protocol: TCP }]
+    # CoreDNS specifically, not every pod in kube-system.
+    - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } },
+             podSelector: { matchLabels: { k8s-app: kube-dns } } }]
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+---
+# The API server: a networking.k8s.io ipBlock never matches it under Cilium (ci-rerun-watchdog/api-egress-cilium.yaml).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: log-store-check-api-egress
+  namespace: log-store-check
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: log-store-check
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+            - { port: "6443", protocol: TCP }

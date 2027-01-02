@@ -1,0 +1,129 @@
+# `promtool test rules` fixtures for log-store-check-rules.yaml (run by scripts/rules-lint.sh). promtool's clock
+# starts at 0, so `time()` at eval_time 40m is 2400.
+rule_files:
+  - log-store-check-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    name: good rounds, the interim rule still there - nothing fires
+    input_series:
+      - series: 'log_store_check_last_success_timestamp_seconds{job="log-store-check"}'
+        values: "0+60x60"
+      - series: 'log_store_check_foreign_write_accepted{job="log-store-check"}'
+        values: "0x60"
+      - series: 'log_store_check_outside_writers{job="log-store-check"}'
+        values: "1x60"
+      - series: 'hubble_drop_total{reason="POLICY_DENIED", protocol="TCP", source="log-store-check/log-store-check-abc", destination="monitoring/loki-0"}'
+        values: "0+1x60"
+      - series: 'hubble_drop_total{reason="DROP_REASON_UNKNOWN", protocol="HTTP", source="log-store-check/log-store-check-abc", destination="monitoring/loki-0"}'
+        values: "0+1x60"
+      - series: 'hubble_drop_total{reason="DROP_REASON_UNKNOWN", protocol="HTTP", source="x/y", destination="edge/edge-proxy-1"}'
+        values: "0+1x60"
+      - series: 'hubble_drop_total{reason="POLICY_DENIED", protocol="TCP", source="x/y", destination="edge/edge-proxy-1"}'
+        values: "0+1x60"
+      - series: 'hubble_drop_total{reason="POLICY_DENIED", protocol="ICMPv4", source="", destination="monitoring/loki-0"}'
+        values: "0+1x60"
+    alert_rule_test:
+      - { eval_time: 50m, alertname: LogStoreForeignWriteAccepted, exp_alerts: [] }
+      - { eval_time: 50m, alertname: LogStoreCheckStale, exp_alerts: [] }
+      - { eval_time: 50m, alertname: LogStoreCheckMissing, exp_alerts: [] }
+      - { eval_time: 50m, alertname: LogStoreCallerDropped, exp_alerts: [] }
+
+  - interval: 1m
+    name: one accepted push fires at once and clears when the next round is refused
+    input_series:
+      - series: 'log_store_check_foreign_write_accepted{job="log-store-check"}'
+        values: "0x4 1x4 0x10"
+    alert_rule_test:
+      - { eval_time: 4m, alertname: LogStoreForeignWriteAccepted, exp_alerts: [] }
+      - eval_time: 6m
+        alertname: LogStoreForeignWriteAccepted
+        exp_alerts:
+          - exp_labels: { severity: critical, job: log-store-check }
+            exp_annotations:
+              summary: "The log store accepted a test line that had to be refused"
+              description: >-
+                A test line of log-store-check was taken. log_store_check_step_ok says where: foreign_write is Loki
+                itself (the policy monitoring/loki-networkpolicy.yaml is missing, changed or not enforced), outside_door
+                is the gateway for the reviewer machines' journals (loki-push-gateway). The attestation is no longer
+                renewed and runs out within 30 minutes; failure records then say that they are incomplete.
+                docs/runbooks/log-store.md, "The check fails".
+      - { eval_time: 12m, alertname: LogStoreForeignWriteAccepted, exp_alerts: [] }
+
+  - interval: 1m
+    name: the last good round at t=0 is stale after 30m and the 5m wait
+    input_series:
+      - series: 'log_store_check_last_success_timestamp_seconds{job="log-store-check"}'
+        values: "0x60"
+    alert_rule_test:
+      - { eval_time: 30m, alertname: LogStoreCheckStale, exp_alerts: [] }
+      - eval_time: 40m
+        alertname: LogStoreCheckStale
+        exp_alerts:
+          - exp_labels: { severity: warning, job: log-store-check }
+            exp_annotations:
+              summary: "log-store-check has not completed a good round for 30 minutes"
+              description: >-
+                No round of log-store-check has passed every step for 30 minutes, so the attestation of the log store
+                has run out. log_store_check_step_ok says which step fails;
+                `kubectl --context admin@ai -n log-store-check logs deploy/log-store-check` says why.
+                docs/runbooks/log-store.md, "The check fails".
+      - { eval_time: 40m, alertname: LogStoreCheckMissing, exp_alerts: [] }
+
+  - interval: 1m
+    name: rounds run but none has passed since the pod started - the series is absent
+    input_series:
+      - series: 'log_store_check_step_ok{job="log-store-check", step="policy"}'
+        values: "0x60"
+    alert_rule_test:
+      - { eval_time: 20m, alertname: LogStoreCheckMissing, exp_alerts: [] }
+      - eval_time: 35m
+        alertname: LogStoreCheckMissing
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "log-store-check has reported no good round for 30 minutes"
+              description: >-
+                log_store_check_last_success_timestamp_seconds is absent: the pod is not running, Prometheus cannot
+                scrape it, or no round has passed since it started. `kubectl --context admin@ai -n log-store-check get
+                pods`, then its log. docs/runbooks/log-store.md, "The check fails".
+
+  - interval: 1m
+    name: a caller without a rule is reported from its first drop and clears after 10m
+    input_series:
+      - series: 'hubble_drop_total{reason="POLICY_DENIED", protocol="TCP", source="somewhere/reader-1", destination="monitoring/loki-0"}'
+        values: "_x5 1+0x25"
+    alert_rule_test:
+      - { eval_time: 4m, alertname: LogStoreCallerDropped, exp_alerts: [] }
+      - eval_time: 6m
+        alertname: LogStoreCallerDropped
+        exp_alerts:
+          - exp_labels: { severity: warning, source: somewhere/reader-1 }
+            exp_annotations:
+              summary: "somewhere/reader-1: traffic to the log store is dropped by network policy"
+              description: >-
+                This caller has no rule in monitoring/loki-networkpolicy.yaml, or none for the request it made, so its
+                calls to Loki are refused. If it has to read logs, add a rule for the paths it needs and update the
+                reviewed copy (docs/runbooks/log-store.md, "Add a reader").
+      - { eval_time: 20m, alertname: LogStoreCallerDropped, exp_alerts: [] }
+
+  - interval: 1m
+    name: a reader with a rule whose request the rule does not admit gets the proxy's 403 and is reported
+    input_series:
+      - series: 'hubble_drop_total{reason="DROP_REASON_UNKNOWN", protocol="HTTP", source="monitoring/grafana-abc", destination="monitoring/loki-0"}'
+        values: "_x5 1+1x5 6+0x20"
+    alert_rule_test:
+      - { eval_time: 4m, alertname: LogStoreCallerDropped, exp_alerts: [] }
+      - eval_time: 6m
+        alertname: LogStoreCallerDropped
+        exp_alerts:
+          - exp_labels: { severity: warning, source: monitoring/grafana-abc }
+            exp_annotations:
+              summary: "monitoring/grafana-abc: traffic to the log store is dropped by network policy"
+              description: >-
+                This caller has no rule in monitoring/loki-networkpolicy.yaml, or none for the request it made, so its
+                calls to Loki are refused. If it has to read logs, add a rule for the paths it needs and update the
+                reviewed copy (docs/runbooks/log-store.md, "Add a reader").
+      - { eval_time: 20m, alertname: LogStoreCallerDropped, exp_alerts: [] }

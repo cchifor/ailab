@@ -12,7 +12,11 @@ metadata:
   name: platform
   namespace: flux-system
 spec:
-  interval: 10m
+  # How long a platform deploy (a commit to its deploy/, such as a fleet or web pin) waits before Flux sees it:
+  # 1m, as flux-system's own source. It was 10m, so 5 min on average and 10 at worst (2027-01-01). A poll that
+  # finds no new commit builds no artifact and starts no Kustomization; the 17 Kustomizations on this source
+  # unpack the artifact (0.6 MB, see `ignore` below) on their own 10m interval and once per new commit, as before.
+  interval: 1m
   ref:
     branch: main
   secretRef:

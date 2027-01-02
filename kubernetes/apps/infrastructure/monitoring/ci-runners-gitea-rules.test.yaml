@@ -50,6 +50,44 @@ tests:
         exp_alerts: []
 
   - interval: 1m
+    name: light-pool registrations count as their VM; a VM whose every slot row is offline is offline
+    input_series:
+      - series: 'up{job="ci-runner-node", instance="192.168.3.15:9100", nodename="ci-runner-2"}'
+        values: 1+0x40
+      - series: 'up{job="ci-runner-node", instance="192.168.3.18:9100", nodename="ci-runner-5"}'
+        values: 1+0x40
+      # ci-runner-2: slot 1 online, and slot 2's row from a stop while idle, offline.
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-2-light-1-20270101120000", runner_id="300"}'
+        values: 1+0x40
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-2-light-2-20270101110000", runner_id="301"}'
+        values: 0+0x40
+      # ci-runner-5 here stands for a light VM whose only row is offline: its slots do not poll.
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-5-light-1-20270101100000", runner_id="302"}'
+        values: 0+0x40
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x40
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CIRunnerOfflineInGitea
+        exp_alerts:
+          - exp_labels:
+              job: ci-runner-node
+              instance: 192.168.3.18:9100
+              nodename: ci-runner-5
+              severity: warning
+            exp_annotations:
+              summary: CI runner ci-runner-5 is up but offline in Gitea
+              description: 'The VM ci-runner-5 (192.168.3.18:9100) answers on :9100, but Gitea has not heard from its act_runner for over 15 minutes, so it takes no job. Check `systemctl status gitea-act-runner` and `journalctl -u gitea-act-runner -n 50` on the VM; docs/runbooks/ci-runners.md.'
+      - eval_time: 40m
+        alertname: CIRunnerNotRegisteredInGitea
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: CIRunnerUnmonitored
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: CIRunnerDuplicateRegistration
+        exp_alerts: []
+  - interval: 1m
     name: a watchdog pod roll does not reset a pending clock (review of #2800)
     input_series:
       - series: 'up{job="ci-runner-node", instance="192.168.0.14:9100", nodename="ci-runner-1"}'
@@ -238,37 +276,154 @@ tests:
               summary: CI runner ci-runner-10 has run one job for 5h 0m 0s
               description: 'A job on ci-runner-10 (id 17) has been in progress for longer than the 4h30m job timeout plus 15 minutes, so act_runner did not stop it and the runner takes no other work. Cancel the job in Gitea, then check `journalctl -u gitea-act-runner` on the VM.'
 
+  # Every runner below was first seen paused at t=0, so the default deadline is 4h (14400 s). ci-runner-9 has
+  # its real entry on the deliberate-pause list (review 2027-01-15), which promtool's clock never reaches.
   - interval: 1m
-    name: paused with eligible work and the VM up fires after 2h; a cloud runner paused for a planned OFF (VM down) does not
+    name: paused past the default deadline warns after 30m and is critical 4h later; a busy runner, a VM that is down and a recorded pause do not
     input_series:
       - series: 'ci_rerun_watchdog_runner_disabled{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-3", runner_id="13"}'
-        values: 1+0x150
-      - series: 'ci_rerun_watchdog_runner_eligible_queued_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-3", runner_id="13"}'
-        values: 1+0x150
+        values: 1+0x540
+      - series: 'ci_rerun_watchdog_runner_disabled_since_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-3", runner_id="13"}'
+        values: 0+0x540
+      - series: 'ci_rerun_watchdog_runner_running_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-3", runner_id="13"}'
+        values: 0+0x540
       - series: 'up{job="ci-runner-node", instance="192.168.0.16:9100", nodename="ci-runner-3"}'
-        values: 1+0x150
+        values: 1+0x540
+      # Paused and still running a job: a drain, left alone until the job ends.
+      - series: 'ci_rerun_watchdog_runner_disabled{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-5", runner_id="12"}'
+        values: 1+0x540
+      - series: 'ci_rerun_watchdog_runner_disabled_since_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-5", runner_id="12"}'
+        values: 0+0x540
+      - series: 'ci_rerun_watchdog_runner_running_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-5", runner_id="12"}'
+        values: 1+0x540
+      - series: 'up{job="ci-runner-node", instance="192.168.0.18:9100", nodename="ci-runner-5"}'
+        values: 1+0x540
+      # A cloud runner whose host is off.
       - series: 'ci_rerun_watchdog_runner_disabled{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-2", runner_id="23"}'
-        values: 1+0x150
-      - series: 'ci_rerun_watchdog_runner_eligible_queued_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-2", runner_id="23"}'
-        values: 1+0x150
+        values: 1+0x540
+      - series: 'ci_rerun_watchdog_runner_disabled_since_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-2", runner_id="23"}'
+        values: 0+0x540
+      - series: 'ci_rerun_watchdog_runner_running_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-2", runner_id="23"}'
+        values: 0+0x540
       - series: 'up{job="ci-runner-cloud", cloud_host="cloud1", instance="192.168.0.37:9100", nodename="cloud-ci-2"}'
-        values: 0+0x150
+        values: 0+0x540
+      # On the deliberate-pause list.
+      - series: 'ci_rerun_watchdog_runner_disabled{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-9", runner_id="16"}'
+        values: 1+0x540
+      - series: 'ci_rerun_watchdog_runner_disabled_since_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-9", runner_id="16"}'
+        values: 0+0x540
+      - series: 'ci_rerun_watchdog_runner_running_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-9", runner_id="16"}'
+        values: 0+0x540
+      - series: 'up{job="ci-runner-node", instance="192.168.3.31:9100", nodename="ci-runner-9"}'
+        values: 1+0x540
       - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
-        values: 0+60x150
+        values: 0+60x540
     alert_rule_test:
-      - eval_time: 100m
-        alertname: CIRunnerPausedWhileJobsQueued
+      - eval_time: 260m
+        alertname: CIRunnerPausedPastDeadline
         exp_alerts: []
-      - eval_time: 130m
-        alertname: CIRunnerPausedWhileJobsQueued
+      - eval_time: 275m
+        alertname: CIRunnerPausedPastDeadline
         exp_alerts:
           - exp_labels:
               runner: ci-runner-3
-              runner_id: '13'
+              deadline: default
               severity: warning
             exp_annotations:
-              summary: CI runner ci-runner-3 is paused in Gitea while jobs it can run wait
-              description: 'ci-runner-3 (id 13) is disabled in Gitea, its VM is up, and queued jobs it could take have waited through 2 hours of it. For a cloud-ci runner, check the cloud-power phase (`kubectl --context admin@ai -n cloud-power logs deploy/cloud-power`); otherwise resume it in Gitea (Site/Org settings, Actions, Runners) or quarantine it properly.'
+              summary: CI runner ci-runner-3 has been paused in Gitea 35m 0s past its resume deadline
+              description: 'ci-runner-3 is paused in Gitea, its VM is up, it runs no job, and its default resume deadline has passed (default: 4 hours after the pause began; recorded: the review date in ci_runner:pause_review_timestamp_seconds). Resume it in Gitea (Org settings, Actions, Runners). A deliberate pause gets an entry with the reason and a review date in ci-runners-gitea-rules.yaml. For a cloud-ci runner, read `kubectl --context admin@ai -n cloud-power logs deploy/cloud-power` first.'
+      - eval_time: 515m
+        alertname: CIRunnerPausedPastDeadline
+        exp_alerts:
+          - exp_labels:
+              runner: ci-runner-3
+              deadline: default
+              severity: warning
+            exp_annotations:
+              summary: CI runner ci-runner-3 has been paused in Gitea 4h 35m 0s past its resume deadline
+              description: 'ci-runner-3 is paused in Gitea, its VM is up, it runs no job, and its default resume deadline has passed (default: 4 hours after the pause began; recorded: the review date in ci_runner:pause_review_timestamp_seconds). Resume it in Gitea (Org settings, Actions, Runners). A deliberate pause gets an entry with the reason and a review date in ci-runners-gitea-rules.yaml. For a cloud-ci runner, read `kubectl --context admin@ai -n cloud-power logs deploy/cloud-power` first.'
+          - exp_labels:
+              runner: ci-runner-3
+              deadline: default
+              severity: critical
+            exp_annotations:
+              summary: CI runner ci-runner-3 is still paused in Gitea 4h 35m 0s past its resume deadline
+              description: 'ci-runner-3 is paused in Gitea, its VM is up, it runs no job, and its default resume deadline passed more than 4 hours ago. Resume it in Gitea (Org settings, Actions, Runners), or record the pause with the reason and a review date in ci-runners-gitea-rules.yaml.'
+      - eval_time: 515m
+        alertname: CIRunnerPauseRecordUnused
+        exp_alerts: []
+
+  - interval: 1m
+    name: a resume clears the paused alert at once; a cloud runner that wakes paused fires 30m after its VM is up
+    input_series:
+      - series: 'ci_rerun_watchdog_runner_disabled{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-3", runner_id="13"}'
+        values: 1+0x299 0+0x60
+      - series: 'ci_rerun_watchdog_runner_disabled_since_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-3", runner_id="13"}'
+        values: 0+0x299
+      - series: 'ci_rerun_watchdog_runner_running_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-3", runner_id="13"}'
+        values: 0+0x360
+      - series: 'up{job="ci-runner-node", instance="192.168.0.16:9100", nodename="ci-runner-3"}'
+        values: 1+0x360
+      - series: 'ci_rerun_watchdog_runner_disabled{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-2", runner_id="23"}'
+        values: 1+0x360
+      - series: 'ci_rerun_watchdog_runner_disabled_since_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-2", runner_id="23"}'
+        values: 0+0x360
+      - series: 'ci_rerun_watchdog_runner_running_jobs{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-2", runner_id="23"}'
+        values: 0+0x360
+      - series: 'up{job="ci-runner-cloud", cloud_host="cloud1", instance="192.168.0.37:9100", nodename="cloud-ci-2"}'
+        values: 0+0x299 1+0x60
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x360
+    alert_rule_test:
+      - eval_time: 298m
+        alertname: CIRunnerPausedPastDeadline
+        exp_alerts:
+          - exp_labels:
+              runner: ci-runner-3
+              deadline: default
+              severity: warning
+            exp_annotations:
+              summary: CI runner ci-runner-3 has been paused in Gitea 58m 0s past its resume deadline
+              description: 'ci-runner-3 is paused in Gitea, its VM is up, it runs no job, and its default resume deadline has passed (default: 4 hours after the pause began; recorded: the review date in ci_runner:pause_review_timestamp_seconds). Resume it in Gitea (Org settings, Actions, Runners). A deliberate pause gets an entry with the reason and a review date in ci-runners-gitea-rules.yaml. For a cloud-ci runner, read `kubectl --context admin@ai -n cloud-power logs deploy/cloud-power` first.'
+      # ci-runner-3 resumed at 300m; cloud-ci-2's VM came up at 300m, still paused.
+      - eval_time: 320m
+        alertname: CIRunnerPausedPastDeadline
+        exp_alerts: []
+      - eval_time: 335m
+        alertname: CIRunnerPausedPastDeadline
+        exp_alerts:
+          - exp_labels:
+              runner: cloud-ci-2
+              deadline: default
+              severity: warning
+            exp_annotations:
+              summary: CI runner cloud-ci-2 has been paused in Gitea 1h 35m 0s past its resume deadline
+              description: 'cloud-ci-2 is paused in Gitea, its VM is up, it runs no job, and its default resume deadline has passed (default: 4 hours after the pause began; recorded: the review date in ci_runner:pause_review_timestamp_seconds). Resume it in Gitea (Org settings, Actions, Runners). A deliberate pause gets an entry with the reason and a review date in ci-runners-gitea-rules.yaml. For a cloud-ci runner, read `kubectl --context admin@ai -n cloud-power logs deploy/cloud-power` first.'
+
+  - interval: 1m
+    name: a deliberate-pause entry for a runner that is not paused fires after 6h
+    input_series:
+      - series: 'ci_rerun_watchdog_runner_disabled{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-9", runner_id="16"}'
+        values: 0+0x400
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x400
+    alert_rule_test:
+      - eval_time: 350m
+        alertname: CIRunnerPauseRecordUnused
+        exp_alerts: []
+      - eval_time: 365m
+        alertname: CIRunnerPauseRecordUnused
+        exp_alerts:
+          - exp_labels:
+              runner: ci-runner-9
+              reason: ai-node3 runs hot, kept paused by owner decision
+              severity: warning
+            exp_annotations:
+              summary: The deliberate-pause entry for ci-runner-9 is not in use
+              description: 'ci_runner:pause_review_timestamp_seconds has an entry for ci-runner-9 (ai-node3 runs hot, kept paused by owner decision), but no org runner of that name is paused in Gitea. Delete the entry in ci-runners-gitea-rules.yaml, or correct the runner name.'
+      - eval_time: 365m
+        alertname: CIRunnerPausedPastDeadline
+        exp_alerts: []
 
   - interval: 1m
     name: an offline unmonitored registration is an orphan after 24h; a quarantined one is not

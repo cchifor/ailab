@@ -4,20 +4,27 @@ kind: Component
 # site by a commit"). approvals.json is the whole input: one entry approves one installation key, and MERGING A CHANGE OF IT
 # IS THE APPROVAL. .gitea/workflows/relay-agent-pairing-review.yaml proposes one, nobody types one.
 #
-# NOT INCLUDED ANYWHERE YET. kubernetes/apps/apps/relay includes it in the change that turns VM sites on (R2), because a
-# hub refuses to start with RELAY_VM_SITE_APPROVALS_FILE and without RELAY_VM_SITES, and the hub of today (v0.29.0) knows
-# neither. Including it is a Recreate rollout of Relay; a later change of approvals.json restarts nothing.
+# approved-input.json is for this repository and not for the hub: what the site was when it was approved, which the hub keeps
+# and an entry does not say. The same pull request writes it, and scripts/relay_agent_runtime.py `check` compares.
+#
+# kubernetes/apps/apps/relay includes it in the change that turns VM sites on (switch 1 of docs/runbooks/relay-agent-runtime.md),
+# together with relay-vm-sites: a hub refuses to start with RELAY_VM_SITE_APPROVALS_FILE and without RELAY_VM_SITES, and one
+# before Relay v0.31.0 has no VM agent to approve. Including it is a Recreate rollout of Relay; a later change of
+# approvals.json restarts nothing.
 #
 # THE CONFIGMAP COMES WITH THE HUB, from this file alone, under a fixed name: so it exists before anything holds a right in
-# the hub's namespace. The installer of a site may CREATE ConfigMaps there (a create cannot be bound to a name), and an
-# object that is missing is one it could make, and approve itself with. For the same reason the volume is not optional.
+# the hub's namespace. The installer of a site writes one ConfigMap there, and this is not it (relay-agent-guards/vm-agent.yaml).
+#
+# THE HUB DOES NOT READ THIS CONFIGMAP. It reads the Secret that approver.yaml makes of it, with the approver's subject in it.
+# `resources` below lists the two files of the approver from the change on that names one (switch 3).
+resources: []
 configMapGenerator:
 - name: relay-vm-site-approvals
   namespace: relay
   files:
   - approvals.json
   options:
-    # The pod names it, and the kubelet refreshes the mounted file when it changes.
+    # approver.yaml names it, and refreshes what it makes of it.
     disableNameSuffixHash: true
     labels:
       app.kubernetes.io/part-of: relay

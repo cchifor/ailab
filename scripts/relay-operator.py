@@ -14,6 +14,9 @@
     python scripts/relay-operator.py batch-delete-hosts --list FILE --list-sha256 HEX --out NEW_FILE
                                      # a reviewed list of delete-host items, one `call` each, stop at the first
                                      # surprise, one JSON line per item in NEW_FILE
+    python scripts/relay-operator.py read-report BUS THREAD [--message ID] --out NEW_FILE
+                                     # one agent's answer with its report into NEW_FILE, as one JSON object. It opens
+                                     # message text on that bus for two reads and closes it again (relay-admin-call.py)
 
 `call` OPs are relay-admin-call.py's allowlist (me, list-installations, get-installation ID, list-fleets, fleet-options,
 enrollment-token ID [--ttl S], list-agent-keys [--match TEXT], revoke-agent-key ID --expect-name NAME
@@ -22,6 +25,7 @@ enrollment-token ID [--ttl S], list-agent-keys [--match TEXT], revoke-agent-key 
 revoke-router-binding ID --expect-name --expect-route --expect-revision [--expect-host] [--operation-id],
 list-hosts [--match TEXT], delete-host ID --expect-name NAME --expect-revision N --expect-last-seen TEXT|null
 [--owner-decision KEY], remove-cluster-agent WORKER --expect-name NAME --installation ID --owner-decision KEY,
+pause-vm-site ID --expect-name NAME --operation-id ID, resume-vm-site ID --expect-name NAME --operation-id ID,
 approve-host ID --expect-name NAME --expect-revision N --expect-account ACCOUNT --expect-sockets default
 --owner-decision KEY);
 its stdout passes through unchanged (enrollment-token: the raw token only, for piping straight into a
@@ -33,13 +37,14 @@ approve-host is the ONLY approval `call` can make: a waiting host that an owner 
 relay-admin-call.py), and no host without one. A host's approval stays valid after the membership is gone.
 
 Requires kubectl context admin@ai (cluster admin is the real gate) and docker. Secrets travel only
-through stdin pipes: the OpenBao breakglass token, the password. Nothing is written to disk.
+through stdin pipes: the OpenBao breakglass token, the password. No secret is written to disk.
 """
 from __future__ import annotations
 
 import argparse
 import base64
 import ast
+import contextlib
 from datetime import datetime
 import hashlib
 import io
@@ -262,11 +267,13 @@ class _SafeStream:
         return getattr(self.inner, name)
 
 
-def call(op_args: list[str], sink=None, pending=None, on_deferred=None) -> int:
+def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=False) -> int:
     """One allowlisted call. Its stdout goes to `sink` (a binary stream) when given, else to stdout. `pending` (a
     batch's held-signal check) is asked once this call's own handlers are in place: a signal held before that
     point stops the call before the Lease, the grant or the admin call (rc 130). A signal deferred during the
-    cleanup does not change the call's rc (the work finished); `on_deferred(n)` tells a batch, which then stops."""
+    cleanup does not change the call's rc (the work finished); `on_deferred(n)` tells a batch, which then stops.
+    `report` is for `read_report` alone: relay-admin-call.py reads no message text without the variable that it sets in
+    the container. What a person typed stands behind the image, as arguments of that program, and sets none."""
     ros, o = ops()
     holder = "call-" + secrets.token_hex(6)
     container = "relay-admin-" + holder
@@ -306,6 +313,8 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None) -> int:
             print(f"relay-operator: granted admin ({counts(subject)})", file=sys.stderr)
             try:
                 p = subprocess.run(["docker", "run", "--rm", "-i", "--name", container, "--network", "bridge",
+                                    "--log-driver", "none",  # no output of the container is kept in Docker's log
+                                    *(["-e", "RELAY_OPERATOR_READ_REPORT=1"] if report else []),
                                     "-v", f"{tool}:/tool:ro", IMAGE, "python3", "-I", "/tool/relay-admin-call.py",
                                     "--username", username, *op_args],
                                    input=(pw + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -515,6 +524,110 @@ def _batch(decision: str | None, items: list[dict], out_path: str, held: dict) -
     return 0
 
 
+def _is_text(v) -> bool:
+    """JSON can also hold half a character, which has no UTF-8."""
+    try:
+        return isinstance(v, str) and v.encode("utf-8") is not None
+    except UnicodeEncodeError:
+        return False
+
+
+def _wrong_fields(doc, thread: str, message: str | None) -> str:
+    """The fields in which DOC is not what relay-admin-call.py's `read_report` gives for the answer that was asked for; ""
+    when there is none. What stands in them came from outside: it is not told, and neither is a name not known here."""
+    doc = doc if isinstance(doc, dict) else {}
+
+    def is_id(name, asked):
+        v = doc.get(name)
+        return isinstance(v, str) and re.fullmatch(UUID, v) is not None and asked in (None, v)
+
+    version, sent = doc.get("version"), doc.get("sentAt")
+    right = {"version": type(version) is int and version == 1, "kind": doc.get("kind") == "relay-task-report",
+             "threadId": is_id("threadId", thread), "messageId": is_id("messageId", message),
+             "sentAt": type(sent) is int and 0 < sent < 2**53,  # milliseconds
+             **{name: _is_text(doc.get(name)) for name in ("scope", "summary", "report")}}
+    return ", ".join([name for name, ok in right.items() if not ok] + (["one that is not known"] if set(doc) - set(right) else []))
+
+
+def _is_there(path: str, held: int) -> bool:
+    """Whether the file that is open as HELD is the one at PATH now. Only a clear yes counts; otherwise it says why not.
+    While HELD is open, no other file gets its number."""
+    try:
+        ours, there = os.fstat(held), os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        why = "is not there any more"
+    except OSError as e:
+        why = f"could not be looked at ({type(e).__name__})"
+    else:
+        if ours.st_ino == 0:
+            why = "is on a file system that does not tell its files apart"
+        elif os.path.samestat(ours, there):
+            return True
+        else:
+            why = "is another file by now"
+    print(f"relay-operator: read-report: stopped: {path} {why}", file=sys.stderr)
+    return False
+
+
+def _empty(path: str, held: int) -> None:
+    """Empties the file that is open as HELD, wherever it is by now. Nothing is removed: what is at PATH could be another
+    file again by the time of the removal."""
+    try:
+        os.ftruncate(held, 0)
+        said = f"an empty file stays at {path}, or where it was moved; the next try needs a new name"
+    except OSError as e:
+        said = f"the file at {path}, or where it was moved, MAY STILL HOLD THE REPORT ({type(e).__name__})"
+    print(f"relay-operator: read-report: {said}", file=_SafeStream(sys.stderr))
+
+
+def read_report(bus: str, thread: str, message: str | None, out_path: str) -> int:
+    """One agent's answer with its report, into a new file that only this user can read (on Windows, whoever may read its
+    directory). The text is on no terminal and in no log: stdout has the ids, the size and the SHA-256. After a failure the
+    file is empty, and stays."""
+    for v in (bus, thread, message):
+        if v is not None and not re.fullmatch(UUID, v):
+            raise SystemExit("relay-operator: BUS, THREAD and --message must be lowercase UUIDs")
+    try:  # before anything is granted or opened
+        held = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError as e:
+        raise SystemExit(f"relay-operator: --out must be a new file: {type(e).__name__}")
+    done = False
+    try:
+        # It is written and closed through a second descriptor. The first one stays open until the receipt is out.
+        with os.fdopen(os.dup(held), "wb") as out:
+            if not _is_there(out_path, held):  # so nothing is granted where files cannot be told apart
+                return 2
+            buf = io.BytesIO()
+            rc = call(["read-report", bus, thread, *(["--message", message] if message else [])], sink=buf, report=True)
+            if rc != 0:  # also when the text was read: a revoke that is not confirmed comes first
+                return rc
+            try:
+                doc = json.loads(buf.getvalue().decode("utf-8"))
+            except ValueError:
+                doc = None
+            wrong = _wrong_fields(doc, thread, message)
+            if wrong:
+                print(f"relay-operator: read-report: wrong in the answer: {wrong}", file=sys.stderr)
+                return 2
+            if not _is_there(out_path, held):  # nothing is written into a file that was moved
+                return 2
+            out.write(json.dumps(doc).encode("ascii") + b"\n")  # what was checked, and nothing besides
+            out.flush()
+            os.fsync(out.fileno())
+        if not _is_there(out_path, held):  # the receipt would name another file
+            return 2
+        raw = doc["report"].encode("utf-8")
+        print(json.dumps({"threadId": doc["threadId"], "messageId": doc["messageId"], "reportBytes": len(raw),
+                          "reportSha256": hashlib.sha256(raw).hexdigest(), "file": out_path}), flush=True)
+        done = True  # only now: the file is closed and its receipt is out
+        return 0
+    finally:
+        if not done:
+            _empty(out_path, held)
+        with contextlib.suppress(OSError):  # what was written is on the disk since the first close
+            os.close(held)
+
+
 def session(a) -> int:
     ros, o = ops()
     subprocess.run(["git", "-C", str(REPO), "fetch", "-q", "gitea", "main"], timeout=60, check=False)
@@ -552,6 +665,10 @@ def main() -> int:
     bd.add_argument("--list", required=True, help="the reviewed list (JSON, see load_batch)")
     bd.add_argument("--list-sha256", required=True, help="the reviewed list's sha256")
     bd.add_argument("--out", required=True, help="a NEW file for one JSON line per item")
+    rr = sub.add_parser("read-report")
+    rr.add_argument("bus"); rr.add_argument("thread")
+    rr.add_argument("--message", help="the answer, when the thread has more than one")
+    rr.add_argument("--out", required=True, help="a NEW file for the answer and its report")
     a = p.parse_args()
     if a.cmd == "provision":
         provision(a.rotate)
@@ -565,7 +682,13 @@ def main() -> int:
     if a.cmd == "call":
         if not a.op:
             p.error("call needs an OP")
+        # A word before anything is granted, and not what holds: relay-admin-call.py refuses it without `report` of `call`.
+        # Behind an option the word is that option's value, as in `list-hosts --match read-report`; else the operation.
+        if any(w == "read-report" and not re.fullmatch("--[a-z][a-z-]*", before) for before, w in zip(["", *a.op], a.op)):
+            p.error("read-report has its own command, which writes the text into a file and not to the terminal")
         return call(a.op)
+    if a.cmd == "read-report":
+        return read_report(a.bus, a.thread, a.message, a.out)
     subject = creds()["subject"]
     if a.cmd == "revoke":
         rc = cleanup(subject, subject.rsplit("|", 1)[1], 0)

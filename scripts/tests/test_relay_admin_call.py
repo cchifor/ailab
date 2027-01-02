@@ -5,6 +5,7 @@ import http.client
 import importlib.util
 import io
 import json
+import os
 import pathlib
 import re
 import sys
@@ -492,6 +493,317 @@ class Fleets(unittest.TestCase):
             with mock.patch.object(sys, "argv", ["relay-admin-call.py", "--username", "u@x", op, "more"]), \
                     mock.patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit):
                 rac.main()
+
+
+BUS ="b0b0b0b0-0000-4000-8000-000000000001"
+THREAD = "7eadbeef-0000-4000-8000-000000000002"
+ANSWER = "a11ce000-0000-4000-8000-000000000003"
+SECOND = "a11ce000-0000-4000-8000-000000000004"
+TASK = "7a5c0000-0000-4000-8000-000000000005"
+
+
+class FakeBus:
+    """The hub's rules for message text on a bus (relay server/conversations/disclosure.ts, bus.ts, attachments.ts):
+    metadata for everybody; text of the whole bus while this view's opening is there, and only the DELETE ends it. A
+    record says whether there is an opening, also when no text is asked for; with text it has the start of the message
+    that is answered. `broken` maps a call (METHOD and the end of its path; "POST records, no text" is a call of its own)
+    to what it answers, or raises, instead; a raise comes after the call was carried out, as when only the answer is
+    lost. `older` is the cursor of a thread that has more messages than the newest ones of its first page."""
+
+    def __init__(self, *messages, attachment="report", broken=None, times=99, older=None):
+        self.messages = messages or (self.message(TASK, replyTo=None, sender={"kind": "person"}), self.message(ANSWER))
+        self.attachment, self.broken, self.times, self.older = attachment, broken or {}, times, older
+        self.calls, self.views, self.open, self.texts = [], [], set(), []
+
+    @staticmethod
+    def message(mid, **over):
+        return {"id": mid, "threadId": THREAD, "channelId": BUS, "replyTo": TASK, "status": "current", "size": 90,
+                "kind": "direct", "intent": None,
+                "createdAt": "2026-12-30T10:20:30.456Z", "sender": {"kind": "fleet", "name": "SECRETIVE name"}, **over}
+
+    def api(self, method, path, payload=None, headers=None):
+        view = (headers or {}).get("x-relay-view")
+        self.calls.append((method, path.removeprefix("/api/conversations/"), payload))
+        self.views.append(view)
+        end = f"{method} {path.rsplit('/', 1)[1]}" + (", no text" if payload and payload.get("text") is False else "")
+        answer = self.answer(end, payload, view)
+        if end in self.broken and self.times > 0 and not (end == "GET attachment" and view not in self.open):
+            self.times -= 1
+            if isinstance(self.broken[end], Exception):
+                raise self.broken[end]
+            return self.broken[end]
+        return answer
+
+    def answer(self, end, payload, view):
+        refused = 403, {"code": "disclosure_required", "error": "SECRETIVE words"}
+        if end == "POST disclosure":
+            self.open.add(view)
+            return 200, {"busId": BUS, "text": True, "textUntil": "2026-12-30T10:40:00.000Z", "recorded": True}
+        if end == "DELETE disclosure":
+            if end not in self.broken or self.times < 1 or isinstance(self.broken[end], Exception):
+                self.open.discard(view)
+            return 200, {"busId": BUS, "text": False, "dropped": True}
+        if end == "GET attachment":
+            if view not in self.open:
+                return refused
+            self.texts.append("attachment")
+            return 200, {"kind": self.attachment, "text": "diff --git \u00fc SECRETIVE\n", "scope": "SECRETIVE scope", "deadline": 5}
+        if end.startswith("POST records"):
+            shown = view in self.open and payload["text"]
+            self.texts += ["body"] * len(payload["ids"]) if shown else []
+            return 200, {"records": [{**m, "parent": {"id": TASK, **({"excerpt": "SECRETIVE start of the task"} if shown else {})},
+                                      **({"body": "SECRETIVE summary", "attachment": self.attachment} if shown else {})}
+                                     for m in self.messages if m["id"] in payload["ids"]], "text": view in self.open}
+        assert end == f"GET {THREAD}", end
+        return 200, {"threadId": THREAD, "messages": list(self.messages), "nextCursor": self.older}
+
+
+class ReadReport(unittest.TestCase):
+    OP = ["read-report", BUS, THREAD]
+
+    def setUp(self):  # as relay-operator.py's own `read-report` starts it
+        started = mock.patch.dict(os.environ, {rac.READ_REPORT_MARK: "1"})
+        started.start()
+        self.addCleanup(started.stop)
+
+    def test_without_the_operators_mark_nothing_is_asked(self):
+        for mark in (None, "", "0"):
+            with self.subTest(mark), mock.patch.dict(os.environ, {rac.READ_REPORT_MARK: mark or ""}), \
+                    mock.patch.object(sys, "argv", ["relay-admin-call.py", "--username", "u@x", *self.OP]), \
+                    mock.patch.object(sys, "stdin", io.StringIO("pw\n")), mock.patch.object(sys, "stderr", io.StringIO()) as err, \
+                    mock.patch.object(rac, "login", side_effect=AssertionError("must not reach login")):
+                if mark is None:
+                    del os.environ[rac.READ_REPORT_MARK]
+                with self.assertRaises(SystemExit) as cm:
+                    rac.main()
+                self.assertEqual(cm.exception.code, 2)
+                self.assertIn("read-report: refused, nothing sent", err.getvalue())
+
+    def test_one_message_is_read_and_the_text_is_closed_before_it_is_handed_out(self):
+        hub = FakeBus()
+        rc, out, err = run_main(self.OP, hub)
+        self.assertEqual(rc, 0, err)
+        # The shape that relay's scripts/report-to-pr.mjs takes.
+        self.assertEqual(json.loads(out), {
+            "version": 1, "kind": "relay-task-report", "threadId": THREAD, "messageId": ANSWER, "sentAt": 1798626030456,
+            "scope": "SECRETIVE scope", "summary": "SECRETIVE summary", "report": "diff --git \u00fc SECRETIVE\n"})
+        bus = f"buses/{BUS}"
+        self.assertEqual(hub.calls, [
+            ("GET", f"{bus}/threads/{THREAD}", None),
+            ("POST", f"{bus}/disclosure", {}),
+            ("POST", "messages/records", {"channelId": BUS, "ids": [ANSWER], "text": True}),
+            ("GET", f"{bus}/messages/{ANSWER}/attachment", None),
+            ("DELETE", f"{bus}/disclosure", None),
+            ("GET", f"{bus}/messages/{ANSWER}/attachment", None)])
+        self.assertEqual((hub.texts, hub.open), (["body", "attachment"], set()))
+        # The thread is read without a view. All the rest is one view, which no other run has.
+        self.assertEqual((hub.views[0], len(set(hub.views[1:]))), (None, 1))
+        self.assertRegex(hub.views[1], rac.UUID_RE)
+        again = FakeBus()
+        run_main(self.OP, again)
+        self.assertNotEqual(again.views[1], hub.views[1])
+        # What a person reads of it, or a log keeps, has the ids and no text.
+        self.assertNotIn("SECRETIVE", err)
+        self.assertIn(f"opened bus {BUS}, at the latest until '2026-12-30T10:40:00.000Z'", err)
+        self.assertIn("closed again", err)
+
+    def test_nothing_is_opened_unless_one_answer_fits(self):
+        m = FakeBus.message
+        for name, messages, more in (
+                ("only the task", [m(TASK, replyTo=None, sender={"kind": "person"})], []),
+                ("a person's word", [m(ANSWER, sender={"kind": "person"})], []),
+                ("no sender", [m(ANSWER, sender=None)], []),
+                ("a message that starts something", [m(ANSWER, replyTo=None)], []),
+                ("withdrawn", [m(ANSWER, status="redacted")], []),
+                ("expired", [m(ANSWER, status="expired")], []),
+                ("another bus", [m(ANSWER, channelId=TASK)], []),
+                ("another thread", [m(ANSWER, threadId=TASK)], []),
+                ("no time", [m(ANSWER, createdAt="soon")], []),
+                ("two answers", [m(ANSWER), m(SECOND)], []),
+                ("another message", [m(ANSWER)], ["--message", SECOND])):
+            with self.subTest(name):
+                hub = FakeBus(*messages)
+                rc, out, err = run_main([*self.OP, *more], hub)
+                self.assertEqual((rc, out, len(hub.calls)), (2, "", 1), err)
+                self.assertIn("Nothing was opened", err)
+                self.assertNotIn("SECRETIVE", err)
+        self.assertIn(ANSWER, err)  # the answers that are there are named, so that one can be chosen
+        hub = FakeBus(m(ANSWER), m(SECOND))
+        rc, out, _ = run_main([*self.OP, "--message", SECOND], hub)
+        self.assertEqual((rc, json.loads(out)["messageId"], hub.calls[2][2]["ids"]), (0, SECOND, [SECOND]))
+        for answer in ((404, {"code": "not_found"}), (200, {"messages": None}), (200, []),
+                       (200, {"messages": [m(ANSWER)]})):  # no word about older messages
+            hub = FakeBus(broken={f"GET {THREAD}": answer})
+            self.assertEqual((run_main(self.OP, hub)[:2], len(hub.calls)), ((2, ""), 1))
+
+    def test_a_reply_that_is_no_fleet_agents_answer_is_not_opened_even_when_it_is_named(self):
+        m = FakeBus.message
+        followup = {"intent": "instruction", "sender": {"kind": "holder"}}
+        for name, message in (("a listed agent's follow-up task", m(ANSWER, **followup)),
+                              ("a fleet agent's request", m(ANSWER, intent="decision")),
+                              ("no word about an intent", {k: v for k, v in m(ANSWER).items() if k != "intent"}),
+                              ("an agent outside of a fleet", m(ANSWER, sender={"kind": "holder"})),
+                              ("a message to the whole bus", m(ANSWER, kind="broadcast"))):
+            for more in ([], ["--message", ANSWER]):
+                with self.subTest(name, more=more):
+                    hub = FakeBus(message)
+                    rc, out, err = run_main([*self.OP, *more], hub)
+                    self.assertEqual((rc, out, len(hub.calls)), (2, "", 1), err)
+                    self.assertIn("Nothing was opened", err)
+        # Beside the answer it does not count.
+        rc, out, err = run_main(self.OP, FakeBus(m(ANSWER), m(SECOND, **followup)))
+        self.assertEqual((rc, json.loads(out)["messageId"]), (0, ANSWER), err)
+
+    def test_one_answer_among_the_newest_messages_is_not_taken_for_the_only_one(self):
+        hub = FakeBus(older="41")
+        rc, out, err = run_main(self.OP, hub)
+        self.assertEqual((rc, out, len(hub.calls)), (2, "", 1), err)
+        self.assertIn("answers that fit: 1 among the newest messages, and the thread has older ones", err)
+        self.assertIn(ANSWER, err)
+        self.assertIn("Nothing was opened", err)
+        # Named, it is the one that is meant.
+        rc, out, err = run_main([*self.OP, "--message", ANSWER], FakeBus(older="41"))
+        self.assertEqual((rc, json.loads(out)["messageId"]), (0, ANSWER), err)
+
+    def test_an_opening_without_relays_answer_is_not_called_closed(self):
+        # Relay may still carry it out, after the DELETE and after the refused read.
+        for name, answer, seen in (("no answer", TimeoutError("timed out"), "no answer"),
+                                   ("a gateway's", (504, {"nonJson": "SECRETIVE words"}), "HTTP 504"),
+                                   ("an error", (500, {"code": "internal", "error": "SECRETIVE words"}), "HTTP 500, internal")):
+            with self.subTest(name):
+                hub = FakeBus(broken={"POST disclosure": answer})
+                rc, out, err = run_main(self.OP, hub)
+                self.assertNotEqual(rc, 0)
+                self.assertEqual((out, hub.texts, hub.open, hub.calls[-2][0]), ("", [], set(), "DELETE"))
+                self.assertIn(f"NOT CONFIRMED CLOSED (the opening got {seen}): this identity loses access with its membership", err)
+                self.assertNotIn("closed again", err)
+                self.assertNotIn("SECRETIVE", err)
+
+        class Late(FakeBus):
+            """The opening is carried out after Relay has said that there is none."""
+            def answer(self, end, payload, view):
+                if end == "POST disclosure":
+                    raise TimeoutError("timed out")
+                answer = super().answer(end, payload, view)
+                if end == "POST records, no text":
+                    self.said = answer[1]["text"]
+                    self.open.add(view)
+                return answer
+        hub = Late()
+        rc, out, err = run_main(self.OP, hub)
+        self.assertEqual((rc, out, hub.said, len(hub.open)), (1, "", False, 1), err)
+        self.assertIn("NOT CONFIRMED CLOSED (the opening got no answer)", err)
+        self.assertNotIn("closed again", err)
+
+    def test_the_text_is_closed_whatever_goes_wrong_after_the_opening(self):
+        lost = TimeoutError("timed out")
+        bad = (500, {"code": "internal", "error": "SECRETIVE words"})
+        for name, broken in (("the opening is refused", {"POST disclosure": (403, {"code": "forbidden", "error": "SECRETIVE words"})}),
+                             ("opened without text", {"POST disclosure": (200, {"text": False})}),
+                             ("the message", {"POST records": bad}), ("no message", {"POST records": (200, {"records": []})}),
+                             ("another message", {"POST records": (200, {"records": [{"id": TASK, "body": "x", "attachment": "report"}]})}),
+                             ("a message without its text", {"POST records": (200, {"records": [{"id": ANSWER, "body": None, "attachment": "report"}]})}),
+                             ("the message's answer is lost", {"POST records": lost}),
+                             ("the report", {"GET attachment": bad}), ("the report's answer is lost", {"GET attachment": lost}),
+                             ("a report without text", {"GET attachment": (200, {"kind": "report", "text": None, "scope": "s"})}),
+                             ("a brief", {"GET attachment": (200, {"kind": "brief", "text": "SECRETIVE", "scope": "s"})})):
+            with self.subTest(name):
+                hub = FakeBus(broken=broken)
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(sys, "stderr", err), self.assertRaises((rac.Fail, TimeoutError)) as cm:
+                    out.write(json.dumps(rac.read_report(hub, BUS, THREAD, None)))
+                self.assertEqual((out.getvalue(), hub.open), ("", set()))
+                self.assertEqual(hub.calls[-2][0], "DELETE")
+                self.assertIn("closed again", err.getvalue())
+                self.assertNotIn("SECRETIVE", err.getvalue() + str(cm.exception))
+
+    def test_a_brief_is_not_read_even_when_the_text_stays_open(self):
+        for kind in ("brief", None):
+            hub = FakeBus(attachment=kind)
+            rc, out, err = run_main(self.OP, hub)
+            self.assertEqual((rc, out, hub.texts, hub.open), (2, "", ["body"], set()))
+            self.assertIn("closed again", err)
+            for name, answer, seen in (("DELETE disclosure", (500, {"code": "internal"}), "HTTP 200"),
+                                       ("POST records, no text", (500, {"code": "internal", "text": False}), "HTTP 500, internal"),
+                                       ("POST records, no text", TimeoutError("timed out"), "TimeoutError: timed out")):
+                with self.subTest(name, kind=kind, seen=seen):
+                    hub = FakeBus(attachment=kind, broken={name: answer})
+                    rc, out, err = run_main(self.OP, hub)
+                    self.assertEqual((rc, out, hub.texts), (2, "", ["body"]))
+                    self.assertIn(f"NOT CONFIRMED CLOSED ({seen})", err)
+                    self.assertNotIn("closed again", err)
+
+    def test_a_report_is_kept_back_when_its_opening_is_not_shown_closed(self):
+        for name, answer in (("refused", (500, {"code": "internal"})), ("said and not done", (200, {"text": False, "dropped": True}))):
+            with self.subTest(name):
+                hub = FakeBus(broken={"DELETE disclosure": answer})
+                rc, out, err = run_main(self.OP, hub)
+                self.assertEqual((rc, out), (2, ""))
+                self.assertIn("NOT CONFIRMED CLOSED (HTTP 200)", err)
+                self.assertNotIn("SECRETIVE", err)
+        # A refusal for another reason, such as a role that is gone, does not show it either.
+        with mock.patch.object(FakeBus, "answer", autospec=True, side_effect=lambda hub, end, payload, view, real=FakeBus.answer:
+                               (403, {"code": "forbidden"}) if end == "GET attachment" and view not in hub.open
+                               else real(hub, end, payload, view)):
+            self.assertEqual(run_main(self.OP, FakeBus())[:2], (2, ""))
+
+        # Nor does a read that gets no answer.
+        def unanswered(hub, end, payload, view, real=FakeBus.answer):
+            if end == "GET attachment" and view not in hub.open:
+                raise TimeoutError("timed out")
+            return real(hub, end, payload, view)
+        with mock.patch.object(FakeBus, "answer", unanswered):
+            rc, out, err = run_main(self.OP, FakeBus())
+        self.assertEqual((rc, out), (2, ""))
+        self.assertIn("NOT CONFIRMED CLOSED (TimeoutError: timed out)", err)
+        # One bad moment is no reason to give up.
+        hub = FakeBus(broken={"DELETE disclosure": (503, {"code": "temporarily_unavailable"})}, times=1)
+        self.assertEqual((run_main(self.OP, hub)[0], hub.open), (0, set()))
+
+    def test_an_error_of_any_kind_while_closing_ends_neither_the_second_try_nor_the_word_about_it(self):
+        class Breaks(FakeBus):
+            """The close, or the read that checks it, raises an error that is no network failure, and is not carried out."""
+            def __init__(self, *ends, times):
+                super().__init__()
+                self.ends, self.left = ends, times
+
+            def answer(self, end, payload, view):
+                closing = end == "DELETE disclosure" or any(path.endswith("/disclosure") and m == "DELETE" for m, path, _ in self.calls)
+                if closing and end in self.ends and self.left:
+                    self.left -= 1
+                    raise ValueError("SECRETIVE words")
+                return super().answer(end, payload, view)
+        for end in ("DELETE disclosure", "GET attachment"):
+            with self.subTest(end, times=1):
+                hub = Breaks(end, times=1)
+                rc, out, err = run_main(self.OP, hub)
+                self.assertEqual((rc, hub.open, [c[0] for c in hub.calls[-4:]]), (0, set(), ["DELETE", "GET"] * 2), err)
+                self.assertIn("closed again", err)
+                self.assertNotIn("SECRETIVE", err)
+        with self.subTest("both, each time"):
+            hub = Breaks("DELETE disclosure", "GET attachment", times=99)
+            rc, out, err = run_main(self.OP, hub)
+            self.assertEqual((rc, out, [c[0] for c in hub.calls[-4:]]), (2, "", ["DELETE", "GET"] * 2))
+            self.assertRegex(err, r"NOT CONFIRMED CLOSED \(ValueError \(relay-admin-call\.py:\d+\)\)")
+            self.assertNotIn("SECRETIVE", err)
+
+    def test_the_arguments_are_ids(self):
+        for argv in ([BUS], [BUS, THREAD.upper()], ["../../admin", THREAD], [BUS, THREAD, "--message", "x"], [BUS, THREAD, ANSWER]):
+            with self.subTest(argv), mock.patch.object(sys, "argv", ["relay-admin-call.py", "--username", "u@x", "read-report", *argv]), \
+                    mock.patch.object(sys, "stdin", io.StringIO("pw\n")), mock.patch.object(sys, "stderr", io.StringIO()), \
+                    mock.patch.object(rac, "login", side_effect=AssertionError("must not reach login")), \
+                    self.assertRaises(SystemExit) as cm:
+                rac.main()
+            self.assertEqual(cm.exception.code, 2)
+
+    def test_the_view_travels_as_a_header(self):
+        c = rac.Client("https://relay.example")
+        with mock.patch.object(c, "request", return_value=(200, {}, b"{}")) as request:
+            c.api("POST", "/x", {}, {"x-relay-view": "v"})
+            c.api("GET", "/x")
+        self.assertEqual([call.args for call in request.call_args_list], [
+            ("POST", "https://relay.example/x", b"{}", {"Content-Type": "application/json", "x-relay-view": "v"}),
+            ("GET", "https://relay.example/x", None, {})])
 
 
 def run_main(argv, client, logout=None):
@@ -1679,6 +1991,115 @@ class RemoveClusterAgent(unittest.TestCase):
         self.assertEqual(A.run_main("--username", "u@x", *base, "--installation", RM_INST)[0], 2)
         self.assertEqual(A.run_main("--username", "u@x", "remove-cluster-agent", RM_WORKER, "--expect-name", " ",
                                     "--installation", RM_INST, "--owner-decision", RM_DECISION)[0], 2)
+
+
+SITE, SITE_NAME = "5f1c2f0e-1111-4222-8333-944445555666", "ailab-vm-1"
+ACT, LATER_ACT = "0a0a0a0a-0000-4000-8000-000000000001", "0a0a0a0a-0000-4000-8000-000000000002"
+
+
+class FakeSiteHub:
+    """A VM site as the hub keeps it: a pause that is repeated pauses again, a resume that was carried out once ends nothing more."""
+
+    def __init__(self, view=None, cluster=(404, {"code": "not_found"}), answer=None, raises=False, failed=()):
+        self.view = {"id": SITE, "name": SITE_NAME, "state": "ready", "recoveryGeneration": "G"} if view is None else view
+        self.cluster, self.answer, self.raises, self.failed = cluster, answer, raises, list(failed)
+        self.paused, self.resumed, self.calls = False, set(), []
+
+    def api(self, method, path, payload=None):
+        self.calls.append((method, path, payload))
+        if (method, path) == ("GET", f"/api/infrastructure/installations/{SITE}"):
+            return (200, dict(self.view)) if self.view else (404, {"code": "not_found"})
+        if (method, path) == ("GET", f"/api/clusters/{SITE}"):
+            return self.cluster
+        if method == "POST" and path in (f"/api/clusters/{SITE}/pause", f"/api/clusters/{SITE}/resume"):
+            if self.answer is None:
+                if path.endswith("/pause"):
+                    self.paused = True
+                elif payload["operationId"] not in self.resumed:
+                    self.paused = False
+                    self.resumed.add(payload["operationId"])
+            if self.raises:
+                raise TimeoutError("timed out")
+            return self.answer or (200, {"paused": self.paused, "removeIssued": 0, "removeFailed": self.failed})
+        raise AssertionError(f"unexpected call {method} {path}")
+
+    def posts(self):
+        return [call for call in self.calls if call[0] == "POST"]
+
+
+class PauseOfAVmSite(unittest.TestCase):
+    def run_it(self, hub, op, operation=ACT, name=SITE_NAME):
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["relay-admin-call.py", "--username", "u@x", op, SITE, "--expect-name", name, "--operation-id", operation]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stdin", io.StringIO("pw\n")), \
+                mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err), \
+                mock.patch.object(rac, "Client", return_value=hub), mock.patch.object(rac, "login"), \
+                mock.patch.object(rac, "logout", return_value=("logout 200", True)):
+            rc = rac.main()
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_each_is_one_call_with_the_given_operation(self):
+        hub = FakeSiteHub()
+        for op, operation, word, paused in (("pause-vm-site", ACT, "pause", True), ("resume-vm-site", LATER_ACT, "resume", False)):
+            rc, out, err = self.run_it(hub, op, operation)
+            self.assertEqual((rc, json.loads(out)["paused"], json.loads(out)["done"]), (0, paused, True), err)
+            self.assertEqual(hub.posts()[-1], ("POST", f"/api/clusters/{SITE}/{word}", {"operationId": operation}))
+        self.assertEqual(len(hub.posts()), 2)
+
+    def test_an_old_resume_that_is_repeated_ends_no_later_pause(self):
+        hub = FakeSiteHub()
+        self.assertEqual(self.run_it(hub, "pause-vm-site", ACT)[0], 0)
+        self.assertEqual(self.run_it(hub, "resume-vm-site", LATER_ACT)[0], 0)
+        self.assertEqual(self.run_it(hub, "pause-vm-site", ACT)[0], 0)
+        rc, out, err = self.run_it(hub, "resume-vm-site", LATER_ACT)
+        self.assertEqual((rc, json.loads(out)["paused"], hub.paused), (2, True, True))
+        self.assertIn("still PAUSED", err)
+
+    def test_a_resume_that_names_agents_says_that_the_site_is_not_paused(self):
+        rc, out, err = self.run_it(FakeSiteHub(answer=(200, {"paused": False, "removeFailed": [RM_WORKER]})), "resume-vm-site")
+        self.assertEqual((rc, json.loads(out)["paused"], json.loads(out)["done"]), (2, False, False))
+        self.assertIn("NOT paused any more, but the hub answered that 1 agent(s) could not be removed", err)
+
+    def test_what_is_not_this_vm_site_is_refused_before_anything_is_sent(self):
+        view = FakeSiteHub().view
+        for label, hub, name, word in (
+                ("no installation", FakeSiteHub(view={}), SITE_NAME, "HTTP 404"),
+                ("another installation", FakeSiteHub(view={**view, "id": ACT}), SITE_NAME, "not this installation"),
+                ("another name", FakeSiteHub(), "ailab-k8s-1", "name is 'ailab-vm-1'"),
+                ("revoked", FakeSiteHub(view={**view, "state": "revoked"}), SITE_NAME, "'revoked'"),
+                ("no state", FakeSiteHub(view={"id": SITE, "name": SITE_NAME}), SITE_NAME, "None"),
+                ("a Kubernetes cluster", FakeSiteHub(cluster=(200, {"installationId": SITE})), SITE_NAME, "on its page"),
+                ("unreadable", FakeSiteHub(cluster=(502, None)), SITE_NAME, "answers 502")):
+            for op in ("pause-vm-site", "resume-vm-site"):
+                with self.subTest(label, op=op):
+                    rc, _, err = self.run_it(hub, op, name=name)
+                    self.assertEqual((rc, hub.posts()), (2, []))
+                    self.assertIn("refused, nothing sent", err)
+                    self.assertIn(word, err)
+
+    def test_only_the_hubs_own_word_makes_it_done(self):
+        for label, hub, word in (
+                ("no answer", FakeSiteHub(raises=True), "the SAME --operation-id"),
+                ("a 502", FakeSiteHub(answer=(502, None)), "the SAME --operation-id"),
+                ("not of the form", FakeSiteHub(answer=(200, {"paused": "yes", "removeFailed": []})), "the SAME --operation-id"),
+                ("no list", FakeSiteHub(answer=(200, {"paused": True})), "the SAME --operation-id"),
+                ("refused", FakeSiteHub(answer=(409, {"code": "installation_revoked"})), "REFUSED it (HTTP 409, installation_revoked)"),
+                ("not paused", FakeSiteHub(answer=(200, {"paused": False, "removeFailed": []})), "NOT paused"),
+                ("an agent is left", FakeSiteHub(failed=[RM_WORKER]), "1 agent(s) could not be removed")):
+            with self.subTest(label):
+                rc, out, err = self.run_it(hub, "pause-vm-site")
+                self.assertEqual((rc, json.loads(out)["done"], len(hub.posts())), (2, False, 1))
+                self.assertIn(word, err)
+
+    def test_arguments(self):
+        for op in ("pause-vm-site", "resume-vm-site"):
+            for argv in ((op, "../../auth", "--expect-name", SITE_NAME, "--operation-id", ACT),
+                         (op, SITE.upper(), "--expect-name", SITE_NAME, "--operation-id", ACT),
+                         (op, SITE, "--expect-name", " ", "--operation-id", ACT),
+                         (op, SITE, "--expect-name", SITE_NAME, "--operation-id", "1"),
+                         (op, SITE, "--expect-name", SITE_NAME), (op, SITE, "--operation-id", ACT)):
+                with self.subTest(argv=argv):
+                    self.assertEqual(Arguments().run_main("--username", "u@x", *argv)[0], 2)
 
 
 AP_HOST = "5b5b5b5b-0000-4000-8000-000000000007"
