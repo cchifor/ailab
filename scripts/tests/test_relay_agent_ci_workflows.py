@@ -322,6 +322,18 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
         self.assertEqual("main", checkout["with"]["ref"])
         self.assertNotIn("inputs.", self.text["relay-agent-plan-review"])
 
+    def test_the_plan_review_may_have_a_light_slot(self):
+        """It takes seconds and waited behind jobs of an hour. A variable that only this job reads names the light runners (ci-runners.md,
+        "Light pool"); without it the job runs where the others do. A slot has no docker, and the job has to stay one that needs none."""
+        (job,) = self.doc["relay-agent-plan-review"]["jobs"].values()
+        self.assertEqual(job["runs-on"], "${{ vars.PLAN_REVIEW_RUNNER_LABEL || vars.RUNNER_LABEL || 'self-hosted-hv' }}")
+        self.assertEqual([path.name for path in sorted(WORKFLOWS.glob("*.y*ml")) if "PLAN_REVIEW_RUNNER_LABEL" in path.read_text(encoding="utf-8")],
+                         ["relay-agent-plan-review.yaml"], "the variable moves one job")
+        self.assertNotIn("container", job)
+        self.assertNotIn("services", job)
+        self.assertNotIn("docker", active(self.text["relay-agent-plan-review"]))
+        self.assertEqual([step["uses"].split("@")[0] for step in job["steps"] if "uses" in step], ["actions/checkout"])
+
     def test_a_workflow_that_may_write_names_its_actions_by_commit(self):
         """What runs there is what was reviewed: a tag names whatever its owner puts there next. The version stands behind the
         commit as a comment, and checkout is at the commit that relay-connectors.yaml has."""
