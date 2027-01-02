@@ -4,7 +4,7 @@
 A person clicks in the product. This program reads beside it and writes one record with one line for each row of the run. It changes
 nothing. docs/runbooks/relay-agent-jobs.md, "The run, step by step", has every command with what it is given, and when:
 
-    watch    before the first click until the agent is removed and its place is free: the hub's fleets, and what it says of the site
+    watch    before the first click until the agent is removed and its place is free: first the time of Prometheus, then the hub's fleets and site
     image    before the agent's first task: the image of its VM beside the one that was built and the one that was approved
     record   afterwards, as often as needed: reads the logs and the metrics of that time, and judges
 
@@ -20,7 +20,7 @@ or a thing is not confirmed: `not read`. Otherwise: `passed`. The table above `c
 say is not guessed from them: it is `not read`, with the sentence of what a person reads, and the record names a person's word as that
 (`--seen NAME`, `--approval`). Such a word fills what was not read. It changes no `failed`, and the record keeps it all the same.
 
-Exit 0 the run passed (watch: the agent was removed, and its place is free; image: all values are one), 1 it did not, 2 a wrong call or file.
+Exit 0 the run passed (watch: the agent is gone and its place is free; image: all values are one), 1 it did not, 2 a wrong call, file or clock.
 """
 import argparse
 import datetime
@@ -60,7 +60,11 @@ READY_SECONDS = 480  # from the approval on. Another limit is given to the watch
 SETTLE_SECONDS = 150  # Proxmox's exporter is read every minute, Proxmox's own list is behind by some seconds, and CLOCKS is in it as well
 STEP = 30  # the Router is read this often, and Proxmox's exporter half as often
 LOOK_ON = SETTLE_SECONDS + 5 * STEP  # so long after the removal the watch goes on at least, and a shorter one does not pass
-CLOCKS = 60  # between this PC, which gives the looks their times, and every other clock: the host's, Prometheus', Loki's, a person's
+# Between this machine, which gives the looks their times, and every other clock: the host's, Prometheus', Loki's, a person's. The watch compares
+# it with the one of Prometheus, and begins only when that is within half of this.
+CLOCKS = 60
+# The site's agent writes `inventory_reported` at its start and then so often (relay, packages/vm-agent/daemon.ts). So its log never rests longer.
+REPORTS = 300
 LOG_LIMIT = 5000  # Loki gives no more in one answer, and the oldest first
 CUT = "only its oldest lines"  # so what such an answer has counts, and nothing is absent because it does not have it
 PASSED, FAILED, NOT_READ = "passed", "failed", "not read"
@@ -114,11 +118,13 @@ BY_HAND = {
                             "local model. After \"Stop\" the page offers that key no more.",
     "compose-ran-its-test": "Read in the agent's conversation that `docker compose up` and the test of the task ended well.",
     "answer-holds-the-change": "Read in the agent's answer that it holds the change as text.",
-    "agent-pod-replaced-once": "Read the log of the Job and the one of the site's agent: during the stop exactly one pod with another name has to "
-                               "have started, after the pod that the Job's line `deleting` names, or after one that had gone without the Job.",
+    "agent-pod-replaced-once": "Look at the pod of the site's agent in the cluster, at its name and its age. During the stop exactly one pod has to "
+                               "have started, with another name than the one that the Job's line `deleting` names, or than the one that had gone "
+                               "without the Job. A log that shows no other pod does not say that none came: its collection can have stopped.",
     "agent-gone": "Look at the fleet's agents on the page Fleet: after \"Remove\" the agent is not among them any more.",
     "agents-log-has-no-alarm": "Read the log of the site's agent and the one of the Job. One `admission_halted` with the code `stopped` is "
-                               "right, from the one pod that was replaced during the stop. Another one is an alarm.",
+                               "right, from the one pod that was replaced during the stop. Another one is an alarm. What Loki lacks up to the end "
+                               "of the watch, the pod that runs now has in its own log.",
     RECOVERY: "Read the hub's event \"Queued an environment lifecycle action\" of the click on \"Stop\", at /api/activity/<number of the "
               "event>. Its `details` name the action `destroy` and an `operationId`: that goes to `--stop-operation`.",
     "one-delete-sent": "Read in Proxmox's list of the deletes (`--tasks`) that one VM of the agents was deleted, and only one, between the "
@@ -342,9 +348,9 @@ def missing(gone, looks, site):
 # hub-has-the-evidence       | the last state is `failed` or `held`; it runs again after | a look that says `stopped`
 #                            | `stopped`                                                 |
 # agent-pod-replaced-once    | a third pod; a second one that the Job deleted; another   | the Job says that it deleted the one, the first line of the
-#                            | one more than a minute before the Job's line; none after  | other is not older than the Job's line, every line names its
-#                            | a deletion that the Job confirms, when the log shows the  | pod, and both logs were read to the end
-#                            | old one and was read for `SETTLE_SECONDS` after the line  |
+#                            | one more than a minute before the Job's line; the one     | other is not older than the Job's line, every line names its
+#                            | that the Job says it deleted still writes                 | pod, and both logs were read to the end. No other pod in the
+#                            | `SETTLE_SECONDS` after the Job's line                     | log: it can have stopped before that one came
 # recovery-of-this-delete    | a line of the Job names another operation                 | the Job names the one that the hub queued for the stop
 # disk-on-its-holder         | a VM or no disk in a report, from `CLOCKS` after          | a person's word, a look that says `stopped`, and no such
 #                            | `stopped` on, or after the removal when no look says it   | report in the `CLOCKS` seconds right after it
@@ -355,9 +361,11 @@ def missing(gone, looks, site):
 #                            | call began `SETTLE_SECONDS` after the removal or later    | the removal names nothing, and the watch reached its end:
 #                            |                                                           | `missing` is 0. So no run passes without it
 # no-vm-left                 | a VM, from `SETTLE_SECONDS` after the removal on          | the exporter was read then, and it ran
-# agents-log-has-no-alarm    | any alarm; a second end by a signal; the pod that ended   | the log has lines and was read to the end, and the one end by
-#                            | starts again, or is not the one that the Job deleted      | a signal is not older than the Job's line on that pod, which
-#                            |                                                           | it says it deleted
+# agents-log-has-no-alarm    | any alarm; a second end by a signal; the pod that ended   | the log was read to the end, and the one end by a signal is
+#                            | starts again, or is not the one that the Job deleted      | not older than the Job's line on that pod, which it says it
+#                            |                                                           | deleted. And the log goes on: a report without a VM, after the
+#                            |                                                           | line on the delete that was sent, and in the last `REPORTS` and
+#                            |                                                           | `SETTLE_SECONDS` of the watch
 
 class Run:
     """What was read of one run, asked by time."""
@@ -392,8 +400,6 @@ class Run:
         there = [at for at, has in seen if has]
         self.gone, self.back = gone_since(seen), bool(there) and len(there) < sum(there[0] <= at <= there[-1] for at, _ in seen)
         self.missing = missing(self.gone, looks, head["site"])
-        # Up to here nothing is missing in the log of the site's agent.
-        self.logged = read["log"][-1][0] if read["log"] and self.cut("log") else head["until"]
 
     def cut(self, *logs):
         """Whether one of these logs had more lines than were read."""
@@ -550,15 +556,14 @@ def stop(run):
         pods.setdefault(pod, at)
     others = {pod: at for pod, at in pods.items() if pod and pod != job.get("pod")}
     third = len({*pods, *(line[6] for line in said)} - {None}) > 2 or len({line[6] for line in said if line[5] is True}) > 1
-    early = job.get("at") and any(at < job["at"] - CLOCKS for at in others.values())
-    # None came, although the log shows the pod that went and there was time for another. Without the Job's word nobody knows that one went, and
-    # from a minute before it on a line that names no pod can be of the one that came.
+    early = job.get("pod") and any(at < job["at"] - CLOCKS for at in others.values())  # without its name the old one would be another one
+    # The Job gives the pod one second to end, and one that still writes so long after was not deleted. That no other pod is in the log speaks
+    # against nothing: the log can have stopped before that one came, and Loki's answer does not say so.
     deleted = job.get("at") and job["deleted"] is True
-    none = deleted and not others and job["pod"] in pods and job["at"] + SETTLE_SECONDS <= run.logged \
-        and not any(pod is None and at >= job["at"] - CLOCKS for at, pod, *_ in log)
+    stays = deleted and any(pod and pod == job["pod"] and at >= job["at"] + SETTLE_SECONDS for at, pod, *_ in log)
     out["agent-pod-replaced-once"] = verdict(
         deleted and None not in pods and len(others) == 1 and min(others.values()) >= job["at"] and not run.cut("log", "recovery"),
-        third or early or none, {"others": others, "insteadOf": job.get("pod"), "at": job.get("at"), "deleted": job.get("deleted")})
+        third or early or stays, {"others": others, "insteadOf": job.get("pod"), "at": job.get("at"), "deleted": job.get("deleted")})
     # The operation that the click on "Stop" queued, as the hub's event names it, beside the one that the Job says it acted on.
     acted = job.get("operation")
     out[RECOVERY] = {**verdict(acted and acted == run.operation and not run.cut("recovery"),
@@ -627,16 +632,25 @@ def remove(run):
 def whole(run):
     """Every stop by a signal writes `admission_halted` with the code `stopped` (relay, scripts/vm-agent.ts). In the whole watch there may be one:
     the end of the pod that the Job says it deleted, from its line on that pod on. What ended a pod before that, or without the Job's word,
-    nobody says here, and such a run can be right (relay-agent-runtime.md, "Run 2")."""
-    log, job = run.lines(run.head["from"], run.head["until"], *ALARMS, "starting"), run.recovery()
+    nobody says here, and such a run can be right (relay-agent-runtime.md, "Run 2").
+
+    A log whose collection stopped has no alarm either, and Loki's answer does not say that it stopped. So the log itself has to show that it went
+    on: with a report that has no VM any more, after the line on the delete that was sent, and not longer before the end of the watch than the
+    agent ever rests. A time after `stopped` is no measure: the watch can end before the next report."""
+    start, until = run.head["from"], run.head["until"]
+    log, job = run.lines(start, until, *ALARMS, "starting"), run.recovery()
+    sent = [line[0] for line in run.lines(start, until, "destroy_sent")]
+    empty = [line[0] for line in run.lines(until - REPORTS - SETTLE_SECONDS, until, "inventory_reported") if line[3] == 0]
+    goes_on = sent and empty and empty[-1] > sent[-1]
     ends = [line for line in log if line[2] == "admission_halted" and line[5] == "stopped"]
     alarms = sorted({line[2] for line in log if line[2] != "starting" and line not in ends})
     at, pod = ends[0][:2] if ends else (None, None)
     named = job.get("pod") if job.get("deleted") is True else None
     again = pod and any(line[2] == "starting" and line[1] == pod and line[0] > at for line in log)  # so it was not its end
     wrong = alarms or len(ends) > 1 or again or pod and named and pod != named
-    right = run.read["log"] and not run.cut("log", "recovery") and (not ends or pod and pod == named and at >= job["at"])
-    return {"agents-log-has-no-alarm": verdict(right, wrong, {"alarms": alarms, "ended": [line[1] for line in ends], "deletedByTheJob": named})}
+    right = goes_on and not run.cut("log", "recovery") and (not ends or pod and pod == named and at >= job["at"])
+    return {"agents-log-has-no-alarm": verdict(right, wrong, {"alarms": alarms, "ended": [line[1] for line in ends], "deletedByTheJob": named,
+                                                            "theLogGoesOn": bool(goes_on)})}
 
 
 ROWS = (("pause", pause), ("create", create), ("ready", ready), ("image", image), ("task", task), ("stop", stop), ("remove", remove),
@@ -688,7 +702,31 @@ def offer(site):
     return "offered" if site["availableForNewFleet"] else f"not offered: {', '.join(names)}"
 
 
-def watch(a, look=reading, sleep=time.sleep, now=time.time):
+def clock_ahead(ask, now):
+    """How many seconds the clock of this machine is ahead of the one of Prometheus. Half of CLOCKS is the limit. The other half is for what changes
+    during the watch, and for the clocks of Loki's lines and of the host, which nobody asks. Prometheus answers between the two times of this machine:
+    their middle is compared, and half of what lies between them is unsure. This clock can be set back in between, and then the second time is the
+    smaller one."""
+    base, limit = where()[0], CLOCKS / 2
+    try:
+        before = now()
+        theirs = float(ask(base, "/api/v1/query", query="time()")[1])
+        after = now()
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        raise ValueError(f"do not begin: the time of Prometheus was not read ({type(error).__name__}). Give the same command again") from None
+    ahead, unsure = (before + after) / 2 - theirs, abs(after - before) / 2
+    if not abs(ahead) + unsure <= limit:  # so that one that is no number does not begin either
+        raise ValueError(f"do not begin: the clock of this machine is {apart(ahead)}, give or take {unsure:.1f}, and {limit:g} are the limit. Set it "
+                         "through its own time service, and give the same command again")
+    return ahead
+
+
+def apart(ahead):
+    return f"{abs(ahead):.1f} seconds {'behind' if round(ahead, 1) < 0 else 'ahead of'} the one of Prometheus"
+
+
+def watch(a, look=reading, sleep=time.sleep, now=time.time, ask_prometheus=get):
+    ahead = clock_ahead(ask_prometheus, now)  # before there is a file: the same command can be given again
     end, asked = now() + a.minutes * 60, []
     # Ctrl-C ends the watch after the look. A call that runs gets it too and takes the admin back; it must not be killed.
     for number in (signal.SIGINT, signal.SIGTERM):
@@ -697,7 +735,8 @@ def watch(a, look=reading, sleep=time.sleep, now=time.time):
         def write(line):
             out.write(json.dumps(line) + "\n")
             out.flush()
-        write({"site": a.site, "fleet": a.fleet, "from": now(), "readySeconds": a.ready_seconds})
+        write({"site": a.site, "fleet": a.fleet, "from": now(), "readySeconds": a.ready_seconds, "clockAhead": round(ahead, 1)})
+        print("        ", f"The clock of this machine is {apart(ahead)}. That is near enough.", flush=True)
         seen, told, fleet = [], set(), None
 
         def ask(what, sentence):
@@ -753,7 +792,7 @@ def of_the_watch(head, looks):
     file. A look without `fleets` or `installations` is right: it was not read, and is judged so. Another name that is missing ends
     in a KeyError."""
     if not objects([head, *looks]) or not all(isinstance(head.get(name), str) for name in ("site", "fleet")) \
-            or not all(number(head.get(name)) for name in ("from", "readySeconds")):
+            or not all(number(head.get(name)) for name in ("from", "readySeconds", "clockAhead")):
         return False
     for look in looks:
         fleets, places = ([] if look.get(key) is None else look[key] for key in ("fleets", "installations"))
@@ -855,8 +894,8 @@ def record(a, read=sources):
     checks, given = {name: check for row in rows for name, check in row["checks"].items()}, sorted({*a.seen})
     filled = [name for name in given if checks[name]["result"] == PASSED and checks[name].get("source") == "a person"]
     whole_record = {"run": "agent-vm", "site": head["site"], "fleet": head["fleet"], "route": a.route, "from": round(head["from"]),
-                    "until": round(head["until"]), "readySeconds": head["readySeconds"], "looks": len(looks), "unread": found["unread"],
-                    "onlyInCi": ONLY_IN_CI, "answers": {"given": given, "filled": filled}, "rows": rows, "verdict": result}
+                    "until": round(head["until"]), "readySeconds": head["readySeconds"], "clockAhead": head["clockAhead"], "looks": len(looks),
+                    "unread": found["unread"], "onlyInCi": ONLY_IN_CI, "answers": {"given": given, "filled": filled}, "rows": rows, "verdict": result}
     with open(a.out, "x", encoding="utf-8", newline="\n") as out:
         # `default`: the exact times of the log, as Loki has them, in nanoseconds. As a number a reader could round them.
         out.write(json.dumps(whole_record, indent=1, default=lambda at: str(int(at * 10**9))) + "\n")
@@ -867,6 +906,7 @@ def record(a, read=sources):
             for said in ("notFilled", "byHand"):
                 if said in check:
                     print(f"         {name}: {check[said]}")
+    print(f"clock: when the watch began, the one of its machine was {apart(head['clockAhead'])}")
     print("verdict:", result)
     return 0 if result == PASSED else 1
 

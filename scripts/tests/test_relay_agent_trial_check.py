@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 from unittest import mock
@@ -131,6 +132,10 @@ def checked(run, limit=trial.READY_SECONDS):
     return {f"{row['row']}.{name}": check for row in rows for name, check in row["checks"].items()}
 
 
+def missing_in(run):
+    return checked(run)["remove.slot-free"]["why"]["missingSeconds"]
+
+
 def judged(run):
     return {name: check["result"] for name, check in checked(run).items()}
 
@@ -138,8 +143,8 @@ def judged(run):
 def against():
     """{check: [(what speaks against it, the observations that this is made of)]}, at the first moment at which it can and at the last one of the
     watch: 60 seconds before the first look, and 1160 after it. Two observations stand there where one alone says nothing: a fleet or a VM
-    and the look that says that none may be there, two deletions of the Job, `stopped` and what came after it. And a new pod that is missing in
-    the log can stand in the part that was not read."""
+    and the look that says that none may be there, two deletions of the Job, its word on a pod and what that pod wrote long after it, `stopped`
+    and what came after it."""
     first, last = T0 - 60, T0 + 1160
 
     def vm(at, name="qemu/9102"):
@@ -195,7 +200,9 @@ def against():
             (line(first, "pod-3", "site_reported"), "log, log -60"), (line(last, "pod-3", "site_reported"), "log, log 1160"),
             (job(first, "job-0", "recovery", "hit", STOP, True, "pod-2"), "job, job -60, job 601"),
             (job(last, "job-2", "recovery", "hit", STOP, True, "pod-2"), "job, job 1160, job 601"),
-            (line(T0 + 538, "pod-2", "site_reported"), "log, log 538, job"), (no_new_pod, "log, job, job 601, more lines than one answer holds")),
+            (line(T0 + 538, "pod-2", "site_reported"), "log, log 538, job"),
+            (line(T0 + 748.5, "pod-1", "site_reported"), "log, log 748.5, job, job 598.5, job 601"),
+            (line(last, "pod-1", "site_reported"), "log, log 1160, job, job 601")),
         "stop.recovery-of-this-delete": ((job(first, "job-0", "deleting", None, OTHER, None, "pod-1"), "job, job -60, operation"),
                                          (job(last, "job", "deleting", None, OTHER, None, "pod-1"), "job, job 1160, operation")),
         "stop.disk-on-its-holder": ((report(T0 + 720, 0, 0), "log, log 720, fleets 11"), (report(last, 0, 0), "log, log 1160"),
@@ -280,7 +287,7 @@ class Judge(unittest.TestCase):
             "ready.ready-in-time": slow,
             "image.vm-has-the-approved-image": lambda run: run["image"].update(vmImage="0" * 64),
             "stop.hub-has-the-evidence": lambda run: [sees(m, "held")(run) for m in (11, 12)] and run["looks"].__delitem__(slice(13, None)),
-            "stop.agent-pod-replaced-once": no_new_pod,
+            "stop.agent-pod-replaced-once": adds([T0 + 748.5, "pod-1", "site_reported", None, None, None]),
             "stop.recovery-of-this-delete": lambda run: run.update(operation=OTHER),
             "stop.disk-on-its-holder": lambda run: run["read"]["log"][-1].__setitem__(4, 0),
             "stop.one-delete-sent": lambda run: run["tasks"].append({**run["tasks"][0], "starttime": T0 + 640}),
@@ -357,15 +364,22 @@ class Judge(unittest.TestCase):
                 for seen in run["looks"][first:last]:
                     seen.update(fleets=None, installations=None)
                 return run
+            def rests(name, first, last):
+                """The collection of one of the two logs rested, or ended, and no answer says so."""
+                run = settles()
+                run["read"][name][first:last] = []
+                return run
             self.assertEqual(set(judged(settles()).values()), {PASSED})
+            rested = ((f"no {name} from {first} to {last}", rests(name, first, last)) for name in ("log", "recovery")
+                      for first, last in itertools.combinations(range(len(settles()["read"][name]) + 1), 2))
             gaps = ((f"no look from {first} to {last}", gap(first, last))
                     for first, last in itertools.combinations(range(len(settles()["looks"]) + 1), 2))
             with self.subTest(later=later):
-                self.assertEqual({what: wrong for what, run in (*one_less(settles), *gaps)
+                self.assertEqual({what: wrong for what, run in (*one_less(settles), *gaps, *rested)
                                   if (wrong := [name for name, result in judged(run).items() if result == FAILED])}, {})
 
     def test_what_is_missing_at_the_end_of_a_log_is_not_absent(self):
-        """Loki gives the oldest lines. No pod came instead of the one that the Job deleted at 598.5: that counts when 150 seconds after it were read."""
+        """Loki gives the oldest lines. What they have counts: the pod that the Job deleted at 598.5 still writes 150 seconds after it."""
         def cut(*logs, last=None):
             def change(run):
                 run["read"]["unread"].update(dict.fromkeys(logs, trial.CUT))
@@ -382,6 +396,53 @@ class Judge(unittest.TestCase):
                 self.assertEqual(tuple(got[name] for name in names), results)
         # Of an answer with no line that can be read nothing is known.
         self.assertNotIn(FAILED, self.after(lambda run: cut("log")(run) or run["read"].update(log=[])).values())
+
+    def test_a_log_whose_collection_stopped_says_nothing_of_what_came_after_it(self):
+        """Loki's answer is a whole one, and it does not say why its last line is the last one. The agent's log ends right before the Job deletes the
+        pod, or somewhere after that, and the log of the Job is complete. A new pod and an alarm can both have come and not be there."""
+        pod, alarm = "stop.agent-pod-replaced-once", "whole-run.agents-log-has-no-alarm"
+        for last, replaced, quiet in ((598, NOT_READ, NOT_READ), (599, NOT_READ, NOT_READ), (600, PASSED, NOT_READ), (610, PASSED, NOT_READ),
+                                      (700, PASSED, NOT_READ), (770, PASSED, PASSED)):
+            for seen in ([], [pod, alarm]):
+                with self.subTest(last, seen=bool(seen)):
+                    run = right()
+                    run["read"]["log"] = [line for line in run["read"]["log"] if line[0] <= T0 + last]
+                    run["seen"] += [name.split(".")[1] for name in seen]
+                    got = checked(run)
+                    self.assertEqual([got[name]["result"] for name in (pod, alarm)], [PASSED, PASSED] if seen else [replaced, quiet])
+                    self.assertEqual([got[name].get("source") for name in (pod, alarm)],
+                                     ["a person" if seen and result == NOT_READ else None for result in (replaced, quiet)])
+                    self.assertNotIn(FAILED, {check["result"] for check in got.values()})
+        self.assertIn("at its name and its age", trial.by_hand("agent-pod-replaced-once", None))
+        for what, change in (("the delete was not sent", lambda run: without(run, "destroy_sent")),
+                             ("the last report has a VM", lambda run: run["read"]["log"][-1].__setitem__(3, 1)),
+                             ("the only report without one is from before the delete", lambda run: without(run, "inventory_reported", after=T0 + 9)
+                              or adds([T0 + 715, "pod-1", "inventory_reported", 0, 1, None], [T0 + 716, "pod-1", "destroy_sent", None, None, None])(run))):
+            with self.subTest(what):
+                self.assertEqual(self.after(change)[alarm], NOT_READ)
+
+    def test_the_quickest_run_has_the_line_that_shows_that_the_log_went_on(self):
+        """No step waits between `stopped` and "Remove": here the next look, twenty seconds later, has no agent any more, and the watch ends with the
+        first look that it can end with. The new pod reports at its start, with the VM still there or already gone, and then every 300 seconds. The
+        hub says `stopped` at once, or when a lease has run out: then no report lies between a minute after it and the end."""
+        def quick(at, *state, **more):
+            return {**look(at / 60, *state, **more), "fleetsFrom": T0 + at - 1, "installationsAt": T0 + at + 1}
+
+        def run_of(stopped, instances, last):
+            run = right()
+            run["looks"][11:] = [*(quick(at, "stopping", place=REPLACED) for at in range(620, stopped, 20)), quick(stopped, "stopped"),
+                                 *(quick(at, place=REMOVED, fleet=True) for at in range(stopped + 20, stopped + 341, 20))]
+            run["read"]["log"][5:] = [line for line in ([T0 + 602, "pod-2", "inventory_reported", instances, 1, None],
+                                                        [T0 + 608, "pod-2", "operation_result", None, None, None],
+                                                        [T0 + 905, "pod-2", "inventory_reported", 0, 1, None]) if line[0] <= T0 + last]
+            return run
+        for stopped, instances in itertools.product((612, 850), (0, 1)):
+            with self.subTest(stopped=stopped, instances=instances):
+                run = run_of(stopped, instances, 905)
+                self.assertEqual(missing_in(run), 0)
+                self.assertEqual({name: result for name, result in judged(run).items() if result != PASSED}, {})
+                self.assertGreater(missing_in({**run, "looks": run["looks"][:-1]}), 0)
+                self.assertEqual(judged(run_of(stopped, 1, 608))["whole-run.agents-log-has-no-alarm"], NOT_READ)
 
     def test_the_fleet_keeps_its_id_and_may_get_another_name(self):
         def renamed(run, first):
@@ -550,7 +611,7 @@ class Judge(unittest.TestCase):
             "remove.no-vm-left": (lambda run: run["read"].update(vms=None), lambda run: run["read"]["vms"][2][1].append(T0 + 13 * 60 + 200.0)),
             "ready.ready-in-time": (waits(9, 11), waits(11.5, 12)),
             "task.local-model-answered": (lambda run: run["read"].update(requests=None), None),  # this source never speaks against it
-            "stop.agent-pod-replaced-once": (lambda run: run["read"].update(log=None), no_new_pod),
+            "stop.agent-pod-replaced-once": (no_new_pod, adds([T0 + 748.5, "pod-1", "site_reported", None, None, None])),
             "remove.agent-gone": (lambda run: run["looks"].__delitem__(slice(13, None)), sees(19, "stopped")),
             "whole-run.agents-log-has-no-alarm": (lambda run: run["read"].update(log=[]), adds([T0 + 800, "pod-2", "receipt_refused", None, None, None])),
         }
@@ -715,6 +776,7 @@ class Judge(unittest.TestCase):
         def until(last, **end):
             def change(run):
                 run["looks"][13:] = [look(at / 60, place=REMOVED, fleet=True) for at in range(780, last + 1, 20)]
+                adds(*([T0 + at, "pod-2", "inventory_reported", 0, 1, None] for at in range(1070, last + 1, 300)))(run)
                 run["looks"][-1].update(end)
             return change
         unread, no_count = {"fleets": None, "fleetsUnread": "exit 7"}, [{"installationId": SITE, "name": "site", **REPLACED}]
@@ -748,13 +810,13 @@ class Judge(unittest.TestCase):
                 # It says that it deleted one, and not which, when or for what.
                 (job("hit", None, True), 1, NOT_READ, NOT_READ), (job("hit", None, True), 0, NOT_READ, NOT_READ),
                 # It says that it deleted no pod: whatever started, it is not that replacement.
-                (job("missed", STOP), 1, NOT_READ, PASSED), (job("hit", STOP, True), 0, FAILED, PASSED), (job("no line"), 1, NOT_READ, NOT_READ),
+                (job("missed", STOP), 1, NOT_READ, PASSED), (job("hit", STOP, True), 0, NOT_READ, PASSED), (job("no line"), 1, NOT_READ, NOT_READ),
                 # It was stopped before its record, or ended with a fault: what it was about to do is in the line before, and not that it did it.
                 (right()["read"]["recovery"][:1], 1, NOT_READ, PASSED), (right()["read"]["recovery"][:1], 0, NOT_READ, PASSED),
                 ([right()["read"]["recovery"][0], [T0 + 599, "job", "refused", None, None, None, None]], 1, NOT_READ, PASSED),
                 # The Job's own pod was started again. The second one waited for nothing, or it acted too: then neither is the one deletion.
                 ([*right()["read"]["recovery"], [T0 + 605, "job-2", "recovery", "no line", None, False, None]], 1, PASSED, PASSED),
-                ([*right()["read"]["recovery"], [T0 + 605, "job-2", "recovery", "no line", None, False, None]], 0, FAILED, PASSED),
+                ([*right()["read"]["recovery"], [T0 + 605, "job-2", "recovery", "no line", None, False, None]], 0, NOT_READ, PASSED),
                 ([*right()["read"]["recovery"], [T0 + 605, "job-2", "deleting", None, STOP, None, "pod-2"]], 1, NOT_READ, NOT_READ)):
             def change(run):
                 run["read"].update(recovery=recovery)
@@ -769,17 +831,20 @@ class Judge(unittest.TestCase):
             """These pods of the site's agent write `starting`, beside the lines of the old one: (seconds, pod)."""
             return lambda run: no_new_pod(run) or adds(*([T0 + at, pod, "starting", None, None, None] for at, pod in pods))(run)
         for what, change, result in (
-                ("none, and the watch ended before one can be expected", lambda run: no_new_pod(run) or run["looks"].__delitem__(slice(13, None)), NOT_READ),
+                ("none, and the log is a whole one", no_new_pod, NOT_READ),
                 ("none, and the log does not show the old one either", lambda run: run["read"].update(log=[]), NOT_READ),
                 ("it was there a minute before the Job's line", starts((538.5, "pod-2"), (600, "pod-2")), NOT_READ),
                 ("it was there before that", starts((538, "pod-2"), (600, "pod-2")), FAILED),
                 ("two of them, and a line that names no pod", starts((600, "pod-2"), (620, "pod-3"), (630, None)), FAILED),
-                ("the container starts again in the same pod, which the Job deleted", starts((600, "pod-1")), FAILED),
-                ("the same, and the Job does not say that it deleted it", lambda run: starts((600, "pod-1"))(run) or run["read"]["recovery"].pop(), NOT_READ),
+                ("the one that the Job deleted still writes, 150 seconds after the Job's line", starts((600, "pod-1"), (748.5, "pod-1")), FAILED),
+                ("a little earlier", starts((600, "pod-1"), (748, "pod-1")), NOT_READ),
+                ("it still writes then, beside the new one", starts((600, "pod-2"), (748.5, "pod-1")), FAILED),
+                ("the Job does not say that it deleted it", lambda run: starts((748.5, "pod-1"))(run) or run["read"]["recovery"].pop(), NOT_READ),
+                ("neither the Job nor the line names a pod", lambda run: starts((748.5, None))(run) or [
+                    said.__setitem__(6, None) for said in run["read"]["recovery"]], NOT_READ),
                 ("another pod that was there before the deletion", starts((598, "pod-2")), NOT_READ),
                 ("the old container starts again before it", starts((560, "pod-1"), (600, "pod-2")), PASSED),
-                ("a line that names no pod", starts((600, None)), NOT_READ), ("one from a minute before", starts((538.5, None)), NOT_READ),
-                ("one from before that is not of the new one", starts((538, None)), FAILED), ("one more beside it", starts((600, "pod-2"), (620, None)), NOT_READ),
+                ("a line that names no pod", starts((600, None)), NOT_READ), ("one more beside it", starts((600, "pod-2"), (620, None)), NOT_READ),
                 ("two of them", starts((600, "pod-2"), (620, "pod-3")), FAILED),
                 # Pods are counted, and not the starts of their containers.
                 ("the new one starts twice", starts((600, "pod-2"), (620, "pod-2")), PASSED),
@@ -1094,7 +1159,7 @@ class Commands(unittest.TestCase):
         self.out = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.err = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
-    def watch(self, looks, stop=False, minutes=60, during=lambda: None):
+    def watch(self, looks, stop=False, minutes=60, during=lambda: None, ahead=0.0):
         clock, looks = [T0 - 5.0], iter(looks)
 
         def one(site):
@@ -1104,7 +1169,77 @@ class Commands(unittest.TestCase):
             clock[0] = max(clock[0], seen["installationsAt"])
             return seen, stop
         a = argparse.Namespace(site=SITE, fleet="trial", out=str(self.dir / "w"), minutes=minutes, every=10, ready_seconds=470)
-        return trial.watch(a, one, lambda s: clock.__setitem__(0, clock[0] + s), lambda: clock[0])
+        return trial.watch(a, one, lambda s: clock.__setitem__(0, clock[0] + s), lambda: clock[0], lambda *_, **__: [T0, str(clock[0] - ahead)])
+
+    def begins(self, ahead, between=0.2, answer=lambda: [T0, str(T0)]):
+        """A watch without a look. The clock of this machine is so many seconds ahead of the one of Prometheus in the middle of the question, and moves
+        by `between` during it. -> the first line of its file, which is then the only one."""
+        out, clock = self.dir / "begins", [T0 + ahead - between / 2]
+        out.unlink(missing_ok=True)
+
+        def ask(base, path, **query):
+            self.assertRegex(base, r"^http://[\d.]+:30090$")
+            self.assertEqual((path, query), ("/api/v1/query", {"query": "time()"}))
+            clock[0] += between
+            return answer()
+        a = argparse.Namespace(site=SITE, fleet="trial", out=str(out), minutes=0, every=10, ready_seconds=470)
+        self.assertEqual(trial.watch(a, None, None, lambda: clock[0], ask), 1)
+        (head,) = out.read_text().splitlines()
+        return json.loads(head)
+
+    def test_the_watch_begins_only_with_a_clock_that_is_near_the_one_of_prometheus(self):
+        """Half of CLOCKS is the limit, in both directions, with what is unsure because the question took its time. This clock can be set back while
+        Prometheus answers: then it ends before it began, and that is no gain."""
+        for ahead, between, begins in (
+                (0, .2, True), (3, .2, True), (29.8, .2, True), (-29.8, .2, True), (30.1, .2, False), (-30.1, .2, False), (3600, .2, False), (-3600, .2, False),
+                # It was set back during the question. And the question took long: what Prometheus said is of any moment of it.
+                (0, -.9, True), (29.5, -.9, True), (-29.5, -.9, True), (29.8, -.9, False), (-29.8, -.9, False), (0, 59, True), (0, 61, False)):
+            said = f"The clock of this machine is {abs(ahead):.1f} seconds {'behind' if ahead < 0 else 'ahead of'} the one of Prometheus"
+            with self.subTest(ahead, between=between):
+                self.out.seek(0)
+                self.out.truncate()
+                if begins:
+                    self.assertEqual(self.begins(ahead, between)["clockAhead"], ahead)
+                    self.assertEqual(self.out.getvalue(), f"         {said}. That is near enough.\n")
+                    continue
+                with self.assertRaises(ValueError) as refused:
+                    self.begins(ahead, between)
+                self.assertEqual(str(refused.exception), f"do not begin: t{said[1:]}, give or take {abs(between) / 2:.1f}, and 30 are the limit. "
+                                                         "Set it through its own time service, and give the same command again")
+                self.assertEqual((self.out.getvalue(), (self.dir / "begins").exists()), ("", False))
+
+    def test_a_clock_that_was_not_compared_is_no_beginning(self):
+        """Nothing is left that would be in the way of the same command."""
+        for answer, said in ((urllib.error.URLError("x"), "URLError"), (TimeoutError(), "TimeoutError"), (ValueError("no success"), "ValueError"),
+                             (KeyError("data"), "KeyError"), ([], "IndexError"), (None, "TypeError"), ([T0], "IndexError"), ([T0, "x"], "ValueError"),
+                             ([T0, "NaN"], None)):
+            with self.subTest(answer):
+                with self.assertRaises(ValueError) as refused:
+                    self.begins(0, answer=mock.Mock(side_effect=[answer]))  # a fault is raised, and everything else returned
+                self.assertRegex(str(refused.exception), rf"^do not begin: the time of Prometheus was not read \({said}\)\. Give the same command again$"
+                                 if said else "^do not begin: ")
+                self.assertFalse((self.dir / "begins").exists())
+        # From the command line, with the answer as Prometheus gives it: a time and a text.
+        argv = ["watch", "--site", SITE, "--fleet", "trial", "--minutes", "0", "--out", str(self.dir / "begins")]
+        for late, code in ((0, 1), (3600, 2)):
+            answer = json.dumps({"status": "success", "data": {"resultType": "scalar", "result": [T0, str(time.time() - late)]}}).encode()
+            with mock.patch.object(trial.urllib.request, "urlopen", side_effect=lambda *_, **__: contextlib.nullcontext(io.BytesIO(answer))) as asked:
+                self.assertEqual(trial.main(argv), code)
+            self.assertRegex(asked.call_args.args[0], r"^http://[\d.]+:30090/api/v1/query\?query=time%28%29$")
+            self.assertEqual((self.dir / "begins").exists(), code == 1)
+            (self.dir / "begins").unlink(missing_ok=True)
+        self.assertRegex(self.err.getvalue(), r"^relay_agent_trial_check: ValueError: do not begin: the clock of this machine is 3600\.\d seconds ahead of ")
+
+    def test_the_record_says_how_far_the_clock_of_the_watch_was(self):
+        for ahead, said in ((12.25, "12.2 seconds ahead of"), (-7.0, "7.0 seconds behind")):
+            with self.subTest(ahead):
+                self.assertEqual(self.watch(right()["looks"], ahead=ahead), 0)
+                with mock.patch.object(trial.record, "__defaults__", (lambda *_: right()["read"],)):
+                    trial.main(["record", "--in", str(self.dir / "w"), "--out", str(self.dir / "r"), "--route", "local"])
+                self.assertEqual(json.loads((self.dir / "r").read_text())["clockAhead"], round(ahead, 1))
+                self.assertIn(f"\nclock: when the watch began, the one of its machine was {said} the one of Prometheus\nverdict: ", self.out.getvalue())
+                (self.dir / "w").unlink()
+                (self.dir / "r").unlink()
 
     def test_the_watch_says_once_what_the_person_does_next(self):
         """To pause the site after it was seen offered, to compare the image before each agent's first task, and to look at the disk of each
@@ -1120,7 +1255,8 @@ class Commands(unittest.TestCase):
 
         def task(agent, generation):
             return "No task yet, before the operator's yes. " + trial.by_hand("vm-has-the-approved-image", ("f", agent, generation))
-        self.assertEqual(told, [(1, "The site was seen offered: pause it now, and end the pause only after the second line with "
+        self.assertEqual(told, [(-1, "The clock of this machine is 0.0 seconds ahead of the one of Prometheus. That is near enough."),
+                                (1, "The site was seen offered: pause it now, and end the pause only after the second line with "
                                     "`cluster-not-ready`."),
                                 (4, task("a", 1)), (6, disk("a", 1)), (8, task("b", 1)), (8, disk("b", 1)), (9, task("a", 2)), (9, disk("a", 2))])
         self.assertIn("has `b` as `assetId`", disk("b", 1))
@@ -1529,7 +1665,7 @@ class Commands(unittest.TestCase):
             code = trial.main(["record", "--in", str(self.dir / "w"), "--out", str(self.dir / "r"), "--route", "local", *tasks])
         return code, self.err.getvalue(), (self.dir / "r").exists()
 
-    HEAD = {"site": SITE, "fleet": "trial", "from": T0, "readySeconds": 480}
+    HEAD = {"site": SITE, "fleet": "trial", "from": T0, "readySeconds": 480, "clockAhead": 0.4}
 
     def test_a_file_of_another_form_is_refused(self):
         """With 2, without a record, and before Loki or Prometheus is asked."""
@@ -1558,7 +1694,7 @@ class Commands(unittest.TestCase):
                       change(place={"availableForNewFleet": True}), change(place={"newFleetBlockers": None}), change(place={"newFleetBlockers": "x"}),
                       change(place={"firstAgentBlockers": [7]}), *([{**self.HEAD, name: value}, look(0)] for name, value in (
                           ("from", "x"), ("from", True), ("from", None), ("from", -endless), ("site", 7), ("fleet", None), ("readySeconds", "480"),
-                          ("readySeconds", None), ("readySeconds", endless)))):
+                          ("readySeconds", None), ("readySeconds", endless), ("clockAhead", None), ("clockAhead", "0.4"), ("clockAhead", endless)))):
             with self.subTest(lines):
                 code, said, left = self.record(*lines, read=read)
                 self.assertEqual((code, left), (2, False))
@@ -1586,8 +1722,8 @@ class Commands(unittest.TestCase):
                 code, said, left = self.record(self.HEAD, first, last)
                 self.assertEqual((code, said, left), (1, "", True))
 
-    def test_only_a_record_asks_where_the_cluster_is(self):
-        """The import, `--help` and the watch do without that file. A record without it ends with 2 and names it."""
+    def test_only_a_watch_and_a_record_ask_where_the_cluster_is(self):
+        """The import and `--help` do without that file. The two end with 2 without it, and name it."""
         alone = subprocess.run([sys.executable, "-B", "-c", "import sys, relay_agent_trial_check; "
                                 "sys.exit(any(name in sys.modules for name in ('relay_agent_network_rows', 'agent_pins')))"],
                                cwd=ROOT / "scripts", check=False)
@@ -1596,7 +1732,9 @@ class Commands(unittest.TestCase):
             with self.assertRaises(SystemExit) as ended:
                 trial.main(["--help"])
             self.assertEqual(ended.exception.code, 0)
-            self.assertEqual(self.watch([look(m, "stopped") for m in range(9)], minutes=5), 1)
+            self.assertEqual(trial.main(["watch", "--site", SITE, "--fleet", "trial", "--out", str(self.dir / "begins")]), 2)
+            self.assertFalse((self.dir / "begins").exists())
+            self.assertIn("kubernetes/infra/not-there.tf: cannot be read", self.err.getvalue())
             code, said, left = self.record(self.HEAD, look(0), read=trial.sources)
         self.assertEqual((code, left, len(said.splitlines())), (2, False, 1), said)
         self.assertIn("where Prometheus and Loki are: kubernetes/infra/not-there.tf: cannot be read", said)
