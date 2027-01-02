@@ -224,6 +224,16 @@ class RegistrySchema(unittest.TestCase):
     def test_routes_default_required(self):
         self.assert_rejected(lambda r: r["hosts"]["id"].pop("routes_default"), "routes_default: backend or 404")
 
+    def test_route_max_body_shape(self):
+        # a size in KiB or MiB, on a route the app is proxied on; no other key on a route
+        for bad in ("25MB", "25", "0MiB", "25 MiB", 26214400, "1GiB"):
+            self.assert_rejected(lambda r, v=bad: r["hosts"]["id"]["routes"][0].update(to="default", max_body=v),
+                                 "max_body: <n>KiB or <n>MiB, on a proxied route")
+        self.assert_rejected(lambda r: r["hosts"]["id"]["routes"][0].update(to="404", max_body="1MiB"),
+                             "max_body: <n>KiB or <n>MiB, on a proxied route")
+        self.assert_rejected(lambda r: r["hosts"]["id"]["routes"][0].update(body="1MiB"),
+                             "{match: {path_regexp}, to[, max_body]}")
+
     def test_access_gated_needs_real_auth(self):
         self.assert_rejected(lambda r: r["hosts"]["proxmox"].update(auth="none"), "access_gated host needs authelia or native")
 
@@ -2315,6 +2325,26 @@ class Rendering(unittest.TestCase):
         self.assertNotIn("reverse_proxy", block)
         rest = body[body.index("handle {"):]
         self.assertIn("reverse_proxy http://llm-router", rest)
+
+    def test_a_route_body_cap_holds_on_that_route_alone(self):
+        # nibe's history import carries the app's own 25 MiB cap; no other route, and no other host, has a body cap
+        routes = self.reg["hosts"]["nibe"]["routes"]
+        capped = [(i, r) for i, r in enumerate(routes) if "max_body" in r]
+        self.assertEqual(capped, [(capped[0][0], {"match": {"path_regexp": "^/api/settings/history/import$"},
+                                                  "to": "default", "max_body": "25MiB"})])
+        self.assertEqual([n for n, h in self.reg["hosts"].items() for r in h.get("routes") or [] if "max_body" in r],
+                         ["nibe"])
+        i = capped[0][0]
+        for listener in ("direct", "tunnel"):
+            body = "\n".join(render._host_body(self.reg, "nibe", listener, None))
+            self.assertEqual(body.count("request_body {"), 1, listener)
+            block = body[body.index(f"handle @rt_nibe_{i} {{"):]
+            block = block[:block.index("\n\t\t\t\t}")]
+            self.assertIn("\t\t\t\t\trequest_body {\n\t\t\t\t\t\tmax_size 25MiB\n\t\t\t\t\t}", block)
+            self.assertLess(block.index("request_body"), block.index("reverse_proxy"))
+        # the rendered Caddyfile: one cap per listener, nowhere else
+        self.assertEqual(self.text.count("request_body {"), 2)
+        self.assertEqual(self.text.count("max_size 25MiB"), 2)
 
     def test_forwarded_port_on_every_proxy_of_the_host(self):
         reg = committed()

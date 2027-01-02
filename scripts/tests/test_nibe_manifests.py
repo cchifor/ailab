@@ -260,7 +260,7 @@ def smoke_for(unit_spec):
 # The app's paths at the commit the GitRepository nibe pins (cchifor/nibe backend/app/main.py: every route, the SPA's
 # `/` and its build's /assets/<file>), which the edge passes to the app; and paths it answers 404 itself, before the app.
 # A ref.commit bump restates both lists against the app's routes at the new commit, and APP_PATHS_AT with them.
-APP_PATHS_AT = "22ed7c848087c63bdfe1788cab11ee029feca2b0"
+APP_PATHS_AT = "b5ad34db995eca8eeec00951c673b771236d54c7"
 # A signed share token as the app issues it (backend/app/share.py SHARE_TOKEN_RE): base64url claims, then the 43-character
 # base64url HMAC, 48 to 1024 characters of [A-Za-z0-9_-]. The edge admits one such segment of 48 or more; the app
 # refuses one it did not sign, and one over 1024.
@@ -275,6 +275,8 @@ APP_PATHS = [
     "/api/settings", "/api/settings/reset", "/api/settings/nibe", "/api/settings/nibe/reset", "/api/settings/tls-probe",
     "/api/settings/test", "/api/aidmode", "/api/smartmode", "/api/notifications",
     "/api/settings/share", "/api/settings/share/link", "/api/settings/share/revoke", "/api/settings/share/download",
+    # v0.1.2: the admin history backup (the summary, the .db.gz export, the import)
+    "/api/settings/history", "/api/settings/history/export", "/api/settings/history/import",
     "/share/" + SHARE_TOKEN, "/share/" + "A" * 48,
 ]
 EDGE_404 = [
@@ -284,6 +286,8 @@ EDGE_404 = [
     "/api/state/", "/api/settings/other", "/api/reports/export.csvx", "/api/reports/exportXcsv", "/api/ui-preferences/",
     "/api/ui-preferences/Alarms", "/assets/", "/assets/a/b.js", "/Assets/index.js", "/api/State",
     "/api/events/", "/api/events/x", "/api/settings/share/", "/api/settings/share/other", "/api/settings/share/link/x",
+    "/api/settings/history/", "/api/settings/history/x", "/api/settings/history/export/", "/api/settings/history/exportx",
+    "/api/settings/history/import/", "/api/settings/history/import/x", "/api/settings/historyx",
     "/share", "/share/", "/share/" + "A" * 47, "/share/" + SHARE_TOKEN + "/", "/share/" + SHARE_TOKEN + "/x",
     "/share/" + SHARE_TOKEN + ".html", "/share/x/" + SHARE_TOKEN, "/Share/" + SHARE_TOKEN, "/SHARE/" + SHARE_TOKEN,
 ]
@@ -1351,7 +1355,7 @@ def refusals(policy, obj, request=None, old=None):
 
 
 GUARDS = OPS / "admission-guards.yaml"
-# The chart as cchifor/nibe 22ed7c84 renders it (main, the merge of #5, v0.1.1): `helm template nibe
+# The chart as cchifor/nibe b5ad34db renders it (main, the merge of #7, v0.1.2): `helm template nibe
 # deploy/helm/nibe -f deploy/helm/nibe/values.yaml -f deploy/helm/nibe/values/ailab.yaml -f <the HelmRelease's inline
 # values>`, alpine/helm 3.19.0. CHART_POD is the Deployment's pod spec and CHART_NETPOL the NetworkPolicy's spec, both
 # in full, as admission reads them. They are COPIES of that render: the PR that moves GitRepository nibe's ref.commit
@@ -1359,8 +1363,9 @@ GUARDS = OPS / "admission-guards.yaml"
 # FluxUnit.test_the_chart_copies_are_of_the_pinned_commit holds to ref.commit. The chart's ServiceAccount `nibe` also
 # sets automountServiceAccountToken: false. From v0.1.0 (the merge of #3) to v0.1.1 the render changed in two places
 # only: the image digest, and NIBE_TRUSTED_PROXY_CIDRS (the chart's default, config.trustedProxyCidrs; neither values
-# file nor this repo sets it).
-CHART_RENDERED_AT = "22ed7c848087c63bdfe1788cab11ee029feca2b0"
+# file nor this repo sets it). From v0.1.1 to v0.1.2, again in two: the image digest, and NIBE_THEME (values/ailab.yaml
+# config.theme: system); the NetworkPolicy is unchanged.
+CHART_RENDERED_AT = "b5ad34db995eca8eeec00951c673b771236d54c7"
 CHART_POD = {"serviceAccountName": "nibe",
              "automountServiceAccountToken": False,
              "securityContext": {"fsGroup": 1000,
@@ -1368,7 +1373,7 @@ CHART_POD = {"serviceAccountName": "nibe",
                                  "seccompProfile": {"type": "RuntimeDefault"}},
              "containers": [{"name": "nibe",
                              "image": "registry.chifor.me/nibe/nibe@sha256:"
-                                      "36fc35ae4bf407f2a83e965db84f8296b353cdb404a6291a024f4e8c8d40a48f",
+                                      "0d696414bee68dc63b7985e617e3ed7083375f7af332848fb84f4d80aaeb1da7",
                              "imagePullPolicy": "IfNotPresent",
                              "ports": [{"name": "http", "containerPort": 8000, "protocol": "TCP"}],
                              "env": [{"name": "NIBE_ENV", "value": "production"},
@@ -1381,7 +1386,7 @@ CHART_POD = {"serviceAccountName": "nibe",
                                      {"name": "NIBE_DEVICE_ID", "value": "0"},
                                      {"name": "NIBE_POLL_INTERVAL_SEC", "value": "5"},
                                      {"name": "NIBE_CONFIRM_SAFETY_ACTIONS", "value": "true"},
-                                     {"name": "NIBE_THEME", "value": "light"},
+                                     {"name": "NIBE_THEME", "value": "system"},
                                      {"name": "NIBE_LANGUAGE", "value": "en"},
                                      {"name": "NIBE_AUTH_MODE", "value": "keycloak"},
                                      {"name": "NIBE_OIDC_ISSUER", "value": "https://id.chifor.me/realms/nibe"},

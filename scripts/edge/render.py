@@ -156,6 +156,8 @@ LOG_URI_REWRITES = [
     (r"(?i)^(?:[^?]*%25[^?]*[a-z0-9_.%-]{48}|[^?]*[a-z0-9_.%-]{48}[^?]*%25)[^?]*", "/REDACTED"),
     (r"\?.*$", "?REDACTED"),
 ]
+# A route's request-body cap (hosts.<name>.routes[].max_body), in Caddy's binary units.
+ROUTE_MAX_BODY = r"^[1-9][0-9]{0,5}(KiB|MiB)$"
 
 
 def _log_uri_filter(w) -> None:
@@ -565,10 +567,15 @@ def validate(reg: dict) -> list[str]:
                 errors.append(f"{where}.routes: non-empty list")
             else:
                 for i, r in enumerate(routes):
-                    if set(r) != {"match", "to"} or set(r["match"]) != {"path_regexp"}:
-                        errors.append(f"{where}.routes[{i}]: {{match: {{path_regexp}}, to}}")
+                    if set(r) - {"max_body"} != {"match", "to"} or set(r["match"]) != {"path_regexp"}:
+                        errors.append(f"{where}.routes[{i}]: {{match: {{path_regexp}}, to[, max_body]}}")
                         continue
                     _regex(r["match"]["path_regexp"], f"{where}.routes[{i}]", errors)
+                    # max_body: a request-body cap on this route alone (Caddy request_body max_size), for one the app
+                    # proxies; no route has one otherwise
+                    if "max_body" in r and (r["to"] == "404" or not (
+                            isinstance(r["max_body"], str) and re.match(ROUTE_MAX_BODY, r["max_body"]))):
+                        errors.append(f"{where}.routes[{i}].max_body: <n>KiB or <n>MiB, on a proxied route")
                     # "404" answers at the edge (an explicit refusal, e.g. a health endpoint); the string, not 404
                     if r["to"] not in ("default", "404") and not (
                             isinstance(r["to"], str) and re.match(r"^https?://[A-Za-z0-9.-]+(:[0-9]+)?$", r["to"])):
@@ -1149,6 +1156,11 @@ def _host_body(reg, name, listener, profile):
                 url = b["url"] if r["to"] == "default" else r["to"]
                 # strip_cookies is the host's rule: it holds on every upstream the host's routes name
                 be = b if r["to"] == "default" else {"url": url, "strip_cookies": bool(b.get("strip_cookies"))}
+                if r.get("max_body"):
+                    # this route's request-body cap: a larger body is refused (413) before the upstream reads past it
+                    add("\t\t\t\t\trequest_body {")
+                    add(f"\t\t\t\t\t\tmax_size {r['max_body']}")
+                    add("\t\t\t\t\t}")
                 out.extend(_window(h, name, 5))
                 out.extend(_proxy(url, be, profile, 5))
             add("\t\t\t\t}")

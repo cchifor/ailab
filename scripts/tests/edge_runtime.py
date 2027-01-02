@@ -964,7 +964,7 @@ def sentinel_cases(reg):
          lambda r: signin_kept(r, reg["hosts"]["specpulse-ai-auth"]["backend"]["url"], SPA)),
         ("tunnel", signin_post("log-signin-tun", "router.chifor.me", listener="tunnel"),
          lambda r: signin_kept(r, router, "router.chifor.me", "203.0.113.7")),
-    ] + share_cases(reg)
+    ] + share_cases(reg) + history_cases(reg)
 
 
 def share_cases(reg):
@@ -996,6 +996,39 @@ def share_cases(reg):
 
 
 SHARE_SHORT = "/share/" + "B" * 47
+# nibe's history import: the route's request-body cap (hostnames.yaml max_body 25MiB, the app's own limit)
+HISTORY_IMPORT = "/api/settings/history/import"
+HISTORY_CAP = 25 * 1024 * 1024
+
+
+def history_cases(reg):
+    """nibe's admin history routes (v0.1.2) reach the app on both listeners; the import takes a body under its cap, and
+    a declared length one byte over it is refused by the edge (413), on both listeners."""
+    nibe = reg["hosts"]["nibe"]["backend"]["url"]
+    small = "x" * 65536
+
+    def echoed(r, body):
+        errs = expect(r, 200, nibe)
+        e = None if errs else echo(r)
+        return errs or ([] if e and e["method"] == "POST" and e["body"] == body else ["the body did not reach the app"])
+
+    return [
+        ("trusted", direct("nibe-history", NIBE, "/api/settings/history"), lambda r: expect(r, 200, nibe)),
+        ("trusted", direct("nibe-history-export", NIBE, "/api/settings/history/export"), lambda r: expect(r, 200, nibe)),
+        ("trusted", dict(direct("nibe-history-import", NIBE, HISTORY_IMPORT), method="POST", body=small),
+         lambda r: echoed(r, small)),
+        ("tunnel", dict(tunnel("nibe-history-import-tun", NIBE, HISTORY_IMPORT), method="POST", body=small),
+         lambda r: echoed(r, small)),
+        # a declared length one byte over the cap, and no body: the edge answers 413 before it reads one (a client that
+        # sent the body would see the connection closed under it)
+        ("trusted", dict(direct("nibe-history-import-over", NIBE, HISTORY_IMPORT,
+                                headers=[["Content-Length", str(HISTORY_CAP + 1)]]), method="POST"),
+         lambda r: expect(r, 413)),
+        ("tunnel", dict(tunnel("nibe-history-import-over-tun", NIBE, HISTORY_IMPORT,
+                               headers=[["Content-Length", str(HISTORY_CAP + 1)]]), method="POST"),
+         lambda r: expect(r, 413)),
+        ("trusted", direct("nibe-history-other", NIBE, "/api/settings/history/x"), lambda r: expect(r, 404)),
+    ]
 
 
 def answered(res):
