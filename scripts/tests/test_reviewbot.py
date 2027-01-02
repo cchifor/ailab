@@ -8043,14 +8043,24 @@ class ParseResetDateTest(unittest.TestCase):
         self.assertEqual((16, 20), real_time.gmtime(self.m.parse_reset("resets 4:20pm (UTC)"))[3:5])
         self.assertIsNone(self.m.parse_reset("resets never"))
 
+    @staticmethod
+    def said(at, dated):
+        """A reset as the CLI prints it: `resets 11pm (UTC)`, or `resets Jan 4, 12pm (UTC)`."""
+        t = real_time.gmtime(at)
+        day = f"{real_time.strftime('%b', t)} {t.tm_mday}, " if dated else ""
+        return f"resets {day}{t.tm_hour % 12 or 12}{'am' if t.tm_hour < 12 else 'pm'} (UTC)"
+
     def test_a_message_naming_both_forms_takes_the_earlier_reset(self):
         """codex review of PR 2: a message that names a session reset (hours) and a weekly one
         (days) must not park to the later one - a park that lapses re-probes for free, a park
-        that overshoots idles the persona."""
-        text = "session resets 11pm (UTC); weekly resets Jan 2, 12pm (UTC)"
-        at = self.m.parse_reset(text)
-        self.assertEqual(23, real_time.gmtime(at)[3])
-        self.assertLess(at, real_time.time() + 86400 + 60)
+        that overshoots idles the persona. Both orders, and both from the clock: beside a fixed
+        day the order turns round on the evening before it."""
+        soon = int(real_time.time()) // 3600 * 3600 + 7200  # in one to two hours
+        for earlier, session, weekly in (("session", soon, soon + 3 * 86400),
+                                         ("weekly", soon - 7200, soon)):  # the hour that has begun comes again tomorrow
+            with self.subTest(earlier=earlier):
+                text = f"session {self.said(session, False)}; weekly {self.said(weekly, True)}"
+                self.assertEqual(soon, self.m.parse_reset(text), text)
 
 
 class LadderMetricsTest(unittest.TestCase):
