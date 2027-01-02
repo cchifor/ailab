@@ -1120,7 +1120,8 @@ started is still running when the next job begins. For a slot:
    into SOPS.
 4. `just gitea-light-runners -e gitea_light_slots=1`: one slot first. This is the run that converts the VM, and
    it refuses while the heavy act_runner still has a job. Before the conversion it tries the heavy runners'
-   cache servers (port 8088) from the host and keeps the first that answers, as the probe's refused target;
+   cache servers (port 8088) from the host, in sorted address order, and keeps the first that answers, as the
+   probe's refused target (so a later converge changes the probe only when that peer stops answering);
    if none answers it stops, with nothing converted (`-e gitea_light_probe_cache_peer=ADDRESS` names one).
    The play fails before any slot starts if a probe or an assert does not hold. Read slot 1 back (below),
    then run `just gitea-light-runners` for the whole pool.
