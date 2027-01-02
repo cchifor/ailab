@@ -82,6 +82,124 @@ Keep backup retention and any separately saved copies intact.
    migration is merged only after a dump that ended with `DUMP_OK` after the last work that matters, and that was
    checked: "Run a dump by hand, before a release that carries a migration", below.
 
+### Deploy the line of each request in the log (application #298)
+
+The image (specpulse main `bc1d82e1`, digest prefix `6371f2e3`, publish run 227215) is the release of the section
+below (main `6c503e1b`, digest prefix `c5465f0e`) plus one change, and the pin replaces that digest.
+
+- **The web process writes one line to its log for each request, when the answer is finished** (#298):
+
+  ```text
+  INFO:     request method=GET route=/sets/{key} status=200 total_ms=812.4 db_ms=640.2 statements=311 cache=miss cache_emptied_by=table:users
+  ```
+
+  The word `request`, then eight `key=value` pairs in this order, one space between them and none inside one:
+  `method`; `route`, the template of the route that answered, or `unmatched`; `status`, or `-` when no answer was
+  begun; `total_ms`, the whole request; `db_ms`, the part of it spent waiting for the database; `statements`, how
+  many were sent for it; `cache`, what the cache of read models did (`hit`, `miss`, or `none` for a request that
+  asked it for nothing); and `cache_emptied_by`, what had emptied that cache when this request found it empty
+  (`table:<name>`, `other_process`, `connection_lost`), else `-`.
+- **What the line never holds:** the path, the query, a header, a user, a session, a statement or a value. The route
+  is the template (`/sets/{key}`), not the address that was asked. The line passes the redaction of the log like
+  every other line. The server's own access line, which was there before and has the path, is as it was.
+- **`/healthz`, `/livez`, `/theme.css` and the files under `/static` and `/ui/assets` have a line only when they
+  took half a second or more**, so the probes do not fill the log.
+- **It is written at INFO, to the logger of the server's own lines.** `serve` shows that level unless it is told
+  otherwise, and the `args` of the web container in `manifests.yaml` tell it nothing about the log, so this site
+  writes the line. A process whose log shows no INFO writes none and measures nothing.
+- **What it costs:** for a request, two clock reads and a few counters; for a statement, two clock reads and two
+  additions. Nothing is stored, and no statement is sent for it.
+
+**What the lines are for:** they say, for each route, how often it is asked, how long it takes, how much of that
+is the database, and how often the cache of read models served it or was found emptied. That is the ground for
+deciding which pages' read models are worth a cache version of their own.
+
+No migration and no change of the schema. No new dependency, setting, environment variable or Secret key: nothing
+switches the line on or off but the level of the log. The chart's manifests are the same file, so `manifests.yaml`
+is unchanged: only the digest and its provenance change.
+
+**No Job and no copy before the start.** `kubernetes/apps/specpulse-move` lists no Job, so the pin runs none. A
+release without a migration does not wait for a dump.
+
+The merge restarts the site (Recreate): it answers 503 until the new pod is Ready. It is not merged while an analysis
+is running.
+
+**After the merge**, every command reads only. The fifth is run on a machine that the site answers (the admin tier of
+the LAN):
+
+```sh
+kubectl --context admin@ai -n specpulse get deploy specpulse -o jsonpath='{range .spec.template.spec.containers[*]}{.name} {.image}{"\n"}{end}'
+kubectl --context admin@ai -n specpulse rollout status deploy/specpulse --timeout=600s
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}'
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].status.initContainerStatuses[*]}{.name} {.restartCount}{"\n"}{end}{range .items[*].status.containerStatuses[*]}{.name} {.restartCount}{"\n"}{end}'
+curl -sS -o /dev/null -H 'Accept-Encoding: gzip' -w 'status %{http_code}\nContent-Encoding: %header{content-encoding}\nVary: %header{vary}\n' https://specpulse.chifor.me/login
+logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /NotAvailable/ {n++} /" 500 / {f++} /carries no projection/ {p++} END {print "UnsupportedSQL", u+0, "NotAvailable", n+0, "status 500", f+0, "no projection", p+0}'
+logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse) && printf '%s\n' "$logs" | awk '/Application startup complete/ {s++} / request method=/ {r++} END {print "startup lines", s+0, "request lines", r+0}'
+kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse --since=1h | awk '/ request method=/ {split("", f); for (i = 1; i <= NF; i++) {k = index($i, "="); if (k) f[substr($i, 1, k - 1)] = substr($i, k + 1)} r = f["method"] " " f["route"]; n[r]++; t[r] += f["total_ms"]; d[r] += f["db_ms"]; q[r] += f["statements"]; if (f["total_ms"] + 0 > m[r] + 0) m[r] = f["total_ms"]; if (f["cache"] == "hit") h[r]++; if (f["cache"] == "miss") c[r]++; if (f["cache_emptied_by"] != "-") e[r]++} END {for (r in n) printf "%6d %9.1f %9.1f %9.1f %6.0f %5d %5d %7d  %s\n", n[r], m[r], t[r] / n[r], d[r] / n[r], q[r] / n[r], h[r], c[r], e[r], r}' | sort -k2,2nr
+```
+
+Each step reads the command of the same number. None needs a signed-in session.
+
+1. It prints `specpulse` with the digest `6371f2e3...`. While it still prints `c5465f0e...`, Flux has not applied the
+   merge yet: that is no failed roll and no reason to go back. Wait, and begin again with this command; until it
+   prints the new digest, `rollout status` would answer for the old pod, at once.
+2. It ends with `deployment "specpulse" successfully rolled out`. Any other ending is read as step 2 of the section
+   "Deploy the first document that carries the page's data" (below) says, and nothing after it is a result until the
+   pod is Ready.
+3. It prints four lines, `prepare`, `migrate`, `github-token` and `specpulse`, each with
+   `registry.chifor.me/specpulse/specpulse@sha256:6371f2e33f3a502d1d277e913a6fb80f9585a6057656f9a818a1eed44ea883c1`.
+4. It prints the same four names, each with `0`. A count above 0 is read as step 3 of the same section says.
+5. It prints `status 200`, `Content-Encoding: gzip` and the `Vary` of step 5 of the section below, and is read as
+   that step says: this build compresses as the one before it does. Here it has a second use: it is a request for a
+   page, so it leaves one line with `route=/login` for step 7. A status 403 is the edge's answer, which never
+   reached the application and leaves no line.
+6. It prints `UnsupportedSQL 0 NotAvailable 0 status 500 0 no projection 0`. The log covers what was asked of this
+   start and no more. When the log cannot be read the command prints kubectl's error and no counts: that is no
+   result.
+7. **The check of this release**, some minutes after the roll and after step 5 printed `status 200`. It prints
+   `startup lines 1 request lines N`, with N at least 1. The startup line is one that the server writes to the same
+   logger at the same level, so it says whether the log shows INFO at all. What it can print:
+   - `startup lines 1` and N of 1 or more: the line is written. The check is passed;
+   - `startup lines 1 request lines 0`: the log shows INFO and no request left a line. Either no page was asked
+     since the start (the probes leave none: run step 5 first, from a machine that gets `status 200`), or the pod
+     does not run this build (step 3). With step 3 as expected and a `status 200` in step 5 it is a failed check:
+     the site works as before, nothing is counted, and the owner of the application is told. That alone is no reason
+     to go back;
+   - `startup lines 0 request lines 0`: the log shows no INFO, and then the application measures nothing, by
+     design. The site works. The owner of the application is told, because this site is expected to show it;
+   - `startup lines 0` and N of 1 or more: the log is long enough that the node no longer keeps its beginning. The
+     lines are written;
+   - kubectl's error and no counts: the log cannot be read. That is no result.
+8. **The count, after an hour**, and again whenever the figures are wanted. It reads the last hour; without
+   `--since=1h` it reads all that the node keeps of this start. One row for each method and route, the slowest
+   first. The columns: the number of requests; the longest, the mean and the mean database time, in milliseconds;
+   the mean number of statements; how many were served from the cache (`hit`), how many computed a read model
+   (`miss`), and how many found the cache emptied; then the method and the route. For example:
+
+   ```text
+        6      81.0      23.9       3.9     46     3     2       1  GET /
+        7      49.3      12.7       2.8     11     0     0       0  GET /login
+        1       1.1       1.1       0.0      1     0     0       0  GET unmatched
+   ```
+
+   No row at all: no request line in that hour (step 7 says whether there is any), or kubectl's error above it.
+   The rows are figures to decide by, not a check: no value in them is a failure. A route with many requests, a
+   long database time and many `miss` is one whose read model is asked for often and kept seldom. A single line's
+   `cache_emptied_by` is a hint, since the process guesses the cause; over an hour the counts are close:
+
+   ```sh
+   kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse --since=1h | grep -o 'cache_emptied_by=[^ ]*' | sort | uniq -c
+   ```
+
+**Going back is the revert of this pin's pull request** (`git revert` of its commit on main, as a pull request):
+that puts `sha256:c5465f0ed9d613c19440b62b0ad2075f1a0496854b5069ba0eda83fc632b917f` back in
+`kubernetes/components/specpulse-image/kustomization.yaml` and takes this release's lines out of the comment in
+`kubernetes/apps/apps/specpulse/kustomization.yaml`, so that the digest and what the comment says of it stay in
+step. A re-pin by hand changes both files the same way. With no Job listed it runs nothing but the site's own
+Recreate. Both builds have the same schema and store the same rows, so the previous build reads everything this one
+wrote, and open pages keep working. The previous build writes no request line: the count ends with it, and nothing
+else changes.
+
 ### Deploy the compressed answers and the kept view of Validation (application #303 and #300)
 
 The image (specpulse main `6c503e1b`, digest prefix `c5465f0e`, publish run 226785) is the release of the section
