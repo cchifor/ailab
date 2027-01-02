@@ -2351,13 +2351,14 @@ class Rendering(unittest.TestCase):
 
     def test_log_uri_rewrites(self):
         # One multi_regexp filter on request>uri, twice (the site access logs and the default logger), its rules in
-        # order: the share path segment, then the query string. No other filter on the field.
+        # order: the share path segment, the fallback for deeper encodings, then the query string. No other filter on the
+        # field.
         block = ("\t\t\t\trequest>uri multi_regexp {\n"
                  + "".join(f"\t\t\t\t\tregexp `{p}` `{r}`\n" for p, r in render.LOG_URI_REWRITES)
                  + "\t\t\t\t}\n")
         self.assertEqual(self.text.count(block), 2)
         self.assertEqual(self.text.count("request>uri "), 2)
-        self.assertEqual([r for _, r in render.LOG_URI_REWRITES], ["/share/REDACTED", "?REDACTED"])
+        self.assertEqual([r for _, r in render.LOG_URI_REWRITES], ["/share/REDACTED", "/REDACTED", "?REDACTED"])
         for pattern, _ in render.LOG_URI_REWRITES:
             self.assertNotIn("`", pattern)
 
@@ -2393,6 +2394,12 @@ class Rendering(unittest.TestCase):
             (f"/x/../share/{link}", "/x/../share/REDACTED"),
             (f"https://nibe.chifor.me/share/{link}", "https://nibe.chifor.me/share/REDACTED"),
             (f"/share/{'A' * 48}", "/share/REDACTED"),
+            # past rule 1 (the hex digits encoded too): the fallback, a %25 and a link-length run
+            (f"/%25%37%33hare/{link}", "/REDACTED"),
+            (f"/%25%37%33hare/{link}?x=1", "/REDACTED?REDACTED"),
+            (f"/%2525%37%33hare%25%32%46{link}", "/REDACTED"),
+            (f"/%25%32%46share/{link}", "/REDACTED"),
+            (f"/files/{'a' * 48}/100%25.txt", "/REDACTED"),
             # what stays: shorter segments (nibe's own settings routes among them) and other paths; queries as before
             (f"/share/{'A' * 47}", f"/share/{'A' * 47}"),
             ("/share/", "/share/"),
@@ -2406,6 +2413,8 @@ class Rendering(unittest.TestCase):
             ("http://team%2Fshare%2Fuser@nibe.chifor.me/api/health", "http://team%2Fshare%2Fuser@nibe.chifor.me/api/health"),
             (f"/api/settings/share/link?x={link}", "/api/settings/share/link?REDACTED"),
             ("/x?token=SENTINEL", "/x?REDACTED"),
+            ("/files/100%25.txt", "/files/100%25.txt"),
+            (f"/files/100%25/{'a' * 47}", f"/files/100%25/{'a' * 47}"),
             (f"/auth/login?next=/share/{link}", "/auth/login?REDACTED"),
             ("/", "/"),
         ):

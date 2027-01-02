@@ -142,11 +142,18 @@ LOG_DELETE = ["request>headers>Referer", "request>headers>Cookie", "resp_headers
 #    is written /share/REDACTED from the segment on, the rest of the uri included: in any letter case, plain or
 #    percent-encoded to any depth, in origin or absolute form. It reads the field, not the host, so it holds on every
 #    host; a path with no such run stays as it is, nibe's own /api/settings/share/(link|revoke|download) among them.
-#    RE2 matches it in linear time.
+#    The cost on other hosts: a path with a `share` segment and a link-length run after it (a long file name under a
+#    /share/ folder) loses its tail in the log.
+# 1b. Past what rule 1 reads (an encoding nested with the hex digits encoded as well, /%25%37%33hare/): a path that
+#    holds an encoded percent sign (%25) and a run of at least 48 link characters is written /REDACTED. Nesting needs
+#    a %25 (a bare % not followed by two hex digits is refused before anything is logged), so no encoding of a share
+#    link gets past the two; paths with a %25 and a long run are rare on any host.
 # 2. The query string is written ?REDACTED.
+# RE2 matches each in linear time.
 LOG_URI_REWRITES = [
     (r"(?i)(/|%(25)*2f)(s|%(25)*[57]3)(h|%(25)*[46]8)(a|%(25)*[46]1)(r|%(25)*[57]2)(e|%(25)*[46]5)(/|%(25)*2f)"
      r"[^?]*[a-z0-9_.%-]{48}.*$", "/share/REDACTED"),
+    (r"(?i)^(?:[^?]*%25[^?]*[a-z0-9_.%-]{48}|[^?]*[a-z0-9_.%-]{48}[^?]*%25)[^?]*", "/REDACTED"),
     (r"\?.*$", "?REDACTED"),
 ]
 

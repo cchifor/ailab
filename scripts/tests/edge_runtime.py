@@ -981,26 +981,50 @@ def share_cases(reg):
         ("trusted", direct("log-share-gap", NIBE, "/share//" + SHARE_SENTINEL), lambda r: expect(r, 200, nibe)),
         # refused by the host's uri_guard (an encoded %), before routing
         ("trusted", direct("log-share-enc2", NIBE, "/share%252F" + SHARE_SENTINEL), lambda r: expect(r, 404)),
+        # something between the segment and the link: no route, the edge's 404
+        ("trusted", direct("log-share-deep", NIBE, "/share/x/" + SHARE_SENTINEL), lambda r: expect(r, 404)),
+        # a uri past 1000 bytes, the link across byte 1000 and a long query after it
+        ("trusted", direct("log-share-long", NIBE, "/share/" + "A" * 960 + SHARE_SENTINEL + "?q=" + "q" * 1200),
+         lambda r: expect(r, 200, nibe)),
+        # the hex digits encoded as well (past rule 1): the fallback writes it /REDACTED; refused by the uri_guard
+        ("trusted", direct("log-share-hex", NIBE, "/%25%37%33hare/" + SHARE_SENTINEL), lambda r: expect(r, 404)),
+        # what stays as it is: a segment one character short of a link, and nibe's own settings route
+        ("trusted", direct("log-share-short", NIBE, SHARE_SHORT), lambda r: answered(r)),
+        ("trusted", direct("log-share-settings", NIBE, "/api/settings/share/link"), lambda r: answered(r)),
         ("tunnel", tunnel("log-share-tun", NIBE, link), lambda r: expect(r, 200, nibe)),
     ]
 
 
+SHARE_SHORT = "/share/" + "B" * 47
+
+
+def answered(res):
+    """Any answer: the case is there for what the access log writes (check_share_logs)."""
+    return [f"transport error {res['error']}"] if res.get("error") else []
+
+
 def check_share_logs(text):
-    """No share link's path segment in the proxy's output, and the share requests' access-log entries read
-    /share/REDACTED: the six direct ones and the tunnel one (share_cases)."""
+    """No share link's path segment in the proxy's output; the share requests' access-log entries read
+    /share/REDACTED (the eight direct ones and the tunnel one) or, past rule 1, /REDACTED; the two that carry no link
+    are written as sent (share_cases)."""
     redacted = {"direct": 0, "tunnel": 0}
+    uris = set()
     for line in text.splitlines():
         try:
             entry = json.loads(line)
         except ValueError:
             continue
         request = entry.get("request") or {}
-        if (str(entry.get("logger", "")).startswith("http.log.access") and request.get("host") == NIBE
-                and request.get("uri") == "/share/REDACTED"):
-            redacted["direct" if "tls" in request else "tunnel"] += 1
+        if str(entry.get("logger", "")).startswith("http.log.access") and request.get("host") == NIBE:
+            uris.add(request.get("uri"))
+            if request.get("uri") == "/share/REDACTED":
+                redacted["direct" if "tls" in request else "tunnel"] += 1
     failures = check("the share path segment is in neither the access nor the error log", SHARE_SENTINEL not in text)
     failures += check("the share requests' access-log entries read /share/REDACTED, on both listeners",
-                      redacted["direct"] >= 6 and redacted["tunnel"] >= 1, str(redacted))
+                      redacted["direct"] >= 8 and redacted["tunnel"] >= 1, str(redacted))
+    failures += check("a share link encoded past rule 1 is written /REDACTED", "/REDACTED" in uris)
+    failures += check("a path with no link and nibe's settings route are written as sent",
+                      {SHARE_SHORT, "/api/settings/share/link"} <= uris)
     return failures
 
 
