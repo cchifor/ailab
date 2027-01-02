@@ -122,6 +122,46 @@ class TheManifestsAreTheCharts(unittest.TestCase):
                     runtime, "text_of", lambda root, one, rel=rel, new=text.replace(old, more), real=runtime.text_of: new if one == rel else real(root, one)):
                 tool.estate(ROOT)
 
+    def test_two_of_one_name_are_refused_here(self):
+        """The last of each two is the one that the chart has, so nothing else would say that the other is there."""
+        sites, policy, live = (f"{rel}/deployment.yaml" for rel in (
+            runtime.SITES, runtime.POLICY, "kubernetes/components/relay-infrastructure-installations"))
+        env, volumes = "        env:\n", "      volumes:\n"
+        role = ("apiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata: {name: relay-vm-agent-install, namespace: relay-vm-agent}\n"
+                "rules: []\n---\n")
+        with Tree() as tree:
+            self.complete(tree)
+            tree.include("relay-infrastructure-installations")
+            was = tool.estate(tree.root)
+            for rel, at, more, said in (
+                    (sites, env, env + '        - name: RELAY_VM_SITES\n          value: "0"\n', "the same name, of .*RELAY_VM_SITES"),
+                    (live, env, env + '        - name: RELAY_INFRASTRUCTURE_INSTALLATIONS\n          value: "0"\n',
+                     "the same name, of RELAY_INFRASTRUCTURE_INSTALLATIONS"),
+                    *((sites, f"        - name: {name}\n          mountPath: /etc/relay/{name}\n",
+                       f"        - name: other\n          mountPath: /etc/relay/{name}\n        - name: {name}\n          mountPath: /etc/relay/{name}\n",
+                       f"the same mountPath, of .*/etc/relay/{name}") for name in ("vm-site", "fleet-binding-pin")),  # the hub's, and the link's
+                    (tool.INSTALLER, f"            - {{ name: site, mountPath: {tool.INPUT_AT}, readOnly: true }}\n",
+                     f"            - {{ name: tmp, mountPath: {tool.INPUT_AT} }}\n            - {{ name: site, mountPath: {tool.INPUT_AT}, readOnly: true }}\n",
+                     f"the same mountPath, of .*{tool.INPUT_AT}"),
+                    # What two components of the hub say.
+                    (policy, env, env + '        - name: RELAY_VM_SITES\n          value: "1"\n', "settings of the hub's components are RELAY_VM_SITES"),
+                    (policy, volumes, volumes + "      - name: vm-site\n        configMap: {name: x}\n", "settings of the hub's components are vm-site"),
+                    (tool.INSTALLER, "apiVersion: v1\n", role + "apiVersion: v1\n", "two of the objects are Role/relay-vm-agent/relay-vm-agent-install"),
+                    (f"{runtime.RUNTIME}/networkpolicy.yaml", "apiVersion: networking.k8s.io/v1\n",
+                     "kind: NetworkPolicy\nmetadata: {name: relay-vm-agent-install, namespace: relay-vm-agent}\nspec: {}\n---\n"
+                     "apiVersion: networking.k8s.io/v1\n", f"two of the objects are {tool.WAY_OUT}")):
+                text = tree.read(rel)
+                with self.subTest(rel=rel, said=said):
+                    tree.swap(rel, (at, more))
+                    with self.assertRaisesRegex(tool.Problem, said):
+                        tool.estate(tree.root)
+                tree.write(rel, text)
+            volume, path = tool.guards.AGENT["mounts"][0].split(" ")
+            with mock.patch.dict(tool.guards.AGENT, mounts=[f"other {path}", *tool.guards.AGENT["mounts"]]), \
+                    self.assertRaisesRegex(tool.Problem, f"the same mountPath, of .*{path}"):
+                tool.estate(tree.root)
+            self.assertEqual(tool.estate(tree.root), was)
+
     def test_the_file_holds_digests_and_nothing_else_of_relay(self):
         """This repository is mirrored in public. A part's name is one that the manifests here have too, or a row of DELIBERATE."""
         self.assertRegex(self.document["relay_commit_sha256"], r"^[0-9a-f]{64}$")
@@ -412,6 +452,34 @@ class TheChart(unittest.TestCase):
         for change in ({"livenessProbe": {"periodSeconds": 60}}, {"image": "j"}, {"env": [{"name": "A", "value": "other"}, {"name": "B", "value": "2"}]}):
             with self.subTest(change=change), self.assertRaises(tool.Problem):
                 tool.hub_additions(self.BEFORE, self.after(**change))
+
+    def test_two_of_one_name_are_refused_in_the_chart(self):
+        """In each container that the chart has for VM sites. The last of each two is the expected one: a mapping would keep that one alone."""
+        env, mount = [{"name": "B", "value": "2"}], [{"name": "v", "mountPath": "/v"}]
+        wrong = {"env": [{"name": "B", "value": "1"}, *env], "volumeMounts": [{"name": "other", "mountPath": "/v"}, *mount]}
+
+        def hub(**more):
+            return tool.hub_additions(self.BEFORE, self.after(**{name: [*self.BEFORE["containers"][0][name], *rows] for name, rows in more.items()}))
+
+        def link(**more):
+            after = self.after()
+            after["containers"][1].update(more)
+            return tool.hub_additions(self.BEFORE, after)["containers"]["link"]
+
+        def job(**more):
+            documents = self.added(mounts=[self.INPUT, *more.get("volumeMounts", [])])
+            documents[-1]["spec"]["template"]["spec"]["containers"][0]["env"] = more.get("env", [])
+            return tool.job_of(tool.without_run(documents))["pod"]
+
+        for made in (hub, link, job):
+            got = made(env=env, volumeMounts=mount)
+            self.assertEqual((got["env"], got["mounts"]["/v"]), ({"B": "2"}, {"name": "v"}))
+            for member, key in (("env", "name"), ("volumeMounts", "mountPath")):
+                with self.subTest(made=made.__name__, member=member), self.assertRaisesRegex(tool.Problem, f"two rows of one list have the same {key}"):
+                    made(**{member: wrong[member]})
+        self.assertEqual(tool.guarded("agent", [], [("v", "/v")])["mounts"], {"/v": "v"})
+        with self.assertRaisesRegex(tool.Problem, "two rows of one list have the same mountPath, of /v"):
+            tool.guarded("agent", [], [("other", "/v"), ("v", "/v")])
 
     def test_nothing_else_of_the_deployment_may_change(self):
         def whole(pod, **spec):

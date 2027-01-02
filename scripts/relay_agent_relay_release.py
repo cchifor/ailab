@@ -28,13 +28,14 @@ THE VM IMAGE STAYS WHEN IT CAN. When the cluster reports a finished image of the
 driver and the same harness versions in the guest, the pin stays where it is. The proposal then names the PAIR (vm-agent-pair.yaml) and has
 the newer agent run from the image that stands, all in one merge: no build, no plan. In that case the cluster's report is read, and a
 report that cannot be read, or that has the finished template without its name, fails the run, because the other proposal costs a new image.
+So does a guest artifact that main pins and that is gone or not signed: a person has to see that.
 
 A RELEASE WITHOUT A VM AGENT is good for the image and for the gates, so it is proposed, and the text says what it lacks. Which release has
 one is in the signing contract (scripts/relay-image-sign.py). A change that gives the pinned release one there brings its values itself: the
 job relay-agent-site-render prints them on that pull request.
 
-A PULL REQUEST THAT SOMEBODY CLOSED IS AN ANSWER: the same digest is not proposed again. Whoever wants it after all opens it again, or
-deletes its branch.
+A PULL REQUEST THAT SOMEBODY CLOSED IS AN ANSWER: the same digest is not proposed again, also while one for another digest is open. Whoever
+wants it after all opens it again, or deletes its branch. While another one is open on that branch, that one is closed first.
 
 It reads the registry without a credential, runs cosign in a container that holds the public key alone, and CANNOT MERGE.
 """
@@ -57,6 +58,7 @@ import relay_agent_plan_review as review  # noqa: E402
 import relay_agent_runtime as runtime  # noqa: E402
 
 BRANCH = "relay-agent/relay-release"
+CLOSED = "Closed by the automation"  # so each comment begins that the automation leaves on what it closes, here and in relay_agent_forge.py
 MODULE = "kubernetes/infra/relay-agent-template/main.tf"  # `former_rootfs`: the files of former releases, which the applier may not delete
 LOOK = 3  # how many runs above the pinned release are looked at, the newest first: each one is a download
 # The suites that read what follows from the digest: the ones the workflow of a typed digest runs before it prints its patch.
@@ -121,11 +123,15 @@ def keep(tree, older, work, image):
         return None, "no finished VM image of the pinned release stands"
     if units.agent_image(work) is None:
         return None, "the release has no VM agent"
-    kept = work.with_name("kept")
+    kept, release = work.with_name("kept"), units.load(tree, units.INPUTS)[units.RELEASE_KEY]["version"]
     units.pin(tree, older)
-    units.fetch(tree, kept)
-    units.signature(tree, kept)
-    guest = units.pinned_artifact(tree, kept)
+    try:
+        units.fetch(tree, kept)
+        units.signature(tree, kept)
+        guest = units.pinned_artifact(tree, kept)
+    except units.Problem as wrong:  # not one to wait for, as an unsigned newer release is: this one is main's
+        raise Problem(f"main pins the guest artifact of relay {release}, {older}, and the VM image that stands is built from it, but it cannot "
+                      f"be verified again, so nothing is proposed: {wrong}") from None
     try:
         if guest.version == newer.version:
             raise units.Problem("the two are of one release")
@@ -248,23 +254,40 @@ def body(release, digest, shown, agent):
         "## What is in the guest artifact", "", review.fence(shown), ""])
 
 
+def closed_by_itself(forge, pull):
+    """Whether the automation closed PULL. `withdraw` closes first and says so then. Words from before the closing are of another time: somebody
+    opened the pull request again since, and closed it."""
+    said, at = forge.call("GET", f"/issues/{int(pull['number'])}/comments"), datetime.datetime.fromisoformat
+    if not isinstance(said, list):
+        raise Problem(f"the forge's comments of pull request {pull['number']} are not a list")
+    return any((row.get("body") or "").startswith(CLOSED)
+               and at(row["created_at"].replace("Z", "+00:00")) >= at(pull["closed_at"].replace("Z", "+00:00")) for row in said)
+
+
 def declined(root, forge, digest):
-    """The number of the pull request for DIGEST that a person closed without merging it, or None. The automation deletes the branch
-    of what it closes itself, so a branch without an open pull request is one that a person closed."""
-    if BRANCH in forge.open_pulls() or not forge_api.git(root, "ls-remote", "origin", f"refs/heads/{BRANCH}"):
+    """Which pull request for DIGEST a person closed without merging it, and how to have it after all; or None. An open one for this digest is no
+    answer: somebody opened it again. One for another digest says nothing of this one. Without an open one the branch is there only when a
+    person closed the last one: the automation deletes the branch of what it closes."""
+    now = forge.open_pulls().get(BRANCH)
+    if now and digest in (now.get("body") or "") or not now and not forge_api.git(root, "ls-remote", "origin", f"refs/heads/{BRANCH}"):
         return None
     rows = forge.call("GET", "/pulls?state=closed&sort=recentupdate&limit=50&page=1")
     if not isinstance(rows, list):
         raise Problem("the forge's closed pull requests are not a list")
-    return next((row["number"] for row in rows if (row.get("head") or {}).get("ref") == BRANCH and not row.get("merged")
-                 and digest in (row.get("body") or "")), None)
+    for row in rows:
+        if (row.get("head") or {}).get("ref") == BRANCH and not row.get("merged") and digest in (row.get("body") or "") \
+                and not closed_by_itself(forge, row):
+            return f"pull request {row['number']} was closed. To have it after all, " + (
+                f"close pull request {now['number']} first, which is open for another digest, and open that one again" if now else
+                f"open that one again or delete the branch {BRANCH}")
+    return None
 
 
 def propose(root, forge=None, push=None):
     """-> the line to print."""
     runs, why = candidates(root, forge is not None and BRANCH in forge.open_pulls())
     if not runs:
-        if forge is not None and forge_api.withdraw(forge, root, BRANCH, f"Closed by the automation: {why}.", push):
+        if forge is not None and forge_api.withdraw(forge, root, BRANCH, f"{CLOSED}: {why}.", push):
             why += "; the open pull request was closed"
         return why
     if forge is None:
@@ -275,8 +298,7 @@ def propose(root, forge=None, push=None):
         digest = units.tagged(tag)
         closed = declined(root, forge, digest)
         if closed is not None:
-            return (f"relay {release} is not proposed again: pull request {closed} was closed. To have it after all, open that one again "
-                    f"or delete the branch {BRANCH}")
+            return f"relay {release} is not proposed again: {closed}"
         with tempfile.TemporaryDirectory(prefix="relay-agent-release-") as tmp:
             tree, work = pathlib.Path(tmp) / "tree", pathlib.Path(tmp) / "release"
             forge_api.git(root, "worktree", "add", "--quiet", "--detach", str(tree), "HEAD")
