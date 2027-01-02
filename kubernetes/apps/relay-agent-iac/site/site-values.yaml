@@ -100,6 +100,6 @@ data:
   # site.yaml test_vm.workspace_disk_gb
   workspace_disk_gb: "20"
   # site.yaml template.protection
-  protection: "true"
+  protection: "false"
   # site.yaml test_vm.enabled
   test_vm_enabled: "true"
