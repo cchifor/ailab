@@ -319,7 +319,8 @@ https://:8443 {
 	@rt_nibe_1 path_regexp `^/$`
 	@rt_nibe_2 path_regexp `^/assets/[A-Za-z0-9._-]+$`
 	@rt_nibe_3 path_regexp `^/auth/(login|callback|logout|me)$`
-	@rt_nibe_4 path_regexp `^/api/(state|refresh|history|points|aidmode|smartmode|notifications|reports/(trends|export\.csv)|diagnostics/test(/(start|abort))?|ui-preferences/[a-z0-9_]+|settings(/(reset|test|tls-probe|nibe(/reset)?))?)$`
+	@rt_nibe_4 path_regexp `^/api/(state|refresh|history|points|events|aidmode|smartmode|notifications|reports/(trends|export\.csv)|diagnostics/test(/(start|abort))?|ui-preferences/[a-z0-9_]+|settings(/(reset|test|tls-probe|nibe(/reset)?|share(/(link|revoke|download))?))?)$`
+	@rt_nibe_5 path_regexp `^/share/[A-Za-z0-9_-]{48,}$`
 	@h_ntfy host ntfy.chifor.me
 	@h_openbao host openbao.chifor.me
 	@h_pi host pi.chifor.me
@@ -577,6 +578,11 @@ https://:8443 {
 						import edge_upstream
 					}
 				}
+				handle @rt_nibe_5 {
+					reverse_proxy http://nibe.nibe.svc.cluster.local:80 {
+						import edge_upstream
+					}
+				}
 				handle {
 					respond 404
 				}
@@ -782,7 +788,8 @@ http://:8080 {
 	@rt_nibe_1 path_regexp `^/$`
 	@rt_nibe_2 path_regexp `^/assets/[A-Za-z0-9._-]+$`
 	@rt_nibe_3 path_regexp `^/auth/(login|callback|logout|me)$`
-	@rt_nibe_4 path_regexp `^/api/(state|refresh|history|points|aidmode|smartmode|notifications|reports/(trends|export\.csv)|diagnostics/test(/(start|abort))?|ui-preferences/[a-z0-9_]+|settings(/(reset|test|tls-probe|nibe(/reset)?))?)$`
+	@rt_nibe_4 path_regexp `^/api/(state|refresh|history|points|events|aidmode|smartmode|notifications|reports/(trends|export\.csv)|diagnostics/test(/(start|abort))?|ui-preferences/[a-z0-9_]+|settings(/(reset|test|tls-probe|nibe(/reset)?|share(/(link|revoke|download))?))?)$`
+	@rt_nibe_5 path_regexp `^/share/[A-Za-z0-9_-]{48,}$`
 	@h_ntfy host ntfy.chifor.me
 	@h_openbao host openbao.chifor.me
 	@h_pi host pi.chifor.me
@@ -1077,6 +1084,11 @@ http://:8080 {
 					}
 				}
 				handle @rt_nibe_4 {
+					reverse_proxy http://nibe.nibe.svc.cluster.local:80 {
+						import edge_upstream
+					}
+				}
+				handle @rt_nibe_5 {
 					reverse_proxy http://nibe.nibe.svc.cluster.local:80 {
 						import edge_upstream
 					}

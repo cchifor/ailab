@@ -260,15 +260,22 @@ def smoke_for(unit_spec):
 # The app's paths at the commit the GitRepository nibe pins (cchifor/nibe backend/app/main.py: every route, the SPA's
 # `/` and its build's /assets/<file>), which the edge passes to the app; and paths it answers 404 itself, before the app.
 # A ref.commit bump restates both lists against the app's routes at the new commit, and APP_PATHS_AT with them.
-APP_PATHS_AT = "5558f3a5767b2e82a9b5940ca08e2572fb4e63e4"
+APP_PATHS_AT = "22ed7c848087c63bdfe1788cab11ee029feca2b0"
+# A signed share token as the app issues it (backend/app/share.py SHARE_TOKEN_RE): base64url claims, then the 43-character
+# base64url HMAC, 48 to 1024 characters of [A-Za-z0-9_-]. The edge admits one such segment of 48 or more; the app
+# refuses one it did not sign, and one over 1024.
+SHARE_TOKEN = "eyJ2IjoxLCJpYXQiOjE3OTgwMDAwMDAsImV4cCI6MTc5ODAwMzYwMCwiaHJzIjoyNH0" + "_-" + "A" * 41
 APP_PATHS = [
     "/", "/assets/index-D3fA9_x-.js", "/assets/index-Bq7.css",
     "/auth/login", "/auth/callback", "/auth/logout", "/auth/me",
     "/api/state", "/api/refresh", "/api/history", "/api/reports/trends", "/api/reports/export.csv", "/api/points",
+    "/api/events",
     "/api/diagnostics/test", "/api/diagnostics/test/start", "/api/diagnostics/test/abort",
     "/api/ui-preferences/alarms_explorer",
     "/api/settings", "/api/settings/reset", "/api/settings/nibe", "/api/settings/nibe/reset", "/api/settings/tls-probe",
     "/api/settings/test", "/api/aidmode", "/api/smartmode", "/api/notifications",
+    "/api/settings/share", "/api/settings/share/link", "/api/settings/share/revoke", "/api/settings/share/download",
+    "/share/" + SHARE_TOKEN, "/share/" + "A" * 48,
 ]
 EDGE_404 = [
     "/api/health", "/API/Health", "/api/health/", "/api/health/x", "/api/healthz",
@@ -276,6 +283,9 @@ EDGE_404 = [
     "/index.html", "/favicon.ico", "/x", "/auth", "/auth/", "/auth/login/", "/auth/me/x", "/api", "/api/",
     "/api/state/", "/api/settings/other", "/api/reports/export.csvx", "/api/reports/exportXcsv", "/api/ui-preferences/",
     "/api/ui-preferences/Alarms", "/assets/", "/assets/a/b.js", "/Assets/index.js", "/api/State",
+    "/api/events/", "/api/events/x", "/api/settings/share/", "/api/settings/share/other", "/api/settings/share/link/x",
+    "/share", "/share/", "/share/" + "A" * 47, "/share/" + SHARE_TOKEN + "/", "/share/" + SHARE_TOKEN + "/x",
+    "/share/" + SHARE_TOKEN + ".html", "/share/x/" + SHARE_TOKEN, "/Share/" + SHARE_TOKEN, "/SHARE/" + SHARE_TOKEN,
 ]
 
 
@@ -337,6 +347,21 @@ class Edge(unittest.TestCase):
             self.assertIn(r["to"], ("default", "404"), rx)
         # the health endpoint is refused first, whatever a later rule admits
         self.assertEqual(h["routes"][0], {"match": {"path_regexp": "(?i)^/api/health(/.*)?$"}, "to": "404"})
+
+    def test_the_app_takes_the_client_address_from_the_proxy(self):
+        # The share route's per-client rate limit reads CF-Connecting-IP, which the proxy overwrites toward every backend
+        # (docs/standards/edge-ingress.md 5.1), and the app honours it only from a peer in NIBE_TRUSTED_PROXY_CIDRS. The
+        # proxy's pods send from the pod CIDR (the registry's cluster tier), so the rendered list covers all of it.
+        env = {e["name"]: e.get("value") for e in CHART_POD["containers"][0]["env"]}
+        trusted = [ipaddress.ip_network(c.strip(), strict=False) for c in env["NIBE_TRUSTED_PROXY_CIDRS"].split(",")]
+        self.assertEqual(self.reg["cluster_sources"], ["10.244.0.0/16"])
+        for cidr in self.reg["cluster_sources"]:
+            pods = ipaddress.ip_network(cidr)
+            self.assertTrue(any(n.version == pods.version and pods.subnet_of(n) for n in trusted), (cidr, trusted))
+        # and nothing of 192.168.0.0/16 (the LAN, the nodes' own addresses): a client there reaches the app only through
+        # the proxy, which sets the header itself
+        lan = ipaddress.ip_network("192.168.0.0/16")
+        self.assertFalse(any(n.version == 4 and n.overlaps(lan) for n in trusted), trusted)
 
     def test_the_proxy_holds_the_routes_on_both_listeners(self):
         # the generated Caddyfile: each of nibe's two handlers (the tunnel listener and the direct one) stores nothing,
@@ -1326,14 +1351,16 @@ def refusals(policy, obj, request=None, old=None):
 
 
 GUARDS = OPS / "admission-guards.yaml"
-# The chart as cchifor/nibe 5558f3a5 renders it (main, the merge of #3, after #2): `helm template nibe
+# The chart as cchifor/nibe 22ed7c84 renders it (main, the merge of #5, v0.1.1): `helm template nibe
 # deploy/helm/nibe -f deploy/helm/nibe/values.yaml -f deploy/helm/nibe/values/ailab.yaml -f <the HelmRelease's inline
 # values>`, alpine/helm 3.19.0. CHART_POD is the Deployment's pod spec and CHART_NETPOL the NetworkPolicy's spec, both
 # in full, as admission reads them. They are COPIES of that render: the PR that moves GitRepository nibe's ref.commit
 # renders the chart at the new commit, replaces both, and sets CHART_RENDERED_AT, which
 # FluxUnit.test_the_chart_copies_are_of_the_pinned_commit holds to ref.commit. The chart's ServiceAccount `nibe` also
-# sets automountServiceAccountToken: false.
-CHART_RENDERED_AT = "5558f3a5767b2e82a9b5940ca08e2572fb4e63e4"
+# sets automountServiceAccountToken: false. From v0.1.0 (the merge of #3) to v0.1.1 the render changed in two places
+# only: the image digest, and NIBE_TRUSTED_PROXY_CIDRS (the chart's default, config.trustedProxyCidrs; neither values
+# file nor this repo sets it).
+CHART_RENDERED_AT = "22ed7c848087c63bdfe1788cab11ee029feca2b0"
 CHART_POD = {"serviceAccountName": "nibe",
              "automountServiceAccountToken": False,
              "securityContext": {"fsGroup": 1000,
@@ -1341,7 +1368,7 @@ CHART_POD = {"serviceAccountName": "nibe",
                                  "seccompProfile": {"type": "RuntimeDefault"}},
              "containers": [{"name": "nibe",
                              "image": "registry.chifor.me/nibe/nibe@sha256:"
-                                      "b0139e6e6b878694fa1596f617cd958b8e2d5bda237393a7a4cd7cc43cfda805",
+                                      "36fc35ae4bf407f2a83e965db84f8296b353cdb404a6291a024f4e8c8d40a48f",
                              "imagePullPolicy": "IfNotPresent",
                              "ports": [{"name": "http", "containerPort": 8000, "protocol": "TCP"}],
                              "env": [{"name": "NIBE_ENV", "value": "production"},
@@ -1349,6 +1376,8 @@ CHART_POD = {"serviceAccountName": "nibe",
                                      {"name": "NIBE_FRONTEND_DIST", "value": "/app/frontend/dist"},
                                      {"name": "NIBE_ALLOW_WRITES", "value": "true"},
                                      {"name": "NIBE_WRITE_RATE_LIMIT_PER_MIN", "value": "10"},
+                                     {"name": "NIBE_TRUSTED_PROXY_CIDRS",
+                                      "value": "10.0.0.0/8,172.16.0.0/12,127.0.0.1/32,::1/128"},
                                      {"name": "NIBE_DEVICE_ID", "value": "0"},
                                      {"name": "NIBE_POLL_INTERVAL_SEC", "value": "5"},
                                      {"name": "NIBE_CONFIRM_SAFETY_ACTIONS", "value": "true"},
