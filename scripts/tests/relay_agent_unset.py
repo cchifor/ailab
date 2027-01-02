@@ -125,6 +125,7 @@ def vm_site(root):
     _edit(root / tool.host_facts.FILE, (r"(?m)^proxmox_ca_certificate: .*\n(?:  .*\n)*", 'proxmox_ca_certificate: ""\n', 1))
     gate(root)
     _edit(root / pairing.KUSTOMIZATION, (r"(?m)^resources:\n(?:- .*\n)+", "resources: []\n", None))
+    (root / pairing.APPROVER).unlink(missing_ok=True)  # the merge that names an approver brings the file itself
     for rel, text in ((tool.RELEASE, tool.release_text(dict.fromkeys(tool.RELEASE_SHAPES))), (tool.RELEASE_PART, "{}\n"),
                       (tool.GUEST_RELEASE, tool.guest_text()), (tool.guest_units.PAIR, tool.guest_units.pair_text()), (tool.REQUEST, NO_POLICY), (f"{tool.POLICY}/policy.json", NO_POLICY),
                       (f"{tool.POLICY}/policy-public-key.pub", "OWNER-FILLS: not yet\n"),

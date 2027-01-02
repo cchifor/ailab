@@ -1848,6 +1848,19 @@ class R2On(unittest.TestCase):
             tree.suspend(tool.SIGNER, True)
             self.assertEqual(tree.run("check")[0], 0, "to stop the signer is a change that the check takes")
 
+    def test_nothing_is_on_in_a_copy_of_the_tree_that_has_it(self):
+        """`unset.vm_site` on what `on` and the command before it leave, the file of the approver with it: main has that from merge C on, and the
+        path of merges begins with a copy of main."""
+        with Tree() as tree:
+            tree.everything_on()
+            tree.write(pairing.APPROVER, ENCRYPTED)
+            tree.swap(pairing.KUSTOMIZATION, ("\nresources: []\n", "\nresources:\n- approver.yaml\n- approver.sops.yaml\n"))
+            self.assertIsNotNone(pairing.approver(tree.root))
+            unset.vm_site(tree.root)
+            tree.render()
+            self.assertEqual((pairing.approver(tree.root), pairing.problems(tree.root)), (None, []))
+            self.assertEqual({name for name, value in tool.switches(tree.root).items() if value}, set())
+
     def test_a_key_that_is_none_is_refused(self):
         with Tree() as tree, tempfile.TemporaryDirectory() as directory:
             key = pathlib.Path(directory, "key.pem")
