@@ -93,6 +93,7 @@ class NothingIsOn(unittest.TestCase):
             self.assertEqual([row for row in rows if pathlib.PurePosixPath(row).name in parts], [], path)
 
     def test_the_one_new_object_of_the_cluster_is_a_suspended_unit(self):
+        """And it waits for the guards. That their unit is Ready only with its objects, and lists vm-agent.yaml: test_relay_agent_guards.py."""
         unit = of(tool.UNIT, "Kustomization")
         spec = unit["spec"]
         self.assertIs(spec["suspend"], "agent" not in self.ON)
@@ -100,12 +101,18 @@ class NothingIsOn(unittest.TestCase):
         naming = [path for path in (ROOT / "kubernetes/apps/clusters/ai").rglob("*.yaml")
                   if tool.RUNTIME in path.read_text(encoding="utf-8")]
         self.assertEqual([path.relative_to(ROOT).as_posix() for path in naming], [tool.UNIT])
-        # The units it waits for exist.
-        known = {d["metadata"]["name"] for path in (ROOT / "kubernetes/apps").rglob("*.yaml")
+        # The units it waits for exist in this cluster, those that they wait for too, and the one of the guards is among them.
+        def named(one):
+            return one["metadata"]["namespace"], one["metadata"]["name"]
+        found = [d for path in (ROOT / "kubernetes/apps/clusters/ai").rglob("*.yaml")
                  if "kustomize.toolkit.fluxcd.io/v1\n" in path.read_text(encoding="utf-8")
-                 for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d and d["kind"] == "Kustomization"}
-        for row in spec["dependsOn"]:
-            self.assertIn(row["name"], known)
+                 for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d and d["kind"] == "Kustomization"]
+        known, before = {named(d): d["spec"] for d in found}, [named(unit)]
+        self.assertEqual(len(known), len(found), "two units have one name")
+        for one in before:  # it grows while it is read
+            self.assertIn(one, known)
+            before += {(row.get("namespace", one[0]), row["name"]) for row in known[one].get("dependsOn", [])}.difference(before)
+        self.assertIn(named(of(tool.GUARDS_UNIT, "Kustomization")), before)
 
     @unittest.skipUnless("unset" in json.loads((ROOT / tool.SITE_FILE).read_text(encoding="utf-8")), "every value is set")
     def test_what_would_run_by_accident_is_refused_by_the_hub_and_the_installer(self):
@@ -449,6 +456,7 @@ class Tree:
             shutil.copy(ROOT / rel, self.root / rel)
         self.looking(False)
         unset.agents_rules(self.root)
+        self.suspend(tool.GUARDS_UNIT, False)
         self.reset()
         return self
 
@@ -1095,6 +1103,7 @@ class Switches(unittest.TestCase):
             bindings = [part for part in rules.split("---\n") if "\nkind: ValidatingAdmissionPolicyBinding\n" in part]
             self.assertEqual(len(bindings), 3)
             for text, name in ((rules.replace(bindings[1], ""), "installer"), (f"{rules}---\n{bindings[2]}", "hub"),
+                               (rules.replace(bindings[0], bindings[0] + "  matchResources: { namespaceSelector: { matchLabels: { a: b } } }\n"), "agent"),
                                (f"{rules}---\n{bindings[2].replace('[Deny]', '[Warn, Audit]')}", "hub")):
                 tree.write(tool.guards.AGENT_GUARDS, text)
                 self.refused(tree, f"refuse nothing: relay-agent-guard-{name}. Each")
@@ -1110,6 +1119,15 @@ class Switches(unittest.TestCase):
             self.refused(tree, every)
             tree.suspend(tool.UNIT, True)
             self.assertNotIn("refuse nothing", "\n".join(self.problems(tree)), "nothing is there that they would hold")
+
+    def test_the_agent_waits_for_the_unit_that_brings_the_rules(self):
+        """Right files that nobody applies hold nothing."""
+        with Tree() as tree:
+            tree.everything_on()
+            tree.suspend(tool.GUARDS_UNIT, True)
+            self.assertEqual(tool.rules_that_refuse_nothing(tree.root), [], "each of the three says `Deny`")
+            (said,) = self.problems(tree)
+            self.assertIn(f"switch `agent` is on, and {tool.GUARDS_UNIT} is suspended", said)
 
     def test_the_pairing_waits_for_the_agent(self):
         with Tree() as tree:
@@ -1223,9 +1241,11 @@ class AnApproval(unittest.TestCase):
             row, = json.loads(tree.read(tool.APPROVED)).values()
             self.assertEqual((set(row["values"]), row["attempt"], row["publicKey"]), (set(values), 1, "k" * 43))
             for name in values:
-                changed = {**row, "values": {**row["values"], name: "other"}}
-                tree.write(tool.APPROVED, tool.pretty({"ailab-vm-1": changed}))
-                self.assertIn(f"approved with another {name} (", "\n".join(tool.problems_of_the_approval(tree.root)))
+                for changed in ({**row["values"], name: "other"}, {key: value for key, value in row["values"].items() if key != name}):
+                    tree.write(tool.APPROVED, tool.pretty({"ailab-vm-1": {**row, "values": changed}}))
+                    self.assertIn(f"approved with another {name} (", "\n".join(tool.problems_of_the_approval(tree.root)))
+            tree.write(tool.APPROVED, tool.pretty({"ailab-vm-1": {**row, "pod": {}}}))
+            self.assertIn(f"approved with another {', '.join(row['pod'])} of", "\n".join(tool.problems_of_the_pod(tree.root)))
 
     def test_a_new_runtime_or_image_is_refused_without_a_new_pairing(self):
         with Tree() as tree:
@@ -1498,6 +1518,179 @@ class ThePolicyIsForTheSite(unittest.TestCase):
             for document in ({"epoch": 4}, {**json.loads(request), "epoch": "4"}, {**json.loads(request), "schema": "relay.other/v1"}):
                 tree.write(tool.REQUEST, json.dumps(document))
                 self.assertIn(f"{tool.REQUEST} is not a fleet policy", tree.run("check")[1])
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class AgainstMain(unittest.TestCase):
+    """`check --against-main`: in each of these trees the files fit each other, and only main says that one is not what it was."""
+
+    def setUp(self):
+        self.tree = Tree().__enter__()
+        self.addCleanup(self.tree.__exit__)
+        self.tree.everything_on()
+        self.git("init", "-q", "-b", "main")
+        self.merged()
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", self.tree.root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+                               "-c", "core.autocrlf=false", *args], capture_output=True, check=True, text=True, timeout=60).stdout.strip()
+
+    def merged(self):
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "x")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def refused(self, *words):
+        """The tree alone is taken; against main it is refused with WORDS, or taken too when there are none."""
+        self.assertEqual(self.tree.run("check")[0], 0)
+        code, said = self.tree.run("check", "--against-main")
+        self.assertEqual(code, len(words), said)
+        self.assertIn("".join(words), said)
+
+    def raised(self, number):
+        self.tree.swap(tool.site_values.INPUTS, (f"  attempt: {number - 1}\n", f"  attempt: {number}\n"))
+        self.tree.render()
+
+    def test_what_was_approved_is_not_recorded_anew(self):
+        tree, agent, record = self.tree, tool.guards.AGENT, self.tree.read(tool.APPROVED)
+        again = f"{tool.APPROVED}: the row of ailab-vm-1 has the key that main approves, and is not main's row"
+        self.refused()
+        # The row is taken out, and `render` makes it of the pod of now. The same row can be typed.
+        with mock.patch.dict(agent, {"args": [*agent["args"], "--x"]}):
+            tree.write(tool.APPROVED, "{}\n")
+            tree.render()
+            self.refused(again)
+        # And of the values of now, for which `check` has just asked for a new pairing.
+        tree.write(tool.APPROVED, record)
+        tree.manifest(digest="8" * 64)
+        tree.render()
+        self.assertIn("Raise agent_site.attempt", tree.run("check")[1])
+        tree.write(tool.APPROVED, "{}\n")
+        tree.render()
+        self.refused(again)
+        # An approval that goes takes its row along, a broken one too.
+        tree.write(tool.APPROVED, '{"ailab-vm-1": {}}\n')
+        self.merged()
+        self.assertEqual(tree.run("off")[0], 0)
+        self.refused()
+
+    def test_a_new_approval_is_of_the_site_of_now(self):
+        tree, signed = self.tree, f"{tool.POLICY}/policy.json"
+        stale = f"{tool.APPROVED}: the row of ailab-vm-1 has a key that main does not approve yet, and is not what the site is now"
+        # `off`, and its revert. A number that goes up in the same change would approve a key of before.
+        self.assertEqual(tree.run("off")[0], 0)
+        self.merged()
+        self.git("checkout", "-q", "HEAD~1", "--", ".")
+        self.refused()
+        self.raised(2)
+        self.refused(stale)
+        # The site is paired anew: the number is merged, and then the new key is, with the request of its policy.
+        self.merged()
+        self.git("branch", "change")
+        fourth = tree.read(signed)
+        tree.approve(key="n")
+        tree.sign(epoch=5)
+        tree.write(signed, fourth)
+        tree.render()
+        self.refused()
+        entry, = json.loads(tree.read(pairing.APPROVALS))["approvals"]
+        tree.write(pairing.APPROVALS, json.dumps({"version": 1, "approvals": [{**entry, "slots": 2}]}))
+        self.refused("the new entry ailab-vm-1 has another slots than the site of now")
+        tree.write(pairing.APPROVALS, json.dumps({"version": 1, "approvals": [entry]}))
+        # The site changes on that branch, after the approval was proposed.
+        self.raised(3)
+        self.refused(stale)
+        tree.manifest(digest="7" * 64)
+        tree.render()
+        self.refused(stale)
+        # A change that began before main got another key, and does not touch the record, is not asked.
+        self.merged()
+        self.git("checkout", "-q", "-f", "change")
+        self.refused()
+
+    def test_a_signed_policy_is_of_the_request_that_main_has(self):
+        tree, signed = self.tree, f"{tool.POLICY}/policy.json"
+        fourth, request = tree.read(signed), tree.read(tool.REQUEST)
+        another = f"{signed} is neither main's nor the signature of the request that main has"
+
+        def holds(text, *words):
+            tree.write(signed, text)
+            tree.render()
+            self.refused(*words)
+        site, = json.loads(request)["installations"]
+        tree.sign(epoch=3, installations=[{**site, "installationId": tool.installation_of("o" * 43)}])  # good once, for another site
+        third = tree.read(signed)
+        tree.sign(epoch=5)
+        fifth = tree.read(signed)
+        holds(fifth, another)  # the request and its signature in one change
+        holds(fourth)  # the request alone: the signed policy of before stays until the new one is signed
+        self.merged()
+        holds(third, another)
+        holds(fifth)
+        self.git("branch", "change")
+        self.merged()
+        tree.write(tool.REQUEST, request)  # both go back in one change
+        holds(fourth, another)
+        tree.sign(epoch=6)
+        holds(fifth)
+        self.merged()
+        # A change that began before main got the signature and does not touch the file may go on, and brings no other one than main's.
+        self.git("checkout", "-q", "-f", "change")
+        self.refused()
+        holds(third, another)
+        holds(fifth)
+
+    def test_without_main_there_is_no_answer(self):
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        self.refused("what is new in it is not known")
+
+    def test_a_record_of_main_that_git_cannot_read_is_not_an_empty_one(self):
+        """With an empty one every key is new to main, and a row that was made anew of the site of now is taken."""
+        tree, record = self.tree, self.tree.read(tool.APPROVED)
+        self.git("branch", "change")
+        (tree.root / tool.APPROVED).unlink()
+        self.merged()
+        without = self.git("rev-parse", "HEAD")
+        tree.write(tool.APPROVED, record + "\n")
+        self.merged()
+        blob = self.git("rev-parse", f"HEAD:{tool.APPROVED}")
+        self.git("checkout", "-q", "change")
+        tree.write(tool.APPROVED, "{}\n")
+        self.raised(2)
+        self.refused("has the key that main approves, and is not main's row")
+        (tree.root / ".git/objects" / blob[:2] / blob[2:]).unlink()
+        self.assertEqual(tree.run("check", "--against-main"), (1, f"relay_agent_runtime: git cannot read {tool.APPROVED} at refs/remot\n"))
+        self.git("update-ref", "refs/remotes/origin/main", without)  # a main that has no such file approves nothing
+        self.refused()
+
+    def test_each_question_that_git_does_not_answer_ends_it_red(self):
+        """All four that the comparison asks. One object at a time is gone from the clone, and with it back the same tree is taken."""
+        tree, record, main = self.tree, self.tree.read(tool.APPROVED), "refs/remotes/origin/main"
+        tree.write(tool.APPROVED, record + "\n")
+        self.merged()
+        began = self.git("rev-parse", "HEAD")
+        tree.write(tool.APPROVED, record + "\n\n")
+        self.merged()
+        self.git("checkout", "-q", began)
+        tree.write(tool.APPROVED, record)  # the change touches the record, and its row is main's
+        unread = f"git cannot read {tool.APPROVED} at {main[:10]}"
+        for question, gone, words in (
+                ("merge-base", main, "the commit of origin/main at which this change began cannot be read: what is new in it is not known"),
+                ("diff", f"{began}^{{tree}}", f"git cannot compare this checkout with {began[:10]}"),
+                ("ls-tree", f"{main}^{{tree}}", unread), ("show", f"{main}:{tool.APPROVED}", unread)):
+            self.refused()
+            name = self.git("rev-parse", gone)
+            there = tree.root / ".git/objects" / name[:2] / name[2:]
+            aside = there.rename(there.with_suffix(".aside"))
+            self.assertEqual(tree.run("check", "--against-main"), (1, f"relay_agent_runtime: {words}\n"), question)
+            aside.rename(there)
+        self.refused()
+
+    def test_every_pull_request_is_compared(self):
+        jobs = yaml.safe_load((ROOT / ".gitea/workflows/relay-agent-site-render.yaml").read_text(encoding="utf-8"))["jobs"]
+        for job, option in (("relay-agent-site-render", " --against-main"), ("relay-agent-site-values", "")):
+            asked = re.findall(r"relay_agent_runtime\.py check([^|\n]*?)(?: \|\| .*)?$", jobs[job]["steps"][-1]["run"], re.MULTILINE)
+            self.assertEqual(asked, [option] * 2, job)
 
 
 class TheHubIsDown(unittest.TestCase):

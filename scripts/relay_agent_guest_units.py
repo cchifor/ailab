@@ -772,12 +772,15 @@ def fetch(root, into, digest=None):
 def of_the_signer(root, name):
     """A value of scripts/relay-image-sign.py, which says what the estate signs with, and what each release line signs."""
     spec = importlib.util.spec_from_file_location("relay_image_sign", pathlib.Path(root) / SIGNER)
+    old, sys.dont_write_bytecode = sys.dont_write_bytecode, True  # no cache file beside it: reading a checkout changes nothing in it
     try:
         signer = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(signer)
         return getattr(signer, name)
     except (OSError, SyntaxError, AttributeError, ImportError) as error:
         raise Problem(f"{SIGNER} does not say {name} ({type(error).__name__})") from None
+    finally:
+        sys.dont_write_bytecode = old
 
 
 def cosign_image(root):
@@ -929,7 +932,8 @@ def part(root, directory, digest=None):
         # The Job of the VM site starts the same image with its shell, and that calls kubectl, before the installer itself.
         tried = run([*SEALED, "--entrypoint", "sh", reference(AGENT_IMAGES[1], installer), "-euc", "exec kubectl version --client"])
         if tried.returncode:
-            raise Problem(f"{AGENT_IMAGES[1]} of relay {artifact.version} does not start kubectl from sh (exit {tried.returncode}): "
+            what = "could not be pulled or run" if tried.returncode == 125 else "does not start kubectl from sh"  # 125 is Docker's own
+            raise Problem(f"{AGENT_IMAGES[1]} of relay {artifact.version} {what} (exit {tried.returncode}): "
                           f"{' '.join((tried.stderr or '').split())[-200:]}")
         worker = signed_image(root, artifact, WORKER_IMAGE, f"{artifact.version}-terminal-")
         read = run([*SEALED, "--entrypoint", "/opt/relay/node", reference(WORKER_IMAGE, worker), "-e",
