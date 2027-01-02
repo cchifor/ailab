@@ -52,6 +52,7 @@ import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+import relay_agent_approval as approval  # noqa: E402
 import relay_agent_forge as forge_api  # noqa: E402
 import relay_agent_guest_units as guest_units  # noqa: E402
 import relay_agent_pairing_collector as collector  # noqa: E402
@@ -105,7 +106,8 @@ def switched_on(root):
 def hub(root):
     """(the hub's image, its OIDC issuer), from the Deployment that pins both."""
     try:
-        (deployment,) = [d for d in yaml.safe_load_all((root / HUB).read_text(encoding="utf-8")) if d and d["kind"] == "Deployment"]
+        documents = yaml.load_all((root / HUB).read_text(encoding="utf-8"), approval.LOADER)
+        (deployment,) = [d for d in documents if d and d["kind"] == "Deployment"]
         (container,) = [c for c in deployment["spec"]["template"]["spec"]["containers"] if c["name"] == "relay"]
         (issuer,) = [e["value"] for e in container["env"] if e["name"] == "OIDC_ISSUER"]
         image = container["image"]
