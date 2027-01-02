@@ -644,11 +644,12 @@ def agent_pod():
     return {part: guards.AGENT[part] for part in ("container", "args", "mounts", "volumes")}
 
 
-def approved_input(root, whole, attempt):
+def approved_input(root, whole, attempt, have=None):
     """{site: {publicKey, attempt, values, pod}} for each entry of approvals.json. A row stays as long as its entry has the same
     key, whatever the input says since: it is the record of what was approved. A new entry gets the values of now, so it has to be of the
-    site of now: the installer may have made it from an older input, and the ConfigMap it comes from can be written."""
-    have = json_of(root, APPROVED)
+    site of now: the installer may have made it from an older input, and the ConfigMap it comes from can be written. HAVE is the record to
+    start from, when it is not this tree's: main's says which entries are new to main."""
+    have = json_of(root, APPROVED) if have is None else have
     for row in have.values():
         if not isinstance(row, dict) or set(row) != {"publicKey", "attempt", "values", "pod"} or type(row["attempt"]) is not int:
             raise Problem(f"{APPROVED} is not of its form")
@@ -939,9 +940,9 @@ def problems_of_the_pod(root):
 
 
 def problems_against_main(root):
-    """What only main can say of a change, asked before its merge (relay-agent-site-render.yaml): what was approved, and which older policy is in
-    force. A tree alone takes a row that was typed, or that `render` made anew of the values of now, and any older policy with a good signature.
-    A file that the change does not touch is asked nothing: main may have a newer one since."""
+    """What only main can say of a change, asked before its merge (relay-agent-site-render.yaml): what was approved, and which policy was merged
+    for its signature. A tree alone takes a row that was typed, that `render` made anew, or that an approval of this same change got before the site
+    changed once more, and any policy with a good signature. A file that the change does not touch is asked nothing: main may have a newer one."""
     git, main, signed, found = site_values.Git(root), "refs/remotes/origin/main", f"{POLICY}/policy.json", []
     code, began = git._run("merge-base", "--all", "HEAD", main)
     if code or not began:
@@ -952,16 +953,22 @@ def problems_against_main(root):
         return json.loads(git.text(main, rel) or "{}")
 
     rows = json_of(root, APPROVED) if APPROVED in new else {}
-    before = {row["publicKey"]: (name, row) for name, row in of_main(APPROVED).items()} if rows else {}  # `off` takes away a broken one too
-    for name, row in rows.items():
-        if before.get(row["publicKey"], (name, row)) != (name, row):
-            found.append(f"{APPROVED}: the row of {name} has the key that main approves, and is not main's row. It says what was approved, and "
-                         "stays until that key or the approval goes. For other values the site is paired anew (docs/runbooks/"
-                         "relay-agent-runtime.md, \"Pairing anew\")")
-    request, epoch = policy_request(root), policy_of(root)[1]
-    if signed in new and request and epoch is not None and epoch < request["epoch"] and canonical(json_of(root, signed)) != canonical(of_main(signed)):
-        found.append(f"{signed} is of epoch {epoch} and is not main's. While the policy of epoch {request['epoch']} waits for its signature, that "
-                     "file stays as main has it. Going back is a newer request with the older content")
+    if rows:  # without one main's are not read: `off` takes away a broken one too
+        have, (values, _, whole) = of_main(APPROVED), documents(root)
+        now = approved_input(root, whole, {name: value for name, value, _ in values}["attempt"], have)
+        known = {row["publicKey"]: (name, row) for name, row in have.items()}
+        for name, row in rows.items():
+            if known.get(row["publicKey"], (name, now.get(name))) != (name, row):
+                found.append(f"{APPROVED}: the row of {name} " + (
+                    "has the key that main approves, and is not main's row. It says what was approved, and stays until that key or the approval "
+                    "goes. For other values the site is paired anew" if row["publicKey"] in known else
+                    "has a key that main does not approve yet, and is not what the site is now. Another value or number is merged first, and "
+                    "the key that the site then asks with is approved after it") + " (docs/runbooks/relay-agent-runtime.md, \"Pairing anew\")")
+    policy = json_of(root, signed)
+    if signed in new and set(policy) != {PLACEHOLDER} and canonical(policy) != canonical(of_main(signed)) and (
+            canonical(policy["policy"]) != canonical(of_main(REQUEST))):
+        found.append(f"{signed} is neither main's nor the signature of the request that main has. {REQUEST} is merged first, and its signature "
+                     "comes in the next change. Going back is a newer request with the older content")
     return found
 
 

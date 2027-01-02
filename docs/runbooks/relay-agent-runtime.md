@@ -258,7 +258,8 @@ to this pull request. Then as in [Pairing a site by a commit](relay-agent-automa
 automation opens the pull request `relay-agent/site-approval`. The tool has compared the name, the cluster, the slots and the size with
 the site input before, and proposes nothing that differs. The merge is the approval. What was approved stands in
 `approved-input.json` beside it. **A change of a row there without a new key in `approvals.json` is never merged**, also when
-`render` made the row anew: CI compares it with main's (`check --against-main`), and an older signed policy too.
+`render` made the row anew: CI compares it with main's (`check --against-main`). A row with a new key has to say what the site is in that
+pull request, and a signed policy is main's, or the signature of the request that main has.
 
 If it is merged and nothing happens, **the hub's log** says why, and the installer's does not: it goes on with
 `pairing_pending`. The line is `VM site not approved from the approvals file`, with a reason that Relay's runbook `vm-agent.md`
@@ -485,7 +486,8 @@ What it does not do, and what ends by itself:
 **When the hub is back**, with its own database and with the [form of the agent's pod](#a-release-that-changes-the-agents-pod) that it had:
 revert that pull request. The site, its approval and its key are the same as
 before. If the site is not wanted any more, revoke its installation at the hub, and remove the VM and its disk at the node.
-When the hub came back from a backup: revert it, raise `attempt` in the same pull request, and go on with [Pairing anew](#pairing-anew).
+When the hub came back from a backup: revert it, and then go on with [Pairing anew](#pairing-anew), from its step 2. `attempt` is raised there and
+not in the revert, which CI takes only for the site that was approved.
 
 **When the release that repaired it has another form of the agent's pod, do not revert it.** `check` would refuse that, because the
 revert brings the approval with the old form back. Instead:

@@ -90,6 +90,7 @@ class NothingIsOn(unittest.TestCase):
             self.assertEqual([row for row in rows if pathlib.PurePosixPath(row).name in parts], [], path)
 
     def test_the_one_new_object_of_the_cluster_is_a_suspended_unit(self):
+        """And it waits for the guards. That their unit is Ready only with its objects, and lists vm-agent.yaml: test_relay_agent_guards.py."""
         unit = of(tool.UNIT, "Kustomization")
         spec = unit["spec"]
         self.assertIs(spec["suspend"], "agent" not in self.ON)
@@ -97,12 +98,15 @@ class NothingIsOn(unittest.TestCase):
         naming = [path for path in (ROOT / "kubernetes/apps/clusters/ai").rglob("*.yaml")
                   if tool.RUNTIME in path.read_text(encoding="utf-8")]
         self.assertEqual([path.relative_to(ROOT).as_posix() for path in naming], [tool.UNIT])
-        # The units it waits for exist.
-        known = {d["metadata"]["name"] for path in (ROOT / "kubernetes/apps").rglob("*.yaml")
+        # The units it waits for exist, those that they wait for too, and the one of the guards is among them.
+        known = {d["metadata"]["name"]: d["spec"] for path in (ROOT / "kubernetes/apps").rglob("*.yaml")
                  if "kustomize.toolkit.fluxcd.io/v1\n" in path.read_text(encoding="utf-8")
                  for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d and d["kind"] == "Kustomization"}
-        for row in spec["dependsOn"]:
-            self.assertIn(row["name"], known)
+        before = [unit["metadata"]["name"]]
+        for name in before:  # it grows while it is read
+            self.assertIn(name, known)
+            before += [row["name"] for row in known[name].get("dependsOn", []) if row["name"] not in before]
+        self.assertIn(of(tool.GUARDS_UNIT, "Kustomization")["metadata"]["name"], before)
 
     @unittest.skipUnless("unset" in json.loads((ROOT / tool.SITE_FILE).read_text(encoding="utf-8")), "every value is set")
     def test_what_would_run_by_accident_is_refused_by_the_hub_and_the_installer(self):
@@ -1536,6 +1540,10 @@ class AgainstMain(unittest.TestCase):
         self.assertEqual(code, len(words), said)
         self.assertIn("".join(words), said)
 
+    def raised(self, number):
+        self.tree.swap(tool.site_values.INPUTS, (f"  attempt: {number - 1}\n", f"  attempt: {number}\n"))
+        self.tree.render()
+
     def test_what_was_approved_is_not_recorded_anew(self):
         tree, agent, record = self.tree, tool.guards.AGENT, self.tree.read(tool.APPROVED)
         again = f"{tool.APPROVED}: the row of ailab-vm-1 has the key that main approves, and is not main's row"
@@ -1553,39 +1561,74 @@ class AgainstMain(unittest.TestCase):
         tree.write(tool.APPROVED, "{}\n")
         tree.render()
         self.refused(again)
-        # Another key has a row of its own, and an approval that goes takes its row along.
-        tree.write(tool.APPROVED, record)
-        tree.swap(tool.site_values.INPUTS, ("  attempt: 1\n", "  attempt: 2\n"))
-        tree.render()
-        tree.approve(key="n")
-        tree.sign(epoch=5)
-        tree.render()
-        self.refused()
+        # An approval that goes takes its row along, a broken one too.
         tree.write(tool.APPROVED, '{"ailab-vm-1": {}}\n')
         self.merged()
         self.assertEqual(tree.run("off")[0], 0)
         self.refused()
 
-    def test_an_older_signed_policy_is_the_one_of_main(self):
+    def test_a_new_approval_is_of_the_site_of_now(self):
         tree, signed = self.tree, f"{tool.POLICY}/policy.json"
-        fourth, (site,) = tree.read(signed), json.loads(tree.read(tool.REQUEST))["installations"]
-        tree.sign(epoch=3, installations=[{**site, "installationId": tool.installation_of("o" * 43)}])  # good once, for another site
-        third = tree.read(signed)
+        stale = f"{tool.APPROVED}: the row of ailab-vm-1 has a key that main does not approve yet, and is not what the site is now"
+        # `off`, and its revert. A number that goes up in the same change would approve a key of before.
+        self.assertEqual(tree.run("off")[0], 0)
+        self.merged()
+        self.git("checkout", "-q", "HEAD~1", "--", ".")
+        self.refused()
+        self.raised(2)
+        self.refused(stale)
+        # The site is paired anew: the number is merged, and then the new key is, with the request of its policy.
+        self.merged()
+        self.git("branch", "change")
+        fourth = tree.read(signed)
+        tree.approve(key="n")
         tree.sign(epoch=5)
-        fifth, another = tree.read(signed), f"{signed} is of epoch 3 and is not main's. While the policy of epoch 5 waits for its signature"
+        tree.write(signed, fourth)
+        tree.render()
+        self.refused()
+        entry, = json.loads(tree.read(pairing.APPROVALS))["approvals"]
+        tree.write(pairing.APPROVALS, json.dumps({"version": 1, "approvals": [{**entry, "slots": 2}]}))
+        self.refused("the new entry ailab-vm-1 has another slots than the site of now")
+        tree.write(pairing.APPROVALS, json.dumps({"version": 1, "approvals": [entry]}))
+        # The site changes on that branch, after the approval was proposed.
+        self.raised(3)
+        self.refused(stale)
+        tree.manifest(digest="7" * 64)
+        tree.render()
+        self.refused(stale)
+        # A change that began before main got another key, and does not touch the record, is not asked.
+        self.merged()
+        self.git("checkout", "-q", "-f", "change")
+        self.refused()
+
+    def test_a_signed_policy_is_of_the_request_that_main_has(self):
+        tree, signed = self.tree, f"{tool.POLICY}/policy.json"
+        fourth, request = tree.read(signed), tree.read(tool.REQUEST)
+        another = f"{signed} is neither main's nor the signature of the request that main has"
 
         def holds(text, *words):
             tree.write(signed, text)
             tree.render()
             self.refused(*words)
-        holds(fourth)  # main has the request of epoch 5 now, and the signed policy of before until the new one is signed
+        site, = json.loads(request)["installations"]
+        tree.sign(epoch=3, installations=[{**site, "installationId": tool.installation_of("o" * 43)}])  # good once, for another site
+        third = tree.read(signed)
+        tree.sign(epoch=5)
+        fifth = tree.read(signed)
+        holds(fifth, another)  # the request and its signature in one change
+        holds(fourth)  # the request alone: the signed policy of before stays until the new one is signed
         self.merged()
         holds(third, another)
         holds(fifth)
-        # Main gets the signature. A change that began before and does not touch the file may go on, and brings no other one.
         self.git("branch", "change")
         self.merged()
-        self.git("checkout", "-q", "change")
+        tree.write(tool.REQUEST, request)  # both go back in one change
+        holds(fourth, another)
+        tree.sign(epoch=6)
+        holds(fifth)
+        self.merged()
+        # A change that began before main got the signature and does not touch the file may go on, and brings no other one than main's.
+        self.git("checkout", "-q", "-f", "change")
         self.refused()
         holds(third, another)
         holds(fifth)
