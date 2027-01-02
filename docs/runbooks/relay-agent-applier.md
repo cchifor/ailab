@@ -152,10 +152,10 @@ Together they hold:
 
 The objects that the measurement asks about are typed (`agent_objects` in `scripts/relay_agent_guards_measure.py`), and CI compares them
 with the digests in `scripts/relay-agent-chart-contract.json`. Those are of the objects that the release's own installer renders, without
-what is another one at each pairing or release: the end of a generated name, the image, the texts of a ConfigMap, the site's addresses.
-Seven objects are not in that render, because the installer writes them by itself: three Secrets and four ConfigMaps. Of these the name
-alone is compared. The render needs a checkout of Relay. It was made last on 2 January 2027, from v0.31.3, and its digests were those of
-the file ([At each Relay release](relay-agent-runtime.md#at-each-relay-release)). Each binding of these guards says `[Deny]`, and the tests hold that.
+what changes with each pairing or release. Seven more the installer writes by itself, three Secrets and four ConfigMaps: the measurement
+asks about them by their names. The render needs a checkout of Relay. It was made last on 2 January 2027, from v0.31.3, and its digests
+were those of the file ([At each Relay release](relay-agent-runtime.md#at-each-relay-release)). Each binding of these guards says
+`[Deny]`, and the tests hold that.
 
 **The lists are asked of the built objects too.** A patch changes an object after its file was read. So the required check
 `manifests` builds every path that Flux applies and then asks the same closed lists of the result
