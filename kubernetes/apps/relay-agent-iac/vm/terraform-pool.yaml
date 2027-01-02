@@ -33,15 +33,15 @@ metadata:
     kustomize.toolkit.fluxcd.io/prune: disabled
     # SHA-256 of the pin and of this object's rendered spec without approvePlan; empty exactly while
     # approvePlan is. Written and checked by scripts/relay_agent_approval.py, never by hand.
-    relay-agent-iac/approved-spec-sha256: ""
+    relay-agent-iac/approved-spec-sha256: "3bf980752875148069aa07f75491482957cafb904840ecb7a41a5879c030abb2"
     # Goes up by one with every approval and every clearing, so that an older commit brings none back. The same script.
-    relay-agent-iac/approval-serial: "2"
+    relay-agent-iac/approval-serial: "3"
     # The same number for the spec as committed; GENERATED (scripts/relay_agent_site.py), never by hand.
     relay-agent-iac/spec-sha256: "3bf980752875148069aa07f75491482957cafb904840ecb7a41a5879c030abb2"
 spec:
   interval: 6h
   retryInterval: 5m
-  approvePlan: ""
+  approvePlan: "plan-main-37993e5efb"
   storeReadablePlan: human
   destroyResourcesOnDeletion: false
   upgradeOnInit: false
