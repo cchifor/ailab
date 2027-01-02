@@ -1494,8 +1494,8 @@ class KindHarness(unittest.TestCase):
     def test_a_controller_race_is_retried_and_each_failed_check_prints_its_answer(self):
         # Both real-write sections UPDATE a ReplicaSet that its controller writes meanwhile. Each section's put(), run
         # here on stubs: every try reads the object again and writes what it just read, changed; only a 409 is tried
-        # again, after a pause, at most five times; any other answer ends it. Each failed check prints its HTTP code
-        # and the API server's message before the section's assert.
+        # again, after a pause, at most five times; any other answer ends it. The heredoc that holds it imports time.
+        # Each failed check prints its HTTP code and the API server's message before the section's assert.
         start = self.kind.rindex("def rs_write(")
         sections = {"guard": self.kind[self.kind.index("def rs_write("):self.kind.index(
                         "# ---- the bootstrap-controller exception through the REAL controllers")],
@@ -1504,6 +1504,9 @@ class KindHarness(unittest.TestCase):
         for name, section in sections.items():
             at = section.index("def put(")
             source = section[at:section.index("\n\n", at)]
+            begin = self.kind.index(section)
+            header = self.kind[self.kind.rindex("<<'PYX'", 0, begin):begin]
+            self.assertRegex(header[:header.index("\n\n")], r"\nimport [a-z, ]*\btime\b", name)
             for codes, writes, result in (([200], 1, True), ([403], 1, False), ([409, 200], 2, True),
                                           ([409, 409, 403], 3, False), ([409] * 9, 5, False)):
                 with self.subTest(section=name, codes=codes):
