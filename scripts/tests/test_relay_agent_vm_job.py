@@ -4116,6 +4116,7 @@ class Notice(unittest.TestCase):
         self.config["notice"]["image_configmap"] = IMAGE_MAP
         self.image, self.published = {}, {}  # what the image build wrote into its ConfigMap: the labels, and the data
         self.next_build = None  # both of a build that ends right after the next read of them
+        self.answer = None  # instead of both: what kubectl answers to these arguments when that ConfigMap is read
         self.applied = []  # the host that writes the build seed has applied no release
 
         def kubectl(args, stdin=None, timeout=120):
@@ -4129,7 +4130,9 @@ class Notice(unittest.TestCase):
                     self.stored, self.labels = document["data"], dict(document["metadata"]["labels"])
                     self.assertEqual(self.labels.pop("app.kubernetes.io/part-of"), "relay-agent-jobs")
                 return 0, b""
-            if args[-3] == IMAGE_MAP:
+            if IMAGE_MAP in args:
+                if self.answer:
+                    return self.answer(args)
                 if self.published is None:
                     return 1, b""
                 read = json.dumps({"metadata": {"labels": self.image}, "data": self.published}).encode()
@@ -4220,6 +4223,8 @@ class Notice(unittest.TestCase):
         release = {job.IMAGE_RELEASE: "sample-host-3"}
         template = {job.IMAGE_STATE: "template", **release}
         for state, record in itertools.product(job.IMAGE_STATES, (good, {})):  # the last image stays there while another one is built
+            if state == "template" and not record:
+                continue  # a build writes that state and the image in one: below, among the broken ones
             with self.subTest(state=state, record=record):
                 self.image, self.published = {**template, job.IMAGE_STATE: state}, record
                 self.assertEqual(job.notice(self.config), 0)
@@ -4233,7 +4238,8 @@ class Notice(unittest.TestCase):
                 *(({**good, "template_name": name}, template, "template_name") for name in names),
                 *(({**good, key: value + "\n"}, template, key) for key, value in image.items()),
                 *((good, {**release, job.IMAGE_STATE: state}, job.IMAGE_STATE) for state in ("bogus", "Template", "none", "")),
-                (good, release, job.IMAGE_STATE), (good, {}, job.IMAGE_STATE), ({}, {job.IMAGE_STATE: "bogus"}, job.IMAGE_STATE)):
+                (good, release, job.IMAGE_STATE), (good, {}, job.IMAGE_STATE), ({}, {job.IMAGE_STATE: "bogus"}, job.IMAGE_STATE),
+                ({}, template, job.IMAGE_STATE), ({"template_vmid": "9000", "build_result": "{}"}, template, job.IMAGE_STATE)):
             with self.subTest(record=record, labels=labels):
                 self.published, self.image, self.reported = record, labels, None
                 with self.assertRaises(job.Failure) as caught:
@@ -4243,6 +4249,48 @@ class Notice(unittest.TestCase):
                 self.assertIsNotNone(self.reported, "the plans wait for this report")
                 self.assertEqual((self.reported["built_image"], len(self.reported["plans"])), (None, 2))
                 self.assertEqual(set(self.reported["image"].values()), {None}, "no state without a name: that is a cluster without an image")
+
+    def test_whatever_the_record_of_the_image_is_the_plans_are_reported(self):
+        """The answers of kubectl themselves, as they come and as they never should. Each is either no image yet, or a red run."""
+        image = {"template_name": TEMPLATE_NAME, "image_digest": "c" * 64, "relay_commit": "b" * 40}
+        made = {"name": IMAGE_MAP, "labels": {"app.kubernetes.io/part-of": "relay-agent-jobs"}}  # by Flux, before the first build
+        template = {**made, "labels": {**made["labels"], job.IMAGE_STATE: "template"}}
+        for state in (None, "building", "failed"):
+            labels = {**made["labels"], **({job.IMAGE_STATE: state} if state else {})}
+            for document in ({"metadata": {**made, "labels": labels}}, {"metadata": {**made, "labels": labels}, "data": None}):
+                with self.subTest(document=document):
+                    self.answer = lambda args, text=json.dumps(document): (0, text.encode())
+                    self.assertEqual(job.notice(self.config), 0)
+                    self.assertEqual((self.reported["image"]["state"], self.reported["built_image"]), (state or "none", None))
+        documents = [({"data": image}, "metadata"), ({"metadata": None, "data": image}, "metadata"), ({}, "metadata"),
+                     ({"metadata": {"name": IMAGE_MAP}, "data": image}, job.IMAGE_STATE),
+                     ({"metadata": template}, job.IMAGE_STATE), ({"metadata": template, "data": None}, job.IMAGE_STATE),
+                     *(({"metadata": {**made, "labels": labels}, "data": image}, "metadata") for labels in ("template", [job.IMAGE_STATE], 7)),
+                     *(({"metadata": {**made, "labels": {job.IMAGE_STATE: state}}, "data": image}, job.IMAGE_STATE)
+                       for state in (["template"], {"template": "template"}, 7, True)),
+                     *(({"metadata": template, "data": {**image, key: value}}, key)
+                       for key, value in itertools.product(image, (None, "", 7, True, ["x"], {"x": "y"}))),
+                     *((document, None) for document in ([], "x", {"metadata": ["x"], "data": image}, {"metadata": template, "data": ["x"]}))]
+        answers = [(json.dumps(document), lambda args, text=json.dumps(document): (0, text.encode()),
+                    ("image_record_invalid" if key else "configmap_read_failed", key)) for document, key in documents]
+
+        def cut(args):
+            raise job.Failure("kubectl_failed", verb="--namespace")  # as `kubectl` ends after its seconds
+
+        unread = ("configmap_read_failed", None)
+        answers += [("no JSON", lambda args: (0, b"{"), unread), ("nothing", lambda args: (0, b""), unread),
+                    # kubectl tells an object that is not there from every other error when it is asked to ignore that one, and only then.
+                    ("404", lambda args: (0 if "--ignore-not-found" in args else 1, b""), unread), ("403", lambda args: (1, b""), unread),
+                    ("cut off", cut, ("kubectl_failed", None))]
+        for what, self.answer, wanted in answers:
+            with self.subTest(what):
+                self.reported = None
+                with self.assertRaises(job.Failure) as caught:
+                    job.notice(self.config)
+                self.assertEqual((caught.exception.code, caught.exception.detail.get("key")), wanted)
+                self.assertIsNotNone(self.reported, "the plans wait for this report")
+                self.assertEqual((self.reported["built_image"], len(self.reported["plans"]), set(self.reported["image"].values())),
+                                 (None, 2, {None}), "the state is not known: `none` would say that there is no image")
 
     def test_every_state_that_a_build_writes_is_one_that_the_notice_takes(self):
         calls = [(node.func.id, node.args) for node in ast.walk(ast.parse(SCRIPT.read_text(encoding="utf-8")))

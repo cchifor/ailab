@@ -41,9 +41,13 @@
 #      runbook has the reader look for, and an opening one does not; closing survives an interruption between the two
 #      deletions, and a deletion that fails makes the Job red; a role that cannot be written leaves neither; the token role
 #      of the earlier form goes.
+#  11. the way back (`back`, below), with former Jobs that are made here: one that writes its own forms is a way back; one that
+#      leaves a newer policy or a newer login as it is, and ends well, is none.
 #
-# With an argument it runs none of these. `back <manifest>` runs the Job of this commit and then that of <manifest> on the same
-# vault, and the second has to end with 0. scripts/tests/test_relay_agent_iac_way_back.py asks for it, with the manifest of main.
+# With an argument it runs none of these. `back <manifest>` runs the Job of this commit and then the former one of <manifest> on the same
+# vault. That one has to end with 0. Then each policy and each login that it writes is as it writes it on a new vault, and the keys and the
+# passphrases are those of before. WHAT IT DOES NOT KNOW IT DOES NOT TAKE BACK: a policy, a login or a key that came with this commit stays,
+# and the run names it. scripts/tests/test_relay_agent_iac_way_back.py asks for `back`, with the manifest of main.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -362,12 +366,35 @@ in_hours() { "$PY" -c 'import sys,time; print(time.strftime("%Y-%m-%dT%H:%M:%SZ"
 unchanged_since() { [ "$(snapshot)" = "$1" ] || fail "$2: a refused run changed the vault"; }
 
 # ---- the way back, alone -------------------------------------------------------------------------------
-if [ "$#" -gt 0 ]; then
-  [ "$#" = 2 ] && [ "$1" = back ] || fail "usage: test-relay-agent-iac-provision.sh [back <manifest>]"
+way_back() { # <manifest> ; the Job of this commit, and then the former one of <manifest>, which is asked first what it writes on a new vault
+  script_of "$1"
+  fresh_vault
+  present || { cat "$work/run.$N" >&2; fail "back: the Job of $1, on a new vault"; }
+  snapshot >"$work/alone.json"
+  script_of "$manifest"
   fresh_vault
   present || { cat "$work/run.$N" >&2; fail "back: the Job of this commit, on a new vault"; }
-  script_of "$2"
-  present || { cat "$work/run.$N" >&2; fail "back: the Job of $2 does not run on the vault that the Job of this commit leaves"; }
+  snapshot >"$work/forward.json"
+  script_of "$1"
+  present || { cat "$work/run.$N" >&2; fail "back: the Job of $1 does not run on the vault that the Job of this commit leaves"; }
+  snapshot >"$work/back.json"
+  "$PY" - "$(native "$work/alone.json")" "$(native "$work/forward.json")" "$(native "$work/back.json")" <<'PY' || fail "back: the Job of $1 runs, and does not bring the vault back"
+import json, sys
+alone, forward, back = (json.load(open(path, encoding="utf-8")) for path in sys.argv[1:])
+WRITTEN, MADE_ONCE = ("policies", "k8s_roles", "token_roles"), ("transit_keys", "kv")
+wrong = [f"{kind}/{name}: {back[kind].get(name)!r}, and on a new vault it writes {value!r}"
+         for kind in WRITTEN for name, value in alone[kind].items() if back[kind].get(name) != value]
+wrong += [f"{kind}/{name}: it is not there" for kind in MADE_ONCE for name in alone[kind] if name not in back[kind]]
+wrong += [f"{kind}/{name}: another one than before, or gone" for kind in MADE_ONCE for name, value in forward[kind].items() if back[kind].get(name) != value]
+print("\n".join(wrong) or "the former Job brings back what it writes itself, and the keys and the passphrases are the same")
+left = [f"{kind}/{name}" for kind in WRITTEN + MADE_ONCE for name in back[kind] if name not in alone[kind]]
+print("it does not know, and leaves:", ", ".join(left) or "nothing")
+sys.exit(bool(wrong))
+PY
+}
+if [ "$#" -gt 0 ]; then
+  [ "$#" = 2 ] && [ "$1" = back ] || fail "usage: test-relay-agent-iac-provision.sh [back <manifest>]"
+  way_back "$2"
   echo "test-relay-agent-iac-provision: OK, the way back is open"
   exit 0
 fi
@@ -831,5 +858,46 @@ expect "closing them again"
 check_closed "a failed opening"
 if grep -q '"token", "create"\|auth/token/create\|auth/kubernetes/login' "$work/argv.log"; then fail "10: the Job made a token"; fi
 echo "10: the logins of the bootstrap -> only while the time is to come and at most twelve hours away, both or neither; closed at every other run, seen to be gone, red when not"
+
+# ---- 11. the way back, with former Jobs that are made here -------------------------------------------------
+# The one of main is asked with `back`, and on main itself it is the same Job. So what `back` sees is shown with the gate's policy and login, the
+# smallest ones: a former Job gives the policy a right more and knows the form of this commit as a later one.
+former() { # <an edit>... ; the Job of this commit with these edits
+  "$PY" - "$(native "$manifest")" "$(native "$work/former.yaml")" "$@" <<'PY' || fail "11: the former Job cannot be made"
+import sys
+source, out, *names = sys.argv[1:]
+POLICY = """bao policy write "$GATE_POLICY" - <<'EOF'\n"""
+ONE, TWO = ("""    path "af/data/relay-agent-vm/provider-test" { capabilities = [%s] }\n""" % rights for rights in ('"read"', '"read", "list"'))
+LOGIN = "write_role af-app-relay-agent-vm-gate relay-agent-gate-eso relay-agent-gate"
+EDITS = {
+    "another form": [
+        ("""GATE_DESIRED="$GATE_BASELINE"\n""", """GATE_LATER="$GATE_BASELINE"
+    GATE_BASELINE='path"af/data/relay-agent-vm/provider-test"{capabilities=["read","list"]}'
+    GATE_DESIRED="$GATE_BASELINE"\n"""),
+        ("""guard "$GATE_POLICY" "$GATE_BASELINE" "$GATE_DESIRED"\n""", """guard "$GATE_POLICY" "$GATE_BASELINE" "$GATE_DESIRED" "$GATE_LATER"\n"""),
+        (POLICY + ONE, POLICY + TWO)],
+    "a policy that is there is left": [
+        (POLICY, """{ if bao policy read "$GATE_POLICY" >/dev/null 2>&1; then cat >/dev/null; else bao policy write "$GATE_POLICY" -; fi; } <<'EOF'\n"""),
+        ("""verify_policy "$GATE_POLICY" "$GATE_DESIRED"\n""", "\n")],
+    "a login that is there is left": [
+        (LOGIN + "\n", f"bao read -field=token_policies auth/kubernetes/role/af-app-relay-agent-vm-gate >/dev/null 2>&1 || {LOGIN}-before\n")],
+}
+text = open(source, encoding="utf-8").read()
+for old, new in (edit for name in names for edit in EDITS[name]):
+    if text.count(old) != 1:
+        sys.exit(f"there {text.count(old)} times and not once: {old}")
+    text = text.replace(old, new)
+open(out, "w", encoding="utf-8", newline="\n").write(text)
+PY
+}
+former "another form"
+(way_back "$work/former.yaml") >"$work/said" 2>&1 || { cat "$work/said" >&2; fail "11: a former Job that writes its own form over the newer one is a way back"; }
+former "another form" "a policy that is there is left"
+if (way_back "$work/former.yaml") >"$work/said" 2>&1; then fail "11: a former Job that leaves the newer policy must be red"; fi
+grep -q "^policies/af-app-relay-agent-vm-gate: .*runs, and does not bring the vault back" <<<"$(tr '\n' ' ' <"$work/said")" || { cat "$work/said" >&2; fail "11: another reason for the policy"; }
+former "a login that is there is left"
+if (way_back "$work/former.yaml") >"$work/said" 2>&1; then fail "11: a former Job that leaves the newer login must be red"; fi
+grep -q "^k8s_roles/af-app-relay-agent-vm-gate: .*runs, and does not bring the vault back" <<<"$(tr '\n' ' ' <"$work/said")" || { cat "$work/said" >&2; fail "11: another reason for the login"; }
+echo "11: the way back -> open when the former Job writes its own policies and logins over the newer ones; red when it leaves one of them"
 
 echo "test-relay-agent-iac-provision: OK (stand-in bao first on PATH; input refusals, mount guards, byte-for-byte policies, single-binding roles, passphrase never in argv, drift, rename, teardown)"
