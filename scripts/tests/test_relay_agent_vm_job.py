@@ -4099,7 +4099,7 @@ class Notice(unittest.TestCase):
                           "relay-agent-pool": {"status": {"plan": {"pending": "plan-main-0456def"}}},
                           "relay-agent-template": {"status": {}}}
         self.config = {
-            "version": 1, "kubernetes": {"namespace": "relay-agent-vm"},
+            "version": 1, "kubernetes": {"namespace": "relay-agent-vm"}, "build": {"template_name_prefix": "relay-agent-vm"},
             "notice": {
                 "terraform": [
                     {"namespace": "relay-agent-sdn", "name": "relay-agent-sdn", "network_change": True},
@@ -4215,23 +4215,41 @@ class Notice(unittest.TestCase):
     def test_the_report_names_the_built_image_and_a_broken_record_holds_no_plan_back(self):
         self.assertEqual(job.notice(self.config), 0)
         self.assertIsNone(self.reported["built_image"], "nothing is built yet")
-        self.published = {"template_vmid": "9000", "template_name": "relay-agent-vm-0123456789ab", "image_digest": "c" * 64,
-                      "source_commit": "a" * 40, "relay_commit": "b" * 40, "build_result": "{}"}
-        self.assertEqual(job.notice(self.config), 0)
-        self.assertEqual(self.reported["built_image"], {"template_name": "relay-agent-vm-0123456789ab", "image_digest": "c" * 64,
-                                                  "relay_commit": "b" * 40})
-        good = dict(self.published)
-        self.image = {job.IMAGE_STATE: "template", job.IMAGE_RELEASE: "sample-host-3"}
-        for bad, code in (({**good, "image_digest": "sha256:" + "c" * 64}, "image_record_invalid"),
-                          ({**good, "template_name": "a b"}, "image_record_invalid"),
-                          ({k: v for k, v in good.items() if k != "relay_commit"}, "image_record_invalid"), (None, "configmap_read_failed")):
-            with self.subTest(bad=bad):
-                self.published, self.reported = bad, None
+        image = {"template_name": TEMPLATE_NAME, "image_digest": "c" * 64, "relay_commit": "b" * 40}  # the name as the build makes it
+        good = {**image, "template_vmid": "9000", "source_commit": "a" * 40, "build_result": "{}"}
+        release = {job.IMAGE_RELEASE: "sample-host-3"}
+        template = {job.IMAGE_STATE: "template", **release}
+        for state, record in itertools.product(job.IMAGE_STATES, (good, {})):  # the last image stays there while another one is built
+            with self.subTest(state=state, record=record):
+                self.image, self.published = {**template, job.IMAGE_STATE: state}, record
+                self.assertEqual(job.notice(self.config), 0)
+                self.assertEqual((self.reported["image"]["state"], self.reported["built_image"]), (state, image if record else None))
+        stem, digits = TEMPLATE_NAME[:-12], TEMPLATE_NAME[-12:]
+        names = ("a b", "PVEAPIToken", stem[:-1], stem + digits[1:], stem + digits + "0", stem + "ABCDEF012345", "x" + TEMPLATE_NAME,
+                 "other-vm-" + digits)
+        for record, labels, key in (
+                ({**good, "image_digest": "sha256:" + "c" * 64}, template, "image_digest"),
+                ({k: v for k, v in good.items() if k != "relay_commit"}, template, "relay_commit"), (None, template, None),
+                *(({**good, "template_name": name}, template, "template_name") for name in names),
+                *(({**good, key: value + "\n"}, template, key) for key, value in image.items()),
+                *((good, {**release, job.IMAGE_STATE: state}, job.IMAGE_STATE) for state in ("bogus", "Template", "none", "")),
+                (good, release, job.IMAGE_STATE), (good, {}, job.IMAGE_STATE), ({}, {job.IMAGE_STATE: "bogus"}, job.IMAGE_STATE)):
+            with self.subTest(record=record, labels=labels):
+                self.published, self.image, self.reported = record, labels, None
                 with self.assertRaises(job.Failure) as caught:
                     job.notice(self.config)
-                self.assertEqual(caught.exception.code, code)
+                self.assertEqual((caught.exception.code, caught.exception.detail.get("key")),
+                                 ("image_record_invalid" if key else "configmap_read_failed", key))
+                self.assertIsNotNone(self.reported, "the plans wait for this report")
                 self.assertEqual((self.reported["built_image"], len(self.reported["plans"])), (None, 2))
                 self.assertEqual(set(self.reported["image"].values()), {None}, "no state without a name: that is a cluster without an image")
+
+    def test_every_state_that_a_build_writes_is_one_that_the_notice_takes(self):
+        calls = [(node.func.id, node.args) for node in ast.walk(ast.parse(SCRIPT.read_text(encoding="utf-8")))
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
+        at = {"image_labels": 0, "say_image": 2}  # where each has the state
+        written = {ast.unparse(args[at[name]]) for name, args in calls if name in at} - {"state"}  # which is what `say_image` was given
+        self.assertEqual({getattr(job, name, name) for name in written}, set(job.IMAGE_STATES))
 
     def test_a_build_that_ends_while_the_notice_runs_does_not_mix_two_templates(self):
         """The name of the template that is gone, with the state and the days of the next one, would pass for one that stands."""
