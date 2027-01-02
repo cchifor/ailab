@@ -684,7 +684,8 @@ Alertmanager sends to its receiver `ntfy`. The Job sends nothing anywhere: it kn
 policy opens none, and it mounts no Secret. It can only `get` the Terraform objects and their readable plans.
 Its report also says what the VM image is, in one read of the ConfigMap `relay-agent-vm-image`, and which release the host with the
 build seed has applied, as Prometheus knows it; what it cannot read it reports as unknown. A run that cannot read that ConfigMap
-writes the report and fails.
+writes the report and fails. So does one that finds a state, a name, a digest or a commit in it that the image build does not write, or an
+image without a state.
 
 | Run | What it does |
 | --- | --- |

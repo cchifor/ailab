@@ -781,7 +781,8 @@ def read_configmap(config, name, namespace=None):
 # What the image is, as two labels of its ConfigMap, which kube-state-metrics exports too: the change notice
 # puts them into its report, and scripts/relay_agent_plan_review.py knows from there whether another
 # release of the hosts has to be proposed, and whether the template's protection stands in the way.
-IMAGE_STATE = "relay-agent-jobs/image-state"  # building | failed | template; without it no build was started
+IMAGE_STATE = "relay-agent-jobs/image-state"  # one of IMAGE_STATES; without it no build was started
+IMAGE_STATES = BUILDING, FAILED, TEMPLATE = "building", "failed", "template"  # what this program writes, and all that the notice takes
 IMAGE_RELEASE = "relay-agent-jobs/image-release"  # the host release (seed_version) that is said of
 # How old it is, as four more, for the alerts (relay-agent-image-rules.yaml): two days, and a word on each. The day of the Ubuntu image
 # in it is the age of its kernel, which no build upgrades. The day of the snapshot archive's state is the age of its other packages; an
@@ -1445,8 +1446,8 @@ def build_or_wait(config):
         days = {label: said[label] if said.get(label, "unknown") != "unknown" else day for label, day in image_days(site).items()}
         if not known:
             store_configmap(config, configmap, {**wanted, "build_result": json.dumps({"recovered": True})},
-                            labels=image_labels("template", site["seed_version"], days))
-        say_image(config, configmap, "template", site["seed_version"], days)
+                            labels=image_labels(TEMPLATE, site["seed_version"], days))
+        say_image(config, configmap, TEMPLATE, site["seed_version"], days)
         emit("build_done", already_template=True, image_digest=digest)
         return 0
 
@@ -1480,7 +1481,7 @@ def build_under_lease(config, section, site, pve, marker, template_name, lease):
     word, rest = build_state(vm_config)
     if word == "failed":
         # Reported by the run that saw it. It has nothing to run for.
-        say_image(config, section["configmap"], "failed", site["seed_version"])
+        say_image(config, section["configmap"], FAILED, site["seed_version"])
         stop()
         emit("build_closed", why=rest)
         return 0
@@ -1497,7 +1498,7 @@ def build_under_lease(config, section, site, pve, marker, template_name, lease):
     if up or word != SEALED:
         try:
             result = attend_build(config, section, pve, vmid, vm_config, heat, commit, site["apt_snapshot"], word, rest, up,
-                                  lambda: say_image(config, section["configmap"], "building", site["seed_version"]))
+                                  lambda: say_image(config, section["configmap"], BUILDING, site["seed_version"]))
         except Failure as failure:
             if failure.code in BUILD_ENDS:
                 close_build(pve, vmid, vm_config, failure, stop)
@@ -1512,7 +1513,7 @@ def build_under_lease(config, section, site, pve, marker, template_name, lease):
         "template_vmid": vmid, "template_name": template_name, "image_digest": digest, "source_commit": commit,
         "relay_commit": relay_commit,
         "build_result": json.dumps(result if result is not None else {"recovered": True}, sort_keys=True),
-    }, labels=image_labels("template", site["seed_version"], image_days(site)))
+    }, labels=image_labels(TEMPLATE, site["seed_version"], image_days(site)))
     emit("build_done", image_digest=digest, api_calls=pve.calls)
     return 0
 
@@ -3243,14 +3244,18 @@ def alert_fires(section, change_id):
                                     f'change_id="{change_id}"}}'))
 
 
-def built_image(name, stored):
+def built_image(name, record, prefix):
     """What the image build published about the template that stands: {"template_name", "image_digest", "relay_commit"},
-    or None while there is none. Of these scripts/relay_agent_plan_review.py makes a pull request, so each has its form."""
-    image = {key: stored.get(key) for key in ("template_name", "image_digest", "relay_commit")}
-    if set(image.values()) == {None}:
+    or None while there is none. Of these scripts/relay_agent_plan_review.py makes a pull request, so each has its form: the name is
+    PREFIX and twelve digits, as `build_or_wait` makes it. A build writes its state too, so a record without one has none of the three."""
+    image = {key: record["data"].get(key) for key in ("template_name", "image_digest", "relay_commit")}
+    state, nothing = (record["metadata"].get("labels") or {}).get(IMAGE_STATE), set(image.values()) == {None}
+    if state not in IMAGE_STATES and not (state is None and nothing):
+        raise Failure("image_record_invalid", name=name, key=IMAGE_STATE)
+    if nothing:
         return None
-    for key, shape in zip(image, (NAME, SHA256, COMMIT)):
-        if not isinstance(image[key], str) or not shape.match(image[key]):
+    for key, shape in zip(image, (re.compile(re.escape(prefix) + "-[0-9a-f]{12}"), SHA256, COMMIT)):
+        if not isinstance(image[key], str) or not shape.fullmatch(image[key]):
             raise Failure("image_record_invalid", name=name, key=key)
     return image
 
@@ -3266,6 +3271,7 @@ def notice(config):
     if sum(1 for row in section["terraform"] if isinstance(row, dict) and row.get("network_change") is True) > 1:
         raise Refusal("config_invalid", path="notice.terraform")  # one label, so one announced change at a time
     image_configmap = _need(section, "image_configmap", str, "notice", NAME)
+    prefix = _need(config.get("build") or {}, "template_name_prefix", str, "build", NAME)
     report_configmap = _need(section, "report_configmap", str, "notice", NAME)
     report_namespace = _need(section, "report_namespace", str, "notice", NAME)
     pending, approved_idle = pending_plans(section)
@@ -3358,7 +3364,7 @@ def notice(config):
     try:
         record = read_object(config, image_configmap)
         labels = record["metadata"].get("labels") or {}
-        image = built_image(image_configmap, record["data"])
+        image = built_image(image_configmap, record, prefix)
     except Failure as failure:
         # The plans are reported all the same. Of the image nothing is: a state beside no name would say that there is none.
         labels, broken = None, failure

@@ -150,8 +150,12 @@ Together they hold:
   in the hub's namespace one ConfigMap and no certificate. The level `restricted` of the agent's namespace stays, whoever writes it,
   and it is never that of an earlier version.
 
-The objects that the measurement asks about are those that the installer of the release renders by itself
-([At each Relay release](relay-agent-runtime.md#at-each-relay-release)). Each binding of these guards says `[Deny]`, and the tests hold that.
+The objects that the measurement asks about are typed (`agent_objects` in `scripts/relay_agent_guards_measure.py`), and CI compares them
+with the digests in `scripts/relay-agent-chart-contract.json`. Those are of the objects that the release's own installer renders, without
+what is another one at each pairing or release: the end of a generated name, the image, the texts of a ConfigMap, the site's addresses.
+Seven objects are not in that render, because the installer writes them by itself: three Secrets and four ConfigMaps. Of these the name
+alone is compared. The render needs a checkout of Relay. It was made last on 2 January 2027, from v0.31.3, and its digests were those of
+the file ([At each Relay release](relay-agent-runtime.md#at-each-relay-release)). Each binding of these guards says `[Deny]`, and the tests hold that.
 
 **The lists are asked of the built objects too.** A patch changes an object after its file was read. So the required check
 `manifests` builds every path that Flux applies and then asks the same closed lists of the result
@@ -716,10 +720,16 @@ one, also not when the file of the unit goes.
 Removing `openbao-provision-job.yaml` from Git does not undo its writes; step 6 does.
 
 **A revert of the merge that brought the VM agent's login**, while R2 is not on, is one revert. The provision Job of before then writes
-its own form of the bootstrap's policy again and says so in its log. The policy and the Kubernetes-auth role `af-app-relay-vm-agent` stay
-in OpenBao: that Job does not know them, also not in step 6. When the merge comes again, the Job writes both whole, and there is nothing to
-do. When it does not, the operator removes them: `bao delete auth/kubernetes/role/af-app-relay-vm-agent`, then
-`bao policy delete af-app-relay-vm-agent`.
+its own form of the bootstrap's policy again. **The operator reads that in its log**: the line `policies … written and verified` names
+`relay-agent-iac-bootstrap`, and not `af-app-relay-vm-agent`. If it names both, the pod was still given the script of after the merge, and
+the policy is the newer one. Then delete the Job, which Flux makes again within about ten minutes, and read the line once more:
+`kubectl --context admin@ai -n openbao delete job openbao-relay-agent-iac-provision`.
+
+The policy and the Kubernetes-auth role `af-app-relay-vm-agent` stay in OpenBao: that Job does not know them, also not in step 6. When the
+merge comes again, there is nothing to do: the Job writes the policy, and of the role the ServiceAccount, the namespace, no selector of
+namespaces, the audience, no address range, the policy, the three lifetimes of a token (an hour each) and the source of the alias. When it
+does not come again, the operator removes them: `bao delete auth/kubernetes/role/af-app-relay-vm-agent`, then
+`bao policy delete af-app-relay-vm-agent`. This page goes with the revert; the text of the pull request has the same.
 
 **What this teardown leaves, on purpose or because nothing removes it:**
 

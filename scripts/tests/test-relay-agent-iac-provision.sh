@@ -23,6 +23,8 @@
 #   3. second run: everything re-asserted; the key and the passphrase unchanged.
 #   4. role drift (a second ServiceAccount, a namespace selector, a second policy) is cleared by the next run.
 #   5. a policy changed by hand: REFUSED before anything is rewritten; the bootstrap is closed all the same.
+#   5a. the same with the VM agent's policy; and when the vault keeps another one than it was given: the run ends at the check after the
+#      write, with no role and no passphrase.
 #   5b. the outgoing form of the bootstrap's policy: known, and this commit's written. One with a line more is REFUSED, and so
 #      is that form under another policy's name. Only present mode is asked: absent mode ends before the guard and compares no
 #      policy.
@@ -157,6 +159,8 @@ elif cmd == "policy":
         if args[1] != "-":
             die("stub: policy write reads stdin only")
         S["policies"][args[0]] = sys.stdin.read()
+        if os.environ.get("STUB_BAO_OTHER_POLICY") == args[0]:  # the vault keeps another one than it was given
+            S["policies"][args[0]] += 'path "af/data/relay-agent-vm/*" { capabilities = ["read"] }\n'
         save()
         out("Success! Uploaded policy: %s\n" % args[0])
     elif sub == "delete":
@@ -588,6 +592,26 @@ if present RELAY_AGENT_BOOTSTRAP_OPEN_UNTIL="$(in_hours 3)"; then fail "a drifte
 expect "REFUSING: policy af-app-relay-agent-iac-sdn"
 unchanged_since "$before" 5
 echo "5: drifted policy -> refused, nothing rewritten, and the bootstrap is closed although its time is open"
+
+# ---- 5a. the policy of the VM agent's login, before the write and after it --------------------------------
+fresh_vault
+"$PY" - "$STUB_BAO_STATE" <<'PY'
+import json, sys
+p = sys.argv[1]
+s = json.load(open(p, encoding="utf-8"))
+s["policies"]["af-app-relay-vm-agent"] = 'path "af/data/relay-agent-vm/*" { capabilities = ["read"] }\n'
+json.dump(s, open(p, "w", encoding="utf-8", newline="\n"), indent=1, sort_keys=True)
+PY
+before="$(snapshot)"
+if present; then fail "5a: another policy of the VM agent's login must be refused"; fi
+expect "REFUSING: policy af-app-relay-vm-agent does not match"
+unchanged_since "$before" 5a
+fresh_vault
+if present STUB_BAO_OTHER_POLICY=af-app-relay-vm-agent; then fail "5a: a policy that reads back otherwise must end the run"; fi
+expect "policy af-app-relay-vm-agent is not the desired document after writing"
+later="$(state '(s["k8s_roles"], sorted(s["kv"]))')"
+[ "$later" = "({}, ['estate/registry'])" ] || fail "5a: the run went on after the check: $later"
+echo "5a: another policy of the VM agent's login -> refused before the write; one that reads back otherwise -> no role, no passphrase"
 
 # ---- 5b. the outgoing form of the bootstrap's policy -------------------------------------------------------
 outgoing() { # <policy> [<one more line>] ; the bootstrap's policy without the right on the VM agent's login, as <policy>
