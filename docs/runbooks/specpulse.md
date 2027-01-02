@@ -115,7 +115,7 @@ kubectl --context admin@ai -n specpulse get deploy specpulse -o jsonpath='{range
 kubectl --context admin@ai -n specpulse rollout status deploy/specpulse --timeout=600s
 kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}'
 kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].status.initContainerStatuses[*]}{.name} {.restartCount}{"\n"}{end}{range .items[*].status.containerStatuses[*]}{.name} {.restartCount}{"\n"}{end}'
-logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /NotAvailable/ {n++} /" 500 / {f++} END {print "UnsupportedSQL", u+0, "NotAvailable", n+0, "status 500", f+0}'
+logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /NotAvailable/ {n++} /" 500 / {f++} /carries no projection/ {p++} END {print "UnsupportedSQL", u+0, "NotAvailable", n+0, "status 500", f+0, "no projection", p+0}'
 ```
 
 1. The first says whether Flux has applied the merge: it prints `specpulse` with the digest `509ecd82...`. While it
@@ -170,10 +170,19 @@ logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpuls
    `https://specpulse.chifor.me/runs` is entered in the address bar (a click on **Runs** is no first load). The list
    has the document `runs`, and neither `/api/v1/bootstrap` nor `/api/v1/pages/runs`. The response of that document
    contains `id="sp-bootstrap"` and `id="sp-projection"`; the page's live elements do not, because the UI removes the
-   blocks once it has read them. When the two requests are there and the page shows its runs, the UI fell back to
-   the way it worked before: the site is good, the release does not do what it is for, and the owner of the
-   application is told. That alone is no reason to go back.
-6. Only then the fifth command: it prints `UnsupportedSQL 0 NotAvailable 0 status 500 0`. When the log cannot be
+   blocks once it has read them. Anything else is a failed check of the release, whichever part is missing:
+   - both requests are there and the document has neither block: the UI fell back to the way it worked before;
+   - `/api/v1/pages/runs` alone is there and the document has `sp-bootstrap` without `sp-projection`: the page's
+     data could not be built for the document. The log then has the line
+     `The first document of runs carries no projection: <error>`, and that error is what is reported.
+
+   In both cases the page shows its runs and the site is good: the release does not do what it is for, and the
+   owner of the application is told, with the line of the log where there is one. That alone is no reason to go
+   back.
+6. Only then the fifth command: it prints `UnsupportedSQL 0 NotAvailable 0 status 500 0 no projection 0`. A count
+   of `no projection` above 0 means that a page opened in step 4 or 5 was sent without its data and the UI asked
+   for it as before: it is reported to the owner of the application like the fallback of step 5, with the lines
+   (`printf '%s\n' "$logs" | grep 'carries no projection'`), and is no reason to go back. When the log cannot be
    read it prints kubectl's error and no counts: that is no result. Asked once more, an error that stays means the
    pod is read as in step 2, not asked again.
 
