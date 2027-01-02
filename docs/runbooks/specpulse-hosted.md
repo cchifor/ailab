@@ -3168,6 +3168,117 @@ the comment over `IMAGE` included. With no Job listed it runs nothing but the si
 the same schema and store the same rows, so `81900531` reads everything that `509ecd82` wrote. Under `81900531` a
 first load takes its three requests again.
 
+2027-01-02: moves from `509ecd82` (specpulse `a08c8596`, publish run 225370) to `c5465f0e` (specpulse `6c503e1b`,
+publish run 226785). In between are #300 and #303. The standalone takes the same build first, in a pull request of its
+own (#3160 of this repository), and this one follows the operator's read of that site. It is not merged while a run is in
+progress on this site.
+The merge restarts the site (Recreate): visitors see 503 until the new pod is Ready.
+
+- **The application compresses its own answers** (#303). An answer to a `GET` that is sent whole, has 1,024 bytes or
+  more and is HTML, JSON, CSV, CSS, JavaScript or SVG goes out with gzip when the request's `Accept-Encoding` takes
+  it. The UI's own files under `/ui/assets/` go out as the brotli or gzip file that the image build wrote beside them,
+  and the CSS and JavaScript files under `/static/`, from the same size on, as gzip, made once and kept in memory.
+- **On this site the gateway does it**, once, around its own pages and every workspace's application, which has no
+  compression of its own here. The edge has none either. What Cloudflare does to an answer after that is its own
+  matter: it may compress, decompress or code it again for the visitor.
+- **What the application leaves as it is:** every answer to another method (`HEAD` and `POST` among them), event
+  streams and whatever else is sent in parts, byte ranges, plain text, fonts and archives, the metrics endpoint
+  `/mcp`, and the pages at and under `/settings/mcp`. HTML, JSON and CSV also stay plain for a request that the
+  browser marks `Sec-Fetch-Site: cross-site`.
+- **`Vary` names `Accept-Encoding`** on every answer of the compressed kinds, also on one that went out plain because
+  it is small or the client takes no gzip, and `Sec-Fetch-Site` too on HTML, JSON and CSV. A path that is left out has
+  neither.
+- **The CSRF token in a page is masked afresh in every answer**, so that the length of a compressed page does not give
+  it away, whoever compressed it. The session's token is the same one, and its plain form is still accepted: a page
+  that was open during this roll keeps working. The way back is different (below).
+- **Validation builds its view once for a version of the data** (#300). What the page reads of a run is kept in the
+  memory of the process until the data changes, for each workspace by itself. Redaction, filter and search still run
+  for each request. Nothing on the page changes but the time it takes.
+- **No migration**, for a workspace or for the identity database, and no change of the schema. No new dependency,
+  setting, environment variable or Secret key: nothing switches the compression on or off.
+- **No restore point is taken for this roll, and no Job runs.** A release without a migration does not wait for a
+  dump, and `kubernetes/apps/specpulse-hosted-move` lists no Job.
+- **The nightly copy of the registry runs in this image too**, as before: `copy.py` imports the standard library
+  alone, and the application's `Dockerfile` did not change.
+- **Pins:** the four image lines of `app/deployment.yaml` (`prepare`, `migrate`, `web` and `provision`), the digest
+  in `kubernetes/apps/specpulse-hosted-move/kustomization.yaml`, which a test keeps equal to them, `IMAGE` in
+  `scripts/tests/test_specpulse_hosted_phase2.py`, and the digest in `registry-copy/kustomization.yaml`, which the
+  nightly copy of the registry runs in and a test keeps equal to the site's. Never the install Job.
+
+**After the merge** the steps are those of the entry "2026-12-30: moves from `c44c86b9`" (above), with its five
+commands unchanged and these values in its steps, and one check more, which is this release's. Of its seven steps, 1,
+2, 3 and 5 read what a command prints (step 1 the first and the second, step 2 the third, step 3 the fourth, step 5
+the fifth); step 4 is made by a member in a browser, step 6 compares times, and step 7 reads the Job of the registry's
+copy:
+
+- Steps 1 and 2: the digest that the first and the third command print is
+  `sha256:c5465f0ed9d613c19440b62b0ad2075f1a0496854b5069ba0eda83fc632b917f`. While the first still prints
+  `509ecd82...`, Flux has not applied the merge yet. When `rollout status` ends with
+  `error: deployment "specpulse-hosted" exceeded its progress deadline`, it is not run again as a wait: the pod is
+  watched as the entry "2027-01-01: moves from `679ecf76`" (above) says, in the sentence that begins with the same
+  error line: `K get pod -l app.kubernetes.io/name=specpulse-hosted -w`, for at most 10 minutes more and only while
+  the pod is still starting with 0 restarts.
+- Step 3 is done as written. The check of this release (below, after these steps) follows it.
+- Step 4 needs a member who can sign in, and there is no account for tests. It waits for a member, who also opens
+  **Validation**, **Runs** and **Settings**, as far as the member's role shows them. The signed-in check of the
+  release before this one (the first document that carries the page's data: step 4 of the entry "2027-01-02: moves from
+  `81900531`", above) is still open as well. This release neither waits for it nor answers it. This build has that
+  change too, so the check can be made on it as it is written there; what it finds is about that release.
+- Step 5 is done after the check of this release, and once more after step 4 when a member has made it. Before that
+  its zeros speak for the start and the sign-in page alone. Its counts are of the lines that the process writes without
+  logging, and none of them is about compression.
+- Step 6, the comparison of the times, is not repeated: no readings are taken before this merge, so there are none to
+  compare with.
+- Step 7, the first copy of the registry on the new image, is done as written.
+
+**The check of this release**, made after step 3, needs no signed-in session. It asks the application itself, inside
+the `web` container, for the sign-in page, and changes nothing (`K` is the function at the top of the five
+commands):
+
+```sh
+K exec -i deploy/specpulse-hosted -c web -- python - <<'PY'
+import gzip, urllib.request as u
+H = {"Host": "specpulse.ai", "Accept-Encoding": "gzip"}
+with u.urlopen(u.Request("http://127.0.0.1:8000/login", headers=H), timeout=10) as r:
+    body = r.read()
+    print("status", r.status)
+    print("Content-Encoding", r.headers["Content-Encoding"])
+    print("Vary", r.headers["Vary"])
+    if r.headers["Content-Encoding"] == "gzip":
+        body = gzip.decompress(body)
+print("sign-in form", b'name="csrf_token"' in body)
+PY
+```
+
+It prints
+
+```text
+status 200
+Content-Encoding gzip
+Vary Cookie, Accept-Encoding, Sec-Fetch-Site, X-SpecPulse-Navigate, X-SpecPulse-Change-Details
+sign-in form True
+```
+
+The build before this one prints `Content-Encoding None` and a `Vary` without `Accept-Encoding` and
+`Sec-Fetch-Site`. That, with step 2 as expected, is a failed check: the site works, its answers leave the
+application larger than they need be, and the owner of the application is told. It alone is no reason to go back.
+`sign-in form False` beside `gzip` is another matter: the page does not decode to the sign-in page, which is a fault
+of the site, and the way back below is weighed for it. A Python traceback or an error of kubectl is no result: the
+pod is read as in step 1.
+
+**Through Cloudflare this cannot be told.** `https://specpulse.ai/login` comes through Cloudflare, which may
+compress a plain answer or code a compressed one again, so a `Content-Encoding` seen there proves nothing about the
+application, and a missing one disproves nothing. What a visitor's browser receives is therefore not checked here.
+The log does not help: the hosted web process disables logging and keeps no access log.
+
+**Going back to `509ecd82` is the revert of this pin's pull request**, which puts
+`sha256:509ecd8250305dd50303dc244668d0ad351e4799d86ce570f4a9687820bffd2d` back in the places that "Pins" names,
+the comment over `IMAGE` included. With no Job listed it runs nothing but the site's own Recreate. Both builds have
+the same schema and store the same rows, so `509ecd82` reads everything that `c5465f0e` wrote. **Open pages have to be
+reloaded after it**, the sign-in page too: `509ecd82` does not know the masked token and refuses the next form or
+action of a page that `c5465f0e` sent with 403. Sessions stay, and a reload mends it. The application's answers then
+leave it uncompressed again.
+
 ## Delete the old restore points
 
 **All but the newest two are deleted**, by the owner's decision of 2026-12-26. That replaces the earlier decision that the
