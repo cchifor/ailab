@@ -11,6 +11,7 @@ Held:
   * a release without a VM agent is proposed as one;
   * a release whose guest is the one of the VM image that stands is proposed as a pair with it, and builds nothing;
   * a pull request that a person closed is not opened again, nor through the one of another release, and a registry without its releases closes none;
+  * that the automation closed one is taken from its own account alone, and an answer from the branch of this repository alone;
   * a guest artifact that main pins and that is gone or not signed fails the run, and nothing is proposed in its place;
   * no release older than the pinned one, and none newer than the hub while VM sites are on;
   * the pull request carries the label that no bot merges, and the token is printed nowhere.
@@ -45,7 +46,9 @@ AGENT, INSTALLER, WORKER = ("sha256:" + digit * 64 for digit in "456")
 
 
 class Forge(FakeForge):
-    """It also has the comments of each pull request and the time at which one was closed. A minute passes between two of these."""
+    """It also has the comments of each pull request, with who wrote each, and the time at which one was closed. A minute passes between two of
+    these. What comes over its API is the workflow's own."""
+    ACTIONS = {"id": -2, "login": "gitea-actions", "type": "Bot", "full_name": "Gitea Actions", "username": "gitea-actions"}
 
     def __init__(self):
         super().__init__()
@@ -59,6 +62,9 @@ class Forge(FakeForge):
         """As a person does: without a word."""
         self.pulls[number].update(state="closed", closed_at=self.time())
 
+    def say(self, number, body, user):
+        self.said.append((str(number), {"body": body, "created_at": self.time(), **({} if user is None else {"user": user})}))
+
     def open(self, request, timeout=None):
         method, path = request.get_method(), request.full_url.split("/repos/owner/name", 1)[1]
         talk = re.fullmatch(r"/issues/(\d+)/comments", path)
@@ -69,7 +75,7 @@ class Forge(FakeForge):
             return response
         response = super().open(request, timeout)
         if talk:
-            self.said.append((talk[1], {"body": self.comments[-1], "created_at": self.time()}))
+            self.say(talk[1], self.comments[-1], self.ACTIONS)
         elif method == "PATCH" and json.loads(request.data).get("state") == "closed":
             self.close(int(path.rsplit("/", 1)[1]))
         return response
@@ -469,6 +475,60 @@ class Proposal(Case):
         self.assertIn("pull request 2 was closed", self.run_it()[1])
         self.forge.close(1)
         self.assertIn("pull request 1 was closed", self.run_it()[1])
+
+    def test_the_words_of_the_automation_count_from_its_account_alone(self):
+        """Anybody who can write a comment can write them, and a release that a person declined stays declined."""
+        self.publish("v0.30.0")
+        self.run_it()
+        self.forge.close(1)
+        words, actions = f"{tool.CLOSED}: main pins it.", self.forge.ACTIONS
+        for user in ({"id": 7, "login": "somebody"}, {"id": 7, "login": "somebody", "full_name": "Gitea Actions"}, {**actions, "id": 7},
+                     {**actions, "login": "somebody"}, {}, None):
+            with self.subTest(user=user):
+                self.forge.say(1, words, user)
+                code, out = self.run_it()
+                self.assertEqual((code, self.forge.open_branches(), len(self.forge.pulls)), (0, [], 1), out)
+                self.assertIn("relay v0.30.0 is not proposed again: pull request 1 was closed", out)
+        self.forge.say(1, words, actions)
+        code, out = self.run_it()
+        self.assertEqual((code, self.forge.open_branches(), len(self.forge.pulls)), (0, [tool.BRANCH], 2), out)
+        self.assertIn(f'\nACTIONS_USER = "{tool.ACTIONS_USER}" ', (ROOT / "scripts/gitea-owner-merge.sh").read_text(encoding="utf-8"))
+
+    def test_a_closed_pull_request_that_is_not_of_this_branch_into_main_is_no_answer(self):
+        """A fork can have a branch of that name, and its pull request any text."""
+        older = self.publish("v0.30.0")
+        self.publish("v0.31.0")
+        self.run_it()
+        self.without("v0.31.0", "v0.30.0")
+        newer = dict(self.forge.pulls[1])
+        strange = {"number": 2, "title": "x", "body": f"{tool.declines(older)}.", "labels": [], "head": {"ref": tool.BRANCH, "repo_id": 2},
+                   "base": {"ref": "main", "repo_id": 1}}
+        for name, other in (("a fork", {}), ("another base", {"head": {"ref": tool.BRANCH, "repo_id": 1}, "base": {"ref": "other", "repo_id": 1}}),
+                            ("another branch", {"head": {"ref": "somebody/else", "repo_id": 1}})):
+            with self.subTest(name):
+                self.forge.pulls = {1: dict(newer), 2: {**strange, **other}}  # the open one is for the newer release each time
+                self.forge.close(2)
+                code, out = self.run_it()
+                self.assertEqual((code, self.forge.open_branches()), (0, [tool.BRANCH]), out)
+                self.assertIn("relay-agent/relay-release: updated (relay v0.30.0, ", out)
+                self.assertIn(older, self.forge.pulls[1]["body"])
+        # And an open one from a fork is not taken for the automation's own: `open_pulls` of relay_agent_forge.py.
+        self.forge.pulls[2] = {**strange, "state": "open"}
+        self.assertIn("relay-agent/relay-release: unchanged (relay v0.30.0, ", self.run_it()[1])
+        self.assertEqual(self.forge.pulls[2], {**strange, "state": "open"})
+
+    def test_a_declined_pair_declines_the_newer_release_alone(self):
+        """Its text names the digest of the older one too, which main could pin anew after it went back."""
+        report, older = self.built(), units.pinned(self.root)
+        newer = self.publish("v0.31.0", files={units.CONNECTOR: b"0.31.0\n"})
+        with self.reported(report), self.of_this_registry():
+            self.assertEqual(self.run_it()[0], 0)
+        number = max(self.forge.pulls)
+        self.assertIn(older, self.forge.pulls[number]["body"])
+        self.forge.close(number)
+        forge = tool.forge_api.Forge("https://forge.example/api/v1", "owner/name", TOKEN, self.forge)
+        self.assertIn(f"pull request {number} was closed", tool.declined(self.root, forge, newer))
+        self.assertIsNone(tool.declined(self.root, forge, older))
 
     def test_a_registry_without_its_releases_closes_nothing(self):
         self.publish("v0.30.0")
