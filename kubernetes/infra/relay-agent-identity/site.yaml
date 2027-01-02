@@ -92,9 +92,9 @@ template:
   cores: 4
   memory_mib: 8192
   root_disk_gb: 40
-  # THE BUILD FOR THE IMAGE OF 31 DECEMBER 2026 FAILED, AND PEOPLE ALSO PUT THE PROTECTION BACK FOR THE NEXT ONE, of 1 January 2027:
-  # relay-vm/image-7b-1-way-free sets `false` on 2 January 2027, so that a new build VM can replace the one that failed, and
-  # relay-vm/image-7b-3-image sets `true` again. RelayAgentVmTemplateNotReplaced tells when that takes longer than a day.
+  # THE PROTECTION GOES OFF BEFORE A BUILD VM IS REPLACED, AND COMES BACK WITH THE NEW ONE OR AFTER IT. One request sets `false`,
+  # and its plan is applied first: Proxmox refuses to remove a protected VM. The request for the new image may set `true` again,
+  # and the new VM then has the protection from the start. When it does not, the automation proposes `true` afterwards.
   # Proxmox `protection` on the build VM and the template. For a rebuild the automation proposes `false` and, once the
   # new template exists, `true` (pull request relay-agent/template-protection). A teardown sets it to false for good.
   protection: true
