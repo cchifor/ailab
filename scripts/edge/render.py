@@ -61,7 +61,7 @@ HOST_KEYS = {"exposure", "edge", "auth", "authelia_group", "access_gated", "lan_
              "cluster_dns", "agent_access", "zone", "name", "publish", "unavailable_page"}
 REQUIRED_HOST_KEYS = {"exposure", "auth", "access_gated", "lan_dns", "backend", "smoke"}
 BACKEND_KEYS = {"url", "respond", "tls_insecure_skip_verify", "tls_ca", "tls_server_name", "host_header",
-                "forwarded_port", "no_store", "strip_cookies"}
+                "forwarded_port", "no_store", "keep_no_transform", "strip_cookies"}
 SMOKE_KEYS = {"status", "status_any", "location_contains", "path"}
 ZONE_KEYS = {"cert_dir", "certificate"}
 # A host id: the stable key of a host (Caddy matcher names, dns-records.json keys, OpenTofu resource addresses).
@@ -556,6 +556,10 @@ def validate(reg: dict) -> list[str]:
                 errors.append(f"{where}.backend.forwarded_port: needs an upstream url")
             if "no_store" in b and not isinstance(b["no_store"], bool):
                 errors.append(f"{where}.backend.no_store: must be a bool, not {b['no_store']!r}")
+            if "keep_no_transform" in b and not isinstance(b["keep_no_transform"], bool):
+                errors.append(f"{where}.backend.keep_no_transform: must be a bool, not {b['keep_no_transform']!r}")
+            if b.get("keep_no_transform") and not b.get("no_store"):
+                errors.append(f"{where}.backend.keep_no_transform: needs no_store")
             if "strip_cookies" in b and not isinstance(b["strip_cookies"], bool):
                 errors.append(f"{where}.backend.strip_cookies: must be a bool, not {b['strip_cookies']!r}")
             if b.get("strip_cookies") and "respond" in b:
@@ -1100,7 +1104,16 @@ def _host_body(reg, name, listener, profile):
     #    REPLACES any Cache-Control the upstream sent, so a cacheable policy (a static asset's max-age, or a
     #    mislabelled `public`) never reaches a browser or a proxy on the way. The cost is that browsers re-fetch
     #    these hosts' static assets.
-    if b.get("no_store"):
+    #    keep_no_transform: where the upstream's own value holds `no-transform`, the replacement says so too. `map` is
+    #    evaluated when its output is used, which the deferred header does as the response head is written, so it
+    #    reads the upstream's value; an answer without one (the edge's own included) gets the default
+    if b.get("no_store") and b.get("keep_no_transform"):
+        add("\t\t\t\tmap {http.response.header.Cache-Control} {edge_cache_control} {")
+        add('\t\t\t\t\t~(?i)(^|[\\s,])no-transform([\\s,]|$) "no-store, no-transform"')
+        add('\t\t\t\t\tdefault "no-store"')
+        add("\t\t\t\t}")
+        add("\t\t\t\theader >Cache-Control {edge_cache_control}")
+    elif b.get("no_store"):
         add('\t\t\t\theader >Cache-Control "no-store"')
     # 0b. strip_cookies: no Set-Cookie leaves for the client on any answer of the host, and no Clear-Site-Data: its
     #     "cookies" type clears the cookies of the answer's registrable domain, so an App would sign the browser out of
