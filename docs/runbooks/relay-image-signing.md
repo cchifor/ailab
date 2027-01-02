@@ -87,6 +87,7 @@ Which images a release signs is decided per release line (`v<major>.<minor>`) in
 | v0.29 | the same four as v0.18, in the same order |
 | v0.30 | the same four, then `relay/vm-guest` (last): five |
 | v0.31 | the same four, then `relay/vm-agent`, `relay/vm-agent-install` and `relay/vm-guest` (last): seven |
+| v0.32 | the same seven as v0.31, in the same order |
 
 The three after the four are the VM-per-agent provider's (relay#1051):
 

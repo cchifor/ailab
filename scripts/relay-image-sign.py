@@ -82,6 +82,8 @@ SIGNED_REPOS_BY_LINE = {
     # v0.31 (relay#1051): the agent of a VM site and its installer come BEFORE the guest artifact, which stays last. The
     # release's own fixed list for this line must hold the same seven in this order.
     (0, 31): _LINE_V017 + ("relay/worker-runtime-pi", "relay/vm-agent", "relay/vm-agent-install", "relay/vm-guest"),
+    # v0.31's seven, same order (operator, owner's delegation, 2027-01-02).
+    (0, 32): _LINE_V017 + ("relay/worker-runtime-pi", "relay/vm-agent", "relay/vm-agent-install", "relay/vm-guest"),
 }
 # Review bots by ACCOUNT ID (a re-created account with the same name is not the reviewer): GET /users/<login>.
 BOTS = {47: "reviewer-claude", 48: "reviewer-codex"}
