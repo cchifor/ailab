@@ -51,17 +51,19 @@ secret has a default.
 | --- | --- | --- |
 | `kubernetes/infra/relay-agent-identity/identity.yaml` | The node, pools, users, tokens, roles, ACL rows, VMID bands, the template VMID, storage ids and the store's size cap, the mirror URL, the release tag pattern | `scripts/relay_agent_identity.py` |
 | `kubernetes/infra/relay-agent-sdn/vnets.yaml` | Per host: zone, VNet, `/24`, gateway, DHCP range, `apply`. The subnets are allocated in `docs/network-plan.md` in the same pull request, and a test compares the two | `scripts/relay_agent_sdn.py` |
-| `kubernetes/infra/relay-agent-identity/site.yaml` | What is recorded nowhere else: that the Proxmox API's certificate is verified, the signing key's name, whether a state passphrase may still be generated, the cloud image, the VM profile, the test VM, the name of each gate run | `scripts/relay_agent_site.py` |
+| `kubernetes/infra/relay-agent-identity/site.yaml` | What is recorded nowhere else: that the Proxmox API's certificate is verified, the signing key's name, whether a state passphrase may still be generated, the cloud image, the VM profile, the test VM, the name of each gate run, and of the VM site (R2) its name, its request and its run | `scripts/relay_agent_site.py` |
 | `ansible/relay-agent-vm-image-inputs.yml` | What the image is built from: the digest of the guest artifact of one relay release. The release, its commit and the root filesystem's hash and size are generated from it | `scripts/relay_agent_guest_units.py` |
 | `ansible/host_vars/ai-node3.yml`, `ansible/host_vars/ai-node1.yml`, `ansible/host_vars/ai-node2.yml` | Each host's switches (`off`, `present`, `absent`), the minutes of notice before a network change, the storage paths of its health check | `scripts/tests/test_relay_agent_host_pull.py`, `scripts/tests/test_relay_agent_sdn_guard.py` |
 | `kubernetes/components/relay-vm-site-approvals/kustomization.yaml`, `resources` | R2: who approves a VM site by merging. The list names the encrypted file `approver.sops.yaml` beside it, with the `sub` of the owner at the hub's sign-in service. It ships empty, and the file is not there | `scripts/relay_agent_pairing.py` |
-| `kubernetes/components/relay-vm-site-approvals/approvals.json` | R2: the VM sites the hub accepts. Empty in the draft; each entry is a proposal of the automation that the owner merged | `scripts/relay_agent_pairing.py` |
+| `kubernetes/components/relay-vm-site-approvals/approvals.json` | R2: the VM sites the hub accepts. It ships empty; each entry is a proposal of the automation that the owner merged | `scripts/relay_agent_pairing.py` |
+| `kubernetes/components/relay-fleet-policy/policy-request.json`, `kubernetes/components/relay-fleet-policy/policy.json`, `kubernetes/components/relay-fleet-policy/policy-public-key.pub` | R2: the policy for fleet agents as the owner merges it, the same with its signature, and the public half of the key. They ship as placeholders | `scripts/relay_agent_runtime.py` |
 | `inventory/hosts.yml` | The Proxmox hosts and their addresses, which exist already | the readers above |
 
 One value of R0 comes from outside. **The relay release** (`relay_artifact` of the image inputs, the digest
-of the release's guest artifact) is supplied by the maintainers of the relay repository, by the pull
-request that names it. Everything else R0 needs is recorded. Later releases have open values of their own: the
-approver of a VM site ([Pairing a site by a commit](#pairing-a-site-by-a-commit), R2) and the firewall's inventory
+of the release's guest artifact) is proposed by the automation, once a signed relay release has one, and decided by the merge
+([below](#the-relay-release-and-the-image-built-from-it)). Everything else R0 needs is recorded. Later releases have open
+values of their own: the approver of a VM site ([Pairing a site by a commit](#pairing-a-site-by-a-commit), R2) and the
+firewall's inventory
 (`kubernetes/infra/relay-agent-firewall/inputs.yaml`, R3).
 
 ### Host facts
@@ -84,6 +86,29 @@ host with the build seed has applied it and its commit pins the relay release `m
 later one only for an image that has to be built again: a build that failed, or another relay release
 pinned on `main`. `scripts/relay_agent_host_facts.py` checks the form.
 
+### The relay release, and the image built from it
+
+Nobody copies a digest from a release's receipt or from the cluster. Two pull requests propose them. The owner merges the second, and instead
+of the first a branch that starts from it, with [what a person adds](relay-agent-vm-image.md#the-relay-release):
+
+1. **`relay-agent/relay-release`**: what the *next* image is built from. `.gitea/workflows/relay-agent-relay-release.yaml`
+   looks in the estate's registry for the newest signed relay release with a guest artifact: after the merge that moves the hub's image,
+   when somebody starts it, and every hour while the hub has VM sites. It verifies its
+   signature and those of the VM agent's, the installer's and the Pi worker's image, and proposes the one digest with all that
+   follows from it. A release without a VM agent is good for the image and the gates, and its text says so. Closing the pull request
+   declines that digest. That includes what the release says of a VM site: it runs the installer's image, without a network, and keeps
+   what that prints. A release whose installer cannot say it fails the run, with the reason.
+   While VM sites are on, it proposes no release newer than the hub. When the image that stands has the guest of the new release, the
+   pull request leaves the pin alone and has [the newer agent run from that image](relay-agent-runtime.md#an-agent-that-is-newer-than-its-image):
+   its title says so, no image is built, and the second pull request is not needed.
+2. **`relay-agent/vm-image`**: what agents *run* from. When the image of that release is built, the report of the
+   change-notice CronJob names it, and the plan-review workflow proposes the name and the digest together with the VM agent, its
+   installer, the turn driver and the release part, as one piece. It is held back while the hub is older than the release.
+   When a site is approved, the same pull request [pairs it anew](relay-agent-runtime.md#pairing-anew): the hub keeps the image that
+   a site was approved with. Its text says what to do before the merge.
+
+Between the two merges nothing that runs changes, and with one merge for both its text says what does. Both carry the label `no-automerge`.
+
 ### What is generated, and is never typed
 
 `scripts/relay_agent_site.py` writes every copy of those values, and two commit ids:
@@ -99,6 +124,10 @@ pinned on `main`. `scripts/relay_agent_host_facts.py` checks the form.
 | `kubernetes/apps/relay-agent-release/site-values.yaml` | the signing key's name, the tag pattern, the mirror URL |
 | `scripts/owner-ops/relay-agent-host-tag-protection.json` | the tag pattern |
 | `kubernetes/infra/relay-agent-identity/relay-site-input.json`: this estate's half of relay's site input ([below](#the-site-input-of-relays-vm-agent)) | `identity.yaml`, `site.yaml`, `vnets.yaml`, the inventory, the edge's pin table, and the hub's origin in `ansible/roles/relay_agent_skill/defaults/main.yml` |
+| `kubernetes/components/relay-vm-sites/site.json` (the hub's site file) and `kubernetes/apps/relay-agent-runtime/generated.yaml` (the installer's input, image and run), by `scripts/relay_agent_runtime.py` | that half, the endpoints, the Router and the model policy of the hub's cluster release `kubernetes/components/relay-cluster-release/release.json`, `vm-agent-release.yaml`, `vm-agent-release-part.json`, `host-facts.yaml` ([its page](relay-agent-runtime.md)) |
+| `kubernetes/infra/relay-agent-identity/vm-guest-release.json`: of the pinned release, the digests of the turn driver in the guest, the VM agent's image and its installer's, and what that installer says of a VM site | the registry, by `.gitea/workflows/relay-agent-relay-release.yaml` or `.gitea/workflows/relay-agent-site-render.yaml` |
+| `kubernetes/infra/relay-agent-identity/vm-agent-release.yaml` and `kubernetes/infra/relay-agent-identity/vm-agent-release-part.json`: the relay release that runs, with the VM image | that file, and the image build's ConfigMap `relay-agent-vm-image`, by `.gitea/workflows/relay-agent-plan-review.yaml` |
+| the epoch in `kubernetes/components/relay-fleet-policy/deployment.yaml` | the signed policy beside it |
 
 ```bash
 python3 scripts/relay_agent_site.py check     # is every generated file what its sources say?
@@ -183,7 +212,7 @@ later pull request (act 27), in this order:
 
 `kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml` creates, in OpenBao: the four
 Kubernetes-auth roles with their policies (the applier's two, the R1 gate's read of the provider's
-test token, the signer's), the transit signing key, the two policies of the bootstrap and the two state
+test token, the signer's; the VM agent's read of the runtime token comes with the change that names it in the Job), the transit signing key, the two policies of the bootstrap and the two state
 passphrases. The two logins that go with those policies it makes for the hours of the bootstrap only:
 `bootstrap_login.open_until` of `site.yaml` opens them, and `closed` there, or the first run of the Job after that time, takes
 them away (act 11). It runs again by itself when one of its inputs changes. Once the owner has recorded that
@@ -293,7 +322,7 @@ role removes sshd and cloud-init, so only a local connection inside the VM survi
 | --- | --- | --- |
 | R0 | The first approved plan of the pool object, then `kubernetes/apps/relay-agent-jobs/parity-probe-job.yaml` (a CronJob; settings `kubernetes/apps/relay-agent-jobs/probe-config.yaml`), which finds the test VM by itself, starts it when the host is cool enough and powers it off at the end: the probe goes in through the guest agent's file write and its result comes back through the file read, on the build pool only (D22) | ConfigMap `relay-agent-vm-parity-r0`. Then a pull request sets `test_vm.enabled` to false and the next approved plan destroys the test VM |
 | R1 | `kubernetes/apps/relay-agent-jobs/r1-gate-job.yaml`: with the provider's test token and relay's operator CLI it runs the six clauses of R1 on VMs that the CLI makes, and removes them ([its page](relay-agent-jobs.md#the-r1-gate)). It is suspended until the R1 pull request names its image and its run | ConfigMap `relay-agent-vm-gate-r1` of namespace `relay-agent-gate` |
-| R2 | The VM agent's manifests, which are not part of this page | The relay repository's gate (`relay:docs/runbooks/vm-agent.md`) |
+| R2 | The hub's and the VM agent's manifests and their switches, all off: `docs/runbooks/relay-agent-runtime.md` | The relay repository's gate (`relay:docs/runbooks/vm-agent.md`) |
 
 The Jobs are applied by `kubernetes/apps/clusters/ai/relay-agent-jobs.yaml`; runbook
 `docs/runbooks/relay-agent-jobs.md`.
@@ -509,22 +538,28 @@ nobody types a code or copies a key.
 | 1 | The relay repository's installer, in the agent's namespace `relay-vm-agent` | Makes the site's key and writes what it asks to be approved with into the ConfigMap `relay-vm-site-approval-request` |
 | 2 | `kubernetes/apps/relay-agent-pairing/collector-cronjob.yaml` (`scripts/relay_agent_pairing_collector.py`) | May get that one ConfigMap and nothing else there. Publishes its six public members, each in its form, in the read-only report as `/v1/site-approval-request.json`. Anything else is refused and not repeated |
 | 3 | `.gitea/workflows/relay-agent-pairing-review.yaml` (`scripts/relay_agent_pairing.py` `review`) | Has the hub's own program, from the hub image that `kubernetes/apps/apps/relay/relay.yaml` pins and without a network, write the entry into the approvals file. Proves that the file gained that entry and nothing else. Opens the pull request `relay-agent/site-approval`, with the label `no-automerge` |
-| 4 | `.gitea/workflows/relay-agent-pairing-check.yaml` | Checks the file. Once pairing by a commit is on, it also builds `kubernetes/apps/apps`, the tree that Flux builds the hub from, and refuses when the hub would get anything but this file, and asks the hub's own reader. A later component of the hub's overlay or a patch above it could change that, so it runs for a change of any component and of anything in that tree. That no other unit brings a second ConfigMap of that name is a question of the required check `manifests` |
+| 4 | `.gitea/workflows/relay-agent-pairing-check.yaml` | Checks the file. Once pairing by a commit is on, it also builds `kubernetes/apps/apps`, the tree that Flux builds the hub from, and refuses when the hub would get anything but this file, with the approver's subject put in by the one ExternalSecret beside it, and asks the hub's own reader. A later component of the hub's overlay or a patch above it could change that, so it runs for a change of any component and of anything in that tree. That no other unit brings a second ConfigMap of that name is a question of the required check `manifests` |
 | 5 | The owner merges | That is the approval, in the name of the [approver](#the-approver) |
-| 6 | `kubernetes/components/relay-vm-site-approvals` | Gives the file to the hub, which pairs the site only when every member is as approved and the approver is an administrator of its tenant at that moment |
+| 6 | `kubernetes/components/relay-vm-site-approvals` | Gives the file to the hub with the approver's subject in it. The hub pairs the site only when every member is as approved and the approver is an administrator of its tenant at that moment |
+
+The same pull request writes `approved-input.json` beside the approvals: what else the hub keeps of the site from that moment
+(the image, the runtime, the egress policy, the size, the workspace), and the form of the agent's pod. A later change of one of the first is
+refused until the site is [paired anew](relay-agent-runtime.md#pairing-anew). Another form of the pod is refused as long as the site is approved
+([A release that changes the agent's pod](relay-agent-runtime.md#a-release-that-changes-the-agents-pod)). **A change of a row of that file without a new key in
+`approvals.json` is never merged**: it would only silence this check, and the installer would stop instead.
 
 A site that asks for nothing any more, an entry that is in the file already, and a report that is old or cannot be
 read each close an open proposal. The last also fails the run.
 
-**The switch** is `suspend` in `kubernetes/apps/clusters/ai/relay-agent-pairing.yaml`. One pull request of R2 turns
-it on and has three parts, and the check refuses it with one missing: `suspend: false`, the approver, and the
-component in the hub's overlay `kubernetes/apps/apps/relay/kustomization.yaml`. With them goes the schedule of
-`.gitea/workflows/relay-agent-pairing-review.yaml`, whose two lines are a comment until then: a test refuses the unit without it. It needs first:
+**The switch** is `suspend` in `kubernetes/apps/clusters/ai/relay-agent-pairing.yaml`. [One merge of R2](relay-agent-runtime.md#merge-c-r2-on)
+turns it on together with the VM agent and its hub's side, and two commands write that change. The check refuses this switch without the
+approver, and without the component in the hub's overlay `kubernetes/apps/apps/relay/kustomization.yaml`. With it goes the schedule of
+`.gitea/workflows/relay-agent-pairing-review.yaml`, whose two lines are a comment until then: a test refuses the unit without it. It needs:
 
-- a hub release that contains `RELAY_VM_SITE_APPROVALS_FILE` and `vm-site-approvals.js`. The release pinned on
-  2026-12-26 has neither, and a hub that knows the setting does not start with it unless its VM sites are on;
-- the agent's namespace: a Role cannot be made in a namespace that is not there. The site input of R2 has to name the
-  same namespace as `kubernetes/apps/relay-agent-pairing/rbac.yaml`;
+- a hub release that contains `RELAY_VM_SITE_APPROVALS_FILE` and `vm-site-approvals.js`: Relay v0.31.0 or a later one. A hub that
+  knows the setting does not start with it unless its VM sites are on;
+- the agent's namespace: a Role cannot be made in a namespace that is not there. `kubernetes/apps/relay-agent-runtime/namespace.yaml`
+  brings it, with a switch of its own. Both are on in [one merge](relay-agent-runtime.md#the-merges-of-r2), and this unit waits for that one;
 - a runner that can pull the hub's image. Its Docker may need a login for that
   (`docs/runbooks/registry-cache.md`, "Pulling with Docker").
 
@@ -553,8 +588,8 @@ that of the file in Git.
 
 Relay installs its VM agent from one JSON file per site (relay repository, runbook `vm-agent.md`, "The site input
 file"). `kubernetes/infra/relay-agent-identity/relay-site-input.json` is the half that this estate decides. It is generated
-from the same functions as the configuration of the R1 gate's CLI, so the gate tests what R2 will be told. Nothing reads it
-yet.
+from the same functions as the configuration of the R1 gate's CLI, so the gate tests what R2 will be told. `scripts/relay_agent_runtime.py` reads it and adds the other half
+([The VM agent and the live hub](relay-agent-runtime.md)).
 
 - **`site.workspace.sizeGiB` is the one size of an agent's workspace disk** (`relay.workspace_disk_gb` of `site.yaml`; the
   test VM has a size of its own, `test_vm.workspace_disk_gb`). The file has no `policy`: relay's installer writes the
@@ -567,9 +602,9 @@ yet.
 - **The size profile has no `templates`**, because the template states neither balloon nor shares.
 - **`site.release.minAgent` is `0.1.0`**, the version of relay's VM agent. Relay refuses an input that asks for a higher one.
 
-**Not in it, because a relay release or the change that wires the hub and the agent brings it**: the rest of `site.release`
-(the images, the digests, the turn driver, the endpoints), `kubernetes`, `identity`, `references`, `fleetBinding`, `network`
-and `install`. Relay refuses the file until they are there.
+**Not in it, because the hub or a relay release decides it**: the rest of `site.release` (the images, the digests, the turn
+driver, the endpoints), `kubernetes`, `identity`, `references`, `fleetBinding`, `network` and `install`.
+`scripts/relay_agent_runtime.py` adds them, and relay refuses the file until they are there.
 
 ## Human acts
 
@@ -592,7 +627,7 @@ password and deleting the owner's own data stay the owner's.
 | --- | --- | --- | --- | --- | --- |
 | 1 | Record the VMID bands, the pools, the storage ids with the size cap, and the release tag pattern | Owner merges; operator proposes | A pull request to `identity.yaml` | field: `kubernetes/infra/relay-agent-identity/identity.yaml` `agent_band` | A decision. What this file says is what the bootstrap grants |
 | 2 | Record the VNet of each host and which host is applied | Owner merges; operator proposes | A pull request to `vnets.yaml`, with the subnet's row in the address registry. To make an apply again that a host's guard undid: `apply_round` one higher, and nothing else (`docs/runbooks/relay-agent-sdn.md`, "Apply again") | field: `kubernetes/infra/relay-agent-sdn/vnets.yaml` `apply` | A decision: an address range is allocated, and an SDN apply reloads networking on every host |
-| 3 | Record the image input: the digest of a relay release's guest artifact. CI verifies its signature and prints the release and its hashes as a patch for the same pull request | Owner merges; operator proposes | A pull request to the image inputs file | field: `ansible/relay-agent-vm-image-inputs.yml` `relay_artifact` | A decision: which code every agent runs |
+| 3 | Have the next image built from a relay release, or [agents of that release run from the image that stands](relay-agent-runtime.md#an-agent-that-is-newer-than-its-image) | Owner | The operator makes a branch from the pull request `relay-agent/relay-release`, with [the installer's part of the comparison with Relay](relay-agent-runtime.md#at-each-relay-release). When its title says that an image is built, the commit of the parity probe that was read goes there too. The owner merges that pull request, and the automation closes its own (its text says both) | workflow: `.gitea/workflows/relay-agent-relay-release.yaml` | A decision: which code every agent will run |
 | 4 | Record the site values that are recorded nowhere else: the cloud image and its hash, the VM profile | Owner merges; operator proposes | A pull request to `site.yaml` | field: `kubernetes/infra/relay-agent-identity/site.yaml` `file_name` | A decision |
 | 5 | Merge the pull request that records the hosts' public facts: the CA certificate of the Proxmox cluster and its link networks | Owner | Merge `relay-agent/host-facts`, after comparing the certificate's fingerprint with the one the bootstrap printed | field: `kubernetes/infra/relay-agent-identity/host-facts.yaml` `proxmox_ca_certificate` | It is the root of trust for every API call. Nobody copies it; accepting it is a decision |
 | 6 | Switch the host roles on, with the health inputs: the SDN guard on all three hosts (for the two others it is part of what the owner approves with the bootstrap: this act, and the run of `host` there in act 12; the one switch for them is `host_pull.other_hosts` in `identity.yaml`), the rest on `ai-node3` | Owner merges; operator proposes | A pull request to the hosts' `host_vars`, together with `apply: true` | field: `ansible/host_vars/ai-node3.yml` `relay_agent_host_outer_filter_state` | A decision to change a host's network |
@@ -620,7 +655,7 @@ password and deleting the owner's own data stay the owner's.
 | 28 | Give the word to go on after a stop for heat | Owner merges; operator proposes | A pull request that adds the stop's name to `acknowledged` of the Jobs' settings | field: `kubernetes/apps/relay-agent-jobs/probe-config.yaml` `acknowledged` | The operator's order of 2026-12-25: work never resumes by itself after a stop |
 | 29 | Report the public facts again, after the CA certificate or a link network changed | Owner, as `root@pam` | `bash scripts/relay-agent-owner-bootstrap.sh host-facts` on `ai-node3`, while the logins of act 11 are open. **It waits** as act 22 does: `scripts/relay_agent_host_run.py` does not know `host-facts` yet | script: `scripts/relay-agent-owner-bootstrap.sh` `host-facts` | The hosts hold no login to OpenBao, by design |
 | 30 | Turn pairing by a commit on (R2), naming who approves a site by merging | Owner merges; operator proposes | The operator runs `python3 scripts/relay_agent_pairing.py approver` with the subject that the hub has for the owner ([The approver](#the-approver)); its two files and the switch are part of [merge C](relay-agent-runtime.md#merge-c-r2-on) | script: `scripts/relay_agent_pairing.py` `approver` | A decision about whose name an approval carries |
-| 31 | Approve a VM site, or a change of its key, slots or size | Owner | Read the entry in the pull request `relay-agent/site-approval`; merge it | workflow: `.gitea/workflows/relay-agent-pairing-review.yaml` | A decision to let a site run agents of the owner's tenant. A machine that could merge this could approve a site of its own |
+| 31 | Approve a VM site, or a change of its key, slots or size | Owner merges; operator proposes | The automation proposes the entry as `relay-agent/site-approval`. The operator makes a branch from it and puts the policy for that key there. Read both in that second pull request and merge it (merge D of [R2](relay-agent-runtime.md#the-merges-of-r2)); the automation closes its own | workflow: `.gitea/workflows/relay-agent-pairing-review.yaml` | A decision to let a site run agents of the owner's tenant. A machine that could merge this could approve a site of its own |
 | 32 | Put the owner-only paths of this work into the reviewers' policy, before anything is unsuspended | Owner | [The owner's act that fills the list](#the-owners-act-that-fills-the-list): a pull request to `chifor/reviewer-coord` with the lines that the role variable has for `cchifor/ailab` in `policy.json`, the `epoch` unchanged, and the manifest of the final cut beside it. Before it `python3 scripts/relay_agent_final_cut.py compare --manifest <file>` and `live`, after it `compare` | field: `ansible/roles/pr_reviewer/defaults/main.yml` `pr_reviewer_owner_approval_paths_by_repo` | It says who may approve. A machine that could change it could approve everything else |
 | 33 | Switch the applier of ADR 0052 on, with its no-op proof | Owner merges; operator runs the steps | `docs/runbooks/tofu-controller.md`, steps 1 to 4. What had to come first is there: the owner has allowed act 43 (2026-12-26). Which of them is typed, and why: [the applier's own installation](relay-agent-applier.md#the-appliers-own-installation) | field: `kubernetes/apps/clusters/ai/tofu-controller.yaml` `suspend` | The registry restarts, which is an outage, and from then on a controller runs that can apply |
 | 34 | Pin the public key that the forge signs its merges with, and so choose what the applier believes a commit by | Owner; delegable to the operator by the owner's recorded word | Merge `relay-agent/forge-key` ([condition 8](relay-agent-applier.md#condition-8-the-two-sources)). The pull request that unsuspends the SDN workspace records the eleven conditions, this one with the commit that the cluster verified | script: `scripts/relay_agent_plan_review.py` `FORGE_KEY_BRANCH` | The root of trust of every approval: that trust is given by the owner, not claimed by the forge |
@@ -636,6 +671,18 @@ password and deleting the owner's own data stay the owner's.
 | 44 | Approve the empty plan of the applier's no-op proof, and close that approval after its apply | Owner; delegable to the operator by the owner's recorded word | `docs/runbooks/tofu-controller.md`, steps 5 to 7. Before the merge that approves, the operator tells the owner, and the comment has the time | field: `kubernetes/apps/tofu-controller-proof/terraform.yaml` `approvePlan` | A proof that judges itself proves nothing |
 | 45 | Merge the pull request that records the host release the image is built from | Owner; delegable to the operator by the owner's recorded word | Merge `relay-agent/host-facts` when it changes `image_release_tag` and no other fact. With another fact in it, it is act 5 as well | field: `kubernetes/infra/relay-agent-identity/host-facts.yaml` `image_release_tag` | A decision: which signed release the next image is built from |
 | 46 | Delete a signature tag that is not an annotated tag on its release's commit, and re-run the release's run | Operator, at runtime | Only when the red run names exactly this signature tag as refused, and never the release tag. When the release tag was moved after it was signed ([how to see that](#the-release-signature)), the operator stops: that is an incident, both tags stay, and the next number is used. Otherwise, first the record in the release's tracking issue: the run's id and the object id of the tag, which the run prints and `git ls-remote origin refs/tags/<release tag>.sig` shows. Then `git push origin :refs/tags/<release tag>.sig`, the line that the run prints, and "Re-run" of that run. Nothing is signed again, and no key of the owner's is needed: the run takes the signature that the signer in the cluster has published, and pushes it as a tag | workflow: `.gitea/workflows/relay-agent-host-release.yaml` | The run writes that tag once, annotated and on the release's commit. A job that replaced another one would hide that something else wrote it, or that a release tag was moved |
+| 47 | Have agents run from the built image, with the VM agent of the same relay release (R2). [A newer agent in the image that stands](relay-agent-runtime.md#an-agent-that-is-newer-than-its-image) comes with act 3 | Owner | Merge the pull request `relay-agent/vm-image` | workflow: `.gitea/workflows/relay-agent-plan-review.yaml` | A decision about what runs with a credential of the hosts |
+| 48 | Turn the hub's VM sites on, with the one exception that an agent vouches for its own VM | Owner merges; operator proposes | `python3 scripts/relay_agent_runtime.py on`, then a pull request with what it wrote: [merge C](relay-agent-runtime.md#merge-c-r2-on). For this act it writes the two components of [switch 1](relay-agent-runtime.md#switch-1-the-hubs-side) and their schedule | field: `kubernetes/apps/apps/relay/kustomization.yaml` `components` | The owner accepted that exception for one agent. It is a decision about the live hub. The overlay and the component are both on the owner-only list, and `check` refuses the exception from any other file |
+| 49 | Turn the VM agent on | Owner merges; operator proposes | In merge C too: `suspend: false`, once the R1 gate passed | field: `kubernetes/apps/clusters/ai/relay-agent-runtime.yaml` `suspend` | A decision to let a program in the cluster make VMs |
+| 50 | Give the public half of the key that signs fleet policies | Owner | One PEM block, which merge C takes into the tree (`on --policy-key`) | field: `kubernetes/components/relay-fleet-policy/kustomization.yaml` `policy-public-key.pub` | The private half is the owner's, and no machine here may hold it |
+| 51 | Sign the fleet policy that names the paired site, and every later one | Owner | Sign what merge D has in `policy-request.json` (`relay:docs/runbooks/vm-fleet-budget.md`), then a pull request with the signed file: merge E | field: `kubernetes/components/relay-fleet-policy/kustomization.yaml` `policy.json` | As act 50: a signature is a person's word |
+| 52 | State that the agents of the site have no token limit, because their one model is the estate's own | Owner; operator reads the Router's account back | In merge C too: `no_token_limit: true` in `agent_site`, before the pairing ([No token limit](relay-agent-runtime.md#no-token-limit)) | field: `kubernetes/infra/relay-agent-identity/site.yaml` `no_token_limit` | A decision about money. The Router's accounts are in no repository, so no check here can see that the account behind the model costs nothing |
+| 53 | Order one more run of the installer on the same input, when its Job gave up | Owner merges; operator proposes | A pull request that raises `run` of `agent_site` | field: `kubernetes/infra/relay-agent-identity/site.yaml` `run` | Somebody has to have read why it gave up |
+| 54 | End a site: revoke its installation at the hub, then take its approval out | Owner, or an administrator of the hub's tenant | [Going back](relay-agent-runtime.md#going-back) | field: `kubernetes/components/relay-vm-site-approvals/approvals.json` `approvals` | A decision to end agents and lose what they did not save |
+| 55 | Have the site paired anew, after a restore of the hub, a denied request or a lost key. (A new VM image needs no row: its pull request does it) | Owner merges; operator proposes | A pull request that raises `attempt` of `agent_site` ([Pairing anew](relay-agent-runtime.md#pairing-anew)) | field: `kubernetes/infra/relay-agent-identity/site.yaml` `attempt` | After a restore, somebody has to say that the restored hub is the right one |
+| 56 | Switch everything of the VM site off while the hub is down | Owner merges; operator proposes | `python3 scripts/relay_agent_runtime.py off`, then a pull request with what it wrote ([The hub is down](relay-agent-runtime.md#the-hub-is-down)) | script: `scripts/relay_agent_runtime.py` `off` | A decision to leave a running VM to its lease |
+| 57 | Pause the VM site, or end its pause | Operator | `python scripts/relay-operator.py call pause-vm-site ...` or `resume-vm-site` ([Pausing the site](relay-agent-runtime.md#pausing-the-site)) | script: `scripts/relay-admin-call.py` `pause-vm-site` | A pause removes the agent that runs, and only a person knows whether it saved its work |
+| 58 | Start run 2, which accepts the record of run 1, and end it | Owner merges; operator proposes | Merge E makes the line `components: [recovery]` no comment any more, and the next change after the run makes it a comment again ([Run 2](relay-agent-runtime.md#run-2)) | field: `kubernetes/apps/relay-agent-runtime/kustomization.yaml` `recovery` | A decision to let a program end the VM agent once while it destroys a VM. Whether run 1 passed is judged by a person |
 
 Rows 11 to 13 are the one bootstrap, run once (`docs/runbooks/relay-agent-bootstrap.md`); only row 13 comes again, when a merge
 changes `identity.yaml`, and then without row 11 as long as no token is made. Row 11 needs
@@ -653,17 +700,19 @@ Not a human act, although a hand procedure existed for each:
   approval, editing the approval lines;
 - a host's preflight and read-back as separate commands: `identity` runs both by itself;
 - copying the CA certificate of the Proxmox API, or reading the cluster's link networks;
+- copying a digest of a relay release, or the name and digest of the built VM image;
 - creating a VM to prove the deadline stop, or taking a layer off a host to see the guard trip;
 - raising the ten-minute notice, and the report after a change; arming, checking and cancelling a dead-man timer;
 - rendering the outer-filter table; writing a lock file; making a plan;
 - signing, or minting, pasting and renewing a signing token; copying the release public key;
 - creating a second release tag after the first SDN apply; re-running a cut-off image build;
 - copying a Proxmox token; creating a VM, a template, a pool, a role or an ACL; reading a host over SSH;
+- deleting the VM agent's pod in run 2, at a moment of some seconds;
 - deleting the applier's namespaces with `kubectl` at the end of a teardown.
 
 ## The acts in order
 
-From an empty estate to the gate of R1, and back. A name in backticks in the second column is one merge, as
+From an empty estate to the gate of R1, to one VM agent, and back. A name in backticks in the second column is one merge, as
 `scripts/tests/relay_agent_path_of_merges.py` makes it on a scratch copy, and after each of them every test of this work
 runs. `scripts/tests/test_relay_agent_automation_index.py` compares the two, and holds that every switch, every approval and
 every act of the table above has its place here.
@@ -705,12 +754,14 @@ step 7 waits until the operator has looked at the new hub: the pod, the digest o
 | 18 | `approve the pool plan` | 17, 7 | The Terraform object `relay-agent-pool`; then the CronJob `relay-agent-vm-parity-probe` with `runs.probe`, which starts nothing until the host says that it may be drilled (`drill_not_armed`) |
 | 19 | `the three approvals are cleared, and the test VM goes`, within six hours of step 15; then `approve the pool plan: its removal`, `clear the approval of the removal`, and `the drill is over, and the run of the gate`, which has [two stops of its own](relay-agent-jobs.md#before-a-run-of-the-gate) | 39, 18, 17, 42, 7 | The next template: Proxmox replaces none that has a clone. And the Job of `kubernetes/apps/relay-agent-jobs/r1-gate-job.yaml` (R1), which is suspended and has no `runs.gate` before |
 | 20 | Only when that build failed, or another relay release is pinned: `the build failed: the template's protection off`, `approve that`, `clear that`, `another host release for the image`, `approve the new build VM`, `clear its approval`, `the template exists: its protection on`, `approve the protection`, `clear the approval of the protection` | 37, 14, 45, 16, 18 | The same Terraform object. With a clone of the template, act 39 comes first |
-| 21 | The way back: `teardown: the pool's destroy stage`, `teardown: approve the pool's destroy`, `teardown: clear it`, `teardown: the template's protection off`, `teardown: approve that`, `teardown: clear that`, `teardown: the template's destroy stage`, `teardown: approve the template's destroy`, `teardown: clear the template's destroy`, `teardown: the SDN's destroy stage`, `teardown: approve the SDN's destroy`, `teardown: clear the SDN's destroy` | 24, 17, 16, 15, 18 | The three workspaces, the last one first |
-| 22 | `teardown: the hosts' roles absent`, and a release tag for it | 24, 14 | The hosts, by their pull timer |
-| 23 | The bootstrap's objects go | 25 | The tokens, before OpenBao forgets who may read them |
-| 24 | `teardown: the OpenBao side absent`, `teardown: the namespaces may go`, and last the files | 24 | The provision Job; the garbage collection of Flux |
-| any time | When its cause happens | 20, 21, 22, 23, 28, 29, 43, 46 | A create that never settled, an orphan, a rotation, a lost passphrase, a stop for heat, new facts of the hosts, an approval that stands too long, a signature tag that is not the release workflow's |
-| R2 | Pairing by a commit | 30, 31 | The units `relay-agent-runtime` and `relay-agent-pairing` |
+| 21 | `R2: the hub's release`, a merge like that of [each hub release](relay.md), then `agents run from the built image`: the image of that release. When the image that stands is of an older one, step 20 makes it first | 47 | The unit `relay-agent-runtime`, which is off until R2: its installer starts from these digests |
+| 22 | R2, in [five merges](relay-agent-runtime.md#the-merges-of-r2), of which step 21 has the first two: `R2: on`, which one revert takes back (`R2: on, taken back by one revert`, `R2: on again`); `R2: approve the site and its policy`; `R2: the signed policy, and run 2`; and with the next change `R2: run 2 is over` | 50, 52, 48, 49, 30, 31, 51, 58 | The units `relay-agent-runtime` and `relay-agent-pairing`, the hub's components, and the Job of run 2 |
+| 23 | Only when its cause happens: `R2: a later release of the hub`, then `R2: its agent runs from the VM image that stands` when that release has the same guest, and otherwise step 20 and act 47 again; `R2: the site is to be paired anew`, `R2: approve its new key and the policy for it`, `R2: the policy for its new key, signed`; and before the way back, or while the hub is down, `R2: everything of the VM site off` | 3, 47, 55, 54, 56 | The hub, which revokes the old installation; both units and the hub's components |
+| 24 | The way back: `teardown: the pool's destroy stage`, `teardown: approve the pool's destroy`, `teardown: clear it`, `teardown: the template's protection off`, `teardown: approve that`, `teardown: clear that`, `teardown: the template's destroy stage`, `teardown: approve the template's destroy`, `teardown: clear the template's destroy`, `teardown: the SDN's destroy stage`, `teardown: approve the SDN's destroy`, `teardown: clear the SDN's destroy` | 24, 17, 16, 15, 18 | The three workspaces, the last one first |
+| 25 | `teardown: the hosts' roles absent`, and a release tag for it | 24, 14 | The hosts, by their pull timer |
+| 26 | The bootstrap's objects go | 25 | The tokens, before OpenBao forgets who may read them |
+| 27 | `teardown: the OpenBao side absent`, `teardown: the namespaces may go`, and last the files | 24 | The provision Job; the garbage collection of Flux |
+| any time | When its cause happens | 20, 21, 22, 23, 28, 29, 43, 46, 53, 57 | A create that never settled, an orphan, a rotation, a lost passphrase, a stop for heat, new facts of the hosts, an approval that stands too long, a signature tag that is not the release workflow's; an installer's Job that gave up, work on the VM site |
 
 ## The sittings
 
@@ -742,7 +793,7 @@ Names only. A value never appears in an argument list, a log, a file or this rep
 | `af/relay-agent-iac/state-encryption-sdn` and `af/relay-agent-iac/state-encryption-vm`, `passphrase` | The state passphrases, one per namespace (ADR 0052) | The provision Job, generated inside OpenBao, only if absent and only until act 26; no person sees one | Secret `relay-agent-iac-state-encryption` in the namespace each is for. Losing one means importing the state again, so they are in the vault's raft snapshots |
 | `af/relay-agent-iac/host-facts` | Public facts of the hosts, not a secret ([Host facts](#host-facts)) | The bootstrap script | The release signer, which publishes them |
 | `af/relay-agent-vm/provider-test`, `api_token` | The Relay provider's test token | The bootstrap script | The R1 gate Job, through Kubernetes-auth role `af-app-relay-agent-vm-gate` (ServiceAccount `relay-agent-gate-eso`, namespace `relay-agent-gate`, where no module runner is), which reads this path only. Not readable by the applier roles |
-| `af/relay-agent-vm/provider`, `api_token` | The Relay provider's runtime token | The bootstrap script | The VM agent, at R2. Not readable by the applier roles |
+| `af/relay-agent-vm/provider`, `api_token` | The Relay provider's runtime token | The bootstrap script | The VM agent, at R2, through Kubernetes-auth role `af-app-relay-vm-agent` (ServiceAccount `relay-vm-agent-eso`, namespace `relay-vm-agent`), which reads this path only. Not readable by the applier roles |
 
 ### OpenBao transit, signer role and the two logins of the bootstrap
 
@@ -908,10 +959,12 @@ off fails there, and not on `main`. It takes minutes, so `.gitea/workflows/relay
 parts, when a file of this work changes. `--list` shows the merges, `--only <pattern>` runs one test along the path.
 
 A pull request can also change only files that this work shares with the rest of the repository: `inventory/hosts.yml`,
-`ansible/site.yml`, the `justfile`, a Proxmox host's `ansible/host_vars/`, the reviewers' defaults. Every merge is still made then,
+`ansible/site.yml`, the `justfile`, a Proxmox host's `ansible/host_vars/`, the reviewers' defaults, the hub's
+`kubernetes/apps/apps/relay/relay.yaml`, the names at the edge in `kubernetes/edge/hostnames.yaml`. Every merge is still made then,
 and the tests run after the last one alone, when it touches no line there
 
-- that has the name `relay_agent` or `relay-agent`,
+- that has the name `relay_agent` or `relay-agent` (not counted: what the hub calls that way for the repositories, archives, messages
+  and orders of all its agents, such as `RELAY_AGENT_GIT_DIR`),
 - that stands under a key, a list entry or a recipe with it, or
 - that is itself a key, a list entry or a recipe with such a line under it, before the change or after it.
 
@@ -957,6 +1010,7 @@ as a gap.
 | The provider imports the cloud image with `import` content and `import_from`, with no SSH block | The first apply of the template object |
 | The host downloads the relay release's root filesystem from the registry without a credential, and imports a tar as a raw disk | The first apply of the template object with a pinned release |
 | Pairing by a commit: the collector's read, the hub's program in a container on a runner, the hub's answer to an approved site | `scripts/tests/test_relay_agent_pairing.py` offline, against stand-ins for the API, the forge and the hub's program; the first site of R2 |
+| The live hub with VM sites on, the installer and the agent | "Not proved" of `docs/runbooks/relay-agent-runtime.md` |
 | A host accepts a tag only when it is signed, on `main`, matches the pattern and has a higher sequence | `scripts/tests/test_relay_agent_host_pull.py` offline; the first signed tag on a host |
 | The outer table's self-armed dead-man and the SDN guard roll a host back with no person at a console | `scripts/tests/test_relay_agent_sdn_guard.py` offline; the first network-changing run on `ai-node3` |
 | The image builds inside the VM from a detached unit while cloud-init is still installed | The first run of the image build |

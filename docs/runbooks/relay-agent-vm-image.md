@@ -469,25 +469,30 @@ merge. `relay_agent_vm_segment_cidr` (empty) is for one more range the role itse
 
 **One value is decided, in a reviewed pull request:** `relay_agent_vm_build.relay_artifact` in
 `ansible/relay-agent-vm-image-inputs.yml`, the digest of a relay release's guest artifact,
-`registry.chifor.me/relay/vm-guest@sha256:...`. The release's receipt names it
-(`deployment-images-<run>.json`, `vmGuest.image`). It is never a tag: relay's tag `v<X.Y.Z>-<run>` is there from the
-push on, also for a run that failed afterwards. CI does the rest, but for two things, which go into the same pull request. A
-person reads the three lists of targets of that release's parity probe again: `docs/runbooks/relay-agent-jobs.md`, "The network rows". And a
-release that names a version of Codex, Pi or Claude Code without a lock in the role needs that lock:
-`scripts/relay-agent-vm-npm-lock.sh`.
+`registry.chifor.me/relay/vm-guest@sha256:...`. Nobody types it: `.gitea/workflows/relay-agent-relay-release.yaml`
+(`scripts/relay_agent_relay_release.py`) takes the newest signed release in the registry that has one, does the five steps
+below on it, and opens the pull request `relay-agent/relay-release`. What is pinned is never a tag:
+relay's tag `v<X.Y.Z>-<run>` is there from the push on, also for a run that failed afterwards, so the signature decides: a run
+without one waits, and the one before it is looked at. The release that the signed artifact names has to be the tag's. Three things
+are left to a person. Before the merge they read the three lists of targets of that release's parity probe again:
+`docs/runbooks/relay-agent-jobs.md`, "The network rows". They also make the installer's part of the comparison with Relay from that release
+([how](relay-agent-runtime.md#at-each-relay-release)). What they write goes onto a branch of their own that starts from that pull
+request, and the owner merges that one: the automation makes its own branch anew at its next run. And a release that names a version of
+Codex, Pi or Claude Code without a lock in the role is not proposed before that lock is on main: `scripts/relay-agent-vm-npm-lock.sh`.
 
 The artifact is one OCI manifest. Its config is the list of what is in the release (the relay repository's
 `deploy/vm-guest/README.md`, "Guest artifact"; its `deploy/vm-guest-artifact/allowlist.json` holds a release to exactly 25
 files and 4 links; what may be in it was agreed in comments 209412 and 210051 of relay issue 1051, the second one for the
 parity probe), its first layer is the root filesystem as a plain tar, and its
-second is an unpack program that nothing here fetches or runs. On the pull request,
-`.gitea/workflows/relay-agent-site-render.yaml`:
+second is an unpack program that nothing here fetches or runs. For a digest that a person put into a pull request, for
+example to go back to an older release, `.gitea/workflows/relay-agent-site-render.yaml`:
 
 1. reads the artifact from the registry, by the digest and without a credential, and checks each part against
    its digest;
 2. verifies its **signature** with `docs/keys/relay-image-signing.pub`, else with the standby key. Nothing after the
    merge verifies a signature on a host, so the root filesystem that the Proxmox host downloads later is the one
-   the signed manifest names;
+   the signed manifest names. It also finds the VM agent's and the installer's image of the same release and
+   verifies theirs ([what for](relay-agent-automation.md#the-relay-release-and-the-image-built-from-it));
 3. compares the artifact's list with its content and with [the image contract](#the-image-contract), and refuses a
    private key in it;
 4. writes the generated block of the inputs file: the release, its commit, the digest once more, the digest
@@ -502,6 +507,10 @@ Any failure in 1 to 3 fails the job, and nothing is written.
   Between the two, step 2 fails: run the job again after the signing.
 - **No host gets a tree that was not verified again.** `.gitea/workflows/relay-agent-guest-units.yaml` does 1 to 3 on
   every push to `main`, compares the block and writes nothing, and `relay-agent-host-release.yaml` publishes a release for the hosts only when the commit has its success.
+  When the VM agent's or the installer's image of the pinned release is published or signed after the merge that pinned it, every push is
+  red until `main` has it: once both are signed, a pull request that touches `vm-guest-release.json` gets it printed by the job
+  `relay-agent-site-render`. Two signed images of one name for the pinned commit are refused as well; there the pin has to move to another
+  release.
 - `python3 scripts/relay_agent_guest_units.py check` is part of the offline check. It fails when the block was not
   computed for the digest above it. It cannot see a well-formed block that somebody typed, and the workflow can.
 - To see what a release holds: `fetch --into <dir>`, then `show --artifact <dir>`.
@@ -533,7 +542,8 @@ release tag that asks for the build. A tag before the module is applied gives a 
 disk still holds the old release. Nothing is damaged; apply, and tag again.
 
 **The same pull request adds the digest that the pin leaves** to `former_rootfs`: the old `rootfs` of the generated block, without
-`sha256:`. `scripts/tests/test_relay_agent_tofu_modules.py` names it and is red until it is there. Without it the plan says `will be
+`sha256:`. The automation's own proposal (`relay-agent/relay-release`) has it. For a digest that a person types,
+`scripts/tests/test_relay_agent_tofu_modules.py` names it and is red until it is there. Without it the plan says `will be
 destroyed` for the old file, and that apply ends red, and so does each one after it. Such a plan is not approved. Nobody just takes a
 digest out of the list again, and nobody removes such a file by hand: the next plan would load it once more.
 
@@ -671,9 +681,9 @@ repository variable `RELAY_AGENT_VM_UBUNTU_IMAGE` holds that image by digest, an
 1. Owner: the rows of [Proposed values](#proposed-values-not-decisions), the uid and gid first.
 2. Operator: the repository variable of [CI](#ci), set on 2026-12-31. The first run there, the plan's success measure for S17a and
    S17b, passed on 2026-12-30.
-3. Operator: a pull request that sets `relay_artifact` to the digest of the relay release the image is built for
-   ([The relay release](#the-relay-release)), with the two things that a person does for it. CI prints everything else
-   that follows from it as one patch.
+3. Operator: a branch from the pull request `relay-agent/relay-release`, with the commit of the parity probe that was read and the installer's
+   part of the comparison with Relay; the owner merges that one ([The relay release](#the-relay-release)). When the proposal keeps the image
+   that stands, the branch has the installer's part alone.
 4. Nothing for the hub's address or a site id: the image has neither. The hub's CA is `hub.ca_file` of `site.yaml`.
 5. Nothing for the cache disk: the first version has none. For a template with one, see
    [The cache disk is optional, and off](#the-cache-disk-is-optional-and-off).

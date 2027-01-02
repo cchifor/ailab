@@ -57,6 +57,8 @@
   "hub.volumes.vm-site": "033680c0efc4e3ede2f082c150ba7d2be0fe6288d01bd2220ec75d58c955517e",
   "hub.volumes.vm-site-approvals": "ebac0a789778ab28bdf5ff86e4f5cf8a4f7d25447370712b0c4b815d72a99f73",
   "job.labels": "7139d589705301208d62f148bc4591bd16663c3575bb0aaefdb1db01d69f6c52",
+  "job.name": "e052adb8d69a17279566e93155d6ff8f2b1a5f9921c1ac307693f91f98cd6ed4",
+  "job.namespace": "f6cc25f94f49e40c2b8471d6211163847442e0abfaa378776a09c0c1764ee56f",
   "job.pod.args": "38de780fd8478ca75344bc208f420540903ce3e31c3f0b2cfba3ba6baeff151f",
   "job.pod.automountServiceAccountToken": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b",
   "job.pod.command": "c2bb687db8b0d44503e12d4bd990bd464582b1e9f40db1e72edc72f0f9d5b144",
@@ -77,6 +79,10 @@
   "job.spec.backoffLimit": "e7f6c011776e8db7cd330b54174fd76f7d0216b612387a5ffcfb81e6f0919683",
   "job.spec.podFailurePolicy": "f5511f1e62c97ff7cdde98f0c34bf0c12dc11b81e7fbaf26451b3c76d659f373",
   "objects.Certificate/relay/relay-vm-site-binding-client": "d929b27e4fa31ed1cbf6d3fa7bd6aa5e684bd8f950bc05310dcc59314baea1c6",
+  "objects.ConfigMap/relay-vm-agent/relay-vm-agent-site-input-N": "3c96d0b839b2af5176579f707b1296b4d7e51bf577daa0104d17ced956459091",
+  "objects.ConfigMap/relay/relay-vm-site": "3c96d0b839b2af5176579f707b1296b4d7e51bf577daa0104d17ced956459091",
+  "objects.ConfigMap/relay/relay-vm-site-approvals": "e9c8c5f3b35d748933c29b7a2a008356e97e1de6246d905353c01f5f40b4fc5f",
+  "objects.ConfigMap/relay/relay-vm-site-policy-key": "6021481b6cce8c1afb5f9b661241927631ec8a9c1569fe0bfef38f2dfb8be957",
   "objects.NetworkPolicy/relay-vm-agent/relay-vm-agent-install.egress": "c2ba3e9d055a30b9c266efe56d5f3269f671792b9a9a2db7336549f4d8ff9e10",
   "objects.NetworkPolicy/relay-vm-agent/relay-vm-agent-install.ingress": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
   "objects.NetworkPolicy/relay-vm-agent/relay-vm-agent-install.podSelector": "5b20ecc9946b0fb8e2e51589379ce96287c68bb9374c3d1f16c035c3952b5481",
@@ -89,5 +95,27 @@
   "rights.RoleBinding/relay-vm-agent/relay-vm-agent-install": "8dca1bf3e129812f8b424d1e9f995aeb0492255d6c31c291f502d04b43dc0629",
   "rights.RoleBinding/relay/relay-vm-agent-install": "8dca1bf3e129812f8b424d1e9f995aeb0492255d6c31c291f502d04b43dc0629",
   "rights.ServiceAccount/relay-vm-agent/relay-vm-agent-install": "2e5fcb57598d921ed68edd1b91e60679fa8f15f4ac7e183db11df58d16e65325"
+ },
+ "installer": {
+  "relay_commit_sha256": "d060629e01f22843a9e8aaaccb76bfadfa7c436422a737df6d7d16b1c4fdebf2",
+  "relay_release": "v0.31.3",
+  "objects": {
+   "Certificate/relay-vm-agent/relay-vm-agent-fleet-tls": "5812e890b9a44e6ccc5c9164cd027d6eccc64eb01a39fdfc0215cee56341d136",
+   "ClusterRole/relay-vm-agent-relay-vm-agent-cluster-uid": "53a216bd194e23d7f92c021d60d6f6f58c5f5829d8134d33c420100c5e78b2b4",
+   "ClusterRoleBinding/relay-vm-agent-relay-vm-agent-cluster-uid": "c3c90836beb37c93034ff659a25ff13cc094f92421f2445eb2a304d862fa7acd",
+   "ConfigMap/relay-vm-agent/relay-vm-agent-config-N": "a172d63e296554aff4c1d6950d0a894f5257d66ed731c44cd52667f2c5e5038d",
+   "ConfigMap/relay/relay-vm-site-binding": "0330c47a328d38b6396c3fb59bff19532da7afdfb227cd6289ec1bd0fa7e6ae9",
+   "Deployment/relay-vm-agent/relay-vm-agent": "78211b59f3ce61ddf2e473a4f9bf2afadda61da031fc324a00a3a44613144114",
+   "Namespace/relay-N-control": "04d6429db168186b8bdc9e75db23cdbecf9095ebe11ccba2026f2445920ad2eb",
+   "NetworkPolicy/relay-vm-agent/relay-vm-agent-default-deny": "b32fdc2dbb4e8bb5fe3cfa3c0b4127572701aac0a3b0524db4f121ecf84231da",
+   "NetworkPolicy/relay-vm-agent/relay-vm-agent-egress-dns": "f4b7a9733d50bfb88c1032b81dae05b9ac59a5c57e72848ab92726464e18d918",
+   "NetworkPolicy/relay-vm-agent/relay-vm-agent-egress-hub": "8b79eea5bf17c301e768687b6302e3666a10c88db7c4c2cbc63027300105f4e8",
+   "NetworkPolicy/relay-vm-agent/relay-vm-agent-egress-kubernetes-api": "94cf3baf9666bb008b79196df9a08a2ef87c9bfb8cb68113d9e0f5a42cf521e3",
+   "NetworkPolicy/relay-vm-agent/relay-vm-agent-egress-proxmox": "cce7c4244759801c491dadd30e2a435feaab5fe3d3be558e6cfd0d863ed05be4",
+   "NetworkPolicy/relay-vm-agent/relay-vm-agent-ingress-hub": "5fa036a51d94a3710917663162bba4501a4bff25c2934527d68e971227916898",
+   "RoleBinding/relay-N-control/relay-vm-agent-control": "f68d16ced94352d9d2aa442fcf7de5b58d7ccb9b6aa2f9bcd1f1dc9eed45351d",
+   "Service/relay-vm-agent/relay-vm-agent": "d4217f08c53ee703b2d5d87be3f5b7fd82e29bc0cadc485c90eb0c22f98d7d6f",
+   "ServiceAccount/relay-vm-agent/relay-vm-agent": "8812cf034e165150656d7898d797ea21dc8e8bbfb3d22044c540cba520693114"
+  }
  }
 }

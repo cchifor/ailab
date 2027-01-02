@@ -282,7 +282,19 @@ PYEOF
 
 pki="$work/pki"
 mkdir -p "$pki"
-cat >"$pki/ca.cnf" <<'CNF'
+: >"$pki/index.txt"
+cat >"$pki/ca.cnf" <<CNF
+[ca]
+default_ca = d
+[d]
+new_certs_dir = $pki
+database = $pki/index.txt
+rand_serial = yes
+default_md = sha256
+policy = p
+x509_extensions = v3
+[p]
+commonName = supplied
 [req]
 distinguished_name = dn
 prompt = no
@@ -311,13 +323,16 @@ extendedKeyUsage = serverAuth
 subjectKeyIdentifier = hash
 authorityKeyIdentifier = keyid
 CNF
+# Both began long ago: a client refuses one that begins now when the computer's clock is set back by a moment.
 {
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -config "$pki/ca.cnf" \
-    -keyout "$pki/ca.key" -out "$pki/ca.crt" &&
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -config "$pki/ca.cnf" \
+    -keyout "$pki/ca.key" -out "$pki/ca.csr" &&
+    openssl ca -batch -notext -config "$pki/ca.cnf" -selfsign -keyfile "$pki/ca.key" -startdate 20200101000000Z -days 2 \
+      -in "$pki/ca.csr" -out "$pki/ca.crt" &&
     openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -config "$pki/server.cnf" \
       -keyout "$pki/server.key" -out "$pki/server.csr" &&
-    openssl x509 -req -in "$pki/server.csr" -CA "$pki/ca.crt" -CAkey "$pki/ca.key" -CAcreateserial -days 2 \
-      -extfile "$pki/server.ext" -out "$pki/server.crt"
+    openssl ca -batch -notext -config "$pki/ca.cnf" -cert "$pki/ca.crt" -keyfile "$pki/ca.key" -startdate 20200101000000Z -days 2 \
+      -extfile "$pki/server.ext" -in "$pki/server.csr" -out "$pki/server.crt"
 } >"$pki/openssl.log" 2>&1 || abort "openssl could not make the throwaway certificates: $(cat "$pki/openssl.log")"
 
 cat >"$work/fakebao.py" <<'PYEOF'

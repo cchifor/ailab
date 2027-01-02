@@ -632,6 +632,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - .gitea/workflows/relay-agent-pairing-check.yaml
     - .gitea/workflows/relay-agent-pairing-review.yaml
     - .gitea/workflows/relay-agent-plan-review.yaml
+    - .gitea/workflows/relay-agent-relay-release.yaml
     - .gitea/workflows/relay-agent-sdn.yaml
     - .gitea/workflows/relay-agent-site-render.yaml
     - .gitea/workflows/relay-agent-vm-build-trial.yaml
@@ -653,6 +654,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/relay_agent_approval.py
     - scripts/relay_agent_bootstrap_lib.py
     - scripts/relay_agent_built.py
+    - scripts/relay_agent_chart_contract.py
     - scripts/relay_agent_final_cut.py
     - scripts/relay_agent_firewall.py
     - scripts/relay_agent_forge.py
@@ -671,6 +673,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/relay_agent_pairing.py
     - scripts/relay_agent_pairing_collector.py
     - scripts/relay_agent_plan_review.py
+    - scripts/relay_agent_relay_release.py
     - scripts/relay_agent_report.py
     - scripts/relay_agent_runtime.py
     - scripts/relay_agent_sdn.py
@@ -693,8 +696,10 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/tests/test_agent_pins.py
     - scripts/tests/test_registry_zot_retention.py   # the applier's test reads the registry's rules with it
     - scripts/tests/test_relay_agent_403_proof.py
+    - scripts/tests/test-relay-vm-sites-render.sh
     - scripts/tests/test_relay_agent_applier_upstream.py
     - scripts/tests/test_relay_agent_automation_index.py
+    - scripts/tests/test_relay_agent_chart_contract.py
     - scripts/tests/test_relay_agent_ci_workflows.py
     - scripts/tests/test_relay_agent_final_cut.py
     - scripts/tests/test_relay_agent_firewall.py
@@ -719,6 +724,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/tests/test_relay_agent_pairing.py
     - scripts/tests/test_relay_agent_recovery.py
     - scripts/tests/test_relay_agent_plan_review.py
+    - scripts/tests/test_relay_agent_relay_release.py
     - scripts/tests/test_relay_agent_release_manifests.py
     - scripts/tests/test_relay_agent_runtime.py
     - scripts/tests/test_relay_agent_sdn.py

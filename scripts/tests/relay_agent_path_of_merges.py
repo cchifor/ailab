@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""THE WHOLE PATH OF MERGES, from an empty estate to the R1 gate and back, on a scratch copy (relay issue 1051).
+"""THE WHOLE PATH OF MERGES, from an empty estate to the R1 gate, one VM agent and back, on a scratch copy (relay issue 1051).
 
     python3 scripts/tests/relay_agent_path_of_merges.py [--part 1/2] [--jobs N] [--list] [--only PATTERN]
 
@@ -29,7 +29,9 @@ that it finds (`BASH`) did not end the script with 0. Every other one runs by it
 The log and a red module name the scripts, and `--only` finds the module by them.
 
 THE SHORT WAY. Some files this work shares with the rest of the repository (`COMMON`), and the path changes only lines there
-that have its name, relay_agent or relay-agent. So a pull request has no part of the path in it when it changes no other file of
+that have its name, relay_agent or relay-agent, and one more: the release in the hub's file, which it sets by itself whatever stands
+there. What Relay's hub calls that way for every agent of its own does not count (`OURS`), or each new image of the hub would.
+So a pull request has no part of the path in it when it changes no other file of
 this work, and touches no line of those with the name in it, in a key, a list entry or a recipe above it, or in a line under it.
 Then every merge is still made, and each part runs its share of the tests after the last one alone. On the tree as it is they run
 for the same pull request in the offline check, and those of `NEIGHBOURS` in script-tests. The log of each part says what it left out.
@@ -51,6 +53,7 @@ import datetime
 import fnmatch
 import hashlib
 import importlib
+import json
 import os
 import pathlib
 import queue
@@ -101,6 +104,7 @@ MISSING = () if (ROOT / FLUX.format("relay-agent-source")).is_file() else (
     "condition 8 of ADR 0052, before \"the units and the switches of the hosts\": the unit relay-agent-source, which verifies the "
     "forge's signature, and the pull request with the forge's public key",)
 NOW = datetime.datetime(2026, 1, 2, 12, 0, tzinfo=datetime.timezone.utc)
+LATER = "v1.3.0"  # a relay release after the made-up one that the hub, the VM image and its agent are of at first, with the same guest
 
 # What copies the parity probe out of a relay repository, while the probe is a file here and not one of the relay release.
 PROBE_TOOL = "relay_agent_parity_probe"
@@ -126,8 +130,9 @@ def with_its_agent(artifact):
     release = guest_units.Artifact(artifact)
     images = {name: "sha256:" + digit * 64 for name, digit in zip(guest_units.AGENT_IMAGES, "ab")}
     agent = guest_units.reference(guest_units.AGENT_IMAGES[0], images[guest_units.AGENT_IMAGES[0]])
+    # As in reality, every release has a runtime of its own, and the digest of it is not that of the commit, which `installer_of` writes.
     part = made.part(release.version, release.commit, agent, guest_units.turn_driver(release),
-                     hashlib.sha256(release.commit.encode()).hexdigest())  # as in reality, every release has a runtime of its own
+                     hashlib.sha256(f"the runtime of {release.commit}".encode()).hexdigest())
     for name, said in ((guest_units.IMAGES, images), (guest_units.PART, part)):
         (artifact / name).write_text(runtime.pretty(said), encoding="utf-8")
 
@@ -313,6 +318,7 @@ def begin(estate):
     """Nothing is switched on, whatever main has reached by now. The lock files that CI writes are there."""
     unset.applier(estate.root)
     unset.vm_site(estate.root)
+    unset.agents_rules(estate.root)
     for name in (*APPLIER, *GUARDED, "relay-agent-release", "relay-agent-jobs"):
         estate.suspend(name, "true")
     for workflow in runtime.LOOKING.values():
@@ -417,8 +423,18 @@ def logins(until):
     return lambda estate: estate.decide("bootstrap_login", "open_until", until)
 
 
+def installer_of(estate, version, commit):
+    """What `relay_agent_chart_contract.py generate --installer` writes in a checkout of that Relay release, whose installer applies the same
+    objects as the one before."""
+    document = json.loads(estate.read(runtime.CHART))
+    document["installer"].update(relay_release=version, relay_commit_sha256=hashlib.sha256(commit.encode("ascii")).hexdigest())
+    estate.write(runtime.CHART, runtime.pretty(document))
+
+
 def relay_release(estate):
     estate.release(True)
+    pin = yaml.safe_load(estate.read(guest_units.INPUTS))[guest_units.RELEASE_KEY]
+    installer_of(estate, pin["version"], pin["commit"])
 
 
 def host_switches(estate):
@@ -468,6 +484,120 @@ def another_release(estate):
 
 def protection_on_again(estate):
     estate.rebuild(review.PROTECTION_BRANCH, "template")
+
+
+def built(estate):
+    """The image that the cluster built from the pinned release, as its report names it."""
+    commit = yaml.safe_load(estate.read(guest_units.INPUTS))["relay_agent_vm_relay_release"]["commit"]
+    return {"template_name": "relay-agent-vm-ba9876543210", "image_digest": "c" * 64, "relay_commit": commit}
+
+
+def agents_image(estate):
+    """What agents run from: the image that the cluster built from the hub's own release, with the VM agent of that release."""
+    estate.propose(review.RUNS_BRANCH, *review.runs_wanted(estate.root, {**estate.report(), "built_image": built(estate)}))
+
+
+def newer_agent(estate):
+    """The pull request relay-agent/relay-release after a later release of the hub: its guest is the one of the VM image that stands, so its
+    agent runs from that. What scripts/relay_agent_relay_release.py reads from the registry is made up here."""
+    older, newer, commit = estate.elsewhere / "release", estate.elsewhere / "newer", "b2" * 20
+    digest = made.write(newer, made.make(version=LATER, commit=commit))
+    with_its_agent(newer)
+    estate.write(guest_units.PAIR, guest_units.pair_text({
+        "guest_release": made.VERSION, "guest_artifact": guest_units.pinned(estate.root), "agent_release": LATER, "agent_commit": commit,
+        "agent_artifact": digest, "differs": "none"}))
+    installer_of(estate, LATER, commit)
+    estate.tool("relay_agent_runtime", "guest", "--artifact", older, "--agent", newer)
+    release, why = runtime.next_release(estate.root, built(estate))
+    if release is None:
+        raise Stuck(f"the image that stands does not take the newer agent: {why}")
+    review.run_from(estate.root, release)
+    attempt = yaml.safe_load(estate.read(SITE))["agent_site"]["attempt"]
+    if attempt != 2:
+        raise Stuck(f"the site is approved with another runtime, so this release pairs it anew, and agent_site.attempt is {attempt}")
+
+
+def hub_release(version):
+    """The hub of that relay release, and what `generate` writes in a checkout of it: the comparison with its chart, which has known the
+    owner's statement since the first of the two."""
+    def change(estate):
+        estate.put(runtime.pairing.HUB, r"chifor\.me/release: relay-(?P<v>[0-9.]+)-", version.removeprefix("v"))
+        estate.write(runtime.CHART, runtime.pretty({**json.loads(estate.read(runtime.CHART)), "relay_release": version, "local_model": {
+            "statement_sha256": hashlib.sha256(runtime.STATEMENT.encode()).hexdigest(), "since": made.VERSION}}))
+    return change
+
+
+def components(*names):
+    """The hub's overlay as text, so that it stays the file a person wrote."""
+    return lambda estate: estate.write(runtime.pairing.HUB_OVERLAY, estate.read(runtime.pairing.HUB_OVERLAY)
+                                       + "".join(f"- ../../../components/{name}\n" for name in names))
+
+
+def r2_on(estate):
+    """The operator's one command, after the other one that names the approver."""
+    approver_named(estate)
+    key = estate.elsewhere / "policy-key.pem"
+    key.write_bytes(made.owner()[1].encode("ascii"))
+    estate.tool("relay_agent_runtime", "on", "--policy-key", key)
+
+
+def last_merge_reverted(estate):
+    """`git revert -m 1` of a merge: here a merge is one commit."""
+    estate.git("revert", "--no-commit", "HEAD")
+
+
+def approver_named(estate):
+    """The operator's one command, with a program in the place of sops that gives what sops gives in form."""
+    encrypted = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "relay-vm-site-approver", "namespace": "relay"},
+                 "stringData": {runtime.pairing.SUBJECT_KEY: "ENC[AES256_GCM,data:eA==,iv:eA==,tag:eA==,type:str]"},
+                 "sops": {"mac": "ENC[AES256_GCM,data:eA==,iv:eA==,tag:eA==,type:str]"}}
+    runtime.pairing.name_approver(estate.root, "invented-subject", lambda *_, **__: subprocess.CompletedProcess(
+        [], 0, yaml.safe_dump(encrypted, sort_keys=False), ""))
+
+
+def policy_text(estate, epoch):
+    """The policy of that epoch for the site that is approved, as it is signed."""
+    sites = [{"tenantId": runtime.tenant(estate.root), "installationId": runtime.installation_of(row["publicKey"])}
+             for row in runtime.approvals(estate.root)]
+    return made.policy(epoch, installations=sites)
+
+
+def the_hubs_program(command, **_):
+    """In the place of the hub's image: what its program writes for the one site of this estate."""
+    work = pathlib.Path(command[command.index("--volume") + 1].removesuffix(":/work"))
+    entry = {**json.loads((work / "request.json").read_bytes()), "approvedBy": command[-2]}
+    (work / "approvals.json").write_bytes(runtime.pretty({"version": 1, "approvals": [entry]}).encode("utf-8"))
+    return subprocess.CompletedProcess(command, 0, '{"event":"proposed"}\n', "")
+
+
+def site_approved(key, epoch):
+    """The automation proposes the entry, and beside it what the site was, as relay-agent/site-approval. A person starts from that and adds the
+    policy to be signed, which names what follows from the key. The owner merges the two as one."""
+    def change(estate):
+        request = {**runtime.entry_of(runtime.documents(estate.root)[2]), "publicKey": key * 43}
+        try:
+            _, late = runtime.pairing.propose_into(estate.root, request, runtime.pairing.approver(estate.root), the_hubs_program)
+        except runtime.pairing.Problem as error:
+            raise Stuck(f"the automation does not propose the site: {error}") from None
+        if len(late) != (epoch > 1):
+            raise Stuck(f"before policy {epoch} is there the proposal says that this is missing: {late}")
+        estate.write(runtime.REQUEST, runtime.pretty(json.loads(policy_text(estate, epoch))["policy"]))
+        wrong = runtime.request_of_another_site(estate.root)
+        if wrong:
+            raise Stuck("; ".join(wrong))
+    return change
+
+
+def policy_signed(epoch):
+    return lambda estate: estate.write(f"{runtime.POLICY}/policy.json", policy_text(estate, epoch))
+
+
+def run_two(on):
+    return lambda estate: estate.write(runtime.AGENT_OVERLAY, runtime.recovery(estate.read(runtime.AGENT_OVERLAY), on))
+
+
+def vm_sites_off(estate):
+    estate.tool("relay_agent_runtime", "off")
 
 
 def test_vm_off(estate):
@@ -560,6 +690,20 @@ PATH = (
     ("the template exists: its protection on", protection_on_again),
     ("approve the protection", approve("template")),
     ("clear the approval of the protection", clear("template")),
+    ("R2: the hub's release", hub_release(made.VERSION)),
+    ("agents run from the built image", agents_image),
+    ("R2: on", r2_on),
+    ("R2: on, taken back by one revert", last_merge_reverted),
+    ("R2: on again", last_merge_reverted),
+    ("R2: approve the site and its policy", site_approved("k", 1)),
+    ("R2: the signed policy, and run 2", both(policy_signed(1), components("relay-fleet-policy"), run_two(True))),
+    ("R2: run 2 is over", run_two(False)),
+    ("R2: a later release of the hub", hub_release(LATER)),
+    ("R2: its agent runs from the VM image that stands", newer_agent),
+    ("R2: the site is to be paired anew", lambda estate: estate.decide("agent_site", "attempt", "3")),
+    ("R2: approve its new key and the policy for it", site_approved("n", 2)),
+    ("R2: the policy for its new key, signed", policy_signed(2)),
+    ("R2: everything of the VM site off", vm_sites_off),
     ("teardown: the pool's destroy stage", teardown_path("vm")),
     ("teardown: approve the pool's destroy", approve("pool")),
     ("teardown: clear it", clear("pool")),
@@ -760,8 +904,9 @@ NEIGHBOURS = {
 WORKFLOW = ".gitea/workflows/relay-agent-path-of-merges.yaml"
 # What this work shares with the rest of the repository, each as the path filter of WORKFLOW names it.
 COMMON = ("ansible/host_vars/ai-node*.yml", "ansible/roles/pr_reviewer/defaults/main.yml", "ansible/site.yml", "inventory/hosts.yml",
-          "justfile")
-OURS = re.compile(r"relay[-_]agent", re.IGNORECASE)
+          "justfile", runtime.pairing.HUB, "kubernetes/edge/hostnames.yaml")
+# This work's name. Not the hub's settings and volumes for the repositories, archives, messages and orders of all its agents.
+OURS = re.compile(r"relay[-_]agent(?![-_](?:git|archives?|communication|control[-_]plane)(?![a-z]))", re.IGNORECASE)
 # A string or a command that ends on its line. An apostrophe in a word does not begin one. Three quotes or backticks in a row, as the
 # justfile has them, end only at three more. An escaped quote ends no string in double quotes, neither one nor three.
 CLOSED = re.compile(r"""('{3}|`{3}).*?\1|"{3}(?:\\.|[^\\])*?"{3}|(?<!\w)(?!"{3}|'{3})(?:"(?:\\.|[^"\\])*"|'[^']*')|`[^`]+`""")

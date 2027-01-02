@@ -11,8 +11,9 @@
 #                                             signatures of its two images
 #
 # ONE value is decided, by a reviewed pull request: `relay_artifact` in that file, the digest of the release's guest
-# artifact (docs/runbooks/relay-agent-vm-image.md, "The relay release"). In that pull request relay-agent-site-render.yaml
-# verifies the artifact and writes the block that follows from it. This job reads the
+# artifact (docs/runbooks/relay-agent-vm-image.md, "The relay release"). relay-agent-relay-release.yaml proposes it, with
+# the block that follows from it; for a digest that a person puts into a pull request relay-agent-site-render.yaml
+# verifies the artifact and writes the block. This job reads the
 # artifact from the estate's registry, by the digest and by nothing else (scripts/relay_agent_guest_units.py), verifies its
 # signature with docs/keys/relay-image-signing.pub, else with the standby key, and compares the block with it. The same
 # release says what the VM site states of it: vm-guest-release.json beside identity.yaml (scripts/relay_agent_runtime.py).

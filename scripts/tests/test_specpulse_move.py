@@ -1192,19 +1192,22 @@ class Tls(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temporary.cleanup)
         cls.at = pathlib.Path(temporary.name)
-        for name in ("ca", "other"):
-            cls.openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "30",
-                        "-subj", f"/CN={name}", "-keyout", f"{name}.key", "-out", f"{name}.crt")  # fmt: skip
-        for name, host, dates in (("good", "localhost", ()), ("elsewhere", "db.invalid", ()),
-                                  ("old", "localhost", ("-startdate", "20200101000000Z", "-enddate", "20200201000000Z"))):  # fmt: skip
+        # Each began long ago: the client refuses one that begins now when the computer's clock is set back by a moment.
+        authority = "basicConstraints=critical,CA:TRUE\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always"
+        by_ca = ("-cert", "ca.crt", "-keyfile", "ca.key")
+        for name, extensions, signer in (
+                ("ca", authority, ("-selfsign", "-keyfile", "ca.key")),
+                ("other", authority, ("-selfsign", "-keyfile", "other.key")),
+                ("good", "subjectAltName=DNS:localhost", by_ca), ("elsewhere", "subjectAltName=DNS:db.invalid", by_ca),
+                ("old", "subjectAltName=DNS:localhost", (*by_ca, "-enddate", "20200201000000Z"))):  # fmt: skip
             cls.openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-subj", f"/CN={name}",
                         "-keyout", f"{name}.key", "-out", f"{name}.csr")  # fmt: skip
             (cls.at / f"{name}.d").mkdir()
             (cls.at / f"{name}.txt").touch()
             (cls.at / f"{name}.cnf").write_text(
                 f"[ca]\ndefault_ca=d\n[d]\nnew_certs_dir={name}.d\ndatabase={name}.txt\nrand_serial=yes\ndefault_md=sha256\n"
-                f"default_days=30\npolicy=p\nx509_extensions=e\n[p]\ncommonName=supplied\n[e]\nsubjectAltName=DNS:{host}\n")
-            cls.openssl("ca", "-batch", "-config", f"{name}.cnf", "-cert", "ca.crt", "-keyfile", "ca.key", *dates,
+                f"default_days=30\npolicy=p\nx509_extensions=e\n[p]\ncommonName=supplied\n[e]\n{extensions}\n")
+            cls.openssl("ca", "-batch", "-config", f"{name}.cnf", *signer, "-startdate", "20200101000000Z",
                         "-in", f"{name}.csr", "-out", f"{name}.crt")  # fmt: skip
 
     @classmethod

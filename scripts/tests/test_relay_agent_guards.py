@@ -114,10 +114,12 @@ class Guards(Policies):
         self.assertEqual(self.count, 2 * len(self.policies))
         self.assertEqual({spec["failurePolicy"] for spec in self.policies.values()}, {"Fail"})
         self.assertFalse([p for p, spec in self.policies.items() if "matchConditions" in spec or "paramKind" in spec])
-        # The three of the VM agent say `Warn`, whatever else is there. The request that brings their `Deny` changes this line, after the
-        # objects that the measurement types were compared with those that the installer of the release renders by itself.
+        # The three over the VM agent go together, and the path of merges goes on from the day they all refuse.
+        mine = {f"relay-agent-guard-{name}" for name in THE_AGENTS}
+        (agents,) = {tuple(spec["validationActions"]) for spec in self.bindings if spec["policyName"] in mine}
+        self.assertIn(agents, {("Deny",), ("Warn", "Audit")})
         self.assertEqual(sorted(self.bindings, key=str), sorted(
-            ({"policyName": f"relay-agent-guard-{name}", "validationActions": ["Warn", "Audit"] if name in THE_AGENTS else ["Deny"]}
+            ({"policyName": f"relay-agent-guard-{name}", "validationActions": list(agents) if name in THE_AGENTS else ["Deny"]}
              for name in self.policies), key=str))
 
     def test_every_namespace_of_the_trees_is_guarded(self):

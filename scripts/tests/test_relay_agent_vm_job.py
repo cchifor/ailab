@@ -110,15 +110,21 @@ def openssl(*args, cwd):
 
 
 def make_ca(directory, name):
-    """A throwaway CA and a server certificate for 127.0.0.1, valid for two days."""
-    key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
-    openssl("req", "-x509", *key, "-keyout", f"{name}-ca.key", "-out", f"{name}-ca.crt", "-days", "2",
-            "-subj", f"/CN=throwaway {name} CA", "-addext", "basicConstraints=critical,CA:TRUE",
-            "-addext", "keyUsage=critical,keyCertSign", cwd=directory)
-    openssl("req", *key, "-keyout", f"{name}.key", "-out", f"{name}.csr", "-subj", "/CN=127.0.0.1", cwd=directory)
-    (directory / "san.cnf").write_text("subjectAltName=IP:127.0.0.1\n")
-    openssl("x509", "-req", "-in", f"{name}.csr", "-CA", f"{name}-ca.crt", "-CAkey", f"{name}-ca.key",
-            "-CAcreateserial", "-out", f"{name}.crt", "-days", "2", "-extfile", "san.cnf", cwd=directory)
+    """A throwaway CA and a server certificate for 127.0.0.1, valid until two days from now. They began long ago: the
+    client refuses one that begins now when the computer's clock is set back by a moment after it was made."""
+    ca = f"{name}-ca"
+    for one, subject, extensions, signer in (
+            (ca, f"/CN=throwaway {name} CA", "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n"
+             "subjectKeyIdentifier=hash\n", ("-selfsign",)),
+            (name, "/CN=127.0.0.1", "subjectAltName=IP:127.0.0.1\n", ("-cert", f"{ca}.crt"))):
+        openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", f"{one}.key",
+                "-out", f"{one}.csr", "-subj", subject, cwd=directory)
+        (directory / f"{one}.txt").touch()
+        (directory / f"{one}.cnf").write_text(
+            f"[ca]\ndefault_ca=d\n[d]\nnew_certs_dir=.\ndatabase={one}.txt\nrand_serial=yes\ndefault_md=sha256\n"
+            f"policy=p\nx509_extensions=e\n[p]\ncommonName=supplied\n[e]\n{extensions}")
+        openssl("ca", "-batch", "-notext", "-config", f"{one}.cnf", *signer, "-keyfile", f"{ca}.key",
+                "-startdate", "20200101000000Z", "-days", "2", "-in", f"{one}.csr", "-out", f"{one}.crt", cwd=directory)
 
 
 def refused_by_the_probe(settings):

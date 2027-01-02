@@ -116,7 +116,7 @@ UNIT = "kubernetes/apps/clusters/ai/relay-agent-runtime.yaml"
 APPLIER_UNIT = "kubernetes/apps/clusters/ai/relay-agent-iac.yaml"
 SITE_COMPONENTS = tuple(pathlib.PurePosixPath(rel).name for rel in (SITES, pairing.COMPONENT))  # the hub's side: both or none
 #: The workflow that looks by itself while a switch is on. The same pull request turns both.
-LOOKING = {"pairing": ".gitea/workflows/relay-agent-pairing-review.yaml"}
+LOOKING = {"hub": ".gitea/workflows/relay-agent-relay-release.yaml", "pairing": ".gitea/workflows/relay-agent-pairing-review.yaml"}
 
 HUB_NAMESPACE = "relay"
 TENANT = "00000000-0000-4000-8000-000000000001"  # the hub's own, when nothing states another (Relay's server/config.ts)
@@ -1109,7 +1109,7 @@ def written(root, texts, wrong):
 
 def on(root, key=None):
     """R2 on, in one change: KEY as the public half of the policy key, no token limit, the hub's side, the agent's unit, and the pairing,
-    with the workflow that looks by itself. -> the paths written. Nothing is written while `check` would refuse the result."""
+    with the two workflows that look by themselves. -> the paths written. Nothing is written while `check` would refuse the result."""
     if key is not None and not PUBLIC_KEY.fullmatch(key):  # before the first write: the wrong half of a key gets into no file and no message
         raise Problem("the file of --policy-key is not one PEM public key of type Ed25519. Nothing was written, and nothing of it is shown")
     overlay, inputs = text_of(root, pairing.HUB_OVERLAY), text_of(root, site_values.INPUTS)

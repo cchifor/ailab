@@ -728,8 +728,8 @@ def cases(m, trees, units):
 
 def agent_objects():
     """What Relay's installer applies, in the order in which it does. Typed from v0.31.5: deploy/vm-agent/manifests/, and what
-    scripts/vm-agent-site-bundle.ts and vm-agent-install.ts make of it. The addresses are the site's. Before a rule of vm-agent.yaml says `Deny`,
-    they are compared with what the installer renders by itself."""
+    scripts/vm-agent-site-bundle.ts and vm-agent-install.ts make of it. The addresses are the site's.
+    scripts/relay_agent_chart_contract.py compares them with the installer's own."""
     named = {"app.kubernetes.io/name": AGENT, "app.kubernetes.io/part-of": "relay"}
     who = [{"kind": "ServiceAccount", "name": AGENT, "namespace": AGENT}]
     uid, control = f"relay-vm-agent-{AGENT}-cluster-uid", "relay-89abcdef-control"
