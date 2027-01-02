@@ -41,11 +41,12 @@ spec:
   url: ssh://git@gitea-ssh.gitea.svc.cluster.local:2222/cchifor/nibe.git
   ref:
     # With both fields set, a commit that is not on `main` cannot be fetched: merged main only. The commit is the merge of
-    # cchifor/nibe #3 (after #2, the reviewed chart): values/ailab.yaml pins the image by digest,
-    # registry.chifor.me/nibe/nibe@sha256:b0139e6e... (v0.1.0). Every later app version bumps it, with the render step:
-    # scripts/tests/test_nibe_manifests.py CHART_RENDERED_AT must name it.
+    # cchifor/nibe #5 (v0.1.1; the one before was the merge of #3, v0.1.0): values/ailab.yaml pins the image by digest,
+    # registry.chifor.me/nibe/nibe@sha256:36fc35ae... (v0.1.1, built from tag v0.1.1 = commit 8aefe749). Every later app
+    # version bumps it, with the render step: scripts/tests/test_nibe_manifests.py CHART_RENDERED_AT and APP_PATHS_AT
+    # must name it, and the edge's allowlist of the app's paths (kubernetes/edge/hostnames.yaml, host nibe) is restated.
     branch: main
-    commit: 5558f3a5767b2e82a9b5940ca08e2572fb4e63e4
+    commit: 22ed7c848087c63bdfe1788cab11ee029feca2b0
   secretRef:
     name: nibe-deploy-key
   # Ship only what the cluster consumes: the chart and its values files, under deploy/helm/. spec.ignore REPLACES

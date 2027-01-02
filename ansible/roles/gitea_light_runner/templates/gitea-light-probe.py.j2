@@ -120,7 +120,7 @@ for path in ["/etc/gitea-light/registration", "/var/lib/gitea-runner-cache"] + [
     ok, why = refused(lambda p=path: os.listdir(p) if os.path.isdir(p) else open(p).read(1))
     check(f"{path} cannot be read", ok, why)
 check("the slot's own config is readable", os.access(f"/etc/gitea-light/slot-{n}.yaml", os.R_OK))
-for path in ("/etc", "/usr/local", "/opt", "/var/lib", f"/var/lib/gitea-light/{n}", "/home"):
+for path in ("/etc", "/usr/local", "/opt", "/var/lib", f"/var/lib/gitea-light/{n}", "/home", "/root", "/run/user"):
     ok, why = refused(lambda p=path: open(os.path.join(p, ".gitea-light-probe"), "w").close())
     check(f"{path} cannot be written", ok, why)
 runner_file = f"/var/lib/gitea-light/{n}/.runner"

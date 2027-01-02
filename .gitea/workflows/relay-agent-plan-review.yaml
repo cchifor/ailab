@@ -66,7 +66,7 @@ concurrency:
 jobs:
   relay-agent-plan-review:
     name: relay-agent-plan-review
-    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    runs-on: ${{ vars.PLAN_REVIEW_RUNNER_LABEL || vars.RUNNER_LABEL || 'self-hosted-hv' }} # the first is this job's alone: ci-runners.md, "Light pool"
     timeout-minutes: 10
     env:
       REPOSITORY: ${{ github.repository }}

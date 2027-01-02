@@ -378,8 +378,13 @@ hosts:
       - { match: { path_regexp: "^/$" }, to: default } # the SPA; its views are #fragments
       - { match: { path_regexp: "^/assets/[A-Za-z0-9._-]+$" }, to: default } # the SPA's build
       - { match: { path_regexp: "^/auth/(login|callback|logout|me)$" }, to: default }
-      - match: { path_regexp: "^/api/(state|refresh|history|points|aidmode|smartmode|notifications|reports/(trends|export\\.csv)|diagnostics/test(/(start|abort))?|ui-preferences/[a-z0-9_]+|settings(/(reset|test|tls-probe|nibe(/reset)?))?)$" }
+      - match: { path_regexp: "^/api/(state|refresh|history|points|events|aidmode|smartmode|notifications|reports/(trends|export\\.csv)|diagnostics/test(/(start|abort))?|ui-preferences/[a-z0-9_]+|settings(/(reset|test|tls-probe|nibe(/reset)?|share(/(link|revoke|download))?))?)$" }
         to: default
+      # A signed, read-only technician report (v0.1.1): one path segment in the token's alphabet, at least the app's
+      # minimum length. The app checks the signature, the expiry and its own sharing switch (off until an admin turns it
+      # on), and limits the rate per client address, which it takes from this proxy's CF-Connecting-IP (it trusts the
+      # header only from a peer in NIBE_TRUSTED_PROXY_CIDRS, which covers the pod CIDR the proxy sends from).
+      - { match: { path_regexp: "^/share/[A-Za-z0-9_-]{48,}$" }, to: default }
     routes_default: "404"
     # scripts/tests/test_nibe_manifests.py (Edge) holds this list to the Kustomization's suspend: while it is
     # suspended, the edge's own 502 (no Service), and its 404s.

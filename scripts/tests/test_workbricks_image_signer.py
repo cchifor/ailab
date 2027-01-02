@@ -838,7 +838,9 @@ class Manifests(unittest.TestCase):
                                  ("ExternalSecret", "workbricks-release-forge"),
                                  ("SecretStore", "workbricks-release-store")])
         self.assertEqual({d["metadata"]["namespace"] for d in self.docs["credentials/secrets.yaml"]}, {"workbricks-release"})
-        self.assertEqual(unit_files(RELEASE / "credentials"), {(RELEASE / "credentials" / "secrets.yaml").resolve()})
+        # secrets.yaml, and C6's seed Role (get + delete on the one seed name, for the forge store; ADR 0051)
+        self.assertEqual(unit_files(RELEASE / "credentials"), {(RELEASE / "credentials" / f).resolve()
+                                                              for f in ("secrets.yaml", "forge-seed.yaml")})
         # Nothing the release unit renders waits on ESO or cert-manager: no object of theirs, in any file it lists.
         groups = {d["apiVersion"].split("/")[0] for f in unit_files(RELEASE) if f.suffix == ".yaml"
                   for d in yaml.safe_load_all(f.read_text()) if d}

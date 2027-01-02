@@ -16,7 +16,10 @@ TemporaryFileSystem=/tmp:size={{ gitea_light_tmp_size }},mode=1777
 TemporaryFileSystem=/var/tmp:size={{ gitea_light_var_tmp_size }},mode=1777
 TemporaryFileSystem=/dev/shm:size={{ gitea_light_shm_size }},mode=1777
 ProtectSystem=strict
-ProtectHome=tmpfs
+# /home, /root and /run/user: inaccessible and empty. Not `tmpfs`: on ci-runner-2's systemd (255.4-1ubuntu8.19)
+# that mounts a writable 1777 tmpfs on all three, not the read-only one systemd documents, and the probe refused
+# it (2027-01-01). The probe checks that none of the three can be written.
+ProtectHome=yes
 # No docker: no group, no daemon (masked), and none of its paths. No system bus, snapd or other world-connectable
 # host sockets, no registration token, and none of the heavy instance's state.
 InaccessiblePaths=-/run/docker.sock -/var/run/docker.sock -/run/docker -/run/containerd -/var/lib/docker -/var/lib/containerd -/etc/docker

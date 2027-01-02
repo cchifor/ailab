@@ -101,6 +101,8 @@ spec:
           volumeMounts: *caddy-mounts
         - name: alloy
           # The version of the node collector (the grafana/alloy chart of monitoring/alloy.yaml): move both together.
+          # Renovate proposes both, and this image's copy in ../log-store-check/expected-gateway.json, in one PR
+          # (renovate.json, the alloy group).
           image: docker.io/grafana/alloy:v1.17.0@sha256:41c41849989b7e054ccbadc17938ee1e5592fe26bfbc56ef3ffc109c0b0b2739
           args:
             - run

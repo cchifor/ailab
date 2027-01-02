@@ -166,6 +166,15 @@
     masked: true
   loop: "{{ gitea_light_docker_units }}"
 
+# A socket unit keeps its file when it stops (RemoveOnStop= is off by default), so the stopped docker.socket left
+# /run/docker.sock. Nothing listens on it once the units are masked, but the path stays visible in a slot
+# (InaccessiblePaths= keeps a path that exists), and the canary refuses a slot that sees it (2027-01-01).
+- name: Delete the socket files the masked docker left (nothing listens on them)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ gitea_light_docker_sockets }}"
+
 - name: Delete what the heavy instance kept (its registration, work trees, caches, docker client config)
   ansible.builtin.file:
     path: "{{ item }}"
@@ -201,8 +210,10 @@
 - name: Pin kernel.yama.ptrace_scope (a job must not read act_runner's memory, where the task's secrets are)
   ansible.builtin.copy:
     dest: /etc/sysctl.d/60-gitea-light.conf
+    # A literal header, not `ansible_managed`: ansible-core 2.19 and later define that only in the template action,
+    # and a copy that names it fails the play here (2027-01-01, ansible-core 2.21.7 on dev-operator).
     content: |
-      # {{ ansible_managed }}
+      # Managed by Ansible (role gitea_light_runner): a converge overwrites edits.
       # Light runner pool: a job may trace only its own descendants, never its act_runner.
       kernel.yama.ptrace_scope = 1
     mode: "0644"

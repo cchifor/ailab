@@ -368,6 +368,108 @@ class ProxmoxProviderGroupTest(unittest.TestCase):
                     self.assertFalse(hit, '%s hides %s' % (pattern, path))
 
 
+class AlloyGroupTest(unittest.TestCase):
+    CHART = 'kubernetes/apps/infrastructure/monitoring/alloy.yaml'
+    OTLP = 'kubernetes/apps/infrastructure/observability/alloy-otlp.yaml'
+    SOURCE = 'kubernetes/apps/infrastructure/sources/grafana.yaml'
+    GATEWAY = 'kubernetes/apps/infrastructure/loki-push-gateway/deployment.yaml'
+    COPY = 'kubernetes/apps/infrastructure/log-store-check/expected-gateway.json'
+    IMAGE = 'docker.io/grafana/alloy'
+
+    def setUp(self):
+        self.config = json.loads((REPO / 'renovate.json').read_text(encoding='utf-8'),
+                                 object_pairs_hook=reject_duplicate_keys)
+
+    def read(self, path):
+        return (REPO / path).read_text(encoding='utf-8')
+
+    def test_alloy_chart_and_gateway_image_move_as_one_group(self):
+        # #3116 moved the gateway's Alloy alone, six minor versions past the node collector, against the comment above
+        # its image ("move both together"), and both reviewers held it. One group now, opened only with all its updates.
+        rules = self.config['packageRules']
+        mine = [i for i, r in enumerate(rules) if self.IMAGE in r.get('matchPackageNames', [])]
+        self.assertEqual(len(mine), 1)
+        rule = rules[mine[0]]
+        # No other matcher: one (managers, datasources, update types, ...) could drop an update, and the group would
+        # then never reach its size.
+        self.assertEqual(set(rule), {'description', 'matchFileNames', 'matchPackageNames', 'groupName',
+                                     'minimumGroupSize', 'separateMajorMinor'})
+        self.assertEqual(rule['matchPackageNames'], ['alloy', self.IMAGE])
+        self.assertEqual(rule['matchFileNames'], [self.CHART, self.OTLP, self.GATEWAY, self.COPY])
+        self.assertTrue(rule['groupName'])
+        self.assertIs(rule['separateMajorMinor'], False, 'a major of one and a minor of the other would split the PR')
+        # Both releases of the grafana/alloy chart, at one version: alloy-otlp.yaml says to keep it in lockstep with
+        # the node collector.
+        versions = []
+        for path in (self.CHART, self.OTLP):
+            m = re.search(r'(?m)^\s+chart: alloy\n\s+version: "([^"]+)"[^\n]*\n\s+sourceRef:\n\s+kind: HelmRepository\n'
+                          r'\s+name: grafana\n\s+namespace: (\S+)$', self.read(path))
+            self.assertIsNotNone(m, path)
+            versions.append(m[1])
+            # Renovate's flux manager resolves the chart by the sourceRef's kind, name and namespace; a mismatch
+            # skips it as an unknown registry, and the group never reaches its size.
+            self.assertEqual(m[2], 'flux-system', path)
+        self.assertEqual(versions[0], versions[1], 'alloy-otlp.yaml: keep in lockstep with monitoring/alloy.yaml')
+        self.assertRegex(self.read(self.SOURCE),
+                         r'\AapiVersion: source\.toolkit\.fluxcd\.io/v1\nkind: HelmRepository\nmetadata:\n  name: grafana\n'
+                         r'  namespace: flux-system\n')
+        # That repository is HTTP, not OCI, so the chart's packageName is its name, `alloy`, which
+        # matchPackageNames matches.
+        self.assertRegex(self.read(self.SOURCE), r'(?m)^  url: https://')
+        self.assertNotRegex(self.read(self.SOURCE), r'(?m)^\s+type: oci')
+        # Renovate's flux manager reads only gotk-components.yaml by default: it reads these two HelmReleases and the
+        # HelmRepository that resolves their chart, and no other file.
+        patterns = self.config['flux']['managerFilePatterns']
+        self.assertEqual(len(patterns), 3)
+        for pattern, path in zip(patterns, (self.CHART, self.OTLP, self.SOURCE)):
+            self.assertTrue(pattern.startswith('/^') and pattern.endswith('$/'), pattern)
+            self.assertRegex(path, pattern[1:-1])
+        # minimumGroupSize counts updates, one per file that names the package. It is all of them, so that neither the
+        # chart nor the image opens the PR alone.
+        charts = [m for path in (self.CHART, self.OTLP) for m in re.findall(r'(?m)^\s+chart: alloy$', self.read(path))]
+        images = [m for path in (self.GATEWAY, self.COPY)
+                  for m in re.findall(re.escape(self.IMAGE) + r':[^@"\s]+@sha256:[a-f0-9]{64}', self.read(path))]
+        self.assertEqual((len(charts), len(images)), (2, 2))
+        self.assertEqual(len(set(images)), 1, 'the gateway and its reviewed copy name one Alloy')
+        self.assertEqual(rule['minimumGroupSize'], len(charts) + len(images))
+        # Later rules win: none may apply to these files and packages.
+        for later in rules[mine[0] + 1:]:
+            for path in (self.CHART, self.OTLP, self.GATEWAY, self.COPY):
+                for package in ('alloy', self.IMAGE):
+                    self.assertFalse(could_apply(later, path, package), later['description'][:80])
+
+    def test_the_gateway_copy_is_tracked_with_the_deployments_images(self):
+        # The kubernetes manager reads YAML only. Without a manager for the reviewed copy, a gateway image bump changes
+        # the Deployment alone and fails test_log_store_check (the copy must equal the Deployment).
+        def covers(pattern):  # a '/regex/' or a glob, as Renovate takes either
+            if len(pattern) > 1 and pattern.startswith('/') and pattern.endswith('/'):
+                return re.search(pattern[1:-1], self.COPY) is not None
+            return _path_matches(self.COPY, pattern)
+        managers = [m for m in self.config['customManagers'] if any(covers(p) for p in m['managerFilePatterns'])]
+        self.assertEqual(len(managers), 1)
+        manager = managers[0]
+        self.assertEqual(manager['datasourceTemplate'], 'docker')
+        text = self.read(self.COPY)
+        found = []
+        for js in manager['matchStrings']:
+            for m in re.finditer(re.sub(r'\(\?<(\w+)>', r'(?P<\1>', js), text):
+                found.append('%s:%s@%s' % (m['depName'], m['currentValue'], m['currentDigest']))
+        copied = json.loads(text)['images']
+        self.assertEqual(sorted(found), sorted(copied.values()), 'each image of the copy, and nothing else')
+        deployment = set(re.findall(r'(?m)^\s+image: (\S+)$', self.read(self.GATEWAY)))
+        self.assertEqual(set(found), deployment, 'the same names as the Deployment, so the updates share a PR')
+        self.assertIn(copied['alloy'], found)
+        # Each rule that can apply to a Deployment image applies to the copy's too, under either manager: else the two
+        # could get different targets or PRs, and test_log_store_check would fail Renovate's PR.
+        for rule in self.config['packageRules']:
+            for image in sorted(deployment):
+                name = image.split('@')[0].rsplit(':', 1)[0]
+                if could_apply(rule, self.GATEWAY, name):
+                    with self.subTest(rule=rule['description'][:60], image=name):
+                        self.assertTrue(could_apply(rule, self.COPY, name))
+                        self.assertIn('custom.regex', rule.get('matchManagers', ['custom.regex']))
+
+
 class AnsibleRequirementsTest(unittest.TestCase):
     def test_no_trailing_comment_on_name_lines(self):
         # Renovate's ansible-galaxy manager takes the rest of the `name:` line as the collection name.

@@ -9,6 +9,7 @@ no Proxmox, no forge and no network, and needs no credential.
     python scripts/relay_agent_site.py render    write the generated files (CI does, and prints the patch)
     python scripts/relay_agent_site.py show      every generated value and where it comes from
     python scripts/relay_agent_site.py files     the names of the generated files, one on each line
+    python scripts/relay_agent_site.py patch <log>   the patch out of the saved log of CI's job, when all of it is there
 
 THE RULE IT HOLDS: a value is typed in ONE file. The sources are
     kubernetes/infra/relay-agent-identity/identity.yaml   node, pools, storage ids, the template VMID, the
@@ -98,6 +99,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zlib
 
 import yaml
 
@@ -659,7 +661,7 @@ def network_settings(root, row, nodes, node):
 
 def network_counters(root, text, own):
     """What the outer table must have counted for all targets of the finished file, the typed ones too."""
-    (document,) = [doc for doc in yaml.safe_load_all(text) if doc and PROBE_NETWORK in (doc.get("data") or {})]
+    (document,) = [doc for doc in yaml.load_all(text, approval.LOADER) if doc and PROBE_NETWORK in (doc.get("data") or {})]
     network = json.loads(document["data"][PROBE_NETWORK])
     if network["dns"] is None:
         return dict.fromkeys(COUNTER_KEYS)
@@ -1105,7 +1107,7 @@ def _instance(node, namespace, workspaces, key=None):
 
 def prune_word(text, namespace):
     """What NAMESPACES says of Flux and this namespace: `disabled` until stage 4 of the teardown, then `enabled`."""
-    words = [(doc["metadata"].get("annotations") or {}).get(PRUNE) for doc in yaml.safe_load_all(text)
+    words = [(doc["metadata"].get("annotations") or {}).get(PRUNE) for doc in yaml.load_all(text, approval.LOADER)
              if doc and doc["metadata"]["name"] == namespace]
     if words not in (["disabled"], ["enabled"]):
         raise Problem(f"{NAMESPACES}: {PRUNE} of {namespace} is {words}, neither disabled nor enabled")
@@ -1155,7 +1157,7 @@ def controllers(root, read, problems):
             problems.append(f"{CONTROLLER} is not in this tree (ADR 0052's pull request is not merged), so the two "
                             f"controller instances cannot be checked, and {', '.join(running)} is not suspended")
         return {rel: read(rel) for rel in CONTROLLERS}
-    documents = [doc for name in CONTROLLER_FILES for doc in yaml.safe_load_all(read(f"{CONTROLLER}/{name}")) if doc]
+    documents = [doc for name in CONTROLLER_FILES for doc in yaml.load_all(read(f"{CONTROLLER}/{name}"), approval.LOADER) if doc]
     kept = read(NAMESPACES)
     return {rel: controller_text(documents, namespace, prune_word(kept, namespace)) for rel, namespace in CONTROLLERS.items()}
 
@@ -1268,6 +1270,61 @@ def behind(root, git):
     return known[0] if stale(root, Behind(git)) == ([], []) else None
 
 
+# What relay-agent-site-render.yaml prints above its packed patch: the number of rows, and the sum of the patch itself.
+PATCH = re.compile(r"----- BEGIN PATCH: ([1-9][0-9]{0,5}) rows, sha256 ([0-9a-f]{64}) -----")
+LARGEST = 16 << 20  # bytes of a patch. The longest file that it can hold, what a Relay release says of a VM site, has about 130,000
+ROW = 160  # digits of one packed row, as `od -w80` makes them in the job
+ROWS = (4 << 20) // (ROW // 2)  # 4 MiB packed
+LONGEST_LOG = 16 << 20  # bytes. ROWS of them, each with the time in front of it, have about 10 MiB
+
+
+def log_at(path):
+    """The saved log at PATH. A longer one is refused and not cut: what would be cut off can be a second attempt."""
+    with pathlib.Path(path).open("rb") as file:
+        log = file.read(LONGEST_LOG + 1)
+    if len(log) > LONGEST_LOG:
+        raise Problem(f"this log is larger than {LONGEST_LOG >> 20} MiB, and none of this job is. Nothing comes out of it: save the log of one run of "
+                      "relay-agent-site-render that ended red for a stale file")
+    return log.decode("utf-8", errors="replace")
+
+
+def patch_of(log):
+    """The patch that CI's job printed into its LOG, as gzip in rows of hexadecimal digits. A log can lose its end, and a line of the runner can
+    stand between two rows. So the sum of the patch decides, and one that is not whole is refused. Some packed rows can become any size, so no more
+    than LARGEST is unpacked, and no more than ROWS of ROW digits are put together."""
+    lines = [re.sub(r"^[0-9-]+T[0-9:.]+Z ", "", line) for line in log.splitlines()]
+    # Each line that begins as that one does, also one that is cut or damaged: of two attempts in one log nobody knows which one is meant. The
+    # runner prints the text of the step too, and there `echo` stands before it.
+    begins = [number for number, line in enumerate(lines) if line.startswith("----- BEGIN")]
+    if len(begins) != 1:
+        raise Problem(f"this log has {len(begins)} lines that begin a patch, and not one: save the log of one run of "
+                      "relay-agent-site-render that ended red for a stale file")
+    begin = PATCH.fullmatch(lines[begins[0]])
+    if begin is None:
+        raise Problem("the line that begins the patch in this log is NOT WHOLE. Nothing comes out of it. Run the job again, and save the log of "
+                      "that run")
+    rows, wanted = int(begin[1]), begin[2]
+    if rows > ROWS:
+        raise Problem(f"the patch in this log has {rows} rows, and none of this job has more than {ROWS}. Nothing comes out of it")
+    packed = [line for line in lines[begins[0] + 1:] if re.fullmatch("[0-9a-f]+", line)][:rows]
+    if any(len(line) > ROW for line in packed):
+        raise Problem(f"the patch in this log is NOT WHOLE: one of its rows is longer than the {ROW} digits that the job prints. "
+                      "Nothing comes out of it. Run the job again, and save the log of that run")
+    unpack = zlib.decompressobj(wbits=31)  # gzip
+    try:
+        patch = unpack.decompress(bytes.fromhex("".join(packed)), LARGEST + 1)
+    except (ValueError, zlib.error):
+        patch = b""
+    if len(patch) > LARGEST:
+        raise Problem(f"the patch in this log is larger than {LARGEST >> 20} MiB, and none of this job is. Nothing comes out of it")
+    if not unpack.eof or hashlib.sha256(patch).hexdigest() != wanted:
+        raise Problem(f"the patch in this log is NOT WHOLE: it has {len(packed)} of {rows} rows, and not the sum that the job named. "
+                      "Nothing comes out of it. Run the job again, and save the log of that run")
+    if not patch:
+        raise Problem("the patch in this log is empty, and the job prints none when no file is stale. There is nothing to apply")
+    return patch
+
+
 def main(argv=None, root=ROOT):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1276,12 +1333,16 @@ def main(argv=None, root=ROOT):
         one.add_argument("--no-git", action="store_true",
                          help="take plan_commit and source_commit as committed (a shallow clone)")
     sub.add_parser("files")
+    sub.add_parser("patch").add_argument("log", help="the saved log of the job relay-agent-site-render")
     args = parser.parse_args(argv)
     if args.command == "files":
         print("\n".join(GENERATED))
         return 0
-    git = None if args.no_git else Git(root)
+    git = None if args.command == "patch" or args.no_git else Git(root)
     try:
+        if args.command == "patch":
+            sys.stdout.buffer.write(patch_of(log_at(args.log)))
+            return 0
         if args.command == "show":
             site, jobs_site, jobs_json, apply_nodes, release, problems = values(root, git)
             for title, rows in (("site-values.yaml", site), ("probe-config.yaml, site values", jobs_site),

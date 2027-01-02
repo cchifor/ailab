@@ -4,8 +4,8 @@
 # OWN image, against REAL `bao server -dev` instances started inside the container (kv-v2 at `af`,
 # kubernetes auth enabled) -- no fake CLI:
 #   1. first run: transit/ enabled; five ecdsa-p256 keys, not exportable, no plaintext backup,
-#      deletion not allowed; six policies equal to their pinned forms; six roles bound to the
-#      right ServiceAccounts and namespaces (the sandbox namespace in none); the two
+#      deletion not allowed; seven policies equal to their pinned forms; seven roles bound to the
+#      right ServiceAccounts and namespaces (the sandbox namespace in none); the three
 #      workbricks-release roles (ADR 0051) audience-bound with their own token limits; nothing retired.
 #   2. second run: everything re-asserted, the keys unchanged (still version 1).
 #   3. role drift added by hand (namespace selector, audience, CIDRs, token TTLs/period/uses/type)
@@ -91,15 +91,16 @@ done
 # The policies equal the *_DESIRED forms the script pins (evaluated from the script itself, so a
 # DESIRED that later references its BASELINE still resolves).
 norm() { sed -e 's/^[[:space:]]*#.*$//' | tr -d '[:space:]'; }
-eval "$(grep -E '^(GK|APPCTL|AUDIT|SECRETS|IMAGE|RELSEC)_(BASELINE|DESIRED)=|^RETIRED_SIGN(_FORM)?=' /w/provision.sh)"
+eval "$(grep -E '^(GK|APPCTL|AUDIT|SECRETS|IMAGE|RELSEC|FSTORE)_(BASELINE|DESIRED)=|^RETIRED_SIGN(_FORM)?=' /w/provision.sh)"
 [ -n "$GK_DESIRED" ] && [ -n "$APPCTL_DESIRED" ] && [ -n "$AUDIT_DESIRED" ] && [ -n "$SECRETS_DESIRED" ] && [ -n "$RETIRED_SIGN_FORM" ] &&
-  [ -n "$IMAGE_DESIRED" ] && [ -n "$RELSEC_DESIRED" ] || fail "cannot find the pinned policy forms in the script"
+  [ -n "$IMAGE_DESIRED" ] && [ -n "$RELSEC_DESIRED" ] && [ -n "$FSTORE_DESIRED" ] || fail "cannot find the pinned policy forms in the script"
 [ "$(bao policy read workbricks-c1-gatekeeper | norm)" = "$GK_DESIRED" ] || fail "policy workbricks-c1-gatekeeper differs from GK_DESIRED"
 [ "$(bao policy read workbricks-c1-app-control | norm)" = "$APPCTL_DESIRED" ] || fail "policy workbricks-c1-app-control differs from APPCTL_DESIRED"
 [ "$(bao policy read workbricks-c1-audit | norm)" = "$AUDIT_DESIRED" ] || fail "policy workbricks-c1-audit differs from AUDIT_DESIRED"
 [ "$(bao policy read workbricks-c1-secrets | norm)" = "$SECRETS_DESIRED" ] || fail "policy workbricks-c1-secrets differs from SECRETS_DESIRED"
 [ "$(bao policy read workbricks-c1-image-signer | norm)" = "$IMAGE_DESIRED" ] || fail "policy workbricks-c1-image-signer differs from IMAGE_DESIRED"
 [ "$(bao policy read workbricks-release-secrets | norm)" = "$RELSEC_DESIRED" ] || fail "policy workbricks-release-secrets differs from RELSEC_DESIRED"
+[ "$(bao policy read workbricks-release-forge-store | norm)" = "$FSTORE_DESIRED" ] || fail "policy workbricks-release-forge-store differs from FSTORE_DESIRED"
 role_is() { # role SA namespaces policy
   [ "$(field "$1" bound_service_account_names)" = "[$2]" ] || fail "role $1: SA"
   [ "$(field "$1" bound_service_account_namespaces)" = "[$3]" ] || fail "role $1: namespaces"
@@ -111,8 +112,9 @@ role_is workbricks-c1-audit audit workbricks-c1 workbricks-c1-audit
 role_is workbricks-c1-secrets secret-delivery "workbricks-c1 workbricks-c1-data" workbricks-c1-secrets
 role_is workbricks-c1-image-signer workbricks-image-signer workbricks-release workbricks-c1-image-signer
 role_is workbricks-release-secrets release-secrets workbricks-release workbricks-release-secrets
+role_is workbricks-release-forge-store workbricks-release-forge-store openbao workbricks-release-forge-store
 for r in workbricks-c1-gatekeeper workbricks-c1-app-control workbricks-c1-audit workbricks-c1-secrets \
-  workbricks-c1-image-signer workbricks-release-secrets; do
+  workbricks-c1-image-signer workbricks-release-secrets workbricks-release-forge-store; do
   if field "$r" bound_service_account_namespaces | grep -q sandbox; then fail "role $r reaches the sandbox namespace"; fi
 done
 # The workbricks-release roles' own shape (the cell roles keep theirs, checked in 3).
@@ -129,6 +131,12 @@ signer_shape
 [ "$(field workbricks-release-secrets audience)" = openbao-workbricks-release-secrets ] || fail "release-secrets: audience"
 [ "$(field workbricks-release-secrets token_ttl)" = 3600 ] || fail "release-secrets: token_ttl"
 [ "$(field workbricks-release-secrets token_no_default_policy)" = false ] || fail "release-secrets: default policy"
+# The forge store (C6): its audience, 5 minutes, four uses, no default policy.
+[ "$(field workbricks-release-forge-store audience)" = openbao-workbricks-release-forge-store ] || fail "forge-store: audience"
+for want in token_ttl=300 token_max_ttl=0 token_explicit_max_ttl=300 token_period=0 token_num_uses=4 \
+  token_type=default token_no_default_policy=true; do
+  [ "$(field workbricks-release-forge-store "${want%%=*}")" = "${want#*=}" ] || fail "forge-store: ${want%%=*}"
+done
 for r in workbricks-c1-gatekeeper workbricks-c1-app-control workbricks-c1-audit workbricks-c1-secrets; do
   [ -z "$(field "$r" audience 2>/dev/null)" ] || fail "cell role $r gained an audience"
 done
@@ -146,7 +154,7 @@ for k in workbricks-c1-image workbricks-c1-image-standby; do
 done
 [ "$(pk_logged $N workbricks-c1-image)" != "$(pk_logged $N workbricks-c1-image-standby)" ] || fail "active and standby logged the same key"
 if grep -q 'public keys of workbricks-c1-release' /tmp/run.$N; then fail "a non-image key's public key was logged"; fi
-echo "1: first run -> transit/, 5 keys (p256, not exportable), 6 pinned policies, 6 roles (2 audience-bound), nothing retired"
+echo "1: first run -> transit/, 5 keys (p256, not exportable), 7 pinned policies, 7 roles (3 audience-bound), nothing retired"
 
 # 2. second run keeps the keys
 run || { cat /tmp/run.$N >&2; fail "second run"; }
@@ -274,6 +282,7 @@ AU="$(bao token create -policy=workbricks-c1-audit -field=token)"
 SC="$(bao token create -policy=workbricks-c1-secrets -field=token)"
 IS="$(bao token create -policy=workbricks-c1-image-signer -no-default-policy -field=token)"
 RS="$(bao token create -policy=workbricks-release-secrets -field=token)"
+FS="$(bao token create -policy=workbricks-release-forge-store -no-default-policy -field=token)"
 allow "gatekeeper cannot sign with jwks-root (jws)" "$GK" bao write transit/sign/workbricks-c1-jwks-root input=$IN marshaling_algorithm=jws
 allow "gatekeeper cannot sign with jwks-root/sha2-256" "$GK" bao write transit/sign/workbricks-c1-jwks-root/sha2-256 input=$IN
 allow "gatekeeper cannot read jwks-root's public keys" "$GK" bao read transit/keys/workbricks-c1-jwks-root
@@ -309,13 +318,13 @@ for k in workbricks-c1-jwks-root workbricks-c1-release workbricks-c1-audit; do
   deny "image-signer signs with $k" "$IS" bao write "transit/sign/$k/sha2-256" input=$IN
   deny "image-signer reads $k's keys" "$IS" bao read "transit/keys/$k"
 done
-for t in "$GK" "$AC" "$AU" "$SC" "$RS"; do
+for t in "$GK" "$AC" "$AU" "$SC" "$RS" "$FS"; do
   for k in workbricks-c1-image workbricks-c1-image-standby; do
     deny "a non-signer policy signs with $k" "$t" bao write "transit/sign/$k/sha2-256" input=$IN
     deny "a non-signer policy reads $k" "$t" bao read "transit/keys/$k"
   done
 done
-for t in "$GK" "$AC" "$AU" "$SC" "$IS" "$RS"; do
+for t in "$GK" "$AC" "$AU" "$SC" "$IS" "$RS" "$FS"; do
   for k in $KEYS; do
     deny "a cell policy exports $k" "$t" bao read "transit/export/signing-key/$k"
     deny "a cell policy backs up $k" "$t" bao read "transit/backup/$k"
@@ -345,9 +354,45 @@ deny "release-secrets signs" "$RS" bao write transit/sign/workbricks-c1-image/sh
 deny "the cell's secrets policy reads af/workbricks/release/*" "$SC" bao kv get -mount=af workbricks/release/probe
 for t in "$IS" "$GK" "$AC" "$AU"; do deny "a signing policy reads the release KV" "$t" bao kv get -mount=af workbricks/release/probe; done
 deny "image-signer reads the cell's KV" "$IS" bao kv get -mount=af workbricks/c1/probe
+# The forge store (C6): writes and reads af/workbricks/release/forge, that one document, and nothing else: no delete,
+# no destroy, no metadata, no other path, no list.
+allow "forge-store cannot write the forge document" "$FS" sh -c \
+  'printf %s ftok-1 | bao kv put -mount=af workbricks/release/forge token=-'
+[ "$(env BAO_TOKEN="$FS" bao kv get -mount=af -field=token workbricks/release/forge)" = ftok-1 ] ||
+  fail "forge-store cannot read the forge document back"
+allow "forge-store cannot write the forge document again (a rerun)" "$FS" sh -c \
+  'printf %s ftok-2 | bao kv put -mount=af workbricks/release/forge token=-'
+[ "$(bao kv get -mount=af -field=token workbricks/release/forge)" = ftok-2 ] || fail "forge-store's second write is not the live version"
+deny "forge-store reads the forge document's metadata" "$FS" bao kv metadata get -mount=af workbricks/release/forge
+deny "forge-store soft-deletes the forge document" "$FS" bao kv delete -mount=af workbricks/release/forge
+deny "forge-store undeletes a forge version" "$FS" bao kv undelete -mount=af -versions=1 workbricks/release/forge
+deny "forge-store destroys a forge version" "$FS" bao kv destroy -mount=af -versions=1 workbricks/release/forge
+deny "forge-store deletes the forge metadata" "$FS" bao kv metadata delete -mount=af workbricks/release/forge
+deny "forge-store changes the forge metadata" "$FS" bao kv metadata put -mount=af -max-versions=1 workbricks/release/forge
+deny "forge-store reads the release prefix" "$FS" bao kv get -mount=af workbricks/release/probe
+deny "forge-store reads the registry copy" "$FS" bao kv get -mount=af workbricks/release/registry
+deny "forge-store reads another document's metadata" "$FS" bao kv metadata get -mount=af workbricks/release/registry
+printf %s v | bao kv put -mount=af workbricks/release/forge2 token=- >/dev/null
+bao kv get -mount=af workbricks/release/forge2 >/dev/null || fail "test setup: forge2 not written"
+deny "forge-store reads a sibling that shares its prefix" "$FS" bao kv get -mount=af workbricks/release/forge2
+deny "forge-store writes a sibling that shares its prefix" "$FS" sh -c \
+  'printf %s x | bao kv put -mount=af workbricks/release/forge2 token=-'
+deny "forge-store writes another release document" "$FS" sh -c \
+  'printf %s x | bao kv put -mount=af workbricks/release/other token=-'
+deny "forge-store reads the cell's KV" "$FS" bao kv get -mount=af workbricks/c1/probe
+deny "forge-store reads af/estate/registry" "$FS" bao kv get -mount=af estate/registry
+deny "forge-store lists the release prefix" "$FS" bao kv list -mount=af workbricks/release
+deny "forge-store signs" "$FS" bao write transit/sign/workbricks-c1-image/sha2-256 input=$IN
+deny "forge-store creates a token" "$FS" bao token create -policy=workbricks-release-forge-store
+deny "forge-store looks itself up (no default policy)" "$FS" bao token lookup
+allow "forge-store cannot revoke itself" "$FS" bao token revoke -self
+deny "a revoked forge-store token still writes" "$FS" sh -c \
+  'printf %s ftok-3 | bao kv put -mount=af workbricks/release/forge token=-'
+[ "$(bao kv get -mount=af -field=token workbricks/release/forge)" = ftok-2 ] || fail "a revoked forge-store token wrote"
+bao kv metadata delete -mount=af workbricks/release/forge >/dev/null
 allow "image-signer cannot revoke itself" "$IS" bao token revoke -self
 deny "a revoked image-signer token still signs" "$IS" bao write transit/sign/workbricks-c1-image/sha2-256 input=$IN
-echo "4: least privilege -> own key only per role (image signer: active image key, sha2-256, no verify), public keys only, no export/backup/rotate/config, KV per prefix, revoke-self"
+echo "4: least privilege -> own key only per role (image signer: active image key, sha2-256, no verify), public keys only, no export/backup/rotate/config, KV per prefix, forge store on its one document, revoke-self"
 
 # 5. drifted policy -> refused before anything is rewritten
 bao policy write workbricks-c1-secrets - >/dev/null <<'P'

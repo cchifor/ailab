@@ -67,6 +67,8 @@ BEGIN = "    # BEGIN GENERATED (scripts/relay_agent_site.py render)\n"
 END = "    # END GENERATED\n"
 KEY_BEGIN = "    # BEGIN GENERATED KEY (scripts/relay_agent_site.py render)\n"
 KEY_END = "    # END GENERATED KEY\n"
+# libyaml where PyYAML has it, as in relay_agent_approval.py. Not taken from there: every file that the measurement reads has to start it.
+LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 def pod_of(doc):
@@ -92,7 +94,7 @@ def volumes(pod):
 
 def release_images(read):
     """(the agent's image, the installer's) of the release that runs."""
-    release = yaml.safe_load(read(RELEASE))
+    release = yaml.load(read(RELEASE), LOADER)
     return (release["agent_image"] or UNSET.format("relay-vm-agent"),
             release["installer_image"] or UNSET.format("relay-vm-agent-install"))
 
@@ -136,8 +138,8 @@ def objects(read, files):
     replacements of relay-agent-jobs/kustomization.yaml, and a test compares them. The installer's Job has the image of the release that
     runs, and a ConfigMap of `ENDS` has an end, as relay-agent-runtime/kustomization.yaml writes them. The measurement of the guards takes
     all of it from here too."""
-    site, = [doc["data"] for doc in yaml.safe_load_all(read(SITE)) if doc["metadata"]["name"] == "relay-agent-jobs-site"]
-    found = [doc for rel in files for doc in yaml.safe_load_all(read(rel)) if doc]
+    site, = [doc["data"] for doc in yaml.load_all(read(SITE), LOADER) if doc["metadata"]["name"] == "relay-agent-jobs-site"]
+    found = [doc for rel in files for doc in yaml.load_all(read(rel), LOADER) if doc]
     for job in (doc for doc in found if doc["kind"] == "Job"):
         name, pod = job["metadata"]["name"], pod_of(job)
         if name == GATE_JOB:

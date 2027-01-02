@@ -36,7 +36,7 @@ spec:
   chart:
     spec:
       chart: alloy
-      version: "1.10.0" # keep in lockstep with monitoring/alloy.yaml
+      version: "1.10.0" # keep in lockstep with monitoring/alloy.yaml (Renovate moves both: renovate.json, the alloy group)
       sourceRef:
         kind: HelmRepository
         name: grafana
