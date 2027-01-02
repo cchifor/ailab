@@ -79,6 +79,7 @@ import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+import relay_agent_approval as approval  # noqa: E402
 import relay_agent_firewall as firewall  # noqa: E402
 import relay_agent_fleet_policy as fleet  # noqa: E402
 import relay_agent_guards as guards  # noqa: E402
@@ -505,7 +506,7 @@ def site_input(v):
 def manifests(root):
     """What the hand-written manifests own and the input repeats: the agent's namespace, the hub's labels, the binding object."""
     def one(rel, kind, name=None):
-        found = [d for d in yaml.safe_load_all(text_of(root, rel)) if d and d["kind"] == kind
+        found = [d for d in yaml.load_all(text_of(root, rel), approval.LOADER) if d and d["kind"] == kind
                  and name in (None, d["metadata"]["name"])]
         if len(found) != 1:
             raise Problem(f"{rel} has {len(found)} objects {kind} {name or ''}")
@@ -557,7 +558,8 @@ def approvals(root):
 
 def tenant(root):
     """The hub's tenant: what its Deployment says, or Relay's default."""
-    (hub,) = [d for d in yaml.safe_load_all(text_of(root, pairing.HUB)) if d and (d["kind"], d["metadata"]["name"]) == ("Deployment", "relay")]
+    (hub,) = [d for d in yaml.load_all(text_of(root, pairing.HUB), approval.LOADER)
+              if d and (d["kind"], d["metadata"]["name"]) == ("Deployment", "relay")]
     (container,) = [c for c in hub["spec"]["template"]["spec"]["containers"] if c["name"] == "relay"]
     return next((row["value"] for row in container["env"] if row["name"] == "RELAY_TENANT_ID"), TENANT)
 
