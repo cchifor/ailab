@@ -1277,11 +1277,19 @@ with 6.
    file and a **new** operation id. That is a first try, which needs an agent that starts a turn now.
 
 `--ask-relay` has the tool ask Relay instead. It is only for a release of the hub for which the order of the hub's checks has been
-proven against a running hub: **none yet**. After an upgrade of the hub the order is proven again before the option is used. With it,
-the same command, unchanged and with the **same** operation id, first asks Relay whether it has the task, with a request that cannot
-become a message. Relay has it: the command gets the first receipt, also when the agent is busy. Relay has not: the command needs
-what a first try needs, an agent that starts a turn now and a deadline that has not passed, and ends with 2 when one is missing. Any
-other answer, or an agent that is gone, leaves it at 6.
+proven against a running hub: **v0.31.6, and no other**. After an upgrade of the hub the order is proven again before the option is
+used. So read the live hub's release before each use. This has to print one line, and it starts with `relay-0.31.6-`:
+
+```bash
+kubectl --context admin@ai -n relay get pods -l app=relay \
+  -o jsonpath='{range .items[*]}{.metadata.annotations.chifor\.me/release}{"\n"}{end}'
+```
+
+With the option the same command, unchanged and with the **same** operation id, first asks Relay whether it has the task, with a
+request that cannot become a message. Relay has it: the command gets the first receipt, also when the agent is busy. Relay has not:
+the command needs what a first try needs, an agent that starts a turn now and a deadline that has not passed, and ends with 2 when
+one is missing. Any other answer, or an agent that is gone, leaves it at 6. The proof does not include the proxy in front of the hub.
+A page that the proxy answers with, also one with 404, is such another answer.
 
 A follow-up is a task of its own, with a new file and a new operation id, and `--answer-to <uuid>`: the `messageId` of the
 agent's answer that `read-report` printed. The agent can still be busy for some seconds after its answer. Then the tool refuses
