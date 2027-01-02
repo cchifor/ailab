@@ -44,7 +44,7 @@
 #     the branch.
 #
 # The input of the VM site and its copies (scripts/relay_agent_runtime.py) are rendered in the same run, by the same rules.
-# Its `check` also holds the order of that site's switches, and a pull request that breaks it fails here.
+# Its `check` also holds the order of that site's switches, and a pull request that breaks it fails here. It is compared with main too.
 #
 # A STANDING APPROVAL HOLDS THE PIN: while a plan is approved, a new pin would change what was approved
 # (scripts/relay_agent_approval.py refuses it). Main's job then proposes nothing, says so, and closes the pull request
@@ -100,6 +100,7 @@ on:
       - "ansible/roles/openbao_agent/files/ailab-root-ca.crt"
       - "kubernetes/apps/apps/relay/kustomization.yaml"
       - "kubernetes/apps/apps/relay/relay.yaml"
+      - "kubernetes/apps/clusters/ai/relay-agent-guards.yaml"
       - "kubernetes/apps/clusters/ai/relay-agent-pairing.yaml"
       - "kubernetes/apps/clusters/ai/relay-agent-runtime.yaml"
       - "kubernetes/apps/relay-agent-runtime/**"
@@ -162,6 +163,7 @@ on:
       - "ansible/roles/openbao_agent/files/ailab-root-ca.crt"
       - "kubernetes/apps/apps/relay/kustomization.yaml"
       - "kubernetes/apps/apps/relay/relay.yaml"
+      - "kubernetes/apps/clusters/ai/relay-agent-guards.yaml"
       - "kubernetes/apps/clusters/ai/relay-agent-pairing.yaml"
       - "kubernetes/apps/clusters/ai/relay-agent-runtime.yaml"
       - "kubernetes/apps/relay-agent-runtime/**"
@@ -336,7 +338,7 @@ jobs:
           python3 -c 'import yaml'
           CHECK=0
           python3 scripts/relay_agent_site.py check || CHECK=$?
-          python3 scripts/relay_agent_runtime.py check || CHECK=$?
+          python3 scripts/relay_agent_runtime.py check --against-main || CHECK=$?
           # Fails (and so does the job) when a source is malformed; it writes nothing then.
           python3 scripts/relay_agent_site.py render
           python3 scripts/relay_agent_runtime.py render
@@ -359,7 +361,7 @@ jobs:
           git --no-pager diff --stat
           # A tree that these refuse gives no patch.
           python3 scripts/relay_agent_site.py check
-          python3 scripts/relay_agent_runtime.py check
+          python3 scripts/relay_agent_runtime.py check --against-main
           python3 scripts/relay_agent_identity.py check
           python3 scripts/relay_agent_outer_filter.py check
           APPROVAL=0

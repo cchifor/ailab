@@ -896,6 +896,13 @@ class Images(Served):
         for version, has in (("v0.29.4", False), ("v0.30.0", False), ("v0.31.3", True)):
             self.assertEqual(tool.has_agent(ROOT, version), has, version)
 
+    def test_reading_the_signing_contract_leaves_no_cache_file_beside_it(self):
+        """However this was started: the switch is off here, and some who run these tests have it on."""
+        with mock.patch.object(sys, "dont_write_bytecode", False):
+            tool.cosign_image(self.root)
+            self.assertFalse(sys.dont_write_bytecode, "and it is as it was")
+        self.assertEqual(list(self.root.rglob("__pycache__")), [])
+
     def test_what_nobody_signed_or_what_is_not_clear_is_refused(self):
         digest = "sha256:" + "4" * 64
         self.publish("relay/vm-agent", self.index(digest))
@@ -970,8 +977,9 @@ class Images(Served):
         self.assertEqual(ran[1][len(sealed):-1], ["--entrypoint", "/opt/relay/node", tool.reference("relay/worker-runtime-pi", worker), "-e"])
         self.assertEqual(ran[2][len(sealed):], ["-i", tool.reference("relay/vm-agent-install", installer), "release", image, driver])
         where.unlink()
-        with mock.patch.dict(os.environ, {"STUB_KUBECTL": "127"}):
-            self.assertIn("does not start kubectl from sh (exit 127): sh: 1: exec: kubectl: not found", self.run_tool(*part)[1])
+        for code, what in (("127", "does not start kubectl from sh"), ("125", "could not be pulled or run")):
+            with mock.patch.dict(os.environ, {"STUB_KUBECTL": code}):
+                self.assertIn(f"{what} (exit {code}): sh: 1: exec: kubectl: not found", self.run_tool(*part)[1])
         # What the file beside the artifact names is not run before its own signature verifies, and it names exactly the two.
         images, found = self.tmp / "fetched" / tool.IMAGES, self.found()
         for name in tool.AGENT_IMAGES:
