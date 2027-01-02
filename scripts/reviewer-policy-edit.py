@@ -4,8 +4,9 @@
 The policy is private (`main` of chifor/reviewer-coord). This file holds only the change:
   - NEW_PATHS join the paths of cchifor/ailab that need the owner's approval, as the last entries (the role's
     pr_reviewer_owner_approval_paths_by_repo names them too); a file that has one already, in this or another spelling, is refused.
-The change before it is live and part of `before`: scripts/relay-operator.py and scripts/relay-admin-call.py are two of
-those paths. A reviewed pull request gives this file each new start and change.
+The change before it is live and part of `before`: .gitea/workflows/s2s-phase4.yaml, .gitea/workflows/edge-runtime.yaml and
+.gitea/workflows/workbricks-c1-provision.yaml are three of those paths. A reviewed pull request gives this file each new start
+and change.
 It knows two files: `before`, the one the operator read (BEFORE_BLOB), and `after`, the same with the change. It gets the
 first from the forge's git repository, which keeps it, and makes the second itself. While any other policy.json is live, it
 refuses to do anything.
@@ -44,18 +45,39 @@ from collections import Counter
 HERE = os.path.dirname(os.path.abspath(__file__))
 # `before`, as the operator read it: `git rev-parse main`, then `git rev-parse main:policy.json`. The first is the id of the
 # COMMIT, the second that of the FILE. They look the same, and neither is accepted in the other's place.
-# Read 2027-01-01 16:59Z with `verify`: the file after the change before this one (relay-operator.py and
-# relay-admin-call.py), live since that change.
-BEFORE_COMMIT = "35fdde291fcfa7cb91df6f33faac97e97d88afe0"
-BEFORE_BLOB = "d98a61a0740353569414df71a7856207ec09a639"
-BEFORE_SHA256 = "59c46c8479be38da66206eafba9224bcfb17f74c41fab37f5c4963595a3f1dc5"
-# Three more paths: the workflows of the three suites that #3071 took out of manifests.yaml, an owner-only file, on
-# 2027-01-01. Their steps were owner-only there. The role's list of the repository names them too.
+# Read 2027-01-01 after 19:14Z: the file after the change before this one (the three workflows), live since that minute.
+BEFORE_COMMIT = "074dbd58037a3805182c36f3446e58e429bb9c69"
+BEFORE_BLOB = "81f642756f4580b5b716187647fd694521e2d2fc"
+BEFORE_SHA256 = "3b484a79c049c7d87c512c127e31c3a85d53c728131cfe5a61533d8bd8a15715"
+# The paths that join, in the order of the role's list, which names them too. One with a / at its end is a whole directory.
 LISTS, PATHS_OF = "owner_approval_paths_by_repo", "cchifor/ailab"
-NEW_PATHS = [".gitea/workflows/s2s-phase4.yaml", ".gitea/workflows/edge-runtime.yaml",
-             ".gitea/workflows/workbricks-c1-provision.yaml"]
-# The paths are in the commit itself: the message names them by what they are.
-MESSAGE = f"the workflows of the three suites split out of manifests.yaml join the owner's paths of {PATHS_OF}"
+NEW_PATHS = [
+    "kubernetes/components/relay-vm-sites/",
+    "kubernetes/components/relay-fleet-policy/",
+    "kubernetes/apps/relay-agent-runtime/",
+    "scripts/relay-image-sign-driver.py",
+    "kubernetes/apps/infrastructure/monitoring/relay-agent-policy-signer-rules.yaml",
+    ".gitea/workflows/relay-agent-relay-release.yaml",
+    "scripts/relay-agent-chart-contract.json",
+    "scripts/relay_agent_chart_contract.py",
+    "scripts/relay_agent_fleet_policy.py",
+    "scripts/relay_agent_policy_request.py",
+    "scripts/relay_agent_policy_signer.py",
+    "scripts/relay_agent_relay_release.py",
+    "scripts/relay_agent_runtime.py",
+    "scripts/relay_trial_bot.sh",
+    "scripts/tests/fixtures/relay-vm-probe-request.json",
+    "scripts/tests/test-relay-vm-sites-render.sh",
+    "scripts/tests/test_relay_agent_chart_contract.py",
+    "scripts/tests/test_relay_agent_fleet_policy.py",
+    "scripts/tests/test_relay_agent_iac_way_back.py",
+    "scripts/tests/test_relay_agent_recovery.py",
+    "scripts/tests/test_relay_agent_policy_request.py",
+    "scripts/tests/test_relay_agent_policy_signer.py",
+    "scripts/tests/test_relay_agent_relay_release.py",
+    "scripts/tests/test_relay_agent_runtime.py",
+]
+MESSAGE = f"{len(NEW_PATHS)} more paths join the owner's paths of {PATHS_OF}"
 REPOSITORY = "/data/git/gitea-repositories/chifor/reviewer-coord.git"  # in the forge's pod
 STOPS = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)]
 STOP_BOUND = 400  # seconds: the longest call and the deletion, with every call at the time limit it has in gitea-owner-op.sh
@@ -86,8 +108,8 @@ def paths_join(policy):
     variants = [p for p in paths if p not in NEW_PATHS and plain(p) in {plain(new) for new in NEW_PATHS}]
     need(not variants, f"the list of {PATHS_OF} holds {json.dumps(variants)}, another spelling: decide that file by hand")
     there = [new for new in NEW_PATHS if new in paths]
-    need(there != NEW_PATHS, f"{' and '.join(there)} are in the list of {PATHS_OF} already: there is nothing to change")
-    need(not there, f"{' and '.join(there)} is in the list of {PATHS_OF} already, and not the rest: decide that file by hand")
+    need(there != NEW_PATHS, f"all {len(NEW_PATHS)} paths are in the list of {PATHS_OF} already: there is nothing to change")
+    need(not there, f"the list of {PATHS_OF} has {', '.join(there)} already, and not the rest: decide that file by hand")
     paths.extend(NEW_PATHS)
 
 
@@ -115,7 +137,7 @@ def changed(raw):
     was, now = dict(old[LISTS]), dict(new[LISTS])
     wanted, got = [*was.pop(PATHS_OF), *NEW_PATHS], now.pop(PATHS_OF, None)
     need(now == was, "the change would also touch the list of another repository")
-    need(got == wanted, f"the list of {PATHS_OF} would not be the former one with {' and '.join(NEW_PATHS)} at its end")
+    need(got == wanted, f"the list of {PATHS_OF} would not be the former one with the {len(NEW_PATHS)} new paths at its end")
     return (json.dumps(new, indent=2) + "\n").encode()  # the layout the reviewer's own command writes
 
 

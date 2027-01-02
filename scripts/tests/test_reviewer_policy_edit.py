@@ -24,8 +24,32 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 TOOL = os.path.join(REPO, "scripts", "reviewer-policy-edit.py")
 ROLE = os.path.join(REPO, "ansible", "roles", "pr_reviewer", "defaults", "main.yml")
 FIVE = ["ailab", "llm-router", "dsh-team-conductor", "cloudlab", "platform"]
-NEW = [".gitea/workflows/s2s-phase4.yaml", ".gitea/workflows/edge-runtime.yaml",
-       ".gitea/workflows/workbricks-c1-provision.yaml"]
+NEW = [  # the first is a directory, the last a file
+    "kubernetes/components/relay-vm-sites/",
+    "kubernetes/components/relay-fleet-policy/",
+    "kubernetes/apps/relay-agent-runtime/",
+    "scripts/relay-image-sign-driver.py",
+    "kubernetes/apps/infrastructure/monitoring/relay-agent-policy-signer-rules.yaml",
+    ".gitea/workflows/relay-agent-relay-release.yaml",
+    "scripts/relay-agent-chart-contract.json",
+    "scripts/relay_agent_chart_contract.py",
+    "scripts/relay_agent_fleet_policy.py",
+    "scripts/relay_agent_policy_request.py",
+    "scripts/relay_agent_policy_signer.py",
+    "scripts/relay_agent_relay_release.py",
+    "scripts/relay_agent_runtime.py",
+    "scripts/relay_trial_bot.sh",
+    "scripts/tests/fixtures/relay-vm-probe-request.json",
+    "scripts/tests/test-relay-vm-sites-render.sh",
+    "scripts/tests/test_relay_agent_chart_contract.py",
+    "scripts/tests/test_relay_agent_fleet_policy.py",
+    "scripts/tests/test_relay_agent_iac_way_back.py",
+    "scripts/tests/test_relay_agent_recovery.py",
+    "scripts/tests/test_relay_agent_policy_request.py",
+    "scripts/tests/test_relay_agent_policy_signer.py",
+    "scripts/tests/test_relay_agent_relay_release.py",
+    "scripts/tests/test_relay_agent_runtime.py",
+]
 LINES = [f'owner_approval_paths_by_repo > cchifor/ailab: "{path}"' for path in NEW]  # as the tool prints them, after its + or -
 # The owner token that FAKE mints (FAKE takes it from here), and the check that no run's output holds it or its start. The
 # output also holds commit and blob ids, random hex that may hold "c0ffee" anywhere inside (CI run 223369: blob
@@ -725,27 +749,33 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         return module
 
     def test_the_paths_that_are_there_stay_where_they_are(self):
-        # Their neighbours are other paths, not other spellings: a file beside them, a longer name, the same with _ for -,
-        # the directories.
-        there = [".gitea/workflows/manifests.yaml", "z/", f"{NEW[0]}.md", NEW[1].replace("-", "_"), "scripts/",
-                 ".gitea/workflows/"]
+        # Their neighbours are other paths, not other spellings: a file below a new directory, a longer name, the same with - for _,
+        # the directory above.
+        there = [f"{NEW[0]}kustomization.yaml", "z/", f"{NEW[-1]}.md", NEW[-1].replace("_", "-"), "scripts/tests/", ".gitea/workflows/"]
         self.start_from(compact(paths(there)))
         out = self.run_tool("write", "--execute")
         self.assertEqual(json.loads(self.live()), paths([*there, *NEW]))
         self.assertEqual(re.findall(r"^[-+] .*", out, re.M), [f"+ {line}" for line in LINES], out)
 
     def test_it_refuses_a_file_in_which_the_change_is_not_the_one_that_was_decided(self):
-        # The first: the file's own name with a capital letter, whatever the paths of the decision are.
-        spellings = [other for path in NEW for other in (
-            re.sub(r"[^/]+$", lambda name: name.group(0).capitalize(), path), path.upper(),
-            f"/{path}", f"./{path}", f"{path}/", f" {path}", path.replace("/", "//", 1), path.replace("/", "/./", 1))]
+        # A file with a part of the change is not the one of the decision either. And another spelling is neither taken as there nor
+        # added beside: a person decides that file.
+        partly = [(f"has {path} already, and not the rest", compact(paths([path, "z/"]))) for path in NEW]
+        spellings = {path: [other for other in (
+            path.replace("relay", "Relay", 1), path.upper(), f"/{path}", f"./{path}", f"{path}/", f" {path}", path.rstrip("/"),
+            path.replace("/", "//", 1), path.replace("/", "/./", 1)) if other != path] for path in NEW}
+        spelled = {path: [(f"holds {json.dumps([other])}, another spelling", compact(paths([".gitea/workflows/", other]))) for other in others]
+                   for path, others in spellings.items()}
+        # Every path through the function alone. Further down, a directory and a file go through the whole tool.
+        tool = self.module()
+        for why, raw in [*partly, *(case for cases in spelled.values() for case in cases)]:
+            with self.subTest(raw), self.assertRaisesRegex(tool.Refused, re.escape(why)):
+                tool.changed(raw)
         for why, raw in (
                 ("already: there is nothing to change", compact(paths([".gitea/workflows/", *NEW]))),
-                # One without the other is not the file of the decision either.
-                *((f"{path} is in the list of cchifor/ailab already, and not the rest", compact(paths([path, "z/"]))) for path in NEW),
-                # Another spelling is neither taken as there nor added beside: a person decides that file.
-                *((f"holds {json.dumps([other])}, another spelling", compact(paths([".gitea/workflows/", other]))) for other in spellings),
-                ("another spelling", compact(paths([*NEW, spellings[0]]))),
+                partly[0], partly[-1], *spelled[NEW[0]], *spelled[NEW[-1]],
+                (f"has {', '.join(NEW[1:])} already, and not the rest", compact(paths(NEW[1:]))),
+                ("another spelling", compact(paths([*NEW, spellings[NEW[0]][0]]))),
                 ("the entry of cchifor/ailab is not a list of paths", compact(paths(NEW[0]))),
                 ("the entry of cchifor/ailab is not a list of paths", compact(paths([".gitea/workflows/", 7]))),
                 ("does not name repositories", compact(policy(owner_approval_paths_by_repo=["cchifor/ailab"]))),
@@ -774,15 +804,15 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         tool = self.module()
         decided = tool.paths_join
         elsewhere = "also touch the list of another repository"
-        here = f"not be the former one with {re.escape(' and '.join(NEW))} at its end"
+        here = f"not be the former one with the {len(NEW)} new paths at its end"
         for what, why, more in (
                 ("an entry more in another list", elsewhere, lambda lists: lists["cchifor/other"].append("x")),
                 ("another list more", elsewhere, lambda lists: lists.update({"cchifor/new": None})),
                 ("another list less", elsewhere, lambda lists: lists.pop("cchifor/other")),
                 ("an entry less", here, lambda lists: lists["cchifor/ailab"].remove(".gitea/workflows/")),
-                ("three entries more", here, lambda lists: lists["cchifor/ailab"].append("x")),
-                ("one entry more", here, lambda lists: lists["cchifor/ailab"].remove(NEW[1])),
-                ("no entry more", here, lambda lists: lists.update({"cchifor/ailab": [".gitea/workflows/"]})),
+                ("one entry too many", here, lambda lists: lists["cchifor/ailab"].append("x")),
+                ("one of the new entries not", here, lambda lists: lists["cchifor/ailab"].remove(NEW[1])),
+                ("none of the new entries", here, lambda lists: lists.update({"cchifor/ailab": [".gitea/workflows/"]})),
                 ("another order", here, lambda lists: lists["cchifor/ailab"].reverse()),
                 ("the list is gone", here, lambda lists: lists.pop("cchifor/ailab"))):
             with self.subTest(what):
@@ -801,13 +831,14 @@ class ReviewerPolicyEditTest(unittest.TestCase):
 
     def test_the_paths_are_entries_of_the_roles_list(self):
         # The role's list is the reviewed one: the entries stand there in the same spelling, wherever in the list they are. And each
-        # is a file of this checkout, so this test is red too when one of the scripts goes or gets another name.
+        # is a file of this checkout, or a directory when it ends in /, so this test is red too when one goes or gets another name.
         with open(ROLE, encoding="utf-8") as f:
             role = yaml.safe_load(f)["pr_reviewer_owner_approval_paths_by_repo"]
         tool = self.module()
         self.assertEqual((tool.PATHS_OF, tool.NEW_PATHS), ("cchifor/ailab", NEW))
         self.assertEqual([path for path in NEW if path not in role["cchifor/ailab"]], [], "not in the role's list")
-        self.assertEqual([path for path in NEW if not os.path.isfile(os.path.join(REPO, path))], [], "not a file of this checkout")
+        self.assertEqual([path for path in NEW if not (os.path.isdir if path.endswith("/") else os.path.isfile)(os.path.join(REPO, path))],
+                         [], "not in this checkout")
 
     def test_the_difference_shows_nested_values_removals_and_empty_containers(self):
         # The printer as a change needs it that removes, empties or nests (the dsh change did all three).

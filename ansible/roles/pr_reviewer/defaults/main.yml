@@ -538,6 +538,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - docs/keys/relay-image-signing.pub
     - docs/keys/relay-image-signing-standby.pub
     - scripts/relay-image-sign.py
+    - scripts/relay-image-sign-driver.py
     - kubernetes/apps/relay-researcher/agent/hub-ca/mozilla-ca-bundle.crt
     - inventory/
     - ansible/ansible.cfg
@@ -685,6 +686,8 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/relay_agent_sitting.py
     - scripts/relay_agent_source.py
     - scripts/relay_agent_trial_check.py
+    - scripts/relay_trial_bot.sh
+    - scripts/tests/fixtures/relay-vm-probe-request.json
     - scripts/tests/relay-agent-host-run/
     - scripts/tests/relay_agent_forge_key.py
     - scripts/tests/relay_agent_path_of_merges.py
