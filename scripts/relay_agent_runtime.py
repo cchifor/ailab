@@ -5,7 +5,8 @@ VM-per-agent provider (relay issue 1051). docs/runbooks/relay-agent-runtime.md. 
 no cluster, no Proxmox, no hub, no network, no credential.
 
     python scripts/relay_agent_runtime.py check      what CI and the offline check run: nothing is stale, and no switch is on
-                                                     before what it needs
+                                                     before what it needs. With --against-main, for a pull request, also what
+                                                     only main can say: `problems_against_main`
     python scripts/relay_agent_runtime.py render     write the generated files (CI does, and prints what was stale as a patch)
     python scripts/relay_agent_runtime.py files      the paths that `render` writes; the workflow takes no other
     python scripts/relay_agent_runtime.py show       each value and where it comes from; what is still unset
@@ -106,10 +107,11 @@ ALERT = f"{SITES}/alert.yaml"
 CHART = "scripts/relay-agent-chart-contract.json"  # scripts/relay_agent_chart_contract.py writes it, from a Relay checkout
 APPROVED = f"{pairing.COMPONENT}/approved-input.json"
 RENDERED = (SITE_FILE, GENERATED, ALERT, POLICY_PATCH, APPROVED)
+GUARDS_UNIT = "kubernetes/apps/clusters/ai/relay-agent-guards.yaml"  # brings guards.AGENT_GUARDS
 # The files a value is read from: the workflow that renders starts on each (test_relay_agent_ci_workflows.py).
 SOURCES = (RELEASE, RELEASE_PART, GUEST_RELEASE, HUB_RELEASE, CLUSTER, AILAB_CA, site_values.RELAY_SITE, REQUEST, f"{POLICY}/policy.json", f"{POLICY}/policy-public-key.pub",
            f"{SITES}/deployment.yaml", f"{RUNTIME}/namespace.yaml", site_values.INPUTS, host_facts.FILE, guest_units.INPUTS, pairing.HUB, pairing.HUB_OVERLAY,
-           pairing.APPROVALS, CHART, guest_units.PAIR, guest_units.SIGNER, f"{RUNTIME}/kustomization.yaml")
+           pairing.APPROVALS, CHART, guest_units.PAIR, guest_units.SIGNER, GUARDS_UNIT, f"{RUNTIME}/kustomization.yaml")
 AGENT_OVERLAY = SOURCES[-1]  # the line of run 2
 UNIT = "kubernetes/apps/clusters/ai/relay-agent-runtime.yaml"
 APPLIER_UNIT = "kubernetes/apps/clusters/ai/relay-agent-iac.yaml"
@@ -631,11 +633,12 @@ def agent_pod():
     return {part: guards.AGENT[part] for part in ("container", "args", "mounts", "volumes")}
 
 
-def approved_input(root, whole, attempt):
+def approved_input(root, whole, attempt, have=None):
     """{site: {publicKey, attempt, values, pod}} for each entry of approvals.json. A row stays as long as its entry has the same
     key, whatever the input says since: it is the record of what was approved. A new entry gets the values of now, so it has to be of the
-    site of now: the installer may have made it from an older input, and the ConfigMap it comes from can be written."""
-    have = json_of(root, APPROVED)
+    site of now: the installer may have made it from an older input, and the ConfigMap it comes from can be written. HAVE is the record to
+    start from, when it is not this tree's: main's says which entries are new to main."""
+    have = json_of(root, APPROVED) if have is None else have
     for row in have.values():
         if not isinstance(row, dict) or set(row) != {"publicKey", "attempt", "values", "pod"} or type(row["attempt"]) is not int:
             raise Problem(f"{APPROVED} is not of its form")
@@ -925,6 +928,39 @@ def problems_of_the_pod(root):
             if (other := [part for part, value in agent_pod().items() if row["pod"].get(part) != value])]
 
 
+def problems_against_main(root):
+    """What only main can say of a change, asked before its merge (relay-agent-site-render.yaml): what was approved, and which policy was merged
+    for its signature. A tree alone takes a row that was typed, that `render` made anew, or that an approval of this same change got before the site
+    changed once more, and any policy with a good signature. A file that the change does not touch is asked nothing: main may have a newer one."""
+    git, main, signed, found = site_values.Git(root), "refs/remotes/origin/main", f"{POLICY}/policy.json", []
+    code, began = git._run("merge-base", "--all", "HEAD", main)
+    if code or not began:
+        raise Problem("the commit of origin/main at which this change began cannot be read: what is new in it is not known")
+    new = {rel for commit in began.split() for rel in git.differ(commit, [APPROVED, signed])}
+
+    def of_main(rel):
+        return json.loads(git.text(main, rel) or "{}")
+
+    rows = json_of(root, APPROVED) if APPROVED in new else {}
+    if rows:  # without one main's are not read: `off` takes away a broken one too
+        have, (values, _, whole) = of_main(APPROVED), documents(root)
+        now = approved_input(root, whole, {name: value for name, value, _ in values}["attempt"], have)
+        known = {row["publicKey"]: (name, row) for name, row in have.items()}
+        for name, row in rows.items():
+            if known.get(row["publicKey"], (name, now.get(name))) != (name, row):
+                found.append(f"{APPROVED}: the row of {name} " + (
+                    "has the key that main approves, and is not main's row. It says what was approved, and stays until that key or the approval "
+                    "goes. For other values the site is paired anew" if row["publicKey"] in known else
+                    "has a key that main does not approve yet, and is not what the site is now. Another value or number is merged first, and "
+                    "the key that the site then asks with is approved after it") + " (docs/runbooks/relay-agent-runtime.md, \"Pairing anew\")")
+    policy = json_of(root, signed)
+    if signed in new and set(policy) != {PLACEHOLDER} and canonical(policy) != canonical(of_main(signed)) and (
+            canonical(policy["policy"]) != canonical(of_main(REQUEST))):
+        found.append(f"{signed} is neither main's nor the signature of the request that main has. {REQUEST} is merged first, and its signature "
+                     "comes in the next change. Going back is a newer request with the older content")
+    return found
+
+
 def pair_anew(root):
     """Raise `agent_site.attempt` when what the hub keeps of an approved site changed. -> whether it was."""
     if not problems_of_the_approval(root):
@@ -948,12 +984,14 @@ def exceptions(root):
 
 
 def rules_that_refuse_nothing(root):
-    """Those of the three rules over the VM agent that are not there once, with one binding and `Deny`. A binding without its rule does nothing."""
+    """Those of the three rules over the VM agent that are not there once, with one binding and `Deny`. A binding without its rule does nothing, and
+    one that says more than these two members (`matchResources`) may leave something out."""
     docs = [doc for doc in yaml.safe_load_all(text_of(root, guards.AGENT_GUARDS)) if doc]
     rules = [doc["metadata"]["name"] for doc in docs if doc["kind"] == "ValidatingAdmissionPolicy"]
     bound = [doc["spec"] for doc in docs if doc["kind"] == "ValidatingAdmissionPolicyBinding"]
     return [name for name in (f"relay-agent-guard-{of}" for of in ("agent", "hub", "installer"))
-            if rules.count(name) != 1 or ["Deny" in spec["validationActions"] for spec in bound if spec["policyName"] == name] != [True]]
+            if rules.count(name) != 1 or ["Deny" in spec["validationActions"] and set(spec) == {"policyName", "validationActions"}
+                                          for spec in bound if spec["policyName"] == name] != [True]]
 
 
 def problems_of_the_switches(root, rows):
@@ -986,6 +1024,7 @@ def problems_of_the_switches(root, rows):
     need("hub", v["release_part"] is None or not wrong, f"the worker runtime manifest of {RELEASE_PART} {' and '.join(wrong)}: Relay "
          "makes no fleet policy from it, so the first run would end before switch 4, and another manifest after the "
          "approval is another pairing. The one it takes is what the installer of the VM agent's own release prints")
+    # That this file is from the hub's own release is asked by `relay_agent_chart_contract.py check`, once this switch is on.
     known = json_of(root, CHART)["local_model"] or {}
     since = known.get("since") if known.get("statement_sha256") == hashlib.sha256(STATEMENT.encode()).hexdigest() else None
     # The installer is the older of the two, if they differ.
@@ -995,9 +1034,10 @@ def problems_of_the_switches(root, rows):
         "with that statement") + ", and an older hub or installer refuses the whole site file")
     need("agent", on["hub"], "the hub's VM sites are off. Going back, the agent is suspended before the hub's side")
     need("agent", is_on(root, APPLIER_UNIT), f"{APPLIER_UNIT} is suspended: its Job makes the login that reads the Proxmox token")
+    need("agent", is_on(root, GUARDS_UNIT), f"{GUARDS_UNIT} is suspended: it brings the rules over what the agent and its installer write")
     idle = rules_that_refuse_nothing(root) if on["agent"] else []
     need("agent", not idle, f"these rules of {guards.AGENT_GUARDS} refuse nothing: {', '.join(idle)}. Each is there once, with one binding and "
-         "`Deny`, before the agent is")
+         "`Deny` for all that it names, before the agent is")
     hosts = yaml.safe_load(text_of(root, site_values.VNETS))["hosts"]
     dark = sorted(node for node in (v["half"] or {"proxmox": {"scope": {"nodes": {}}}})["proxmox"]["scope"]["nodes"]
                   if not hosts[node]["apply"])
@@ -1102,13 +1142,13 @@ def off(root):
 
 # ---- the commands -----------------------------------------------------------------------------------------------
 
-def check(root):
+def check(root, against_main=False):
     """-> (problems, the line that says what is off or unset)."""
     want, rows = rendered(root)
     found = [f"{rel} is stale: run `python scripts/relay_agent_runtime.py render`" for rel, text in want.items()
              if text_of(root, rel) != text]
     found += [*problems_of_the_release(root), *problems_of_the_switches(root, rows), *problems_of_the_approval(root), *problems_of_the_pod(root),
-              *problems_of_the_policy(root)]
+              *problems_of_the_policy(root), *(problems_against_main(root) if against_main else ())]
     on = [name for name, value in switches(root).items() if value]
     missing = unset(rows)
     asked = {name: value for name, value, _ in rows}["attempt"]
@@ -1122,8 +1162,9 @@ def check(root):
 def main(argv=None, root=ROOT):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("check", "render", "show", "example", "off"):
+    for name in ("render", "show", "example", "off"):
         sub.add_parser(name)
+    sub.add_parser("check").add_argument("--against-main", action="store_true")
     sub.add_parser("on").add_argument("--policy-key", type=pathlib.Path, metavar="FILE")
     one = sub.add_parser("guest")
     one.add_argument("--artifact")
@@ -1135,7 +1176,7 @@ def main(argv=None, root=ROOT):
         return 0
     try:
         if args.command == "check":
-            found, said = check(root)
+            found, said = check(root, args.against_main)
             for line in found:
                 print(f"relay_agent_runtime: {line}", file=sys.stderr)
             if not found:
