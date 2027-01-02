@@ -53,6 +53,7 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import relay_agent_forge as forge_api  # noqa: E402
+import relay_agent_guest_units as guest_units  # noqa: E402
 import relay_agent_pairing_collector as collector  # noqa: E402
 import relay_agent_report as report_api  # noqa: E402
 
@@ -226,8 +227,7 @@ def as_built(root, run=subprocess.run):
     in them, whatever its place in the list, and what the kustomization above the overlay does to them."""
     try:
         (image,) = re.findall(r'^KUSTOMIZE_IMAGE="(\S+@sha256:[0-9a-f]{64})"$', (root / KUSTOMIZE).read_text(encoding="utf-8"), re.M)
-        done = run([*contained(), "--volume", f"{root}:/repo:ro", "--workdir", "/repo", image, "build", HUB_BUILT],
-                   capture_output=True, text=True, timeout=600, check=False)
+        done = guest_units.contained([*contained(), "--volume", f"{root}:/repo:ro", "--workdir", "/repo", image, "build", HUB_BUILT], 600, run)
         objects = [d for d in yaml.safe_load_all(done.stdout or "") if d]
     except (OSError, ValueError, subprocess.TimeoutExpired, yaml.YAMLError) as error:
         raise Problem(f"{HUB_BUILT} was not built: {type(error).__name__}") from None
@@ -284,7 +284,7 @@ def run_program(root, directory, *args, run=subprocess.run):
     image, issuer = hub(root)
     command = [*contained(), "--volume", f"{directory}:/work", "--workdir", "/app", image, "node", PROGRAM, *args, issuer]
     try:
-        done = run(command, capture_output=True, text=True, timeout=600, check=False)
+        done = guest_units.contained(command, 600, run)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise Problem(f"the hub's program did not run: {type(error).__name__}") from None
     lines = [line for line in (done.stdout or "").splitlines() if line.startswith("{")]
@@ -350,27 +350,37 @@ def propose_into(tree, request, by, run=subprocess.run):
     if wanted not in after or [row for row in after if row != wanted] != kept:
         raise Problem("the hub's program changed something else than the site's entry")
     path.write_bytes(raw)
-    left = problems(tree) + record(tree)
+    left, late = record(tree)
+    left = problems(tree) + left
     if left:
         raise Problem("; ".join(left))
-    return [row for row in before if row not in kept]
+    return [row for row in before if row not in kept], late
 
 
 def record(tree):
-    """Write what the site is when it is approved. -> what is wrong with the tree then."""
+    """Write what the site is when it is approved. -> (what is wrong with the tree then, what the merge still waits for). A site that is
+    paired anew on purpose has a policy for its key before. The new key is in this proposal and nowhere else, so a policy for it cannot be
+    there earlier: it is the other half of the same merge, and `check` is red until it has come. Any other key that does not fit is refused."""
     import relay_agent_runtime as runtime  # it reads this module
     try:
+        before = runtime.json_of(tree, runtime.APPROVED)
         strange = sorted(set(runtime.render(tree)) - {runtime.APPROVED})
-        return [f"main has a stale file: {rel}" for rel in strange] or runtime.check(tree)[0]
+        late = runtime.request_of_another_site(tree)
+        if late and not runtime.paired_anew(tree, before):
+            late = []
+        return [f"main has a stale file: {rel}" for rel in strange] or [line for line in runtime.check(tree)[0] if line not in late], late
     except runtime.PROBLEMS as error:
-        return [str(error)]
+        return [str(error)], []
 
 
-def body_of(request, by, replaced, unlimited=None):
+def body_of(request, by, replaced, unlimited=None, late=()):
     lines = [f"**Merging this approves the VM site `{request['name']}`: the hub then admits the holder of the key below, in the "
-             "name of the approver. Closing it, or leaving it open, approves nothing.**", "",
-             "Compare each value with the reviewed site input. The installer made the key in the cluster and published this "
-             "entry; nobody copied it.", "", "| Member | Value |", "|---|---|"]
+             "name of the approver. Closing it, or leaving it open, approves nothing.**", ""]
+    if late:
+        lines += [f"**This is half of a merge: `check` refuses it as it is.** {'; '.join(late)}. Start a branch of your own from this one, put "
+                  "the policy for that installation there, and merge that pull request: it approves the site and its policy together. The automation then closes this one (docs/runbooks/relay-agent-runtime.md, \"Pairing anew\").", ""]
+    lines += ["Compare each value with the reviewed site input. The installer made the key in the cluster and published this "
+              "entry; nobody copied it.", "", "| Member | Value |", "|---|---|"]
     lines += [f"| `{member}` | `{value}` |" for member, value in {**request, "approvedBy": by}.items()]
     if unlimited:
         lines += ["", f"**The agents of this site have NO TOKEN LIMIT.** Their one model is `{unlimited['model']}`, and the site file says that "
@@ -417,9 +427,9 @@ def review(root, forge, where=None, now=None, run=subprocess.run, push=None):
         tree = pathlib.Path(tmp) / "tree"
         forge_api.git(root, "worktree", "add", "--quiet", "--detach", str(tree), "HEAD")
         try:
-            replaced = propose_into(tree, request, by, run)
+            replaced, late = propose_into(tree, request, by, run)
             unlimited = json.loads((root / SITE_FILE).read_bytes()).get("release", {}).get("localModel")
-            result = forge_api.propose(forge, tree, BRANCH, f"approve(site): {request['name']}", body_of(request, by, replaced, unlimited),
+            result = forge_api.propose(forge, tree, BRANCH, f"approve(site): {request['name']}", body_of(request, by, replaced, unlimited, late),
                                        [APPROVALS, f"{COMPONENT}/approved-input.json"], push, (HOLD,))
         finally:
             forge_api.git(root, "worktree", "remove", "--force", str(tree))

@@ -325,7 +325,7 @@ class Clone(unittest.TestCase):
         self.by = f"{pairing.hub(self.root)[1]}|{pairing.STAND_IN}"
         self.turn_on()
         self.commit()
-        self.fake, self.ran, self.left = FakeForge(), [], []
+        self.fake, self.ran, self.left, self.late = FakeForge(), [], [], []
 
     def git(self, *args, at=None):
         return subprocess.run(["git", "-C", str(at or self.root), *args], check=True, capture_output=True, text=True).stdout.strip()
@@ -409,7 +409,7 @@ class Clone(unittest.TestCase):
         # What the record says is scripts/relay_agent_runtime.py's (test_relay_agent_runtime.py); that it goes along is this one's.
         def record(tree):
             (tree / RECORD).write_text('{"recorded": true}\n', encoding="utf-8", newline="\n")
-            return self.left
+            return self.left, self.late
         with mock.patch.object(pairing, "record", record), \
                 mock.patch.object(report_api, "fetch_json", side_effect=[given] if isinstance(given, dict) else given), \
                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
@@ -505,6 +505,24 @@ class Review(Clone):
         code, said = self.review(report(ENTRY))
         self.assertEqual((code, self.fake.open_branches()), (1, []))
         self.assertIn("one too many", said)
+
+    def test_a_key_whose_policy_is_still_missing_is_proposed_as_half_a_merge(self):
+        """The policy names what follows from the key, and the key is in this proposal alone. So whoever makes the policy starts from it, and the
+        proposal goes away once both are merged."""
+        self.review(report(ENTRY))
+        (pull,) = self.fake.pulls.values()
+        self.assertNotIn("half of a merge", pull["body"])
+        self.late = ["policy-request.json is not for the site"]
+        code, said = self.review(report(ENTRY))
+        self.assertEqual((code, self.fake.open_branches(), len(self.fake.pulls)), (0, [pairing.BRANCH], 1), said)
+        self.assertIn("**This is half of a merge: `check` refuses it as it is.** policy-request.json is not for the site. Start a branch of your own "
+                      "from this one, ", pull["body"])
+        self.git("fetch", "-q", "origin", pairing.BRANCH)
+        self.git("merge", "-q", "FETCH_HEAD")
+        (self.root / "policy-request.json").write_text("{}\n", encoding="utf-8")
+        self.commit()
+        self.assertIn("in the file already", self.review(report(ENTRY))[1])
+        self.assertEqual(self.fake.open_branches(), [])
 
     def test_off_means_that_nothing_is_read(self):
         self.edit(pairing.SWITCH, ("  suspend: false\n", "  suspend: true\n"))
@@ -610,6 +628,18 @@ class Check(Clone):
         for subject in (*taken, "".join(taken)):
             row, = json.loads(template.replace(pairing.STAND_IN, subject))["approvals"]
             self.assertEqual(row["approvedBy"].rpartition("|")[2], subject)
+
+    def test_the_hubs_program_does_not_outlive_its_time(self):
+        ran = []
+
+        def run(command, **more):
+            ran.append((command, more["timeout"]))
+            if command[1] == "run":
+                raise subprocess.TimeoutExpired(command, more["timeout"])
+        with self.assertRaisesRegex(pairing.Problem, "did not run: TimeoutExpired"):
+            pairing.run_program(self.root, self.root, "check", "/work/approvals.json", run=run)
+        (started, limit), (removed, _) = ran
+        self.assertEqual((limit, removed), (600, ["docker", "rm", "--force", started[started.index("--name") + 1]]))
 
     def test_the_hubs_own_reader_is_asked_when_it_is_on(self):
         self.assertEqual((self.check()[0], self.ran), (0, []), "offline without the option")

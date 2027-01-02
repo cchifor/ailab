@@ -17,6 +17,11 @@
     python scripts/relay-operator.py read-report BUS THREAD [--message ID] --out NEW_FILE
                                      # one agent's answer with its report into NEW_FILE, as one JSON object. It opens
                                      # message text on that bus for two reads and closes it again (relay-admin-call.py)
+    python scripts/relay-operator.py send-task AGENT_ID --name NAME --brief-file FILE --scope TEXT --minutes N
+                                     --operation-id ID [--answer-to MESSAGE_ID] --record FILE [--ask-relay]
+                                     # one task to the only agent of the VM site that the owner approved. The same command
+                                     # again sends nothing twice: it gives the first receipt, or says what to do when it is
+                                     # not known whether the task was sent. Exit codes: see send_task
 
 `call` OPs are relay-admin-call.py's allowlist (me, list-installations, get-installation ID, list-fleets, fleet-options,
 fleet-readiness ID, enrollment-token ID [--ttl S], list-agent-keys [--match TEXT],
@@ -57,6 +62,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 CTX = ["kubectl", "--context", "admin@ai"]
@@ -268,17 +274,37 @@ class _SafeStream:
         return getattr(self.inner, name)
 
 
-def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=False) -> int:
+def _let_go(stream) -> None:
+    """Sends what STREAM still has. One that takes nothing goes to the null device, or Python's own flush at the end makes the
+    exit code 120."""
+    try:
+        stream.flush()
+    except (OSError, ValueError):
+        with contextlib.suppress(OSError, ValueError):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+
+
+def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=False, ready=None, behind=None, on_standing=None,
+         on_login=None) -> int:
     """One allowlisted call. Its stdout goes to `sink` (a binary stream) when given, else to stdout. `pending` (a
     batch's held-signal check) is asked once this call's own handlers are in place: a signal held before that
     point stops the call before the Lease, the grant or the admin call (rc 130). A signal deferred during the
     cleanup does not change the call's rc (the work finished); `on_deferred(n)` tells a batch, which then stops.
     `report` is for `read_report` alone: relay-admin-call.py reads no message text without the variable that it sets in
-    the container. What a person typed stands behind the image, as arguments of that program, and sets none."""
+    the container. What a person typed stands behind the image, as arguments of that program, and sets none. The last four are
+    for `send_task` alone. `ready` is asked once the Lease is taken and before anything is granted: whatever it raises ends the
+    call there. `behind` is asked once, at the moment the container starts, for what follows the password on its stdin.
+    `on_standing()` tells it that this call did not revoke, because its Lease was not confirmed: the rc is 7 then, as it is
+    for a Lease that was not free at the start and for one whose release failed. One that could not be asked for is a 2.
+    `on_login()` tells it that the account's login at Keycloak was not ended, which is a 5 only when nothing else failed.
+    The rc 3 comes before every other: the membership is not confirmed gone. That is also so when the end of the grant is not
+    known, whatever the revoke after it finds: the membership may still come.
+    The rc is 120 when the operation did what it was asked for, the membership is gone, and stdout did not take its output: that
+    can be the only copy, as with enrollment-token. 120 is what Python itself ends with when its last flush fails."""
     ros, o = ops()
     holder = "call-" + secrets.token_hex(6)
     container = "relay-admin-" + holder
-    state = {"cleanup": False, "deferred": 0}
+    state = {"cleanup": False, "deferred": 0, "standing": False, "lost": False}
 
     def on_signal(*_):  # the same lifecycle as `session`: interrupt the work, never the cleanup
         if state["cleanup"]:
@@ -286,11 +312,26 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
             return
         raise _Interrupted()
 
+    def handed_on(out: bytes | None, err: bytes | None) -> bool:
+        """What the container said, to where it belongs. False: stdout did not take its output."""
+        sys.stderr.write((err or b"").decode("utf-8", "replace"))
+        if sink is not None:
+            sink.write(out or b"")
+        elif out:
+            try:
+                saved_streams[0].buffer.write(out)
+                saved_streams[0].buffer.flush()
+            except (AttributeError, OSError, ValueError):  # the first one: there is no stdout
+                print("relay-operator: THE OUTPUT OF THIS CALL IS LOST: stdout did not take it. What the call did stays done", file=sys.stderr)
+                return False
+        return True
+
     prev = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
     for s in prev:
         signal.signal(s, on_signal)
     saved_streams = (sys.stdout, sys.stderr)
-    sys.stdout, sys.stderr = _SafeStream(sys.stdout), _SafeStream(sys.stderr)
+    words = _SafeStream(sys.stderr or io.StringIO())  # None when it was closed before the start, and the cleanup says its words all the same
+    sys.stdout, sys.stderr = _SafeStream(sys.stdout), words
     rc = 1
     try:
         if pending is not None and pending():  # from here on a signal reaches on_signal, so nothing slips between
@@ -301,8 +342,13 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
         except (ros.LeaseLost, SystemExit) as e:
             print(f"relay-operator: {e}; refusing (a session or reaper holds the identity)", file=sys.stderr)
             return 7
+        except (OSError, ValueError) as e:  # such as: no kubectl here
+            print(f"relay-operator: refused, nothing was granted or sent: the Lease could not be taken ({type(e).__name__}: {e})", file=sys.stderr)
+            return 2
         subject = uid = None
         try:  # credentials, the grant and the call are all INSIDE the cleanup + Lease-release scope
+            if ready is not None:
+                ready()
             c = creds()
             subject, username, pw, uid = c["subject"], c["username"], c["password"], c["keycloak_user_id"]
             c = None
@@ -310,7 +356,9 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
             orphan = revoke(subject)
             if orphan != REVOKED:
                 raise SystemExit(f"orphan authority not cleared ({orphan})")
+            rc = 3  # until the grant has ended
             grant(subject)
+            rc = 1
             print(f"relay-operator: granted admin ({counts(subject)})", file=sys.stderr)
             try:
                 p = subprocess.run(["docker", "run", "--rm", "-i", "--name", container, "--network", "bridge",
@@ -318,21 +366,21 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
                                     *(["-e", "RELAY_OPERATOR_READ_REPORT=1"] if report else []),
                                     "-v", f"{tool}:/tool:ro", IMAGE, "python3", "-I", "/tool/relay-admin-call.py",
                                     "--username", username, *op_args],
-                                   input=(pw + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   input=(pw + "\n").encode() + (behind() if behind else b""), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    timeout=CALL_DOCKER_TIMEOUT_S)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as e:  # a receipt or a token can be in it already. Python has it as bytes, or None
+                handed_on(e.stdout, e.stderr)
                 raise SystemExit(f"the admin call exceeded {CALL_DOCKER_TIMEOUT_S}s")
             pw = None
-            sys.stderr.write(p.stderr.decode("utf-8", "replace"))
-            if sink is not None:
-                sink.write(p.stdout)
-            else:
-                sys.stdout.buffer.write(p.stdout)
-                sys.stdout.flush()
+            state["lost"] = not handed_on(p.stdout, p.stderr) and p.returncode in (0, 4)  # with these two it did what it was asked for
             rc = p.returncode
         except BaseException as e:  # noqa: BLE001 - grant/count/docker/signal: report it; cleanup's verdict decides
+            state["cleanup"] = True  # first of all: a signal cuts short neither these words nor the cleanup
             print(f"relay-operator: {type(e).__name__}: {e}", file=sys.stderr)
-            rc = 1
+            if rc == 3:
+                print("relay-operator: it is NOT KNOWN whether the grant went through. Its membership may still come, also when 0 memberships are "
+                      "read below: run `relay-operator.py revoke` once the Lease is free", file=sys.stderr)
+            rc = rc or 1
         finally:
             state["cleanup"] = True
             # 1. the admin container: gone before anything else (a timed-out docker client leaves it running)
@@ -346,7 +394,10 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
                 owned = ros.lease_secure(o, holder, CLEANUP_SECURE_S)
                 if owned is True:
                     try:
-                        rc = cleanup(subject, uid, rc)
+                        left = cleanup(subject, uid, 0)  # its own code, which another one could hide
+                        rc = 3 if left == 3 else rc or left
+                        if left == 5 and on_login is not None:
+                            on_login()
                     except BaseException as e:  # noqa: BLE001 - cleanup() never raises by contract; be sure
                         print(f"relay-operator: cleanup raised {type(e).__name__}; REVOKE NOT CONFIRMED",
                               file=sys.stderr)
@@ -356,6 +407,9 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
                           if owned is False else "unknown") + "); not revoking: run `relay-operator.py revoke` "
                           "once the Lease is free (the reaper also clears it)", file=sys.stderr)
                     rc = rc if rc == 3 else 7
+                    state["standing"] = True
+                    if on_standing is not None:
+                        on_standing()
             # 3. the Lease
             try:
                 if ros.lease_release(o, holder) is not True:
@@ -367,15 +421,25 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
                       file=sys.stderr)
                 rc = rc or 7
     finally:
-        for s, h in prev.items():
-            signal.signal(s, h)
-        sys.stdout, sys.stderr = saved_streams
+        try:
+            state["cleanup"] = True  # until the handlers are back a signal is counted, and hides no rc
+            if state["lost"] and rc != 3 and not state["standing"]:  # a membership that may stand comes before it
+                rc = 120
+            streams = [x for x in saved_streams if x is not None]  # after a 0 too: what stdout did not take is a 120 by now
+            for stream in streams:
+                _let_go(stream)
+            if state["deferred"]:
+                print(f"relay-operator: {state['deferred']} signal(s) deferred until cleanup finished", file=words)
+                for stream in streams:  # these words as well
+                    _let_go(stream)
+        finally:
+            for s, h in prev.items():
+                signal.signal(s, h)
+            sys.stdout, sys.stderr = saved_streams
         # read after both handlers are back: a signal deferred at any point of the cleanup or the restore reaches the
         # batch (a later one goes to the restored handler), so it does not go on
-        if state["deferred"]:
-            print(f"relay-operator: {state['deferred']} signal(s) deferred until cleanup finished", file=sys.stderr)
-            if on_deferred is not None:
-                on_deferred(state["deferred"])
+        if state["deferred"] and on_deferred is not None:
+            on_deferred(state["deferred"])
     return rc
 
 
@@ -451,7 +515,8 @@ def load_batch(path: str, sha256: str) -> tuple[str | None, list[dict]]:
 def batch_delete_hosts(list_path: str, sha256: str, out_path: str) -> int:
     """delete-host for each item of a reviewed list, one `call` (grant, one DELETE, read-back, revoke) per item, in
     order. Each item's outcome is appended to OUT (a new file) and synced before the next starts. It stops at the
-    first item without the one expected answer (see `ok` below), returning its rc (or 2), and at a signal: 130.
+    first item without the one expected answer (see `ok` below), returning its rc (or 2), and at a signal: 130,
+    unless that rc is a 3.
     Outside a call (which handles its own) a signal is held until the current record is synced."""
     decision, items = load_batch(list_path, sha256)
     held = {"signals": 0}
@@ -515,7 +580,7 @@ def _batch(decision: str | None, items: list[dict], out_path: str, held: dict) -
                 print(f"relay-operator: batch STOPPED at {n}/{len(items)} ({it['id']}): rc {rc}, deleted "
                       f"{rep.get('deleted')!r}, otherHostsUnchanged {rep.get('otherHostsUnchanged')!r}",
                       file=sys.stderr)
-                if isinstance(failure, (KeyboardInterrupt, _Interrupted)) or held["signals"]:
+                if rc != 3 and (isinstance(failure, (KeyboardInterrupt, _Interrupted)) or held["signals"]):
                     return 130
                 return rc or 2
             if held["signals"]:
@@ -629,6 +694,357 @@ def read_report(bus: str, thread: str, message: str | None, out_path: str) -> in
             os.close(held)
 
 
+# Relay's own limits for a task (v0.31.6: packages/contracts/fleet-messages.ts; server/conversations/attachments.ts).
+BRIEF_BYTES, SCOPE_CHARS, TASK_MINUTES = 65536, 256, 7 * 24 * 60
+# What Relay takes for a credential (v0.31.6: server/agent-sessions/redact-context.ts). It refuses a task that has one and does
+# not say where. Each has what it is, its pattern, and what stays of it before the word `[redacted]`.
+CREDENTIALS = (
+    ("a key of Relay", r"(?a:\b)(?:rwm1\.|rmt_)[a-f0-9-]{36}\.[a-f0-9-]{36}\.[A-Za-z0-9_-]+", ""),
+    ("a key of Relay", r"(?a:\b)(?:ra[kp]|rvl)_[A-Za-z0-9_.-]{20,}", ""),
+    ("a key", r"(?a:\b)(?:lrk_|sk-|sk_)[A-Za-z0-9_-]+", ""),
+    ("a private key", r"-----BEGIN [^-]*PRIVATE KEY-----", ""),
+    ("a login", r"(?i)(?a:\b)Bearer\s+[^\s\"']+", "Bearer "),
+    ("a name with its value", r"(?i)(?a:\b)((?:api[_-]?key|token|password|secret)\s*[:=]\s*)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s,;]+)", r"\1"),
+)
+SITES = "kubernetes/components/relay-vm-site-approvals/approvals.json"
+
+
+def installation_of(public_key: str) -> str:
+    """The id that Relay gives a site, from its public key alone (packages/infrastructure-protocol/cluster-pairing.ts,
+    `clusterInstallationId`)."""
+    return str(uuid.UUID(bytes=hashlib.sha256(b"relay.cluster/v1/installation-id\0" + public_key.encode("ascii")).digest()[:16], version=4))
+
+
+def approved_site() -> dict:
+    """The one VM site that the owner approved: what main has now, and not what lies in this checkout. An entry of that file is
+    the owner's approval (docs/runbooks/relay-agent-automation.md)."""
+    main = "refs/remotes/gitea/main"
+    if b"gitea" not in run(["git", "-C", str(REPO), "remote"]).split():
+        raise ValueError("this clone has no remote named gitea, the name of the forge for these tools; a clone made from the forge calls it "
+                         "origin. Once: git remote add gitea, with the address that `git remote get-url origin` prints")
+    run(["git", "-C", str(REPO), "fetch", "-q", "gitea", f"+refs/heads/main:{main}"])
+    doc = json.loads(run(["git", "-C", str(REPO), "show", f"{main}:{SITES}"]))
+    rows = doc.get("approvals") if isinstance(doc, dict) else None
+    row = rows[0] if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else {}
+    name, key = row.get("name"), row.get("publicKey")
+    if not (isinstance(name, str) and name and isinstance(key, str) and re.fullmatch("[A-Za-z0-9_-]{43}", key)):
+        raise ValueError(f"{SITES} on main does not have exactly one approved site")
+    return {"id": installation_of(key), "name": name}
+
+
+def credentials_in(text: str) -> list[str]:
+    """Where Relay would take something for a credential: the line and what it is, never the words."""
+    return [f"line {text.count(chr(10), 0, m.start()) + 1}: {what}" for what, pattern, stays in CREDENTIALS
+            for m in re.finditer(pattern, text) if m.expand(stays + "[redacted]") != m[0]]
+
+
+def _task(a) -> tuple[dict, dict]:
+    """(what the record has of this task, its texts), or ValueError. Everything that Relay would refuse is found here, before
+    anything is granted or opened."""
+    raw = Path(a.brief_file).read_bytes()
+    try:
+        brief = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"the file is no UTF-8 at byte {e.start}") from None
+    sha = hashlib.sha256(raw).hexdigest()
+    message = f"{a.scope}\n\nThe task is the attached brief: {len(raw)} bytes, sha256 {sha}."
+    wrong = [f"{option} must be a lowercase UUID" for option, v in (
+        ("AGENT_ID", a.agent), ("--operation-id", a.operation_id), ("--answer-to", a.answer_to))
+        if v is not None and not re.fullmatch(UUID, v)]
+    if not brief.strip() or "\0" in brief or len(raw) > BRIEF_BYTES:
+        wrong.append(f"the file must have text without a NUL, and at most {BRIEF_BYTES} bytes: it has {len(raw)}")
+    if not (a.scope.strip() == a.scope != "" and a.scope.isprintable() and len(a.scope.encode("utf-16-le")) <= 2 * SCOPE_CHARS):
+        wrong.append(f"--scope must be one line of 1 to {SCOPE_CHARS} characters, without a space at its ends")
+    if not 1 <= a.minutes <= TASK_MINUTES:
+        wrong.append(f"--minutes must be 1 to {TASK_MINUTES}")
+    # The scope with what follows it in the message: there Relay would change the text, and not say so.
+    wrong += [f"Relay refuses the {where}, {at}" for where, text in (("file", brief), ("scope", message)) for at in credentials_in(text)]
+    if wrong:
+        raise ValueError("; ".join(wrong))
+    return ({"operationId": a.operation_id, "agentId": a.agent, "agentName": a.name, "briefSha256": sha, "briefBytes": len(raw),
+             "scopeSha256": hashlib.sha256(a.scope.encode("utf-8")).hexdigest(), "minutes": a.minutes, "answerTo": a.answer_to},
+            {"brief": brief, "scope": a.scope, "message": message})
+
+
+def _tries(path: str, operation: str) -> list[dict]:
+    """What the record has of this operation id. A record that takes no line any more can still say what is open."""
+    try:
+        lines = Path(path).read_bytes().decode("utf-8", "replace").splitlines()
+    except FileNotFoundError:
+        lines = []
+    tries = []
+    for n, line in enumerate(lines, 1):
+        try:
+            row = json.loads(line)
+        except ValueError:  # such as the rest of a line after a crash. Relay holds the operation id to one task as well
+            print(f"relay-operator: send-task: line {n} of {path} cannot be read, and is left out", file=_SafeStream(sys.stderr))
+            continue
+        if not isinstance(row, dict) or "try" not in row:
+            raise ValueError(f"{path} is not a record of this version: line {n} has no `try`")
+        if row.get("operationId") == operation:
+            tries.append(row)
+    return tries
+
+
+def _receipt(tries: list[dict], task: dict) -> dict | None:
+    """The line of the try that sent this task, if there is one. An operation id stands for one task for good: ValueError when
+    the record has it for another one."""
+    other = sorted({k for row in tries for k in task if row.get(k) != task[k]})
+    if other:
+        raise ValueError(f"this operation id belongs to a task with another {', '.join(other)}, since {tries[0].get('at')}")
+    return next((row for row in tries if row.get("what") == "sent"), None)
+
+
+def _noted(path: str, line: dict) -> None:
+    with open(path, "a+b") as file:
+        if file.seek(0, os.SEEK_END):
+            file.seek(-1, os.SEEK_END)
+        torn = file.read(1) not in (b"", b"\n")  # a crash left a line without its end
+        file.write(b"\n" * torn + json.dumps(line).encode("ascii") + b"\n")
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def _name_kept(path: str) -> None:
+    """Syncs the folder of the file: only that keeps the name of a new one over a loss of power, and without its name the lines in it
+    are lost too. Not on Windows, where a folder cannot be opened for it."""
+    if os.name == "nt":
+        return
+    folder = os.open(os.path.dirname(os.path.realpath(path)), os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+
+
+def _utc(seconds: float | None = None) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))  # None is now
+
+
+def _told(raw: bytes) -> dict:
+    """What relay-admin-call.py said of the task. Anything else than one of its answers says nothing, but that its text is not
+    confirmed closed counts with every outcome."""
+    try:
+        told = json.loads(raw)
+    except ValueError:
+        return {}
+    ids = ("busId", "threadId", "messageId")
+    if not isinstance(told, dict):
+        return {}
+    if told.get("outcome") not in ("sent", "not sent") or (
+            told["outcome"] == "sent" and not all(re.fullmatch(UUID, str(told.get(k))) for k in ids)):
+        return {"notClosed": True} if told.get("notClosed") is True else {}
+    return told
+
+
+def _last(line: dict | None, *said: str) -> None:
+    """The last words: what is said on stderr, and the line on stdout. Either may be closed by now, and the exit code stands all
+    the same."""
+    for stream, words in ((sys.stderr, "".join(f"relay-operator: send-task: {one}\n" for one in said)),
+                          (sys.stdout, "" if line is None else json.dumps(line) + "\n")):
+        with contextlib.suppress(OSError, ValueError):
+            stream.write(words)
+        _let_go(stream)
+
+
+def _null_where_closed() -> None:
+    """For the two commands that have what they make in a file. Started with a closed stdout or stderr, Python has None there: a
+    write to it is an error that would hide the exit code, and `print` takes stdout when stderr is None. Not for `call`, whose
+    stdout can be the only copy of something."""
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is None:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8", errors="backslashreplace"))
+
+
+def _locked(fd: int) -> bool:
+    """Locks the file that is open as FD for this process. False: another one has the lock. The system frees it when its process
+    ends, however that comes."""
+    if os.name == "nt":
+        import msvcrt
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except PermissionError:  # what it says of a byte that is locked
+            return False
+    else:
+        import fcntl
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
+
+
+def _one_name(path: str) -> None:
+    """The lock follows a symbolic link, and not a second name of the same file (a hard link): each would have a lock of its own.
+    Windows counts the names of a file as well. ValueError when there are more than one."""
+    with contextlib.suppress(FileNotFoundError):  # a new record, which gets its one name when its first line is written
+        names = os.stat(path).st_nlink
+        if names > 1:
+            raise ValueError(f"{path} is a file with {names} names (hard links), and a lock for each of them would not keep two calls apart: "
+                             "leave it one name")
+
+
+def _not_known(a, revoked: bool) -> str:
+    """What comes next when it is not known whether the task was sent. A person looks, unless they have asked for --ask-relay. They
+    look after the revoke: a POST that the hub has taken holds the row of its login until the message is stored, and the revoke, which
+    deletes that row, waits for it. So nothing arrives after that. Before it a message still can, beside one with a new id."""
+    if a.ask_relay:
+        return ("NOT KNOWN whether the task was sent. Put right what stands above, if anything does. Then the first command again, unchanged, "
+                f"with the SAME --operation-id {a.operation_id} and --ask-relay. It cannot send the task twice")
+    return ("NOT KNOWN whether the task was sent. " + ("Look" if revoked else "First `relay-operator.py status`: it must say `0 memberships, "
+            "0 sessions`. Then look") + " for it in the agent's conversation in Relay. It is there: it was sent, and nothing more is to do. "
+            "It is not there: the same file again, with a NEW --operation-id")
+
+
+def send_task(a) -> int:
+    """One task from a file to the only agent of the VM site that the owner approved. An operation id whose last try has no known end
+    sends and asks nothing any more: the code is 6, and a person looks in Relay. Only --ask-relay lets the program ask Relay for that
+    try (`_has_it` in relay-admin-call.py), which rests on an order of Relay's checks that is proven for one release at a time
+    (docs/runbooks/relay.md, "Giving an agent a task"). One call at a time for each record: before its first look at the record and
+    until its last words it holds the lock of RECORD.lock, an empty file that stays. Exit codes:
+    0 sent, now or by an earlier try; 2 refused, nothing was sent by this try, and no earlier one is without a known end, or the
+    record was not read, which the words say then; 6 it is not known whether the task was sent, or it was sent and that line
+    is not confirmed in the record; 8 the message text was not confirmed closed; 3, before every other, the membership is not
+    confirmed gone; 4 sent, and what came after the receipt is not confirmed: the end of the tool's session at Relay, which the
+    revoke ends as well. Any other is that of `call`: 5 sent, and the login at Keycloak was not ended; with 7 the Lease was not
+    free at the start and this try sent nothing, or only its release failed. 7 also means that another call has the record, and
+    then there is no line on stdout. With 3, 7 and 8 that line has the outcome. With every code it has `keycloakLogin` when that
+    login was not ended."""
+    fd, before = None, {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        if os.path.exists(a.record) and os.path.exists(a.brief_file) and os.path.samefile(a.record, a.brief_file):
+            raise ValueError("--record is the file of the task itself")
+        fd = os.open(os.path.realpath(a.record) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        if not _locked(fd):
+            _last(None, "another send-task uses this record: nothing is granted and nothing is sent by this one. Once that one has ended: "
+                  f"the same command again, with the SAME --operation-id {a.operation_id}")
+            return 7
+        _one_name(a.record)
+        tries = _tries(a.record, a.operation_id)
+    except (OSError, ValueError) as e:
+        _last(None, f"refused, this try sent nothing: {e}",
+              "the record was not read, so this says nothing of an earlier try: put that right, and keep the operation id")
+        return 2
+    else:
+        return _send_task(a, tries)
+    finally:
+        try:
+            if fd is not None:
+                with contextlib.suppress(OSError):  # the outcome is told by now, and an error here must not replace it
+                    os.close(fd)
+        finally:
+            for s, h in before.items():  # `_send_task` has its own from `call` on
+                signal.signal(s, h)
+
+
+def _send_task(a, tries: list[dict]) -> int:
+    """As one `call`. The record gets a line `begun` before anything is granted, `asked` before the container starts, and the
+    outcome: ids, sums and times, no text. stdout has the last line that is known. From `call` on a signal waits until that is out."""
+    went = [row for row in tries if row.get("what") != "begun"]  # `begun` asked Relay for nothing
+    open_try = None  # a try without a known end
+    if went and went[-1].get("what") not in ("sent", "not sent"):
+        open_try = {k: v for k, v in went[-1].items() if k != "keycloakLogin"}  # which is of that try alone
+    begun = asked = False
+    this = secrets.token_hex(4)  # in each line of this try
+
+    def unconfirmed(e: OSError) -> str:
+        return f"the line of the outcome could not be confirmed on the disk, in {a.record} ({type(e).__name__}), and may be missing there: " \
+               "keep the printed one"
+
+    def still_open(*said: str) -> int:
+        """This try sent nothing, and the one before it has no known end. A 3, or no outcome at all, leaves open what it had granted."""
+        _last({**open_try, "at": _utc(), "what": "unknown", "thisTry": "not sent", "exit": 6}, *said,
+              _not_known(a, open_try.get("what") == "unknown" and open_try.get("exit") != 3))
+        return 6
+
+    try:
+        task, texts = _task(a)
+        print(f"relay-operator: send-task: to {a.name} ({a.agent}), {a.minutes} minutes, operation id {a.operation_id}\n"
+              f"relay-operator: send-task: file {a.brief_file}: {task['briefBytes']} bytes, sha256 {task['briefSha256']}\n"
+              f"relay-operator: send-task: scope: {a.scope}", file=_SafeStream(sys.stderr))
+        receipt = _receipt(tries, task)
+        if receipt is not None:
+            rc, said = 0, [f"sent already, and nothing is sent now. This is the receipt; its line gives that try the exit code {receipt.get('exit')}"]
+            try:
+                with open(a.record, "ab") as file:  # the try that wrote the line may not have got this far
+                    os.fsync(file.fileno())
+            except OSError as e:
+                rc = 6
+                said.append(unconfirmed(e))
+            _last(receipt, *said)
+            return rc
+        if open_try is not None and not a.ask_relay:
+            return still_open("nothing is asked and nothing is sent now: the last try with this operation id has no known end")
+        with open(a.record, "ab"):  # so nothing is granted where no line can be written
+            pass
+        site = approved_site()
+    except (SystemExit, OSError, ValueError) as e:
+        refused = f"refused, this try sent nothing: {e}"
+        if open_try is None:
+            _last(None, refused)
+            return 2
+        return still_open(refused)
+
+    def line(what, **more):
+        until = deadline or (open_try or {}).get("deadline")  # in milliseconds, as Relay has it
+        return {"at": _utc(), "what": what, "try": this, **task, "deadline": until, "deadlineAt": until and _utc(until / 1000), **more}
+
+    def ready() -> None:  # the Lease is taken, and nothing is granted yet
+        nonlocal begun
+        try:
+            _noted(a.record, line("begun"))
+            begun = True
+            _name_kept(a.record)
+        except OSError as e:
+            raise SystemExit(f"{a.record} takes no line that is sure to stay ({type(e).__name__}), so nothing is granted") from None
+
+    def behind() -> bytes:  # the container starts next
+        nonlocal asked, deadline
+        # What an open try told Relay, if there is one: Relay compares it. When it has passed and Relay has no message of that try,
+        # relay-admin-call.py says so, which ends it. The next one sets a new deadline.
+        deadline = (open_try or {}).get("deadline") or int(time.time() * 1000) + a.minutes * 60_000
+        _noted(a.record, line("asked"))
+        asked = True
+        return json.dumps({**task, "deadline": deadline, **texts, "site": site, "again": open_try is not None}).encode("ascii") + b"\n"
+
+    deadline, buf, standing, login, held = None, io.BytesIO(), [], [], []
+    for s in (signal.SIGTERM, signal.SIGINT):  # `call` has its own, and gives these back: none comes between it and the last words
+        signal.signal(s, lambda *_: held.append(True))
+    rc = call(["send-task"], sink=buf, pending=lambda: bool(held), ready=ready, behind=behind, on_standing=lambda: standing.append(True),
+              on_login=lambda: login.append(True))
+    if standing:
+        rc = 3  # not the 7 of `call`, which also stands for a try without any membership
+    told = _told(buf.getvalue()) if asked else {"outcome": "not sent"}
+    what = this_try = told.pop("outcome", "unknown")
+    unused, not_closed = told.pop("unused", False), told.pop("notClosed", False)
+    if what == "not sent" and open_try is not None and unused is not True:
+        what = "unknown"  # this try sent nothing, which says nothing of the earlier one
+    if what == "unknown":
+        told["thisTry"] = this_try
+    if login:
+        told["keycloakLogin"] = "not ended"  # the 2, the 4 and the 6 below hide the 5 that says so
+    if rc not in (3, 7, 8):
+        if not_closed:
+            rc = 8  # the container told it, and did not get as far as its own 8
+        elif what != "sent":
+            rc = 2 if what == "not sent" else 6
+        elif rc not in (0, 5):
+            rc = 4  # the receipt is out before the logout, so whatever ended the container after it left only that open
+    done, said = line(what, **told, exit=rc), []
+    try:
+        if begun:
+            _noted(a.record, done)
+    except OSError as e:
+        said.append(unconfirmed(e))
+        rc = done["exit"] = rc or 6
+    if what == "unknown":
+        said.append(_not_known(a, rc != 3))
+    _last(done, *said)
+    if held:
+        _last(None, f"{len(held)} signal(s) waited until the outcome was told. The exit code is that of the outcome")
+    return rc
+
+
 def session(a) -> int:
     ros, o = ops()
     subprocess.run(["git", "-C", str(REPO), "fetch", "-q", "gitea", "main"], timeout=60, check=False)
@@ -670,6 +1086,18 @@ def main() -> int:
     rr.add_argument("bus"); rr.add_argument("thread")
     rr.add_argument("--message", help="the answer, when the thread has more than one")
     rr.add_argument("--out", required=True, help="a NEW file for the answer and its report")
+    st = sub.add_parser("send-task")
+    st.add_argument("agent", help="the agent's id, as `call list-fleets` prints it")
+    st.add_argument("--name", required=True, help="the agent's name, exactly")
+    st.add_argument("--brief-file", required=True, help=f"the whole task: a UTF-8 file of at most {BRIEF_BYTES} bytes. Read it before")
+    st.add_argument("--scope", required=True, help=f"the task in one line, at most {SCOPE_CHARS} characters. It is printed")
+    st.add_argument("--minutes", required=True, type=int, help=f"the time for the task, 1 to {TASK_MINUTES}: Relay takes a "
+                    "deadline in the future, and at most seven days away")
+    st.add_argument("--operation-id", required=True, help="a new lowercase UUID for each task")
+    st.add_argument("--ask-relay", action="store_true", help="when the last try with this operation id has no known end: ask Relay whether "
+                    "it has the task, and send it if not. Only for a release of Relay that the runbook names")
+    st.add_argument("--answer-to", help="the id of the agent's answer, for a follow-up in the same conversation")
+    st.add_argument("--record", required=True, help="the file that gets the lines of each send: ids, sums and times, no text")
     a = p.parse_args()
     if a.cmd == "provision":
         provision(a.rotate)
@@ -683,13 +1111,19 @@ def main() -> int:
     if a.cmd == "call":
         if not a.op:
             p.error("call needs an OP")
-        # A word before anything is granted, and not what holds: relay-admin-call.py refuses it without `report` of `call`.
-        # Behind an option the word is that option's value, as in `list-hosts --match read-report`; else the operation.
-        if any(w == "read-report" and not re.fullmatch("--[a-z][a-z-]*", before) for before, w in zip(["", *a.op], a.op)):
-            p.error("read-report has its own command, which writes the text into a file and not to the terminal")
+        # A word before anything is granted, and not what holds: relay-admin-call.py refuses them without `report` or `behind`
+        # of `call`. Behind an option the word is that option's value, as in `list-hosts --match read-report`; else the operation.
+        own = {"read-report": "writes the text into a file and not to the terminal", "send-task": "checks the task and keeps the record"}
+        for before, w in zip(["", *a.op], a.op):
+            if w in own and not re.fullmatch("--[a-z][a-z-]*", before):
+                p.error(f"{w} has its own command, which {own[w]}")
         return call(a.op)
     if a.cmd == "read-report":
+        _null_where_closed()
         return read_report(a.bus, a.thread, a.message, a.out)
+    if a.cmd == "send-task":
+        _null_where_closed()
+        return send_task(a)
     subject = creds()["subject"]
     if a.cmd == "revoke":
         rc = cleanup(subject, subject.rsplit("|", 1)[1], 0)

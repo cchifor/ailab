@@ -4,9 +4,10 @@ The VM-per-agent provider (relay issue 1051), gate R2. **Everything here ships o
 ([The switches](#the-switches)); `python3 scripts/relay_agent_runtime.py check` says what is on. It needs a hub release that knows
 VM sites: see [Which Relay release](#which-relay-release).
 
-**The programs and the checks that this page names come with the next requests**, `scripts/relay_agent_runtime.py` and
-`scripts/relay_agent_chart_contract.py` among them. Until then, and while no VM site is on, a release of the hub goes as
-[relay.md](relay.md) says.
+**Two programs that this page names come with the next request**: `scripts/relay_agent_chart_contract.py`, and
+`scripts/relay_agent_relay_release.py` with its workflow, which opens the pull request `relay-agent/relay-release`. Until then, and
+while no VM site is on, a release of the hub goes as [relay.md](relay.md) says, and
+[a person moves the pin](relay-agent-vm-image.md#the-relay-release) of the Relay release.
 
 One fleet agent runs in one Proxmox VM. For that, two programs run in the cluster:
 
@@ -107,7 +108,7 @@ the pin instead and says why, and a new image is built. The pair ends by itself 
 | The site's public key | The installer | Pull request `relay-agent/site-approval` |
 | The approver's subject | The hub has it. The operator, once, with `approver` | An encrypted Secret |
 | The comparison with Relay's chart | [`generate`](#at-each-relay-release), from a private checkout | **By hand, once for each hub release.** Open: see below |
-| The policy to sign | Its pins by Relay's program `vm seed`, in the hub's image; its limits, its dates and the owner's id at the hub **by a decision of the owner** | `policy-request.json`, in the pull request with the approval. **By hand, once for each pairing.** Open: see below |
+| The policy to sign | Its pins by Relay's program `vm seed`, in the hub's image; its limits, its dates and the owner's id at the hub **by a decision of the owner** | `policy-request.json`, in a pull request that starts from the one with the approval. **By hand, once for each pairing.** Open: see below |
 | The policy's signature | The policy key | `policy.json`, in merge E |
 | `no_token_limit` | **The owner decides it** | One word in a pull request, before the pairing |
 
@@ -189,13 +190,15 @@ The second one writes nothing as long as `check` would refuse the result. The pu
 ## The switches
 
 What the merges turn on, one by one, with how to see that it is right. `python3 scripts/relay_agent_runtime.py check` runs in
-CI and refuses a switch that is on without what is in its row.
+CI and refuses a switch that is on without what is in its row. **No switch from 1 on is turned on before
+`scripts/relay_agent_chart_contract.py` is on `main`**: its `check` holds `scripts/relay-agent-chart-contract.json` to the release of the hub,
+and the program above does not.
 
 | # | Switch | Where | It needs |
 | --- | --- | --- | --- |
 | 0 | The hub release, with everything below still off | the image in `kubernetes/apps/apps/relay/relay.yaml` | [that release](#which-relay-release), published. The hub's image has no signature: its digest comes from the release's receipt and is reviewed (`docs/runbooks/relay.md`). Signed are the images that the automation takes by themselves: the guest artifact, the VM agent, its installer and the worker image |
 | 1 | The hub's side | `relay-vm-sites` **and** `relay-vm-site-approvals` in the components of `kubernetes/apps/apps/relay/kustomization.yaml`, together, with the schedule of `.gitea/workflows/relay-agent-relay-release.yaml` | switch 0 with that release or a newer one; every input set; the agent's release not newer than the hub's; `scripts/relay-agent-chart-contract.json` from the hub's release |
-| 2 | The agent's side | `suspend: false` in `kubernetes/apps/clusters/ai/relay-agent-runtime.yaml` | 1. The same release in the installer. The guards (`kubernetes/apps/clusters/ai/relay-agent-guards.yaml`) and the unit `relay-agent-iac` on: its Job makes the login that reads the Proxmox token, within a day after its script reached main, and [its log says so](#switch-2-the-agents-side). The node's VNet applied (`vnets.yaml`). And the R1 gate passed, which no script here can see |
+| 2 | The agent's side | `suspend: false` in `kubernetes/apps/clusters/ai/relay-agent-runtime.yaml` | 1. The same release in the installer. The guards (`kubernetes/apps/clusters/ai/relay-agent-guards.yaml`) on, with `Deny` in each rule of `vm-agent.yaml`, and the unit `relay-agent-iac` on: its Job makes the login that reads the Proxmox token, within a day after its script reached main, and [its log says so](#switch-2-the-agents-side). The node's VNet applied (`vnets.yaml`). And the R1 gate passed, which no script here can see |
 | 3 | Pairing | `suspend: false` in `kubernetes/apps/clusters/ai/relay-agent-pairing.yaml`, with [the approver](relay-agent-automation.md#the-approver) and the schedule of `.gitea/workflows/relay-agent-pairing-review.yaml`; then the approval that the automation proposes | 2. The hub of that release: an older one reads no approvals file. [The statement](#no-token-limit) about the token limit |
 | 4 | The policy | `policy.json`, and `relay-fleet-policy` in the hub's components | the site approved, and `policy-request.json` merged, of which `policy.json` is the signed form. The same release: its `vm seed` makes the policy that this hub accepts |
 
@@ -256,7 +259,9 @@ The approver first, with one command of the operator ([The approver](relay-agent
 to this pull request. Then as in [Pairing a site by a commit](relay-agent-automation.md#pairing-a-site-by-a-commit): the
 automation opens the pull request `relay-agent/site-approval`. The tool has compared the name, the cluster, the slots and the size with
 the site input before, and proposes nothing that differs. The merge is the approval. What was approved stands in
-`approved-input.json` beside it. **A change of a row there without a new key in `approvals.json` is never merged.**
+`approved-input.json` beside it. **A change of a row there without a new key in `approvals.json` is never merged**, also when
+`render` made the row anew: CI compares it with main's (`check --against-main`). A row with a new key has to say what the site is in that
+pull request, and a signed policy is main's, or the signature of the request that main has.
 
 If it is merged and nothing happens, **the hub's log** says why, and the installer's does not: it goes on with
 `pairing_pending`. The line is `VM site not approved from the approvals file`, with a reason that Relay's runbook `vm-agent.md`
@@ -394,9 +399,11 @@ the same pull request raises the number. The pull request `relay-agent/vm-image`
    has no effect: the hub logs `replaced_site_in_use`, and the old site goes on. After a restore the hub waits for nothing here: the old installation
    is revoked already, so go to step 2.
 2. Merge the pull request with the higher number. The installer makes the new key and publishes it.
-3. The automation proposes the approval. It takes the place of the old entry. With the merge the new site is
-   approved, and at the same moment the old one is revoked.
-   The same pull request holds the policy for the new key, not signed yet, because the site has another installation now.
+3. The automation proposes the approval. It takes the place of the old entry. The site has another installation now, so it also needs a policy
+   for the new key, not signed yet, and `check` refuses the one without the other. The text of the proposal names the
+   installation. (Under the number that is approved already, another key is not proposed: the run of `relay-agent-pairing-review` is red.) Start a branch from that proposal, put the new `policy-request.json` there, and merge that pull request. (A commit on
+   the automation's own branch would be gone with its next run.) With the merge the new site is approved, and at the same moment the old one
+   is revoked. The automation closes its own proposal, which main then holds.
 4. The signed form of it comes in the next pull request. With it the installer replaces the agent.
 
 **After a restore, look at the node for a VM that is left.** An agent that ran meanwhile is unknown to the new site, which
@@ -407,12 +414,12 @@ will not destroy its VM. It ends with its lease, and its disk stays until a pers
 
 ### A release that changes the agent's pod
 
-The guards admit the agent's pod in one form: its container, its arguments and where it mounts what, as the Relay release of this commit has
-them (`AGENT` in `scripts/relay_agent_guards.py`). A new form arrives with its merge, and the agent that runs keeps the old one until the site is
+The guards admit the agent's pod in one form: its container, its arguments, what its volumes show and where it mounts them, as the Relay release
+of this commit has them (`AGENT` in `scripts/relay_agent_guards.py`). A new form arrives with its merge, and the agent that runs keeps the old one until the site is
 paired anew. If its pod had to be replaced in between, the guards would refuse it, and its VM would stay. So `check` refuses another form
-while a site is approved. The record of the approval holds the container, the arguments and the mounts. A change of anything else that the rule
-in `kubernetes/apps/relay-agent-guards/vm-agent.yaml` says of that pod, such as the name of a Secret, needs the same way while a site is approved,
-and `check` does not see it. The order is then:
+while a site is approved. The record of the approval holds the container, the arguments, the mounts and the volumes. A change of anything else
+that the rule in `kubernetes/apps/relay-agent-guards/vm-agent.yaml` says of that pod needs the same way while a site is approved, and `check`
+does not see it. The order is then:
 
 1. [Going back](#going-back), rows 4 and 3: the old VM is gone, and the approval is taken out.
 2. The pull requests of the release: the hub's, and then what agents run from. The site's key is another one by that, because its runtime is.
@@ -481,7 +488,8 @@ What it does not do, and what ends by itself:
 **When the hub is back**, with its own database and with the [form of the agent's pod](#a-release-that-changes-the-agents-pod) that it had:
 revert that pull request. The site, its approval and its key are the same as
 before. If the site is not wanted any more, revoke its installation at the hub, and remove the VM and its disk at the node.
-When the hub came back from a backup: revert it, raise `attempt` in the same pull request, and go on with [Pairing anew](#pairing-anew).
+When the hub came back from a backup: revert it, and then go on with [Pairing anew](#pairing-anew), from its step 2. `attempt` is raised there and
+not in the revert, which CI takes only for the site that was approved.
 
 **When the release that repaired it has another form of the agent's pod, do not revert it.** `check` would refuse that, because the
 revert brings the approval with the old form back. Instead:
@@ -497,7 +505,7 @@ If the hub still does not start after this change, the reason is not on this pag
 
 ## At each Relay release
 
-**Not yet:** the programs and the checks of this section come with the next requests. Until then, and while no VM site is on, a
+**Not yet:** the program of this section comes with the next request. Until then, and while no VM site is on, a
 release of the hub goes as [relay.md](relay.md) says, without this step.
 
 The live hub is not the chart, so the two could drift. `scripts/relay-agent-chart-contract.json` holds a digest for each part of what the
@@ -588,7 +596,8 @@ Needed there, and not worked around in silence:
 - That the installer image runs with the filled input. Relay's `release`, `plan`, `vm seed` and `vm core`, run from its source,
   take what is generated here.
 - That its init container `recovery-generation` reads the hub's ConfigMap in this cluster. Relay's Dockerfile puts `kubectl` v1.35.0
-  into that image, whose base has `sh`, and the installer calls the same `kubectl`.
+  into that image, whose base has `sh`, and the installer calls the same `kubectl`. That this `sh` starts it there, CI tries with each
+  release, without a cluster (`scripts/relay_agent_guest_units.py part`).
 - That a runner can pull and run the two signed images that make the release part.
 - That Cilium lets the four paths through and nothing else. The rules have the form of those that work today.
 - That the ESO login reads the token, with its own audience: the provision Job has not run with the role of the VM agent.
