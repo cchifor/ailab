@@ -130,8 +130,9 @@ def with_its_agent(artifact):
     release = guest_units.Artifact(artifact)
     images = {name: "sha256:" + digit * 64 for name, digit in zip(guest_units.AGENT_IMAGES, "ab")}
     agent = guest_units.reference(guest_units.AGENT_IMAGES[0], images[guest_units.AGENT_IMAGES[0]])
+    # As in reality, every release has a runtime of its own, and the digest of it is not that of the commit, which `installer_of` writes.
     part = made.part(release.version, release.commit, agent, guest_units.turn_driver(release),
-                     hashlib.sha256(release.commit.encode()).hexdigest())  # as in reality, every release has a runtime of its own
+                     hashlib.sha256(f"the runtime of {release.commit}".encode()).hexdigest())
     for name, said in ((guest_units.IMAGES, images), (guest_units.PART, part)):
         (artifact / name).write_text(runtime.pretty(said), encoding="utf-8")
 
