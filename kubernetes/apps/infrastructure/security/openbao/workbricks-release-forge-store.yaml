@@ -1,0 +1,431 @@
+# The Workbricks image signer's forge token (ADR 0051, C6) into OpenBao from a seed the operator's script made.
+#
+# The operator's script (scripts/workbricks-release-reader-seed.sh; docs/runbooks/workbricks-cell.md, "The seed and the
+# store") makes sure the restricted reader exists with read on cchifor/workbricks, mints a NEW read token, and
+# creates or replaces Secret workbricks-release/workbricks-release-forge-seed with it (excluded from Velero backups);
+# it deletes the tokens before it only once the signer's Secret holds the new one. The first run needs no OpenBao
+# login of the operator's: this CronJob's role writes af/workbricks/release/forge. Every run of it is idempotent.
+# Every 10 minutes:
+#   * no seed: nothing (no OpenBao login);
+#   * a seed whose annotation is not a token name (wbrr-YYYYmmddHHMMSS-xxxxxxxx), or that carries no generation (the
+#     lock's: the script's lock counts every take, so it orders the runs whatever their clocks): not written, the seed
+#     stays;
+#   * a seed: it CHECKS THE TOKEN against the forge over TLS (gitea-tls, the ailab CA): read on cchifor/workbricks with
+#     no push or admin, cchifor/ailab invisible, a PATCH refused, that one repository listed, no user scope, and the
+#     signer's first two reads answered. A token that fails a check, or a check without an answer, is not written, and
+#     the seed stays;
+#   * then it logs in with role workbricks-release-forge-store (this ServiceAccount, its own audience, four uses) and
+#     reads the document's version, and the name and generation of the token it holds. A document that is anything
+#     but the three fields this store writes (a token, a token name of the script's form and an integer generation,
+#     and nothing else), such as one written by hand: not written, the seed stays, even when it holds this token. A
+#     current version that is deleted or destroyed (OpenBao answers 404 with its version): not written either. It holds this token already: not written again. It holds a token of a generation that is not
+#     earlier than the seed's: not written (a seed of an earlier run never replaces a later run's token), the seed
+#     stays. Otherwise it WRITES the token, its name and its generation with check-and-set on that version (0: only
+#     if there is none), so a write another one overtook is refused;
+#   * then it READS IT BACK: the whole document, as this seed writes it. Only when the sha256 of the stored value
+#     equals the seed's, and the stored name and generation are the seed's, does it delete the seed, with the uid and
+#     resourceVersion it read as preconditions (a seed replaced meanwhile stays, for the next run). In every other
+#     case the seed stays and the next run checks it again;
+#   * the Job fails (KubeJobFailed) whenever a seed stays, and says so once the seed is an hour old;
+#     WorkbricksReleaseForgeSeedStale (monitoring/workbricks-release-forge-rules.yaml) fires when one lives an hour.
+# Any failure: run the script again.
+#
+# Authority: get + delete on the ONE Secret name in workbricks-release (the Role is in the credentials unit,
+# infrastructure/workbricks-release/credentials/forge-seed.yaml) and the OpenBao policy of the same name
+# (workbricks-c1-provision-job.yaml): create, update and read on af/data/workbricks/release/forge only, and
+# revoke-self. No delete, no metadata, no other document. Never prints the token. The pod holds it for seconds: its
+# image is digest-pinned, and its egress is DNS, the kube-apiserver, the OpenBao server pods and the forge's TLS port
+# only (CiliumNetworkPolicy below, modelled on openbao-retired-token-revoker's).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: workbricks-release-forge-store
+  namespace: openbao
+  labels: { app.kubernetes.io/name: workbricks-release-forge-store, app.kubernetes.io/part-of: workbricks }
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: workbricks-release-forge-store-script
+  namespace: openbao
+  labels: { app.kubernetes.io/name: workbricks-release-forge-store }
+data:
+  store.py: |
+    """Store the seed's forge token in OpenBao, read it back, then delete the seed. Stdlib only. Never prints it."""
+    import base64, hashlib, hmac, json, os, re, ssl, sys, time, urllib.error, urllib.request
+    from datetime import datetime
+    from http.client import HTTPException
+
+    SA = "/var/run/secrets/kubernetes.io/serviceaccount"
+    NS, NAME = "workbricks-release", "workbricks-release-forge-seed"
+    API = f"https://kubernetes.default.svc/api/v1/namespaces/{NS}/secrets/{NAME}"
+    ROLE = "workbricks-release-forge-store"
+    DATA = "af/data/workbricks/release/forge"
+    REPO = "cchifor/workbricks"
+    TOKEN_NAME = "ailab.io/token-name"  # the annotation naming the Gitea token in the seed (a name, not a value)
+    GENERATION = "ailab.io/generation"  # the seed's lock generation: the order of the runs
+    NAME_RE = re.compile(r"wbrr-[0-9]{14}-[0-9a-f]{8}")
+    GEN_RE = re.compile(r"[1-9][0-9]{0,17}")
+    HEX = frozenset("0123456789abcdef")
+    STALE = 3600  # a seed older than this is reported
+
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None  # a redirect is answered as its own status: no header, the token least of all, goes elsewhere
+    # No proxy either (ProxyHandler({}) below): the calls go straight to the cluster's own services.
+
+
+    def http(url, method="GET", headers=None, ctx=None, body=None):
+        """(status, body); status 0 when there is no HTTP answer. No exception text is kept: it could echo the peer."""
+        req = urllib.request.Request(url, method=method, headers=headers or {}, data=body)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect,
+                                             urllib.request.HTTPSHandler(context=ctx))
+        try:
+            with opener.open(req, timeout=15) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, e.read()
+            except (OSError, HTTPException):
+                return e.code, b""
+            finally:
+                e.close()
+        except (urllib.error.URLError, OSError, HTTPException, ValueError):
+            return 0, b""
+
+
+    def digest(s):
+        return hashlib.sha256(s.encode()).digest()
+
+
+    def forge_checks(env, token, http):
+        """True only when every check got the answer a read-only reader of cchifor/workbricks gets; each logged."""
+        base = env["FORGE_URL"].rstrip("/")
+        if not base.startswith("https://"):
+            print("FAIL: FORGE_URL is not https")
+            return False
+        ctx = ssl.create_default_context(cafile=env["FORGE_CACERT"])
+        ok = True
+
+        def call(path, method="GET"):
+            h = {"Authorization": "token " + token}
+            body = None
+            if method == "PATCH":
+                h["Content-Type"], body = "application/json", b"{}"
+            c, b = http(f"{base}/api/v1{path}", method, h, ctx, body)
+            try:
+                return c, json.loads(b or b"null")
+            except ValueError:
+                return c, None
+
+        def check(what, good, code):
+            nonlocal ok
+            ok = ok and good
+            print(f"check {what}: HTTP {code}, {'ok' if good else 'FAIL'}")
+
+        c, d = call(f"/repos/{REPO}")
+        p = d.get("permissions") if isinstance(d, dict) else None
+        check(f"{REPO}: pull, no push, no admin", c == 200 and isinstance(p, dict) and p.get("pull") is True
+              and p.get("push") is False and p.get("admin") is False, c)
+        c, _ = call("/repos/cchifor/ailab")
+        check("cchifor/ailab is not visible", c == 404, c)
+        c, _ = call(f"/repos/{REPO}", "PATCH")
+        check(f"a PATCH of {REPO} is refused", c == 403, c)
+        c, d = call("/repos/search?limit=50")
+        names = sorted(str(r.get("full_name")) for r in d.get("data") or []) if isinstance(d, dict) else None
+        check(f"{REPO} is the only repository listed", c == 200 and names == [REPO], c)
+        c, _ = call("/user")
+        check("no user scope", c == 403, c)
+        c, _ = call(f"/repos/{REPO}/branches/main")
+        check("the main branch", c == 200, c)
+        c, _ = call(f"/repos/{REPO}/actions/runs?limit=1")
+        check("the runs list", c == 200, c)
+        return ok
+
+
+    def run(env, http=http, now=time.time):
+        kctx = ssl.create_default_context(cafile=f"{SA}/ca.crt")
+        with open(f"{SA}/token") as f:
+            kauth = {"Authorization": "Bearer " + f.read().strip()}
+        code, body = http(API, headers=kauth, ctx=kctx)
+        if code == 404:
+            print(f"{NAME}: absent")
+            return 0
+        if code != 200:
+            print(f"FAIL: reading the seed answered HTTP {code}")
+            return 1
+        s = json.loads(body)
+        body = None
+        md = s.get("metadata") or {}
+        ann = md.get("annotations") or {}
+        name, gen = ann.get(TOKEN_NAME, ""), ann.get(GENERATION, "")
+        seed = {"name": name if isinstance(name, str) and NAME_RE.fullmatch(name) else "<no valid token name>",
+                "gen": int(gen) if isinstance(gen, str) and GEN_RE.fullmatch(gen) else None,
+                "pre": {"uid": md["uid"], "resourceVersion": md["resourceVersion"]},
+                "age": int(now() - datetime.fromisoformat(md["creationTimestamp"].replace("Z", "+00:00")).timestamp())}
+        try:
+            token = base64.b64decode((s.get("data") or {}).get("token") or "", validate=True).decode("ascii")
+        except ValueError:
+            token = ""
+        s = None
+        print(f"{NAME}: present, {seed['age']} s old, token {seed['name']}, generation {seed['gen'] or '<none valid>'}")
+        rc = store(env, token, seed, kauth, kctx, http)
+        token = None
+        if rc != 0 and seed["age"] > STALE:
+            print(f"SEED OLDER THAN 1 HOUR: {NS}/{NAME} (token {seed['name']}) is still there; see the log above")
+        return rc
+
+
+    def current(bao, vault, bctx, http, token):
+        """(version, held, same) of the document now: version 0 and held None when there is none (404); same is
+        whether it holds this token. held is "" when the document is anything but the three fields this store writes
+        (a token, a token name of this script's form and an integer generation, and nothing else: written by hand),
+        else (name, generation). None when it answers neither a document nor 404."""
+        c, b = http(f"{bao}/v1/{DATA}", headers=vault, ctx=bctx)
+        if c == 404:
+            # KV v2 answers 404 also when the current version is deleted or destroyed, with its metadata: held is then
+            # "deleted" or "destroyed", with that version
+            try:
+                md = json.loads(b)["data"]["metadata"]
+                v, gone = md["version"], ("destroyed" if md.get("destroyed") is True else "deleted")
+            except (ValueError, KeyError, TypeError, AttributeError):
+                return 0, None, False
+            return (v, gone, False) if type(v) is int and v >= 1 else (0, None, False)
+        if c != 200:
+            return None
+        try:
+            d = json.loads(b)["data"]
+            version, held = d["metadata"]["version"], d.get("data") or {}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return None
+        if type(version) is not int or version < 1 or not isinstance(held, dict):
+            return None
+        name, value, gen = held.get("name"), held.get("token"), held.get("generation")
+        same = isinstance(value, str) and hmac.compare_digest(digest(value), digest(token))
+        if (sorted(held) == ["generation", "name", "token"] and isinstance(value, str) and isinstance(name, str)
+                and NAME_RE.fullmatch(name) and type(gen) is int and gen >= 1):
+            return version, (name, gen), same
+        return version, "", same
+
+
+    def store(env, token, seed, kauth, kctx, http):
+        if not NAME_RE.fullmatch(seed["name"]):
+            print("FAIL: the seed names no valid token: not written, the seed stays")
+            return 1
+        if seed["gen"] is None:
+            print(f"FAIL: the seed of token {seed['name']} carries no valid generation: not written, the seed stays")
+            return 1
+        if not (len(token) == 40 and set(token) <= HEX):
+            print(f"FAIL: token {seed['name']} is not a Gitea token: not written, the seed stays")
+            return 1
+        if not forge_checks(env, token, http):
+            print(f"FAIL: token {seed['name']} did not pass every check: not written, the seed stays")
+            return 1
+        bao = env["BAO_ADDR"].rstrip("/")
+        bctx = ssl.create_default_context(cafile=env["BAO_CACERT"])
+        with open(env.get("BAO_JWT_FILE", "/var/run/openbao/token")) as f:
+            jwt = f.read().strip()
+        code, body = http(f"{bao}/v1/auth/kubernetes/login", "POST", {"Content-Type": "application/json"}, bctx,
+                          json.dumps({"role": ROLE, "jwt": jwt}).encode())
+        jwt = None
+        if code != 200:
+            print(f"FAIL: OpenBao login (role {ROLE}) answered HTTP {code}: the seed stays")
+            return 1
+        vault = {"X-Vault-Token": json.loads(body)["auth"]["client_token"]}
+        try:
+            now = current(bao, vault, bctx, http, token)
+            if now is None:
+                print(f"FAIL: {DATA} answered no version to write over: not written, the seed stays")
+                return 1
+            version, held, same = now
+            if held in ("deleted", "destroyed"):
+                print(f"FAIL: {DATA} version {version} is {held}: not written, the seed stays (deleted by hand: undelete "
+                      "a deleted version, or retire the document and the lock together; the runbook)")
+                return 1
+            if held == "":
+                print(f"FAIL: {DATA} version {version} is not a document of this store's (a token, a token name of the "
+                      "seed script's and a generation, and nothing else): not written, the seed stays (it was written "
+                      "by hand; the runbook)")
+                return 1
+            if same:
+                print(f"{DATA} version {version} already holds token {seed['name']}: not written again")
+            elif held and held[1] >= seed["gen"]:
+                print(f"FAIL: {DATA} version {version} holds token {held[0]} of generation {held[1]}, which is not "
+                      f"earlier than the seed's {seed['gen']}: not written, the seed stays (the seed of an earlier "
+                      "run landed late, or was written by hand; the runbook)")
+                return 1
+            else:
+                # Check-and-set: the write lands only on the version just read (0: only if there is none), so a
+                # write that another one overtook is refused, and the read-back below then keeps the seed.
+                c, _ = http(f"{bao}/v1/{DATA}", "POST", {**vault, "Content-Type": "application/json"}, bctx,
+                            json.dumps({"options": {"cas": version}, "data": {"token": token, "name": seed["name"],
+                                                                              "generation": seed["gen"]}}).encode())
+                print(f"write {DATA} (check-and-set on version {version}) -> HTTP {c}")
+            # Whatever the write answered (one that timed out may have committed), the read-back decides: the whole
+            # document, as this seed writes it (its token, name and generation), or the seed stays.
+            c, b = http(f"{bao}/v1/{DATA}", headers=vault, ctx=bctx)
+            held = value = None
+            try:
+                held = ((json.loads(b).get("data") or {}).get("data") or {}) if c == 200 else {}
+                value, gen = held.get("token"), held.get("generation")
+                same = (isinstance(value, str) and hmac.compare_digest(digest(value), digest(token))
+                        and held.get("name") == seed["name"] and type(gen) is int and gen == seed["gen"])
+            except (ValueError, AttributeError):
+                same = False
+            held = value = None
+            if not same:
+                print(f"FAIL: the read-back (HTTP {c}) does not show token {seed['name']} with its name and generation "
+                      f"{seed['gen']}: the seed stays, and the next run checks it again")
+                return 1
+            print(f"stored: {DATA} holds token {seed['name']} (its sha256 equals the seed's)")
+            opts = json.dumps({"kind": "DeleteOptions", "apiVersion": "v1", "preconditions": seed["pre"]}).encode()
+            dc, _ = http(API, "DELETE", {**kauth, "Content-Type": "application/json"}, kctx, opts)
+            if dc in (200, 202, 404):
+                print(f"delete the seed -> HTTP {dc}")
+                return 0
+            print(f"delete the seed -> HTTP {dc}: not confirmed (changed meanwhile, or the call failed, or its answer "
+                  "was lost); a seed that is still there is written again by the next run")
+            return 1
+        finally:
+            rc, _ = http(f"{bao}/v1/auth/token/revoke-self", "POST", vault, bctx)
+            print(f"revoke-self -> HTTP {rc}")
+
+
+    if __name__ == "__main__":
+        sys.exit(run(os.environ))
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: workbricks-release-forge-store
+  namespace: openbao
+  labels: { app.kubernetes.io/name: workbricks-release-forge-store, app.kubernetes.io/part-of: workbricks }
+spec:
+  schedule: "*/10 * * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels: { app.kubernetes.io/name: workbricks-release-forge-store } # the seed script finds the newest run by it
+    spec:
+      backoffLimit: 0 # the next schedule is the retry; a failed Job stays visible (KubeJobFailed)
+      activeDeadlineSeconds: 240
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          labels: { app.kubernetes.io/name: workbricks-release-forge-store }
+        spec:
+          restartPolicy: Never
+          enableServiceLinks: false
+          serviceAccountName: workbricks-release-forge-store
+          # true: it reads and deletes ONE Secret through the kube-apiserver with its own SA token.
+          automountServiceAccountToken: true
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+            - name: store
+              image: mirror.gcr.io/library/python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a # digest-pinned: this pod holds the token for seconds
+              command: ["python3", "-I", "-u", "/scripts/store.py"]
+              env:
+                # Headless per-pod name, as the sibling openbao Jobs use.
+                - { name: BAO_ADDR, value: "https://openbao-0.openbao-internal.openbao.svc.cluster.local:8200" }
+                - { name: BAO_CACERT, value: "/tls/ca.crt" }
+                - { name: BAO_JWT_FILE, value: "/var/run/openbao/token" }
+                # The forge over TLS only, verified against the ailab CA (openbao-tls's ca.crt is that root, as the
+                # gitea-tls certificate's issuer ailab-ca is): the checks before the write.
+                - { name: FORGE_URL, value: "https://gitea-tls.gitea.svc.cluster.local:3443" }
+                - { name: FORGE_CACERT, value: "/tls/ca.crt" }
+              volumeMounts:
+                - { name: tls, mountPath: /tls, readOnly: true }
+                - { name: script, mountPath: /scripts, readOnly: true }
+                - { name: vault-token, mountPath: /var/run/openbao, readOnly: true }
+              resources:
+                requests: { cpu: 10m, memory: 32Mi }
+                limits: { cpu: 200m, memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
+                readOnlyRootFilesystem: true
+                seccompProfile: { type: RuntimeDefault }
+          volumes:
+            - name: tls
+              secret:
+                secretName: openbao-tls
+                items: [{ key: ca.crt, path: ca.crt }]
+            - name: script
+              configMap:
+                name: workbricks-release-forge-store-script
+                defaultMode: 0555
+            # The login token: audience openbao-workbricks-release-forge-store only (the role demands it), 10 minutes.
+            - name: vault-token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      audience: openbao-workbricks-release-forge-store
+                      expirationSeconds: 600
+                      path: token
+---
+# Default-deny egress: selecting the endpoint for egress puts it into egress default-deny, so this allow-list is its
+# COMPLETE reach. (1) DNS, (2) kube-apiserver (read + delete the one Secret), (3) the OpenBao SERVER pods on :8200
+# (login, the write, the read-back, revoke-self), (4) the forge's pods on its TLS port 3443
+# only (the token's checks). No world, no other namespace or port.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: workbricks-release-forge-store
+  namespace: openbao
+  labels: { app.kubernetes.io/name: workbricks-release-forge-store }
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: workbricks-release-forge-store
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - { port: "53", protocol: UDP }
+            - { port: "53", protocol: TCP }
+          rules:
+            dns:
+              - matchPattern: "*"
+    # kube-apiserver: its Cilium identity is composite (host/remote-node + kube-apiserver), so it must NOT be shadowed
+    # by a host/remote-node egressDeny (the openbao-unsealer lesson); only the CIDR deny is kept below.
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - { port: "6443", protocol: TCP }
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: openbao
+            app.kubernetes.io/name: openbao
+            component: server
+      toPorts:
+        - ports:
+            - { port: "8200", protocol: TCP }
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: gitea
+            app.kubernetes.io/name: gitea
+            app.kubernetes.io/instance: gitea
+      toPorts:
+        - ports:
+            - { port: "3443", protocol: TCP }
+  egressDeny:
+    - toEntities:
+        - world
+    - toCIDR:
+        - 169.254.169.254/32
+        - 169.254.0.0/16
+        - ::/0

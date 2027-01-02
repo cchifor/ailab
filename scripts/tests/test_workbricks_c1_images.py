@@ -15,6 +15,7 @@ import io
 import json
 import re
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1479,7 +1480,8 @@ class KindHarness(unittest.TestCase):
                      'and old["spec"].get("replicas") == 0 and old.get("status", {}).get("replicas", 0) == 0)',
                      'rs_write("ordinary ReplicaSet whose pods the policy refuses, as admin", "POST", rs_path, ordinary, None,',
                      'write("the ordinary ReplicaSet\'s pod as the replicaset-controller", "POST", pods_path,',
-                     'rs_write("scale-down of the ordinary ReplicaSet as the deployment-controller", "PUT",',
+                     'put("scale-down of the ordinary ReplicaSet as the deployment-controller", f"{rs_path}/wbimg-cnpg-ordinary",',
+                     'lambda b: b["spec"].update(replicas=0), SA + "deployment-controller", "admit"),',
                      '--resource=pods,jobs.batch,deployments.apps,replicasets.apps',
                      'assert rec["ok"], [k for k, v in rec["checks"].items() if v.get("pass") is False]'):
             self.assertIn(want, self.kind)
@@ -1488,6 +1490,53 @@ class KindHarness(unittest.TestCase):
         section = self.kind[self.kind.rindex("def rs_write("):self.kind.rindex("# An ordinary ReplicaSet")]
         self.assertIn('api.call(method, f"{path}?fieldManager=wbimg-test", body, user, ctype)', section)
         self.assertNotIn("dryRun", section)
+
+    def test_a_controller_race_is_retried_and_each_failed_check_prints_its_answer(self):
+        # Both real-write sections UPDATE a ReplicaSet that its controller writes meanwhile. Each section's put(), run
+        # here on stubs: every try reads the object again and writes what it just read, changed; only a 409 is tried
+        # again, after a pause, at most five times; any other answer ends it. The heredoc that holds it imports time.
+        # Each failed check prints its HTTP code and the API server's message before the section's assert.
+        start = self.kind.rindex("def rs_write(")
+        sections = {"guard": self.kind[self.kind.index("def rs_write("):self.kind.index(
+                        "# ---- the bootstrap-controller exception through the REAL controllers")],
+                    "cnpg": self.kind[start:self.kind.index("\nPYX\n", start)]}
+        shown = "\n        print(f\"FAILED CHECK {k}: HTTP {v.get('code', '-')}, {v.get('outcome')}, wanted {v.get('want')}: "
+        for name, section in sections.items():
+            at = section.index("def put(")
+            source = section[at:section.index("\n\n", at)]
+            begin = self.kind.index(section)
+            header = self.kind[self.kind.rindex("<<'PYX'", 0, begin):begin]
+            self.assertRegex(header[:header.index("\n\n")], r"\nimport [a-z, ]*\btime\b", name)
+            for codes, writes, result in (([200], 1, True), ([403], 1, False), ([409, 200], 2, True),
+                                          ([409, 409, 403], 3, False), ([409] * 9, 5, False)):
+                with self.subTest(section=name, codes=codes):
+                    reads, sent, sleeps, answers, ns = [], [], [], list(codes), {}
+
+                    def get(path):
+                        reads.append({"metadata": {"resourceVersion": str(len(reads) + 1)}, "spec": {"replicas": 1}})
+                        return reads[-1]
+
+                    def rs_write(n, method, path, body, user, ctype, want):
+                        sent.append((method, path, body))
+                        ns["rec"]["checks"][n] = {"code": answers.pop(0)}
+                        return ns["rec"]["checks"][n]["code"] == 200
+
+                    ns.update(get=get, rs_write=rs_write, rec={"checks": {}}, time=types.SimpleNamespace(sleep=sleeps.append))
+                    exec(source, ns)
+                    ok = ns["put"]("probe", "/rs/x", lambda b: b["spec"].update(replicas=0), "someone", "admit")
+                    self.assertIs(ok, result)
+                    self.assertEqual(len(sent), writes)
+                    self.assertEqual(len(reads), writes)  # one read for each write
+                    for i, (method, path, body) in enumerate(sent):  # each write sends the object read just before it
+                        self.assertIs(body, reads[i])
+                        self.assertEqual((method, path, body["spec"]["replicas"]), ("PUT", "/rs/x", 0))
+                    self.assertEqual(len(sleeps), writes - 1)  # a pause before each retry, none before the first try
+                    self.assertTrue(all(s > 0 for s in sleeps), sleeps)
+            with self.subTest(section=name):
+                self.assertIn(shown, section)
+                self.assertLess(section.index(shown), section.index('assert rec["ok"]'))
+        self.assertIn('put("scale-down of the ordinary ReplicaSet as the deployment-controller"', sections["cnpg"])
+        self.assertNotIn("scaled_to_zero", self.kind)
 
     def test_the_jobs_carry_the_labels_flux_sets_for_the_unit_that_renders_them(self):
         for want in ('(flux,) = load(f"{root}/kubernetes/apps/clusters/ai/workbricks-release.yaml")',

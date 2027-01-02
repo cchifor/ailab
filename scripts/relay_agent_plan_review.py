@@ -143,7 +143,7 @@ def teardown_live(root):
     """{unit: whether Flux applies its teardown overlay}, from the `path` of each Flux object."""
     live = {}
     for unit, rel in FLUX.items():
-        path = yaml.safe_load((root / rel).read_text(encoding="utf-8"))["spec"]["path"]
+        path = yaml.load((root / rel).read_text(encoding="utf-8"), approval.LOADER)["spec"]["path"]
         if path not in (f"./{IAC}/{unit}", f"./{IAC}/teardown/{unit}"):
             raise Problem(f"{rel}: path {path!r} is neither the unit nor its teardown overlay")
         live[unit] = path == f"./{IAC}/teardown/{unit}"
@@ -447,7 +447,7 @@ def image_wanted(root, report, releases):
     if not isinstance(image, dict) or image.get("state") not in (None, *IMAGE_STATES):
         return None, ["image: the report does not say what the image is"]
     state, about = image.get("state"), image.get("release")
-    inputs = yaml.safe_load((root / site.INPUTS).read_text(encoding="utf-8"))
+    inputs = yaml.load((root / site.INPUTS).read_text(encoding="utf-8"), approval.LOADER)
     protected = inputs["template"]["protection"] is not False
     pinned, tag, why = guest_units.pinned(root), releases.get(image.get("applied_sequence")), None
     if tag is None:

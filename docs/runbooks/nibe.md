@@ -61,10 +61,27 @@ object, in this order:
    `held` is a STOP. Only then, and only if no step said STOP, do what needed the suspend (delete a binding, restore).
 
 Before its first hold, each procedure checks everything it needs (its step 0): the helpers below and the tools it
-calls, and whatever it reads before it acts. A STOP there holds nothing and releases nothing. Each release block
-first checks that the helpers are defined: without them it releases nothing (a WAIT). After a hold, on a STOP, nothing
-is deleted: check what the message names (for a wait, the controller's pod and its log). Each procedure still releases
-what it holds, in the reverse order (resume, then remove the annotation). Start again once the cause is fixed.
+calls, and whatever it reads before it acts. The restore and the rollback also check that neither `nibe-operator` nor
+`nibe` is still held by an earlier procedure (below). A STOP there holds nothing and releases nothing. Each release
+block first checks that the helpers are defined: without them it releases nothing (a WAIT). After a hold, on a STOP,
+nothing is deleted: check what the message names (for a wait, the controller's pod and its log). Each procedure still
+releases what it holds, in the reverse order (resume, then remove the annotation). Start again once the cause is fixed.
+
+**An earlier hold.** The restore's step 0 and the rollback read the `reconcile` annotation of `nibe-operator` and
+`nibe` before any hold. One that reads `disabled` is still held by an earlier procedure, and the block is a STOP.
+Release that hold first, by what holds it:
+
+- `nibe` is held (with `nibe-operator`, or alone): a restore's. Run `release_restore`, with `R`, `HR` and `UNSURE` as
+  its block printed them ("Restoring into nibe" says how to set them in a new shell). It releases nothing (a WAIT)
+  while that restore, or any restore named `nibe-restore-*`, has not ended, so it can be run at once, and again until
+  it releases.
+- Only `nibe-operator` is held: a rollback's, if one was run. Release it with the rollback's release block, once the
+  revert is in the source (at once after the rollback's STOP). No rollback was run: it is what a restore's release
+  left when it said CHECK, once that restore had ended (or none was created). Run `release_restore` again.
+
+A failed read of an annotation is a STOP as well, but it shows no hold: release nothing, and paste the block again once
+the read works. The check is a read at one moment: it does not keep two procedures pasted at the same time apart, so
+run one at a time.
 
 Paste each block into bash or dash (zsh does not split `$K`), on a system with GNU coreutils (`date +%N`, `timeout`)
 and awk, with no option, with `set -e`, or with `set -eo pipefail` in a shell that has it (Ubuntu's dash has not):
@@ -188,7 +205,7 @@ release_restore() {
 whose volume it restores. So a restore lifts those three bindings for its duration.
 
 Step 0 reads, before any hold, all that the procedure needs: the helpers and the tools; that neither `nibe-operator`
-nor `nibe` is still held (annotated `reconcile`) by an earlier restore or rollback, whose release comes first; the
+nor `nibe` is still held (annotated `reconcile`) by an earlier restore or rollback ("An earlier hold"); the
 backup `BACKUP`, which
 reads `Completed` and comes from the schedule `velero-daily` or `velero-weekly` (they take every namespace but those
 they exclude, and `nibe` is not one of them; a backup of `velero-specpulse-identity`, for example, holds no `nibe`);
@@ -225,9 +242,10 @@ STOP=
 [ -n "$K" ] && type secs held idle ended quiet resumed release_restore flux velero timeout awk >/dev/null 2>&1 \
   || { echo "STOP: the helpers above (K among them), flux, velero, timeout or awk are missing"; STOP=1; }
 for u in nibe-operator nibe; do
-  got=$($K -n flux-system get kustomization "$u" \
-    -o jsonpath='{.metadata.annotations.kustomize\.toolkit\.fluxcd\.io/reconcile}') || got="(no read)"
-  [ -z "$got" ] || { echo "STOP: kustomization $u reads reconcile '$got': release the earlier hold first"; STOP=1; }
+  if got=$($K -n flux-system get kustomization "$u" \
+    -o jsonpath='{.metadata.annotations.kustomize\.toolkit\.fluxcd\.io/reconcile}'); then
+    [ -z "$got" ] || { echo "STOP: kustomization $u is held (reconcile '$got'): see 'An earlier hold'"; STOP=1; }
+  else echo "STOP: kustomization $u could not be read; it shows no hold: release nothing, paste again"; STOP=1; fi
 done
 got=$($K -n velero get backups.velero.io "$BACKUP" \
   -o jsonpath='{.status.phase} {.metadata.labels.velero\.io/schedule-name}') || got="(no read)"
@@ -328,12 +346,23 @@ The other bindings stay throughout, among them `nibe-heat-pump-probe-hosts`, whi
 ## Lifting nibe-heat-pump-probe-hosts (its rollback)
 
 The policy holds every namespace. Flux's unit `nibe-operator` applies a deleted binding again at its next run, so
-deleting the binding alone does not last, and neither does a suspend that `flux-system` takes back. The order:
+deleting the binding alone does not last, and neither does a suspend that `flux-system` takes back.
+
+Like the restore's step 0, the block first checks that neither `nibe-operator` nor `nibe` is still held (annotated
+`reconcile`). While one is, a restore (or an earlier rollback) has not been released, and it is a STOP: this
+rollback's release would resume `nibe-operator`, which applies the three bindings a restore lifts while the restore is
+still writing. "An earlier hold" (above) says which release comes first; then paste this block again. The order:
 
 <!-- procedure: rollback -->
 ```sh
 STOP=; [ -n "$K" ] && type secs held idle flux >/dev/null 2>&1 \
   || { echo "STOP: the helpers above (K among them) or flux are missing"; STOP=1; }
+for u in nibe-operator nibe; do
+  if got=$($K -n flux-system get kustomization "$u" \
+    -o jsonpath='{.metadata.annotations.kustomize\.toolkit\.fluxcd\.io/reconcile}'); then
+    [ -z "$got" ] || { echo "STOP: kustomization $u is held (reconcile '$got'): see 'An earlier hold'"; STOP=1; }
+  else echo "STOP: kustomization $u could not be read; it shows no hold: release nothing, paste again"; STOP=1; fi
+done
 if [ -n "$STOP" ]; then
   echo "STOPPED before any hold: this paste held nothing and released nothing"
 else

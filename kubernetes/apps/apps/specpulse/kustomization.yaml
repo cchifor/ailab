@@ -706,6 +706,27 @@ components:
   # Previous image (infrastructure #2964, publish run 219477, main 7982e61038a26c9958141140b44184b53e321255,
   # the data layer on SQLAlchemy constructs, schema 0038)
   # sha256:679ecf765c9cbd48750177225745f4009a23ea8ceda19a432e102c5a904530c7
+  #
+  # This release (main a08c8596, image digest prefix 509ecd82, publish run 225370) adds application #299: the first
+  # HTML document of a page carries, in two inert <template> blocks, the bootstrap and the page's own data, which the
+  # UI asked for with two more requests after the load. Where a block is left out, the UI asks as before. #296, also
+  # in this build, changes tests alone.
+  # No migration and no change of the schema, no new dependency, setting, environment variable or Secret key.
+  # manifests.yaml is unchanged. The digest is in components/specpulse-image. apps/specpulse-move lists no Job, so
+  # this pin runs none. Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #3056, publish run 222605, main bb7d0e9cc3ec494c939dce2dff32dd5eac32a956,
+  # includes #293 to #295, schema 0038)
+  # sha256:81900531e1cd7015aa6fad87e55895d69e262be72ab26ad166e6e0567686b78b
+  #
+  # This release (main 6c503e1b, image digest prefix c5465f0e, publish run 226785) adds application #303 and #300: the
+  # application compresses its own answers (gzip, and brotli for the UI's files) and masks the CSRF token afresh in
+  # each of them, and the Validation page keeps what it reads of a run until the data changes.
+  # No migration and no change of the schema, no new dependency, setting, environment variable or Secret key.
+  # manifests.yaml is unchanged. The digest is in components/specpulse-image. apps/specpulse-move lists no Job, so
+  # this pin runs none. Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #3126, publish run 225370, main a08c8596398b435baaf93aad8f89e7a6ba5915a0,
+  # includes #296 and #299, schema 0038)
+  # sha256:509ecd8250305dd50303dc244668d0ad351e4799d86ce570f4a9687820bffd2d
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
