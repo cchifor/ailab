@@ -772,12 +772,15 @@ def fetch(root, into, digest=None):
 def of_the_signer(root, name):
     """A value of scripts/relay-image-sign.py, which says what the estate signs with, and what each release line signs."""
     spec = importlib.util.spec_from_file_location("relay_image_sign", pathlib.Path(root) / SIGNER)
+    old, sys.dont_write_bytecode = sys.dont_write_bytecode, True  # no cache file beside it: reading a checkout changes nothing in it
     try:
         signer = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(signer)
         return getattr(signer, name)
     except (OSError, SyntaxError, AttributeError, ImportError) as error:
         raise Problem(f"{SIGNER} does not say {name} ({type(error).__name__})") from None
+    finally:
+        sys.dont_write_bytecode = old
 
 
 def cosign_image(root):

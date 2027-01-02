@@ -896,6 +896,13 @@ class Images(Served):
         for version, has in (("v0.29.4", False), ("v0.30.0", False), ("v0.31.3", True)):
             self.assertEqual(tool.has_agent(ROOT, version), has, version)
 
+    def test_reading_the_signing_contract_leaves_no_cache_file_beside_it(self):
+        """However this was started: the switch is off here, and some who run these tests have it on."""
+        with mock.patch.object(sys, "dont_write_bytecode", False):
+            tool.cosign_image(self.root)
+            self.assertFalse(sys.dont_write_bytecode, "and it is as it was")
+        self.assertEqual(list(self.root.rglob("__pycache__")), [])
+
     def test_what_nobody_signed_or_what_is_not_clear_is_refused(self):
         digest = "sha256:" + "4" * 64
         self.publish("relay/vm-agent", self.index(digest))
