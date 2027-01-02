@@ -199,7 +199,11 @@ and `cloudflared` in their NetworkPolicy.
 - **In access logs**, redact credentials (`Authorization`, `Cookie`, `Cf-Access-Jwt-Assertion`,
   `Cf-Access-Client-*`, `Cf-Access-Authenticated-User-Email`) and replace query strings. Also drop `Referer`,
   `Location`, `Cookie` and `Set-Cookie` from access and error logs: OAuth `state`, `code` and `iss` travel in the
-  first two.
+  first two. The share path segment is not logged either: a path with a `share` segment and a link-length run after
+  it (the nibe host's `/share/<link>`) is written `/share/REDACTED` from the segment on, with the rest of the URI, and
+  a path that holds an encoded percent sign (`%25`) and a link-length run is written `/REDACTED` (`render.py`
+  `LOG_URI_REWRITES`). The rules read the field, not the host, so they hold on every host: on the others, such a path
+  (a long file name under a `/share/` folder) loses its tail in the log.
 
 ### 5.3 Private access
 

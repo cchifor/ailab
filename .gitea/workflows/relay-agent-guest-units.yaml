@@ -4,12 +4,18 @@
 #
 #   ansible/relay-agent-vm-image-inputs.yml   the release, its commit, and the digest and size of its root filesystem
 #   kubernetes/apps/relay-agent-jobs/probe-config.yaml   `relay`: the commit, the path and the sha256 of its parity probe
+#   kubernetes/infra/relay-agent-identity/vm-guest-release.json   what the VM site needs of the same release: the turn
+#                                             driver, the VM agent and its installer, and the release part that the
+#                                             installer prints (scripts/relay_agent_runtime.py)
+#   kubernetes/infra/relay-agent-identity/vm-agent-release.yaml   what RUNS at the VM site, which can be an older release: the
+#                                             signatures of its two images
 #
-# ONE value is decided by a person, in a reviewed pull request: `relay_artifact` in that file, the digest of the
-# release's guest artifact (docs/runbooks/relay-agent-vm-image.md, "The relay release"). In that pull request
-# relay-agent-site-render.yaml verifies the artifact and writes the block that follows from it. This job reads the
+# ONE value is decided, by a reviewed pull request: `relay_artifact` in that file, the digest of the release's guest
+# artifact (docs/runbooks/relay-agent-vm-image.md, "The relay release"). In that pull request relay-agent-site-render.yaml
+# verifies the artifact and writes the block that follows from it. This job reads the
 # artifact from the estate's registry, by the digest and by nothing else (scripts/relay_agent_guest_units.py), verifies its
-# signature with docs/keys/relay-image-signing.pub, else with the standby key, and compares the block with it.
+# signature with docs/keys/relay-image-signing.pub, else with the standby key, and compares the block with it. The same
+# release says what the VM site states of it: vm-guest-release.json beside identity.yaml (scripts/relay_agent_runtime.py).
 #
 # EVERY PUSH TO MAIN RUNS IT, whatever it changed: a release of the hosts' tree is published only for a commit that
 # has this job's success (relay-agent-host-release.yaml), so no host ever gets a digest that this job has not verified.
@@ -19,15 +25,23 @@
 # image role takes and provides (ansible/roles/relay_agent_vm/vars/main.yml). It writes nothing and pushes nothing. While
 # `relay_artifact` is null nothing is fetched, and the whole block must be null.
 #
+# IT CAN TURN RED WITHOUT A COMMIT: the VM agent's images are looked up by the commit of the pinned release, at every push. When they are
+# published or signed after the pin, main does not have them yet. The job then names the workflow that prints the file with them.
+# Whether the release has them is not asked of the registry: the signing contract says so (scripts/relay-image-sign.py), and a release
+# that has to have them and is listed without them is red.
+#
 # NO SECRET IS READ. No `secrets` context appears below. The registry lets anyone read (ansible/roles/registry_zot),
-# and it is read without a credential. Nothing of the artifact is run, and its unpack program is not even fetched.
+# and it is read without a credential. Nothing of the artifact is run, and its unpack program is not even fetched. Two
+# signed images of the release are run, without a network, a volume, a capability or root: the Pi worker image prints its
+# manifest, and the installer starts its `kubectl` from its shell, as the Job of the VM site does, and makes the release part.
 #
 # ONE job, no `needs:`, no matrix, no `continue-on-error`, no `|| true`, and a timeout.
 #
 # UNPROVED until the first run: that a runner reaches the registry, that its Docker can pull the pinned cosign image
-# (scripts/relay-image-sign.py, COSIGN_IMAGE) and reach the registry from a container, and that a relay release has
-# published and the operator has signed a guest artifact. Each of them fails the job when it is not so, and none is asked
-# while nothing is pinned.
+# (scripts/relay-image-sign.py, COSIGN_IMAGE) and reach the registry from a container, that it can pull the two images above
+# (a Docker with the classic image store may need a login: docs/runbooks/registry-cache.md, "Pulling with Docker"), and that a
+# relay release has published and the operator has signed a guest artifact. Each of them fails the job when it is not so,
+# and none is asked while nothing is pinned.
 name: relay-agent-guest-units
 
 on:
@@ -60,6 +74,12 @@ jobs:
           # Outside the checkout, and removed whatever happens.
           work="$(mktemp -d)"
           trap 'rm -rf "${work}"' EXIT
+          behind() {
+            echo "If the VM agent of the pinned relay release was published or signed after the pin: once it is signed, a pull request that" \
+              "touches vm-guest-release.json gets it printed by relay-agent-site-render; with two signed images of one name the pin has to move" \
+              "to another release (docs/runbooks/relay-agent-vm-image.md, \"The relay release\")." >&2
+            exit 1
+          }
           # Fails when the registry cannot be read. Fetches nothing while no digest is pinned, and there is then no
           # directory to verify or to compare with.
           python3 scripts/relay_agent_guest_units.py fetch --into "${work}/release"
@@ -67,5 +87,20 @@ jobs:
           if [ -d "${work}/release" ]; then
             ARTIFACT=(--artifact "${work}/release")
             python3 scripts/relay_agent_guest_units.py signature "${ARTIFACT[@]}"
+            # The VM agent and its installer of the same release, found by its commit and verified the same way.
+            python3 scripts/relay_agent_guest_units.py images "${ARTIFACT[@]}" || behind
+            # What that release says of a VM site, printed by its own installer.
+            python3 scripts/relay_agent_guest_units.py part "${ARTIFACT[@]}"
           fi
+          # What RUNS at the VM site can be an older release than the pinned one: its two images are verified by themselves.
+          python3 scripts/relay_agent_guest_units.py running
           python3 scripts/relay_agent_guest_units.py check "${ARTIFACT[@]}"
+          # While a person said yes to a newer agent in this guest (vm-agent-pair.yaml): the agent's release, read and verified the same way.
+          python3 scripts/relay_agent_guest_units.py agent --into "${work}/agent"
+          AGENT=()
+          [ ! -d "${work}/agent" ] || AGENT=(--agent "${work}/agent")
+          # What the VM site states of the same release, made again and compared. With a pair it compares the two guests.
+          python3 scripts/relay_agent_runtime.py guest "${ARTIFACT[@]}" "${AGENT[@]}"
+          # It makes the file also when the commit has none, and git compares only what it tracks.
+          git add --intent-to-add -- kubernetes/infra/relay-agent-identity/vm-guest-release.json
+          git --no-pager diff --exit-code -- kubernetes/infra/relay-agent-identity/vm-guest-release.json || behind

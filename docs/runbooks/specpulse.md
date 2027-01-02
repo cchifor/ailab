@@ -82,6 +82,102 @@ Keep backup retention and any separately saved copies intact.
    migration is merged only after a dump that ended with `DUMP_OK` after the last work that matters, and that was
    checked: "Run a dump by hand, before a release that carries a migration", below.
 
+### Deploy the compressed answers and the kept view of Validation (application #303 and #300)
+
+The image (specpulse main `6c503e1b`, digest prefix `c5465f0e`, publish run 226785) is the release of the section
+below (main `a08c8596`, digest prefix `509ecd82`) plus two changes, and the pin replaces that digest.
+
+- **The application compresses its own answers** (#303). The edge in front does not compress, so until now every
+  answer went out whole. What is compressed now:
+  - an answer to a `GET` that is sent whole, has 1,024 bytes or more and is HTML, JSON, CSV, CSS, JavaScript or SVG
+    goes out with gzip when the request's `Accept-Encoding` takes it;
+  - the UI's own files under `/ui/assets/` go out as the brotli or gzip file that the image build wrote beside them,
+    and the CSS and JavaScript files under `/static/`, from the same size on, as gzip, made once and kept in memory.
+- **What stays as it is:** every answer to another method (`HEAD` and `POST` among them), event streams and whatever
+  else is sent in parts, byte ranges, plain text, fonts and archives, the metrics endpoint `/mcp`, and the pages at
+  and under `/settings/mcp`. HTML, JSON and CSV also stay plain for a request that the browser marks
+  `Sec-Fetch-Site: cross-site`, so a page that is opened by a link on another site loads uncompressed that once.
+- **`Vary` names `Accept-Encoding`** on every answer of these kinds, also on one that went out plain because it is small
+  or the client takes no gzip, and `Sec-Fetch-Site` too on HTML, JSON and CSV. A path that is left out has neither.
+- **The CSRF token in a page is masked afresh in every answer**, so that the length of a compressed page does not
+  give it away. The session's token is the same one, and its plain form is still accepted: a page that was open
+  during this roll keeps working. The way back is different (below).
+- **Validation builds its view once for a version of the data** (#300). What the page reads of a run is kept in the
+  memory of the process until the data changes. Redaction, filter and search still run for each request. Nothing on
+  the page changes but the time it takes.
+
+No migration and no change of the schema. No new dependency, setting, environment variable or Secret key: nothing
+switches the compression on or off. The chart's manifests are the same file, so `manifests.yaml` is unchanged: only
+the digest and its provenance change.
+
+**No Job and no copy before the start.** `kubernetes/apps/specpulse-move` lists no Job, so the pin runs none. A
+release without a migration does not wait for a dump.
+
+The merge restarts the site (Recreate): it answers 503 until the new pod is Ready. It is not merged while an analysis
+is running.
+
+**After the merge**, every command reads only. The fifth is run on a machine that the site answers (the admin tier of
+the LAN):
+
+```sh
+kubectl --context admin@ai -n specpulse get deploy specpulse -o jsonpath='{range .spec.template.spec.containers[*]}{.name} {.image}{"\n"}{end}'
+kubectl --context admin@ai -n specpulse rollout status deploy/specpulse --timeout=600s
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}'
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].status.initContainerStatuses[*]}{.name} {.restartCount}{"\n"}{end}{range .items[*].status.containerStatuses[*]}{.name} {.restartCount}{"\n"}{end}'
+curl -sS -o /dev/null -H 'Accept-Encoding: gzip' -w 'status %{http_code}\nContent-Encoding: %header{content-encoding}\nVary: %header{vary}\n' https://specpulse.chifor.me/login
+logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /NotAvailable/ {n++} /" 500 / {f++} /carries no projection/ {p++} END {print "UnsupportedSQL", u+0, "NotAvailable", n+0, "status 500", f+0, "no projection", p+0}'
+```
+
+Steps 1 to 5 each read the command of the same number, and step 6 reads the sixth. None needs a signed-in session.
+
+1. It prints `specpulse` with the digest `c5465f0e...`. While it still prints `509ecd82...`, Flux has not applied the
+   merge yet: that is no failed roll and no reason to go back. Wait, and begin again with this command; until it
+   prints the new digest, `rollout status` would answer for the old pod, at once.
+2. It ends with `deployment "specpulse" successfully rolled out`. Any other ending is read as step 2 of the section
+   "Deploy the first document that carries the page's data" (below) says, and nothing after it is a result until the
+   pod is Ready.
+3. It prints four lines, `prepare`, `migrate`, `github-token` and `specpulse`, each with
+   `registry.chifor.me/specpulse/specpulse@sha256:c5465f0ed9d613c19440b62b0ad2075f1a0496854b5069ba0eda83fc632b917f`.
+4. It prints the same four names, each with `0`. A count above 0 is read as step 3 of the same section says.
+5. **The check of this release.** It prints
+
+   ```text
+   status 200
+   Content-Encoding: gzip
+   Vary: Cookie, Accept-Encoding, Sec-Fetch-Site, X-SpecPulse-Navigate, X-SpecPulse-Change-Details
+   ```
+
+   The edge has no compression of its own, so the gzip is the application's. The build before this one answers the
+   same request with an empty `Content-Encoding:` and a `Vary:` without `Accept-Encoding` and `Sec-Fetch-Site`. What
+   else it can print:
+   - a status other than 200: the sign-in page did not answer (403 is the edge's answer to a machine outside the
+     admin tier, 503 that of a site that is not up), and the two other lines say nothing about this release;
+   - status 200 and an empty `Content-Encoding:`, with step 3 as expected: a failed check. The site works, its
+     answers are larger than they need be, and the owner of the application is told. That alone is no reason to go
+     back;
+   - the words `%header{...}` themselves: that curl is older than 7.84. It is no result; take a newer one.
+
+   The command is not shortened to `curl -I`: that sends a `HEAD`, which is never compressed, and looks like the
+   failed check.
+6. It prints `UnsupportedSQL 0 NotAvailable 0 status 500 0 no projection 0`. The log covers what was asked of this
+   start and no more: before a person has signed in and opened pages, the zeros speak for the start and the sign-in
+   page alone. When the log cannot be read the command prints kubectl's error and no counts: that is no result.
+
+**The signed-in check of the release before this one is still open**: steps 4 and 5 of the section "Deploy the first
+document that carries the page's data" (below), which need a person with an account. This release neither waits for it
+nor answers it. This build has that change too, so the check can be made on it as it is written there; what it finds
+is about that release. The person who makes it then runs the sixth command once more.
+
+**Going back is the revert of this pin's pull request** (`git revert` of its commit on main, as a pull request):
+that puts `sha256:509ecd8250305dd50303dc244668d0ad351e4799d86ce570f4a9687820bffd2d` back in
+`kubernetes/components/specpulse-image/kustomization.yaml` and takes this release's lines out of the comment in
+`kubernetes/apps/apps/specpulse/kustomization.yaml`, so that the digest and what the comment says of it stay in
+step. A re-pin by hand changes both files the same way. With no Job listed it runs nothing but the site's own
+Recreate. Both builds have the same schema and store the same rows, so the previous build reads everything this one
+wrote. **Open pages have to be reloaded after it:** the previous build does not know the masked token and refuses the
+next form or action of a page that this build sent with 403. Sessions stay, and a reload mends it. Answers then go
+out uncompressed again.
+
 ### Deploy the first document that carries the page's data (application #299, with #296)
 
 The image (specpulse main `a08c8596`, digest prefix `509ecd82`, publish run 225370) is the release of the section
