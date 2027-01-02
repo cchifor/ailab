@@ -1204,7 +1204,11 @@ http://:8080 {
 		}
 		handle @h_specpulse_ai {
 			route {
-				header >Cache-Control "no-store"
+				map {http.response.header.Cache-Control} {edge_cache_control} {
+					~(?i)(^|[\s,])no-transform([\s,]|$) "no-store, no-transform"
+					default "no-store"
+				}
+				header >Cache-Control {edge_cache_control}
 				respond @uri_unsafe 404
 				handle @rt_specpulse_ai_0 {
 					respond 404

@@ -38,6 +38,7 @@
 #   backend       url, or respond for a fixed answer; tls_insecure_skip_verify, tls_ca,
 #                 tls_server_name, host_header; forwarded_port (adds X-Forwarded-Port: 443); no_store
 #                 (every response leaves with exactly `Cache-Control: no-store`; an upstream's own is replaced);
+#                 keep_no_transform (with no_store: `no-store, no-transform` where the upstream's own holds no-transform);
 #                 strip_cookies (Cookie never reaches the upstream, Set-Cookie never the client; required for every
 #                 name under sandbox.chifor.me, which must also stay private and unpublished: render.py
 #                 COOKIELESS_DOMAINS)
@@ -535,7 +536,8 @@ hosts:
     cluster_access: true # the cluster tier; the app pod resolves the name by hostAliases
     lan_dns: true
     uri_guard: true
-    backend: { url: "http://specpulse-hosted.specpulse-hosted.svc.cluster.local:8000", forwarded_port: true, no_store: true }
+    # keep_no_transform: the app marks some answers no-transform, and the edge passes that on
+    backend: { url: "http://specpulse-hosted.specpulse-hosted.svc.cluster.local:8000", forwarded_port: true, no_store: true, keep_no_transform: true }
     routes:
       # the app's health endpoint is the kubelet's, never the edge's: answered 404 here, before the app
       - { match: { path_regexp: "(?i)^/healthz(/.*)?$" }, to: "404" }
