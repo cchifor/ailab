@@ -573,7 +573,9 @@ results += [
 # reason to write one here), the replicaset-controller's as a PUT (its role grants update, not patch).
 
 def put(name, path, change, user, want):
-    for _ in range(3):  # a 409 (the deployment-controller wrote in between) is retried, never a verdict
+    for attempt in range(5):  # a 409 (a controller wrote the object in between) is retried after a pause, never a verdict
+        if attempt:
+            time.sleep(0.5 * attempt)
         body = get(path)
         change(body)
         ok = rs_write(name, "PUT", path, body, user, "application/json", want)
@@ -758,7 +760,9 @@ def rs_write(name, method, path, body, user, ctype, want):
     return outcome == want
 
 def put(name, path, change, user, want):
-    for _ in range(3):  # a 409 (the replicaset-controller wrote its status in between) is retried, never a verdict
+    for attempt in range(5):  # a 409 (a controller wrote the object in between) is retried after a pause, never a verdict
+        if attempt:
+            time.sleep(0.5 * attempt)
         body = get(path)
         change(body)
         ok = rs_write(name, "PUT", path, body, user, "application/json", want)

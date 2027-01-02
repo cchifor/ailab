@@ -15,6 +15,7 @@ import io
 import json
 import re
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1491,8 +1492,9 @@ class KindHarness(unittest.TestCase):
         self.assertNotIn("dryRun", section)
 
     def test_a_controller_race_is_retried_and_each_failed_check_prints_its_answer(self):
-        # Both real-write sections UPDATE a ReplicaSet that its controller writes meanwhile: their put() reads it again
-        # for each try and retries a 409 only, never taking one for a verdict. Each failed check prints its HTTP code
+        # Both real-write sections UPDATE a ReplicaSet that its controller writes meanwhile. Each section's put(), run
+        # here on stubs: every try reads the object again and writes what it just read, changed; only a 409 is tried
+        # again, after a pause, at most five times; any other answer ends it. Each failed check prints its HTTP code
         # and the API server's message before the section's assert.
         start = self.kind.rindex("def rs_write(")
         sections = {"guard": self.kind[self.kind.index("def rs_write("):self.kind.index(
@@ -1500,11 +1502,35 @@ class KindHarness(unittest.TestCase):
                     "cnpg": self.kind[start:self.kind.index("\nPYX\n", start)]}
         shown = "\n        print(f\"FAILED CHECK {k}: HTTP {v.get('code', '-')}, {v.get('outcome')}, wanted {v.get('want')}: "
         for name, section in sections.items():
+            at = section.index("def put(")
+            source = section[at:section.index("\n\n", at)]
+            for codes, writes, result in (([200], 1, True), ([403], 1, False), ([409, 200], 2, True),
+                                          ([409, 409, 403], 3, False), ([409] * 9, 5, False)):
+                with self.subTest(section=name, codes=codes):
+                    reads, sent, sleeps, answers, ns = [], [], [], list(codes), {}
+
+                    def get(path):
+                        reads.append({"metadata": {"resourceVersion": str(len(reads) + 1)}, "spec": {"replicas": 1}})
+                        return reads[-1]
+
+                    def rs_write(n, method, path, body, user, ctype, want):
+                        sent.append((method, path, body))
+                        ns["rec"]["checks"][n] = {"code": answers.pop(0)}
+                        return ns["rec"]["checks"][n]["code"] == 200
+
+                    ns.update(get=get, rs_write=rs_write, rec={"checks": {}}, time=types.SimpleNamespace(sleep=sleeps.append))
+                    exec(source, ns)
+                    ok = ns["put"]("probe", "/rs/x", lambda b: b["spec"].update(replicas=0), "someone", "admit")
+                    self.assertIs(ok, result)
+                    self.assertEqual(len(sent), writes)
+                    self.assertEqual(len(reads), writes)  # one read for each write
+                    for i, (method, path, body) in enumerate(sent):  # each write sends the object read just before it
+                        self.assertIs(body, reads[i])
+                        self.assertEqual((method, path, body["spec"]["replicas"]), ("PUT", "/rs/x", 0))
+                    self.assertEqual(len(sleeps), writes - 1)  # a pause before each retry, none before the first try
+                    self.assertTrue(all(s > 0 for s in sleeps), sleeps)
             with self.subTest(section=name):
-                for want in ('def put(name, path, change, user, want):', 'for _ in range(3):', 'body = get(path)',
-                             'change(body)', 'ok = rs_write(name, "PUT", path, body, user, "application/json", want)',
-                             'if rec["checks"][name]["code"] != 409:', 'if v.get("pass") is False:', shown):
-                    self.assertIn(want, section)
+                self.assertIn(shown, section)
                 self.assertLess(section.index(shown), section.index('assert rec["ok"]'))
         self.assertIn('put("scale-down of the ordinary ReplicaSet as the deployment-controller"', sections["cnpg"])
         self.assertNotIn("scaled_to_zero", self.kind)
