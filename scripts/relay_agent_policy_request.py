@@ -9,7 +9,8 @@ VM-per-agent provider (relay issue 1051). docs/runbooks/relay-agent-runtime.md, 
         broken, and a change that only stops the signer passes. Each of the two policies is, byte for byte, what this tool writes. A new
         request says what kubernetes/infra/relay-agent-identity/site.yaml says, for the approved site, with dates that are still good and an
         epoch above that of main as it is now; one that repairs the form of main's alone keeps its epoch. A new signed policy is exactly the
-        request that holds, the one of this change or main's as it is now, and has not ended. A key is main's, or the first one.
+        request that holds, and has not ended. In a pull request that is main's as it is now: scripts/relay_agent_runtime.py
+        `check --against-main` refuses the two in one. A key is main's, or the first one.
         --with-the-hub asks the hub's own program for the pins too, which needs Docker and the hub's image. --with-the-cluster asks the
         cluster's report whether a first key is its own; without it nothing is asked over a network.
         .gitea/workflows/relay-agent-pairing-check.yaml has both

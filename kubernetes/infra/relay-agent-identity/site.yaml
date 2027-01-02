@@ -109,11 +109,12 @@ test_vm:
   enabled: false
 
 hub:
-  # The public CA certificates an agent VM trusts for the hub and the Router, a file of this repository. The image role
-  # installs it as /opt/relay/etc/hub-ca.pem, and the guest then trusts these certificates and no others for the hub.
-  # The hub, the Router and git answer an agent VM at the edge with publicly trusted certificates, so it is the
-  # Mozilla list that the relay workers were given for the same path (docs/runbooks/relay-router-connection.md). A
-  # Router policy that pins a CA digest must name this file's.
+  # The public CA certificates an agent VM trusts for the hub, for the redemption of its identity and for its connector: a file of
+  # this repository. The image role installs it as /opt/relay/etc/hub-ca.pem, and there the guest trusts these certificates and no others.
+  # The hub answers an agent VM at the edge with a publicly trusted certificate, so it is the Mozilla list that the relay workers were
+  # given for the same path (docs/runbooks/relay-router-connection.md). The turn driver leaves a file above 64 KiB out, which this one is,
+  # and uses the public roots, as for the Router. NO POLICY CAN PIN THIS FILE: a guest takes a pinned file with 64 certificates at
+  # most, and nothing beside them.
   ca_file: kubernetes/apps/relay-researcher/agent/hub-ca/mozilla-ca-bundle.crt
 
 relay:
