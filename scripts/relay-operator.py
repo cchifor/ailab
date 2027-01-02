@@ -272,6 +272,16 @@ class _SafeStream:
         return getattr(self.inner, name)
 
 
+def _let_go(stream) -> None:
+    """Sends what STREAM still has. One that takes nothing goes to the null device, or Python's own flush at the end makes the
+    exit code 120."""
+    try:
+        stream.flush()
+    except (OSError, ValueError):
+        with contextlib.suppress(OSError, ValueError):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+
+
 def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=False, ready=None, behind=None, on_standing=None) -> int:
     """One allowlisted call. Its stdout goes to `sink` (a binary stream) when given, else to stdout. `pending` (a
     batch's held-signal check) is asked once this call's own handlers are in place: a signal held before that
@@ -282,7 +292,7 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
     for `send_task` alone. `ready` is asked once the Lease is taken and before anything is granted: whatever it raises ends the
     call there. `behind` is asked once, at the moment the container starts, for what follows the password on its stdin.
     `on_standing()` tells it that this call did not revoke, because its Lease was not confirmed: the rc is 7 then, as it is
-    for a Lease that was not free at the start and for one whose release failed.
+    for a Lease that was not free at the start and for one whose release failed. One that could not be asked for is a 2.
     The rc 3 comes before every other: the membership is not confirmed gone. That is also so when the end of the grant is not
     known, whatever the revoke after it finds: the membership may still come."""
     ros, o = ops()
@@ -313,8 +323,8 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
             print(f"relay-operator: {e}; refusing (a session or reaper holds the identity)", file=sys.stderr)
             return 7
         except (OSError, ValueError) as e:  # such as: no kubectl here
-            print(f"relay-operator: the Lease could not be taken ({type(e).__name__}: {e}); refusing", file=sys.stderr)
-            return 7
+            print(f"relay-operator: refused, nothing was granted or sent: the Lease could not be taken ({type(e).__name__}: {e})", file=sys.stderr)
+            return 2
         subject = uid = None
         try:  # credentials, the grant and the call are all INSIDE the cleanup + Lease-release scope
             if ready is not None:
@@ -400,6 +410,9 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
             print(f"relay-operator: {state['deferred']} signal(s) deferred until cleanup finished", file=words)
             if on_deferred is not None:
                 on_deferred(state["deferred"])
+        for stream in saved_streams if rc != 0 else ():  # after a 0 an output that was lost is still an error
+            if stream is not None:
+                _let_go(stream)
     return rc
 
 
@@ -475,7 +488,8 @@ def load_batch(path: str, sha256: str) -> tuple[str | None, list[dict]]:
 def batch_delete_hosts(list_path: str, sha256: str, out_path: str) -> int:
     """delete-host for each item of a reviewed list, one `call` (grant, one DELETE, read-back, revoke) per item, in
     order. Each item's outcome is appended to OUT (a new file) and synced before the next starts. It stops at the
-    first item without the one expected answer (see `ok` below), returning its rc (or 2), and at a signal: 130.
+    first item without the one expected answer (see `ok` below), returning its rc (or 2), and at a signal: 130,
+    unless that rc is a 3.
     Outside a call (which handles its own) a signal is held until the current record is synced."""
     decision, items = load_batch(list_path, sha256)
     held = {"signals": 0}
@@ -539,7 +553,7 @@ def _batch(decision: str | None, items: list[dict], out_path: str, held: dict) -
                 print(f"relay-operator: batch STOPPED at {n}/{len(items)} ({it['id']}): rc {rc}, deleted "
                       f"{rep.get('deleted')!r}, otherHostsUnchanged {rep.get('otherHostsUnchanged')!r}",
                       file=sys.stderr)
-                if isinstance(failure, (KeyboardInterrupt, _Interrupted)) or held["signals"]:
+                if rc != 3 and (isinstance(failure, (KeyboardInterrupt, _Interrupted)) or held["signals"]):
                     return 130
                 return rc or 2
             if held["signals"]:
@@ -783,15 +797,12 @@ def _told(raw: bytes) -> dict:
 
 def _last(line: dict | None, *said: str) -> None:
     """The last words: what is said on stderr, and the line on stdout. Either may be closed by now, and the exit code stands all
-    the same. A stream that takes nothing goes to the null device, or Python's own flush at the end makes the exit code 120."""
+    the same."""
     for stream, words in ((sys.stderr, "".join(f"relay-operator: send-task: {one}\n" for one in said)),
                           (sys.stdout, "" if line is None else json.dumps(line) + "\n")):
-        try:
+        with contextlib.suppress(OSError, ValueError):
             stream.write(words)
-            stream.flush()
-        except (OSError, ValueError):
-            with contextlib.suppress(OSError, ValueError):
-                os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+        _let_go(stream)
 
 
 def _null_where_closed() -> None:
@@ -827,10 +838,10 @@ def send_task(a) -> int:
     0 sent, now or by an earlier try; 2 refused, nothing was sent by this try, and the record has no other one without a known
     end, or it was not read, which the words say then; 6 it is not known whether the task was sent, or it was sent and that line
     is not confirmed in the record; 8 the message text was not confirmed closed; 3, before every other, the membership is not
-    confirmed gone. Any other is that of `call`: with 7 the Lease could not be taken at the start and this try sent nothing, or
+    confirmed gone. Any other is that of `call`: with 7 the Lease was not free at the start and this try sent nothing, or
     only its release failed. 7 also means that another call has the record, and then there is no line on stdout. With 3, 7 and 8
     that line has the outcome."""
-    fd = None
+    fd, before = None, {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
     try:
         if os.path.exists(a.record) and os.path.exists(a.brief_file) and os.path.samefile(a.record, a.brief_file):
             raise ValueError("--record is the file of the task itself")
@@ -849,11 +860,13 @@ def send_task(a) -> int:
     finally:
         if fd is not None:
             os.close(fd)
+        for s, h in before.items():  # `_send_task` has its own from `call` on
+            signal.signal(s, h)
 
 
 def _send_task(a, tries: list[dict]) -> int:
     """As one `call`. The record gets a line `begun` before anything is granted, `asked` before the container starts, and the
-    outcome: ids, sums and times, no text. stdout has the last line that is known."""
+    outcome: ids, sums and times, no text. stdout has the last line that is known. From `call` on a signal waits until that is out."""
     went = [row for row in tries if row.get("what") != "begun"]  # `begun` asked Relay for nothing
     open_try = went[-1] if went and went[-1].get("what") not in ("sent", "not sent") else None  # a try without a known end
     begun = asked = False
@@ -911,8 +924,10 @@ def _send_task(a, tries: list[dict]) -> int:
         asked = True
         return json.dumps({**task, "deadline": deadline, **texts, "site": site, "again": open_try is not None}).encode("ascii") + b"\n"
 
-    deadline, buf, standing = None, io.BytesIO(), []
-    rc = call(["send-task"], sink=buf, ready=ready, behind=behind, on_standing=lambda: standing.append(True))
+    deadline, buf, standing, held = None, io.BytesIO(), [], []
+    for s in (signal.SIGTERM, signal.SIGINT):  # `call` has its own, and gives these back: none comes between it and the last words
+        signal.signal(s, lambda *_: held.append(True))
+    rc = call(["send-task"], sink=buf, pending=lambda: bool(held), ready=ready, behind=behind, on_standing=lambda: standing.append(True))
     if standing:
         rc = 3  # not the 7 of `call`, which also stands for a try without any membership
     told = _told(buf.getvalue()) if asked else {"outcome": "not sent"}
@@ -935,6 +950,8 @@ def _send_task(a, tries: list[dict]) -> int:
         said.append("NOT KNOWN whether the task was sent. Next: the same command again, with the SAME "
                     f"--operation-id {a.operation_id}. It cannot send the task twice")
     _last(done, *said)
+    if held:
+        _last(None, f"{len(held)} signal(s) waited until the outcome was told. The exit code is that of the outcome")
     return rc
 
 

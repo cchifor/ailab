@@ -995,7 +995,7 @@ class SendTask(unittest.TestCase):
                 hub = TaskBus(broken=broken)
                 rc, said, err = self.send(hub)
                 self.assertEqual((rc, said, "POST messages" in hub.done()), (8, told, name != "the opening got no answer"), err)
-                self.assertIn(f"send-task: the opening was not confirmed closed. The task: {told['outcome']}\n", err)
+                self.assertIn(f"send-task: the opening was not confirmed closed. This try of the task: {told['outcome']}\n", err)
                 self.assertNotIn("closed again", err)
 
     def test_the_outcome_is_told_whatever_else_fails(self):

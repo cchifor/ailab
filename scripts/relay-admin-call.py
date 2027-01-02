@@ -573,7 +573,7 @@ def send_task(c: Client, asked: dict, told: dict) -> None:
             _post_task(c, agent, asked, text.view, told)
     finally:
         if text.still is not None:  # comes before every other outcome, and `told` has that one
-            raise StillOpen(f"send-task: the opening was not confirmed closed. The task: {told['outcome']}")
+            raise StillOpen(f"send-task: the opening was not confirmed closed. This try of the task: {told['outcome']}")
 
 
 def key_view(k) -> dict:

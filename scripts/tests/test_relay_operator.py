@@ -446,6 +446,14 @@ class BatchThroughCall(ThroughCall):
         rec = [self.json.loads(x) for x in (self.dir / "out.jsonl").read_text().splitlines()]
         self.assertEqual([(r["ok"], r["rc"]) for r in rec], [(True, 0), (False, 130)])
 
+    def test_a_membership_that_is_not_confirmed_gone_comes_before_an_interrupt(self):
+        import signal
+        self.revoke.side_effect = [ro.REVOKED, "1 memberships, 0 sessions"]
+        self.release.side_effect = lambda *_: signal.getsignal(signal.SIGINT)(signal.SIGINT, None) is None  # deferred: cleanup is running
+        self.assertEqual(self.batch(), 3)
+        self.assertEqual(self.docker.call_count, 1)
+        self.assertEqual([self.json.loads(x)["rc"] for x in (self.dir / "out.jsonl").read_text().splitlines()], [3])
+
     def test_an_unconfirmed_lease_release_ends_the_batch(self):
         self.release.return_value = False
         self.assertEqual(self.batch(), 7)
@@ -513,6 +521,17 @@ class ReadReport(ThroughCall):
                     self.assertEqual(self.read(), 0)
                 self.assertEqual(self.json.loads(self.path.read_bytes()), self.doc)
                 self.assertEqual("reportSha256" in self.printed(), name == "stderr")
+            # What read-report says outside of `call`: it ends nothing, and is never on stdout, where the receipt would be.
+            for why, rc in (("the membership is not confirmed gone", 3), ("wrong in the answer", 2)):
+                with self.subTest(name, why=why):
+                    self.fresh()
+                    self.answers(0, b"[]")
+                    self.revoke.side_effect = [ro.REVOKED, "1 memberships, 0 sessions" if rc == 3 else ro.REVOKED]
+                    with mock.patch.object(sys, name, None):
+                        self.assertEqual(self.read(), rc)
+                    self.assertEqual(self.path.read_bytes(), b"")
+                    self.assertEqual("read-report: " in self.printed(), name == "stdout")
+            self.revoke.side_effect = None
 
     def emptied(self):
         """The command's file is still there, and empty. That is told, and nothing of an answer."""
@@ -1198,14 +1217,41 @@ class SendTask(ThroughCall):
         self.assertIn(f"could not be confirmed on the disk, in {self.record} (PermissionError): run the same command again\n", err)
 
     def test_without_kubectl_there_is_no_lease(self):
-        ros = ro._session_module()
+        """A refusal, and not the 7 of a Lease that is not free: the watch of a run reads from the code and the words whether the
+        identity may still be admin, and would ask for a revoke that nobody needs."""
+        spec = importlib.util.spec_from_file_location("trial_check_beside", _MOD_PATH.parent / "relay_agent_trial_check.py")
+        watch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(watch)
+        ros, said = ro._session_module(), io.StringIO()
+
+        def called():
+            said.seek(0)
+            said.truncate()
+            with mock.patch.object(sys, "stderr", said):
+                rc = ro.call(["me"])
+            return rc, watch.authority_left(rc, said.getvalue())
         for error in (FileNotFoundError(2, "No such file or directory", "kubectl"), ValueError("no JSON")):
             with self.subTest(type(error).__name__):
                 ros.lease_acquire.side_effect = error
                 rc, line, err = self.send()
-                self.assertEqual((rc, line["what"], line["exit"], self.lines()), (7, "not sent", 7, []), err)
-                self.assertIn(f"relay-operator: the Lease could not be taken ({type(error).__name__}: ", err)
+                self.assertEqual((rc, line["what"], line["exit"], self.lines()), (2, "not sent", 2, []), err)
+                self.assertIn(f"relay-operator: refused, nothing was granted or sent: the Lease could not be taken ({type(error).__name__}: ", err)
+                self.assertEqual(called(), (2, False))
+        ros.lease_acquire.side_effect = ros.LeaseLost("held")
+        self.assertEqual(called(), (7, False))
         self.assertEqual((self.docker.call_count, self.revoke.call_count, self.release.call_count), (0, 0, 0))
+        # The 7 of a membership that was left standing is another one, for the watch too.
+        ros.lease_acquire.side_effect, ros.lease_secure.return_value = None, None
+        self.docker.side_effect = None
+        self.docker.return_value = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+        self.assertEqual(called(), (7, True))
+        # An earlier try without a known end stays what it is.
+        ros.lease_secure.return_value = True
+        self.says(6, {"outcome": "unknown"})
+        self.assertEqual(self.send()[0], 6)
+        ros.lease_acquire.side_effect = ValueError("no JSON")
+        rc, line, err = self.send()
+        self.assertEqual((rc, line["what"], line["thisTry"], line["exit"]), (6, "unknown", "not sent", 6), err)
 
     def test_what_another_command_prints_is_not_lost_as_a_success(self):
         """`call enrollment-token` prints the only copy of a token. With no stdout to print it on, that is no 0."""
@@ -1434,6 +1480,48 @@ class SendTask(ThroughCall):
             self.assertEqual(ro.call(["me"], on_deferred=heard.append), 3)
         self.assertEqual((len(told), heard, self.release.call_count), (1, [1], 1))
 
+    def test_a_signal_after_the_call_hides_neither_the_outcome_nor_its_code(self):
+        import signal
+        both = (signal.SIGINT, signal.SIGTERM)
+        before = [signal.getsignal(s) for s in both]
+
+        def ended(**over):
+            try:
+                return self.send(**over)
+            except KeyboardInterrupt:
+                self.fail("the signal ended the command")  # and not all the tests
+        for at in ("_noted", "_last"):
+            with self.subTest(at):
+                real = getattr(ro, at)
+
+                def meanwhile(*given):
+                    line = given[-1] if at == "_noted" else given[0]
+                    if line is not None and line["what"] == "sent":
+                        for s in both:
+                            self.assertTrue(callable(signal.getsignal(s)))  # else it would end the tests as well
+                            signal.raise_signal(s)
+                    return real(*given)
+                self.record.unlink(missing_ok=True)
+                self.revoke.side_effect = [ro.REVOKED, "1 memberships, 0 sessions"]
+                with mock.patch.object(ro, at, side_effect=meanwhile):
+                    rc, line, err = ended()
+                self.assertEqual((rc, line["what"], line["exit"], self.lines()[-1]), (3, "sent", 3, line), err)
+                self.assertIn("send-task: 2 signal(s) waited until the outcome was told. The exit code is that of the outcome\n", err)
+                self.assertEqual([signal.getsignal(s) for s in both], before)
+        self.revoke.side_effect = None
+        # Before `call` it ends the command, and right at its start too. Nothing is granted then.
+        for handle in (self.docker, self.revoke, ro._session_module().lease_acquire):
+            handle.reset_mock()
+        real = ro.call
+        with mock.patch.object(ro, "approved_site", side_effect=lambda: signal.raise_signal(signal.SIGINT)), self.assertRaises(KeyboardInterrupt):
+            self.send(operation_id=self.ANSWER)
+        with mock.patch.object(ro, "call", side_effect=lambda *a, **k: signal.raise_signal(signal.SIGINT) or real(*a, **k)):
+            rc, line, err = ended(operation_id=self.ANSWER)
+        self.assertEqual((rc, line["what"]), (2, "not sent"), err)
+        self.assertIn("interrupted before the call started; nothing granted or sent\n", err)
+        self.assertEqual((self.docker.call_count, self.revoke.call_count, ro._session_module().lease_acquire.call_count), (0, 0, 0))
+        self.assertEqual([signal.getsignal(s) for s in both], before)
+
     def test_without_a_stderr_call_says_3_all_the_same(self):
         import signal
         self.docker.side_effect = None
@@ -1516,7 +1604,7 @@ def leave(fds):  # what reads them is gone
         reader, writer = os.pipe()
         os.close(reader)
         os.dup2(writer, int(fd))
-def call(args, sink, ready, behind, on_standing):
+def call(args, sink, pending, ready, behind, on_standing):
     ready()
     behind()
     if told == "hold":
@@ -1612,6 +1700,49 @@ sys.exit(ro.main())
                 self.assertEqual((rc, err, json.loads(receipt)["what"]), (3, "", "sent"))
             with self.subTest("its receipt", torn=bool(torn)):
                 self.assertEqual(self.run_it(record, told, before="2"), (0, receipt, ""))
+
+
+class CallClosedOutput(unittest.TestCase):
+    """The real `call` in a process of its own, when nobody reads its output any more: Python flushes once more at its end."""
+    PROGRAM = """
+import importlib.util, os, subprocess, sys, types
+path, gone, kubectl, inside, revoked = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("relay_operator", path)
+ro = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ro)
+def leave():  # what reads them is gone
+    for fd in gone:
+        reader, writer = os.pipe()
+        os.close(reader)
+        os.dup2(writer, int(fd))
+def acquire(*_):
+    if kubectl == "no":
+        leave()
+        raise FileNotFoundError(2, "No such file or directory", "kubectl")
+def docker(*_, **__):
+    leave()
+    return subprocess.CompletedProcess([], int(inside), stdout=b"an answer\\n", stderr=b"its words\\n")
+ro.ops = lambda: (types.SimpleNamespace(LeaseLost=RuntimeError, lease_acquire=acquire, lease_secure=lambda *_: True, lease_release=lambda *_: True), None)
+ro.creds = lambda: {"subject": "s", "username": "u", "password": "p", "keycloak_user_id": "k"}
+ro.grant = ro.end_sso = lambda *_: None
+ro.counts = lambda *_: "1 memberships, 0 sessions"
+ro.run = lambda *_, **__: b""
+answers = [ro.REVOKED, ro.REVOKED if revoked == "yes" else "1 memberships, 0 sessions"]
+ro.revoke = lambda *_: answers.pop(0)
+subprocess.run = docker
+sys.argv = ["relay-operator.py", "call", "me"]
+sys.exit(ro.main())
+"""
+
+    def test_a_code_that_is_no_0_is_not_lost_at_the_end(self):
+        for name, kubectl, inside, revoked, rc in (("not confirmed gone", "yes", 0, "no", 3), ("a refusal", "yes", 2, "yes", 2), ("no Lease", "no", 0, "yes", 2),
+                                                   ("an output that is lost", "yes", 0, "yes", 120)):  # Python's own code: as it was
+            for gone in ("", "1", "2", "12"):
+                with self.subTest(name, gone=gone):
+                    done = subprocess.run([sys.executable, "-c", self.PROGRAM, str(_MOD_PATH), gone, kubectl, str(inside), revoked], capture_output=True, text=True,
+                                          stdin=subprocess.DEVNULL, env={k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}, timeout=60)
+                    self.assertEqual(done.returncode, 0 if rc == 120 and not gone else rc, done.stderr)
+                    self.assertNotIn("Traceback", done.stderr)
 
 
 if __name__ == "__main__":
