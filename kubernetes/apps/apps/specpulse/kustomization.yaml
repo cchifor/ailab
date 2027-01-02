@@ -727,6 +727,17 @@ components:
   # Previous image (infrastructure #3126, publish run 225370, main a08c8596398b435baaf93aad8f89e7a6ba5915a0,
   # includes #296 and #299, schema 0038)
   # sha256:509ecd8250305dd50303dc244668d0ad351e4799d86ce570f4a9687820bffd2d
+  #
+  # This release (main bc1d82e1, image digest prefix 6371f2e3, publish run 227215) adds application #298: the web
+  # process writes one line to its log for each request when the answer is finished (`request method=... route=...`),
+  # with the route's template, the status, the times, the statements sent and what the cache of read models did.
+  # It is written at INFO to the server's own logger, which `serve` shows as the args of manifests.yaml start it.
+  # No migration and no change of the schema, no new dependency, setting, environment variable or Secret key.
+  # manifests.yaml is unchanged. The digest is in components/specpulse-image. apps/specpulse-move lists no Job, so
+  # this pin runs none. Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #3160, publish run 226785, main 6c503e1bffa5f5251c63dff0af4f7f74fcc2eefc,
+  # includes #300 and #303, schema 0038)
+  # sha256:c5465f0ed9d613c19440b62b0ad2075f1a0496854b5069ba0eda83fc632b917f
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
