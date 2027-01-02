@@ -63,7 +63,7 @@ relay_agent_host_outer_filter_state: "present" # the nftables outer table (role 
 # the deadline stop then stops the VM (docs/runbooks/relay-agent-outer-filter.md, "The drill"). It goes on with the table or
 # after it, and off again before the first VM that holds a credential (acts 41 and 42 of
 # docs/runbooks/relay-agent-automation.md).
-relay_agent_host_outer_drill: true
+relay_agent_host_outer_drill: false
 relay_agent_host_sdn_guard_state: "present"  # the local guard of an SDN apply (role relay_agent_sdn_guard)
 relay_agent_host_build_seed_state: "present" # the build VM's cloud-init snippet (role relay_agent_vm_build_seed)
 # The deadline stop timer, and with it the watch over the outer table (role relay_agent_vm_deadline_stop): on exactly where
