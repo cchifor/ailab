@@ -10,7 +10,8 @@ Held:
   * a tag that names the artifact of another release is refused, and so is a release that does not fit the image role;
   * a release without a VM agent is proposed as one;
   * a release whose guest is the one of the VM image that stands is proposed as a pair with it, and builds nothing;
-  * a pull request that a person closed is not opened again, and a registry without its releases closes none;
+  * a pull request that a person closed is not opened again, nor through the one of another release, and a registry without its releases closes none;
+  * a guest artifact that main pins and that is gone or not signed fails the run, and nothing is proposed in its place;
   * no release older than the pinned one, and none newer than the hub while VM sites are on;
   * the pull request carries the label that no bot merges, and the token is printed nowhere.
 """
@@ -36,17 +37,49 @@ import relay_agent_runtime as runtime  # noqa: E402
 from scripts.tests import relay_guest_release as made  # noqa: E402
 from scripts.tests.test_relay_agent_ci_workflows import looks_by_itself  # noqa: E402
 from scripts.tests.test_relay_agent_guest_units import SIGNED, Registry  # noqa: E402
-from scripts.tests.test_relay_agent_plan_review import FACTS, HOST_RELEASE, IMAGE, TOKEN, Case  # noqa: E402
+from scripts.tests.test_relay_agent_plan_review import FACTS, HOST_RELEASE, IMAGE, TOKEN, Case, FakeForge  # noqa: E402
 
 units, site = tool.units, tool.review.site
 WORKFLOW = ROOT / ".gitea/workflows/relay-agent-relay-release.yaml"
 AGENT, INSTALLER, WORKER = ("sha256:" + digit * 64 for digit in "456")
 
 
+class Forge(FakeForge):
+    """It also has the comments of each pull request and the time at which one was closed. A minute passes between two of these."""
+
+    def __init__(self):
+        super().__init__()
+        self.at, self.said = datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc), []
+
+    def time(self):
+        self.at += datetime.timedelta(minutes=1)
+        return self.at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def close(self, number):
+        """As a person does: without a word."""
+        self.pulls[number].update(state="closed", closed_at=self.time())
+
+    def open(self, request, timeout=None):
+        method, path = request.get_method(), request.full_url.split("/repos/owner/name", 1)[1]
+        talk = re.fullmatch(r"/issues/(\d+)/comments", path)
+        if method == "GET" and talk:
+            response = mock.MagicMock(status=200)
+            response.__enter__.return_value = response
+            response.read.return_value = json.dumps([row for number, row in self.said if number == talk[1]]).encode()
+            return response
+        response = super().open(request, timeout)
+        if talk:
+            self.said.append((talk[1], {"body": self.comments[-1], "created_at": self.time()}))
+        elif method == "PATCH" and json.loads(request.data).get("state") == "closed":
+            self.close(int(path.rsplit("/", 1)[1]))
+        return response
+
+
 @unittest.skipUnless(os.name == "posix", "the stand-in docker is a script with a shebang")
 class Proposal(Case):
     def setUp(self):
         super().setUp()
+        self.forge = Forge()
         for rel in (units.ROLE_VARS, units.ROLE_DEFAULTS, units.SIGNER, *units.PUBLIC_KEYS, units.JOBS, tool.MODULE):
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.root / rel).write_bytes((ROOT / rel).read_bytes())
@@ -350,6 +383,30 @@ class Proposal(Case):
         self.assertEqual((code, self.forge.open_branches()), (0, [tool.BRANCH]), out)
         self.assertIn(units.INPUTS, self.git("diff", "--name-only", "main", f"origin/{tool.BRANCH}").splitlines())
 
+    def test_a_pinned_guest_artifact_that_nobody_can_verify_again_fails_the_run(self):
+        """It is main's own, so no older candidate is looked at in its place, and the newer release is not the one to blame."""
+        report, pinned = self.built(), units.pinned(self.root)
+        self.publish("v0.31.0", files={units.CONNECTOR: b"0.31.0\n"})
+        with self.reported(report), self.of_this_registry():
+            self.assertEqual(self.run_it()[0], 0)
+            before, (older,) = json.dumps(self.forge.pulls), [tag for release, tag in units.published() if release == "v0.31.0"]
+            self.publish("v0.32.0", files={units.CONNECTOR: b"0.32.0\n"})
+            signed, answers = os.environ["STUB_SIGNED"], dict(self.server.answers)
+            for broken, said in (("not signed", f"no signature of {units.REPOSITORY}@{pinned} verifies"), ("gone", "HTTP 404 for ")):
+                with self.subTest(broken):
+                    os.environ["STUB_SIGNED"] = signed.replace(pinned, "") if broken == "not signed" else signed
+                    self.server.answers = {path: answer for path, answer in answers.items() if broken != "gone" or path != f"manifests/{pinned}"}
+                    self.server.asked.clear()
+                    code, out = self.run_it()
+                    self.assertEqual((code, json.dumps(self.forge.pulls)), (1, before), out)
+                    self.assertIn(f"main pins the guest artifact of relay v0.30.0, {pinned}, and", out)
+                    self.assertIn(said, out)
+                    self.assertNotIn("v0.32.0", out)
+                    self.assertFalse([path for path, _ in self.server.asked if path.endswith(older)], "the next candidate")
+            os.environ["STUB_SIGNED"], self.server.answers = signed, answers
+            self.assertEqual(self.run_it()[0], 0)
+            self.assertIn("agents of relay v0.32.0 run from the VM image of v0.30.0", json.dumps(self.forge.pulls))
+
     def test_a_pull_request_that_a_person_closed_is_an_answer(self):
         self.publish("v0.30.0")
         self.run_it()
@@ -364,6 +421,54 @@ class Proposal(Case):
         self.git("push", "-q", "origin", f":refs/heads/{tool.BRANCH}")
         self.run_it()
         self.assertEqual((self.forge.open_branches(), len(self.forge.pulls)), ([tool.BRANCH], 3), "its branch was deleted")
+        self.assertIn("relay-agent/relay-release: unchanged (relay v0.31.0, ", self.run_it()[1], "and while it is open the closed one says nothing")
+
+    def without(self, version, newest):
+        """The tags of VERSION are gone from the registry, and NEWEST is its newest release again."""
+        answers, tags = self.server.answers, json.loads(self.server.answers["tags/list"][1])["tags"]
+        answers["tags/list"] = (200, json.dumps({"tags": [tag for tag in tags if not tag.startswith(f"{version}-")]}).encode())
+        answers[f"{units.WORKER_IMAGE}/tags/list"] = (200, json.dumps({"tags": [f"{newest}-terminal-1"]}).encode())
+        os.environ["STUB_VERSION"] = newest
+
+    def test_a_declined_release_does_not_come_back_through_the_pull_request_of_another(self):
+        older = self.publish("v0.30.0")
+        self.run_it()
+        self.forge.close(1)
+        newer = self.publish("v0.31.0")
+        self.run_it()
+        self.without("v0.31.0", "v0.30.0")
+        open_one = dict(self.forge.pulls[2])
+        code, out = self.run_it()
+        self.assertEqual((code, self.forge.pulls[2], len(self.forge.pulls)), (0, open_one, 2), out)
+        self.assertIn(newer, open_one["body"])
+        # Without a branch the open one would be gone too, so that is not what the line says here.
+        self.assertIn("relay v0.30.0 is not proposed again: pull request 1 was closed. To have it after all, close pull request 2 first, "
+                      "which is open for another digest, and open that one again\n", out)
+        self.forge.close(2)
+        self.assertIn("open that one again or delete the branch relay-agent/relay-release\n", self.run_it()[1])
+        self.forge.pulls[1]["state"] = "open"
+        code, out = self.run_it()
+        self.assertEqual((code, self.forge.pulls[1]["state"], len(self.forge.pulls)), (0, "open", 2), out)
+        self.assertRegex(out, r"relay-agent/relay-release: updated \(relay v0\.30\.0, ", "somebody opened it again on purpose")
+        self.assertEqual(units.named(self.root, self.git("ls-remote", "origin", f"refs/heads/{tool.BRANCH}").split()[0]), older)
+
+    def test_what_the_automation_closed_is_not_declined(self):
+        older = self.publish("v0.30.0")
+        self.run_it()
+        with mock.patch.object(runtime, "switches", lambda root: {"hub": True}), mock.patch.object(runtime, "hub_version", lambda root: (0, 29, 0)):
+            self.assertIn("the open pull request was closed", self.run_it()[1])
+        self.publish("v0.31.0")
+        self.run_it()
+        self.assertEqual((self.forge.open_branches(), len(self.forge.pulls)), ([tool.BRANCH], 2))
+        self.without("v0.31.0", "v0.30.0")
+        code, out = self.run_it()
+        self.assertEqual((code, self.forge.pulls[2]["state"], len(self.forge.pulls)), (0, "open", 2), out)
+        self.assertIn(older, self.forge.pulls[2]["body"])
+        # Its words are of that time. Who opens the same one again and closes it has answered.
+        self.forge.close(2)
+        self.assertIn("pull request 2 was closed", self.run_it()[1])
+        self.forge.close(1)
+        self.assertIn("pull request 1 was closed", self.run_it()[1])
 
     def test_a_registry_without_its_releases_closes_nothing(self):
         self.publish("v0.30.0")

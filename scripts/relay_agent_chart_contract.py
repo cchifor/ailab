@@ -119,17 +119,25 @@ WHOLE = ("deploy/helm", "deploy/vm-agent")
 # ---- what is compared --------------------------------------------------------------------------------------------
 
 def named(rows, key="name"):
+    """{KEY of a row: the rest of it}. Two rows of one key are refused: a mapping would keep the last one and say nothing of the other."""
     out = {row[key]: {name: value for name, value in row.items() if name != key} for row in rows or []}
     if len(out) != len(rows or []):
         raise Problem(f"two rows of one list have the same {key}, of {', '.join(sorted(out))}")
     return out
 
 
+def put(out, path, value, what="objects"):
+    """VALUE gets its place in OUT, and a second one at the same PATH is refused, as `named` does."""
+    if path in out:
+        raise Problem(f"two of the {what} are {path}")
+    out[path] = value
+
+
 def container(body):
     """One container without its image, which is not the chart's to say."""
     out = {name: value for name, value in body.items() if name not in ("name", "image", "imagePullPolicy", "env", "volumeMounts")}
-    out["env"] = {row["name"]: row.get("value", row.get("valueFrom")) for row in body.get("env", [])}
-    out["mounts"] = {row["mountPath"]: {k: v for k, v in row.items() if k != "mountPath"} for row in body.get("volumeMounts", [])}
+    out["env"] = {name: row.get("value", row.get("valueFrom")) for name, row in named(body.get("env")).items()}
+    out["mounts"] = named(body.get("volumeMounts"), "mountPath")
     return out
 
 
@@ -145,12 +153,12 @@ def rights(documents, namespaces):
         where = "" if d["kind"].startswith("Cluster") else "/" + d["metadata"].get("namespace", namespaces)
         key = f"{d['kind']}{where}/{d['metadata']['name']}"
         if d["kind"] in ("Role", "ClusterRole"):
-            out[key] = ordered(d["rules"])
+            put(out, key, ordered(d["rules"]))
         elif d["kind"] in ("RoleBinding", "ClusterRoleBinding"):
-            out[key] = {"to": f"{d['roleRef']['kind']}/{d['roleRef']['name']}",
-                        "for": [f"{s['kind']}/{s['namespace']}/{s['name']}" for s in d["subjects"]]}
+            put(out, key, {"to": f"{d['roleRef']['kind']}/{d['roleRef']['name']}",
+                           "for": [f"{s['kind']}/{s['namespace']}/{s['name']}" for s in d["subjects"]]})
         elif d["kind"] == "ServiceAccount":
-            out[key] = {"automountServiceAccountToken": d.get("automountServiceAccountToken")}
+            put(out, key, {"automountServiceAccountToken": d.get("automountServiceAccountToken")})
     return out
 
 
@@ -175,8 +183,8 @@ def specs(documents, namespace):
     out = {}
     for d in documents:
         if d["kind"] in ("Certificate", "NetworkPolicy", "ConfigMap"):
-            out[f"{d['kind']}/{d['metadata'].get('namespace', namespace)}/{d['metadata']['name']}"] = d["spec"] if d["kind"] != "ConfigMap" else {
-                **{name: value for name, value in d.items() if name not in ("apiVersion", "kind", "metadata")}, "data": sorted(d["data"].keys())}
+            put(out, f"{d['kind']}/{d['metadata'].get('namespace', namespace)}/{d['metadata']['name']}", d["spec"] if d["kind"] != "ConfigMap" else {
+                **{name: value for name, value in d.items() if name not in ("apiVersion", "kind", "metadata")}, "data": sorted(d["data"].keys())})
     strange = sorted({d["kind"] for d in documents} - known - {"Certificate", "NetworkPolicy", "ConfigMap"})
     if strange:
         raise Problem(f"the chart makes a {strange[0]} for VM sites: this script does not know that")
@@ -199,7 +207,8 @@ def digests(parts):
 
 def guarded(name, args, mounts):
     """The agent's own container, as the admission guards know it (scripts/relay_agent_guards.py)."""
-    return {"container": name, "args": args, "mounts": {path: volume for volume, path in mounts}}
+    rows = named([{"mountPath": path, "volume": volume} for volume, path in mounts], "mountPath")
+    return {"container": name, "args": args, "mounts": {path: row["volume"] for path, row in rows.items()}}
 
 
 def flat(value, at=""):
@@ -369,14 +378,14 @@ def config_maps(root):
 
 def estate(root):
     """What the components and the agent's tree add, in the same form, with what the live hub already has."""
-    env, mounts, volumes, link = {}, {}, {}, None
+    env, mounts, volumes, links = {}, {}, {}, {}
     for rel in (runtime.SITES, pairing.COMPONENT, runtime.POLICY):
         containers, more = component(root, rel)
         patch = container({"name": "relay", **containers["relay"]})
-        env.update(patch["env"])
-        mounts.update(patch["mounts"])
-        volumes.update(more)
-        link = containers.get(LINK, link)
+        link = {name: body for name, body in containers.items() if name == LINK}
+        for ours, theirs in ((env, patch["env"]), (mounts, patch["mounts"]), (volumes, more), (links, link)):
+            for name, value in theirs.items():
+                put(ours, name, value, "settings of the hub's components")
     env["RELAY_FLEET_POLICY_EPOCH"] = SAMPLE_EPOCH  # the generator writes this one from the signed policy, and the Job's below
     # The live hub's own: any component or the Deployment itself.
     for row in live_env(root):
@@ -396,7 +405,7 @@ def estate(root):
     objects = specs([*config_maps(root), *(d for d in named_so if d["kind"] == "Certificate" or d["metadata"]["name"] == WAY_OUT.split("/")[2])], None)
     known = guards.AGENT
     guard = guarded(known["container"], known["args"], [mount.split(" ") for mount in known["mounts"]])
-    return numbered(flat({"hub": {"env": env, "mounts": mounts, "volumes": volumes, "containers": {LINK: container(link)}},
+    return numbered(flat({"hub": {"env": env, "mounts": mounts, "volumes": volumes, "containers": {LINK: container(links[LINK])}},
                           "rights": roles, "objects": objects, "job": job_of(job), "guard": {"agent": guard}}))
 
 
@@ -411,6 +420,7 @@ def live_env(root):
             if isinstance(d, dict) and d.get("kind") == "Deployment" and d["metadata"]["name"] == "relay":
                 for c in d["spec"]["template"]["spec"].get("containers", []):
                     if c["name"] == "relay":
+                        named(c.get("env"))  # refuses two of one name; a later component may set it anew, as kustomize has it
                         yield from c.get("env", [])
 
 
@@ -452,10 +462,7 @@ def applied(documents, root=ROOT, given=(), image=None):
                 one["image"] = THE_RELEASES if one["image"] == image else one["image"]
                 one["volumeMounts"] = named(one["volumeMounts"], "mountPath")
         where = [doc["metadata"]["namespace"]] if "namespace" in doc["metadata"] else []
-        path = "/".join([doc["kind"], *where, doc["metadata"]["name"]])
-        if path in out:
-            raise Problem(f"two of the objects are {path}")
-        out[path] = doc
+        put(out, "/".join([doc["kind"], *where, doc["metadata"]["name"]]), doc)
     return out
 
 
