@@ -472,13 +472,17 @@ def signin_kept(res, backend=None, host=None, client=None):
 
 
 NO_STORE_HOSTS = set()  # the names of the hosts with backend no_store in the registry; main() fills it
+NO_TRANSFORM_HOSTS = set()  # of these, the ones with keep_no_transform; main() fills it too
 
 
 def cache_policy(res, host, upstream=None):
     """The Cache-Control the client got: exactly `no-store` on a sign-in host (backend no_store), whatever the
-    upstream sent; elsewhere the upstream's own, unchanged, or none. Never an Age (nothing in between stored it)."""
+    upstream sent, and `no-store, no-transform` where that held no-transform on a host that keeps it
+    (keep_no_transform); elsewhere the upstream's own, unchanged, or none. Never an Age (nothing in between stored it)."""
     got = res["headers"].get("cache-control", [])
     want = ["no-store"] if host in NO_STORE_HOSTS else ([upstream] if upstream else [])
+    if host in NO_TRANSFORM_HOSTS and "no-transform" in (upstream or "").lower():
+        want = ["no-store, no-transform"]
     errs = [] if got == want else [f"Cache-Control {got} != {want}"]
     if res["headers"].get("age"):
         errs.append(f"an Age header: {res['headers']['age']}")
@@ -672,6 +676,17 @@ def suite_specpulse(reg):
         ("trusted", direct("sp-cache-default", SP, "/app"), lambda r: cached(r, SP, backend=app)),
         ("trusted", direct("sp-cache-nostore", SP, "/app", headers=[["X-Test-Reply", "no-store"]]),
          lambda r: cached(r, SP, "no-store", backend=app)),
+        # the app's no-transform is kept beside no-store, whatever else its value holds; the sign-in host's is not
+        ("trusted", direct("sp-cache-notransform", SP, "/app", headers=[["X-Test-Reply", "no-transform"]]),
+         lambda r: cached(r, SP, "no-store, no-transform", backend=app)),
+        ("trusted", direct("sp-cache-asset", SP, "/static/x.css", headers=[["X-Test-Reply", "cacheable"]]),
+         lambda r: cached(r, SP, "public, max-age=3600", backend=app)),
+        ("trusted", direct("sp-cache-asset-notransform", SP, "/static/x.css",
+                           headers=[["X-Test-Reply", "cacheable-no-transform"]]),
+         lambda r: cached(r, SP, "No-Transform, public, max-age=3600", backend=app)),
+        ("trusted", direct("spa-cache-notransform", SPA, "/resources/x/login/sp/css/login.css",
+                           headers=[["X-Test-Reply", "cacheable-no-transform"]]),
+         lambda r: cached(r, SPA, "No-Transform, public, max-age=3600", backend=idp)),
         ("trusted", direct("spa-cache-default", SPA, DISCOVERY), lambda r: cached(r, SPA, backend=idp)),
         ("trusted", direct("spa-cache-nostore", SPA, "/realms/sp-login/protocol/openid-connect/token",
                            headers=[["X-Test-Reply", "no-store"]]), lambda r: cached(r, SPA, "no-store", backend=idp)),
@@ -751,6 +766,9 @@ def sp_tunnel_cases(reg, label, full=False):
          lambda r: expect(r, 308, location="https://specpulse.ai/login?x=1")),
         ("tunnel", tunnel(f"{label}-tun-noip", SP, cf_ip=None), lambda r: not_backend(r, 400)),
         ("tunnel", tunnel(f"{label}-tun-health", SP, "/healthz"), lambda r: not_backend(r, 404)),
+        ("tunnel", tunnel(f"{label}-tun-cache", SP, "/app"), lambda r: cached(r, SP, backend=app)),
+        ("tunnel", tunnel(f"{label}-tun-cache-notransform", SP, "/app", headers=[["X-Test-Reply", "no-transform"]]),
+         lambda r: cached(r, SP, "no-store, no-transform", backend=app)),
         ("tunnel", tunnel(f"{label}-tun-master", SPA, "/realms/master/.well-known/openid-configuration"),
          lambda r: not_backend(r, 404)),
         ("tunnel", tunnel(f"{label}-tun-admin", SPA, "/admin/master/console/"), lambda r: not_backend(r, 404)),
@@ -2044,6 +2062,8 @@ def main() -> int:
     probe_image()  # a missing or unpinned cert-probe image fails here, before any container starts
     reg = render.load()
     NO_STORE_HOSTS.update(render.fqdn(reg, h) for h, v in reg["hosts"].items() if v["backend"].get("no_store"))
+    NO_TRANSFORM_HOSTS.update(render.fqdn(reg, h) for h, v in reg["hosts"].items()
+                              if v["backend"].get("keep_no_transform"))
     work = pathlib.Path(tempfile.mkdtemp(prefix=f"{P}-"))
     fx = Fixture(work, reg)
     failures = []

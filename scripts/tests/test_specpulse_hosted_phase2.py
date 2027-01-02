@@ -28,9 +28,11 @@ import test_specpulse_hosted_identity as base  # noqa: E402  (a module import: i
 
 ROOT = base.REPO / "kubernetes/apps/specpulse-hosted"
 LAYERS = ("identity", "identity-dump", "registry-copy", "data", "install", "app")
-# SpecPulse main a08c8596, digest prefix 509ecd82 (cchifor/specpulse#299, and #296, which changes tests alone: the
-# first document of a page carries the bootstrap and the page's data; no migration), the same digest as
-# apps/specpulse-hosted-move names. Before it: main bb7d0e9c, digest prefix 81900531 (cchifor/specpulse#293 to #295:
+# SpecPulse main 6c503e1b, digest prefix c5465f0e (cchifor/specpulse#300 and #303: the validation page keeps what it
+# reads of a run until the data changes, and the application compresses its own answers; no migration), the same digest
+# as apps/specpulse-hosted-move names. Before it: main a08c8596, digest prefix 509ecd82 (cchifor/specpulse#299, and
+# #296, which changes tests alone: the first document of a page carries the bootstrap and the page's data). Before
+# that: main bb7d0e9c, digest prefix 81900531 (cchifor/specpulse#293 to #295:
 # the list of the validation page answers for a window with a negative size on PostgreSQL, and the standalone's
 # `history clear` runs there). Before that: main 7982e610, digest prefix 679ecf76
 # (cchifor/specpulse#265 and #274 to #279: the statements of the data layer are SQLAlchemy Core constructs). Before
@@ -44,7 +46,7 @@ LAYERS = ("identity", "identity-dump", "registry-copy", "data", "install", "app"
 # commit 00da414). It is force-replaced on any template edit, so a new digest would re-run the one-time installer. A
 # re-run is a new Job name (docs/runbooks/specpulse-hosted.md, "Updating the image").
 IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
-         "509ecd8250305dd50303dc244668d0ad351e4799d86ce570f4a9687820bffd2d")
+         "c5465f0ed9d613c19440b62b0ad2075f1a0496854b5069ba0eda83fc632b917f")
 INSTALL_IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
                  "1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542")
 WORKSPACE = "specpulse-hosted-workspace"  # a Secret of its own: a value is added to an encrypted file only with its key
