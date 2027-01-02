@@ -1389,6 +1389,9 @@ class AnApproval(unittest.TestCase):
         self.assertEqual(found.pop("scripts/relay_agent_runtime.py"), ["{}"], "the one place that makes it")
         self.assertEqual(found.pop("scripts/relay_agent_chart_contract.py"), [")(?:unset|[0-9a-f]{12})(?![0-9a-z-])"])
         self.assertEqual(found.pop(f"{tool.RUNTIME}/installer.yaml"), ["unset"], "kustomization.yaml writes the name over it")
+        rows = json.loads((ROOT / tool.APPROVED).read_text(encoding="utf-8"))
+        self.assertEqual(found.pop(tool.APPROVED, []), [tool.guards.ended("relay-vm-agent-installation-key").removeprefix(prefix)] * len(rows),
+                         "the record of each approved site, as the guards have the agent's pod. `check` compares the two")
         measured = found.pop("scripts/relay_agent_guards_measure.py")
         self.assertEqual([bool(name.fullmatch(prefix + after)) for after in measured], [True, True, False], "two that pass and one that must not")
         with Tree() as tree:
