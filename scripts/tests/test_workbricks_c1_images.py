@@ -1479,7 +1479,8 @@ class KindHarness(unittest.TestCase):
                      'and old["spec"].get("replicas") == 0 and old.get("status", {}).get("replicas", 0) == 0)',
                      'rs_write("ordinary ReplicaSet whose pods the policy refuses, as admin", "POST", rs_path, ordinary, None,',
                      'write("the ordinary ReplicaSet\'s pod as the replicaset-controller", "POST", pods_path,',
-                     'rs_write("scale-down of the ordinary ReplicaSet as the deployment-controller", "PUT",',
+                     'put("scale-down of the ordinary ReplicaSet as the deployment-controller", f"{rs_path}/wbimg-cnpg-ordinary",',
+                     'lambda b: b["spec"].update(replicas=0), SA + "deployment-controller", "admit"),',
                      '--resource=pods,jobs.batch,deployments.apps,replicasets.apps',
                      'assert rec["ok"], [k for k, v in rec["checks"].items() if v.get("pass") is False]'):
             self.assertIn(want, self.kind)
@@ -1488,6 +1489,25 @@ class KindHarness(unittest.TestCase):
         section = self.kind[self.kind.rindex("def rs_write("):self.kind.rindex("# An ordinary ReplicaSet")]
         self.assertIn('api.call(method, f"{path}?fieldManager=wbimg-test", body, user, ctype)', section)
         self.assertNotIn("dryRun", section)
+
+    def test_a_controller_race_is_retried_and_each_failed_check_prints_its_answer(self):
+        # Both real-write sections UPDATE a ReplicaSet that its controller writes meanwhile: their put() reads it again
+        # for each try and retries a 409 only, never taking one for a verdict. Each failed check prints its HTTP code
+        # and the API server's message before the section's assert.
+        start = self.kind.rindex("def rs_write(")
+        sections = {"guard": self.kind[self.kind.index("def rs_write("):self.kind.index(
+                        "# ---- the bootstrap-controller exception through the REAL controllers")],
+                    "cnpg": self.kind[start:self.kind.index("\nPYX\n", start)]}
+        shown = "\n        print(f\"FAILED CHECK {k}: HTTP {v.get('code', '-')}, {v.get('outcome')}, wanted {v.get('want')}: "
+        for name, section in sections.items():
+            with self.subTest(section=name):
+                for want in ('def put(name, path, change, user, want):', 'for _ in range(3):', 'body = get(path)',
+                             'change(body)', 'ok = rs_write(name, "PUT", path, body, user, "application/json", want)',
+                             'if rec["checks"][name]["code"] != 409:', 'if v.get("pass") is False:', shown):
+                    self.assertIn(want, section)
+                self.assertLess(section.index(shown), section.index('assert rec["ok"]'))
+        self.assertIn('put("scale-down of the ordinary ReplicaSet as the deployment-controller"', sections["cnpg"])
+        self.assertNotIn("scaled_to_zero", self.kind)
 
     def test_the_jobs_carry_the_labels_flux_sets_for_the_unit_that_renders_them(self):
         for want in ('(flux,) = load(f"{root}/kubernetes/apps/clusters/ai/workbricks-release.yaml")',
