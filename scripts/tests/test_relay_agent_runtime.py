@@ -1659,6 +1659,29 @@ class AgainstMain(unittest.TestCase):
         self.git("update-ref", "refs/remotes/origin/main", without)  # a main that has no such file approves nothing
         self.refused()
 
+    def test_each_question_that_git_does_not_answer_ends_it_red(self):
+        """All four that the comparison asks. One object at a time is gone from the clone, and with it back the same tree is taken."""
+        tree, record, main = self.tree, self.tree.read(tool.APPROVED), "refs/remotes/origin/main"
+        tree.write(tool.APPROVED, record + "\n")
+        self.merged()
+        began = self.git("rev-parse", "HEAD")
+        tree.write(tool.APPROVED, record + "\n\n")
+        self.merged()
+        self.git("checkout", "-q", began)
+        tree.write(tool.APPROVED, record)  # the change touches the record, and its row is main's
+        unread = f"git cannot read {tool.APPROVED} at {main[:10]}"
+        for question, gone, words in (
+                ("merge-base", main, "the commit of origin/main at which this change began cannot be read: what is new in it is not known"),
+                ("diff", f"{began}^{{tree}}", f"git cannot compare this checkout with {began[:10]}"),
+                ("ls-tree", f"{main}^{{tree}}", unread), ("show", f"{main}:{tool.APPROVED}", unread)):
+            self.refused()
+            name = self.git("rev-parse", gone)
+            there = tree.root / ".git/objects" / name[:2] / name[2:]
+            aside = there.rename(there.with_suffix(".aside"))
+            self.assertEqual(tree.run("check", "--against-main"), (1, f"relay_agent_runtime: {words}\n"), question)
+            aside.rename(there)
+        self.refused()
+
     def test_every_pull_request_is_compared(self):
         jobs = yaml.safe_load((ROOT / ".gitea/workflows/relay-agent-site-render.yaml").read_text(encoding="utf-8"))["jobs"]
         for job, option in (("relay-agent-site-render", " --against-main"), ("relay-agent-site-values", "")):
