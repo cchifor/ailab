@@ -15,6 +15,10 @@ OPs (the allowlist; nothing else is reachable):
                                         FLEET_FIELDS and its agents to FLEET_AGENT_FIELDS (ids, names, states, times
                                         and the hub's own words about a state, `blockers` and `detail`; never a
                                         task, an instruction or a message)
+    fleet-readiness ID                  GET  /api/fleet-operator/readiness?installationId=ID: what the hub says of this
+                                        one installation to an operator, reduced to READINESS_FIELDS (id, name, its
+                                        places, and by name what blocks a new fleet or a first agent). fleet-options
+                                        has only the installations whose policy lets the caller make a fleet
     fleet-options                       GET  /api/fleets/options: where a new fleet can be made now. Each
                                         installation's id, name, free places and the ids and names of its templates
     read-report BUS THREAD [--message ID]
@@ -194,6 +198,8 @@ FLEET_FIELDS = ("id", "name", "state", "installationId", "installation", "templa
                 "available", "blockers", "observedAt")
 FLEET_AGENT_FIELDS = ("id", "name", "state", "templateId", "template", "generation", "workerId", "runDeadline",
                       "detail", "observedAt")
+# What fleet-readiness prints (packages/contracts/fleet-diagnostics.ts). The names of the blockers are a closed list there.
+READINESS_FIELDS = ("installationId", "name", "capacity", "availableForNewFleet", "newFleetBlockers", "firstAgentBlockers")
 RECENT_USE_S = 24 * 3600  # revoke-agent-key refuses a key used more recently unless --allow-recently-used
 OBSERVED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")  # the hub's exact microsecond text
 # A variable of the container that only relay-operator.py's `read_report` sets, which puts stdout into a file. Its `call`
@@ -343,6 +349,18 @@ def list_fleets(c: Client) -> list[dict]:
     if st != 200 or not isinstance(out, list) or not all(isinstance(f, dict) and isinstance(f.get("agents"), list) for f in out):
         raise Fail(f"GET /api/fleets: HTTP {st}, or not a list of fleets with their agents")
     return [{**some(f, FLEET_FIELDS), "agents": [some(a, FLEET_AGENT_FIELDS) for a in f["agents"]]} for f in out]
+
+
+def fleet_readiness(c: Client, installation: str) -> list[dict]:
+    """The hub's word on this one installation (server/fleets/operator-readiness.ts). A count that is null is one it does not know."""
+    st, out = c.api("GET", "/api/fleet-operator/readiness?" + urllib.parse.urlencode({"installationId": installation}))
+    rows = out.get("items") if isinstance(out, dict) else None
+    sites = [some(row, READINESS_FIELDS) for row in rows] if isinstance(rows, list) else []
+    if (st != 200 or [s["installationId"] for s in sites] != [installation]
+            or not all(isinstance(names, list) and all(isinstance(name, str) for name in names)
+                       for names in (sites[0]["newFleetBlockers"], sites[0]["firstAgentBlockers"]))):
+        raise Fail(f"GET /api/fleet-operator/readiness: HTTP {st}, or not this one installation with its blockers")
+    return sites
 
 
 def fleet_options(c: Client) -> list[dict]:
@@ -1594,6 +1612,7 @@ def main() -> int:
     sub.add_parser("me")
     sub.add_parser("list-installations")
     sub.add_parser("list-fleets")
+    sub.add_parser("fleet-readiness").add_argument("id")
     sub.add_parser("fleet-options")
     rr = sub.add_parser("read-report"); rr.add_argument("bus"); rr.add_argument("thread"); rr.add_argument("--message")
     g = sub.add_parser("get-installation"); g.add_argument("id")
@@ -1698,6 +1717,8 @@ def main() -> int:
             sys.stdout.flush()
         elif a.op == "list-fleets":
             print(json.dumps({"status": 200, "fleets": list_fleets(c)}, indent=1))
+        elif a.op == "fleet-readiness":
+            print(json.dumps({"status": 200, "installations": fleet_readiness(c, a.id)}, indent=1))
         elif a.op == "fleet-options":
             print(json.dumps({"status": 200, "installations": fleet_options(c)}, indent=1))
         elif a.op == "read-report":

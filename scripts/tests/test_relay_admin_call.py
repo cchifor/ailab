@@ -447,10 +447,10 @@ class FakeRouterKnobs(FakeRouter):
 
 
 class FakeFleets:
-    """The hub's answers to the two reads of the fleets, with what they must not print beside what they may."""
+    """The hub's answers to the three reads of the fleets, with what they must not print beside what they may."""
 
-    def __init__(self, fleets, options, status=200):
-        self.answers, self.status, self.calls = {"/api/fleets": fleets, "/api/fleets/options": options}, status, []
+    def __init__(self, fleets, options, status=200, readiness=None):
+        self.answers, self.status, self.calls = {"/api/fleets": fleets, "/api/fleets/options": options, Fleets.ASKED: readiness}, status, []
 
     def api(self, method, path, payload=None):
         self.calls.append((method, path, payload))
@@ -464,6 +464,38 @@ class Fleets(unittest.TestCase):
              "operationId": "SECRETIVE"}
     OPTIONS = {"installations": [{"id": "s1", "name": "site", "available": 1, "capacity": 2, "templates": [
         {"id": "t1", "name": "vm", "egress": "SECRETIVE", "instructionsDigest": "SECRETIVE"}]}], "buses": [{"name": "SECRETIVE"}]}
+    SITE = "51730000-0000-4000-8000-000000000001"
+    ASKED = f"/api/fleet-operator/readiness?installationId={SITE}"
+    # Relay's own answer for a paused site (its tests/fleet-vm-pause.test.ts): what it does not know then is null.
+    PAUSED = {"installationId": SITE, "name": "site", "callerEligible": False, "policyEpoch": None, "admitUntil": None, "controlUntil": None,
+              "capacity": None, "availableForNewFleet": None, "remainingUses": None, "awaitingSettlement": None, "approvedTemplates": None,
+              "newFleetBlockers": ["cluster-not-ready"], "firstAgentBlockers": ["cluster-not-ready"]}
+
+    def test_the_readiness_of_one_site_is_one_read(self):
+        taken = {**self.PAUSED, "capacity": 1, "availableForNewFleet": 0, "newFleetBlockers": ["fleet-limit"],
+                 "firstAgentBlockers": ["fleet-limit", "agent-limit", "slots-in-use"], "extra": "SECRETIVE"}
+        for site in (self.PAUSED, taken):
+            hub = FakeFleets(None, None, readiness={"version": 1, "observedAt": 5, "items": [site], "nextAfter": None})
+            rc, out, err = run_main(["fleet-readiness", self.SITE], hub)
+            self.assertEqual((rc, hub.calls), (0, [("GET", self.ASKED, None)]), err)
+            self.assertEqual(json.loads(out), {"status": 200, "installations": [{name: site[name] for name in (
+                "installationId", "name", "capacity", "availableForNewFleet", "newFleetBlockers", "firstAgentBlockers")}]})
+        for why, items in (("no site", []), ("another site", [{**taken, "installationId": self.SITE[:-1] + "2"}]), ("two", [taken, taken]),
+                           ("no list", None), ("no object", ["x"]), ("no blockers", [{"installationId": self.SITE}]),
+                           ("one list of them", [{**taken, "newFleetBlockers": None}]), ("no names", [{**taken, "firstAgentBlockers": [7]}])):
+            with self.subTest(why):
+                self.assertEqual(run_main(["fleet-readiness", self.SITE], FakeFleets(None, None, readiness={"items": items}))[:2], (2, ""))
+        for status in (403, 404):
+            self.assertEqual(run_main(["fleet-readiness", self.SITE], FakeFleets(None, None, status, {"items": [taken]}))[:2], (2, ""))
+        # The command takes only an id. The read by itself makes no second parameter of anything else either.
+        hub, odd = FakeFleets(None, None), "a b&after=c"
+        hub.answers["/api/fleet-operator/readiness?installationId=a+b%26after%3Dc"] = {"items": [{**taken, "installationId": odd}]}
+        self.assertEqual(rac.fleet_readiness(hub, odd)[0]["installationId"], odd)
+        for argv in ([], ["site"], [self.SITE.replace("-", "")], [self.SITE, "more"], [self.SITE + "&after=" + self.SITE]):
+            with self.subTest(argv), mock.patch.object(sys, "argv", ["relay-admin-call.py", "--username", "u@x", "fleet-readiness", *argv]), \
+                    mock.patch.object(sys, "stdin", io.StringIO("pw\n")), mock.patch.object(sys, "stderr", io.StringIO()), \
+                    mock.patch.object(rac, "Client", side_effect=AssertionError("no login for it")), self.assertRaises(SystemExit):
+                rac.main()
 
     def test_each_is_one_read_and_prints_the_listed_fields(self):
         for op, path, key in (("list-fleets", "/api/fleets", "fleets"),
