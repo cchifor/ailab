@@ -98,15 +98,18 @@ class NothingIsOn(unittest.TestCase):
         naming = [path for path in (ROOT / "kubernetes/apps/clusters/ai").rglob("*.yaml")
                   if tool.RUNTIME in path.read_text(encoding="utf-8")]
         self.assertEqual([path.relative_to(ROOT).as_posix() for path in naming], [tool.UNIT])
-        # The units it waits for exist, those that they wait for too, and the one of the guards is among them.
-        known = {d["metadata"]["name"]: d["spec"] for path in (ROOT / "kubernetes/apps").rglob("*.yaml")
+        # The units it waits for exist in this cluster, those that they wait for too, and the one of the guards is among them.
+        def named(one):
+            return one["metadata"]["namespace"], one["metadata"]["name"]
+        found = [d for path in (ROOT / "kubernetes/apps/clusters/ai").rglob("*.yaml")
                  if "kustomize.toolkit.fluxcd.io/v1\n" in path.read_text(encoding="utf-8")
-                 for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d and d["kind"] == "Kustomization"}
-        before = [unit["metadata"]["name"]]
-        for name in before:  # it grows while it is read
-            self.assertIn(name, known)
-            before += [row["name"] for row in known[name].get("dependsOn", []) if row["name"] not in before]
-        self.assertIn(of(tool.GUARDS_UNIT, "Kustomization")["metadata"]["name"], before)
+                 for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d and d["kind"] == "Kustomization"]
+        known, before = {named(d): d["spec"] for d in found}, [named(unit)]
+        self.assertEqual(len(known), len(found), "two units have one name")
+        for one in before:  # it grows while it is read
+            self.assertIn(one, known)
+            before += {(row.get("namespace", one[0]), row["name"]) for row in known[one].get("dependsOn", [])}.difference(before)
+        self.assertIn(named(of(tool.GUARDS_UNIT, "Kustomization")), before)
 
     @unittest.skipUnless("unset" in json.loads((ROOT / tool.SITE_FILE).read_text(encoding="utf-8")), "every value is set")
     def test_what_would_run_by_accident_is_refused_by_the_hub_and_the_installer(self):
@@ -1525,8 +1528,8 @@ class AgainstMain(unittest.TestCase):
         self.merged()
 
     def git(self, *args):
-        subprocess.run(["git", "-C", self.tree.root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
-                        "-c", "core.autocrlf=false", *args], capture_output=True, check=True, timeout=60)
+        return subprocess.run(["git", "-C", self.tree.root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+                               "-c", "core.autocrlf=false", *args], capture_output=True, check=True, text=True, timeout=60).stdout.strip()
 
     def merged(self):
         self.git("add", "-A")
@@ -1636,6 +1639,25 @@ class AgainstMain(unittest.TestCase):
     def test_without_main_there_is_no_answer(self):
         self.git("update-ref", "-d", "refs/remotes/origin/main")
         self.refused("what is new in it is not known")
+
+    def test_a_record_of_main_that_git_cannot_read_is_not_an_empty_one(self):
+        """With an empty one every key is new to main, and a row that was made anew of the site of now is taken."""
+        tree, record = self.tree, self.tree.read(tool.APPROVED)
+        self.git("branch", "change")
+        (tree.root / tool.APPROVED).unlink()
+        self.merged()
+        without = self.git("rev-parse", "HEAD")
+        tree.write(tool.APPROVED, record + "\n")
+        self.merged()
+        blob = self.git("rev-parse", f"HEAD:{tool.APPROVED}")
+        self.git("checkout", "-q", "change")
+        tree.write(tool.APPROVED, "{}\n")
+        self.raised(2)
+        self.refused("has the key that main approves, and is not main's row")
+        (tree.root / ".git/objects" / blob[:2] / blob[2:]).unlink()
+        self.assertEqual(tree.run("check", "--against-main"), (1, f"relay_agent_runtime: git cannot read {tool.APPROVED} at refs/remot\n"))
+        self.git("update-ref", "refs/remotes/origin/main", without)  # a main that has no such file approves nothing
+        self.refused()
 
     def test_every_pull_request_is_compared(self):
         jobs = yaml.safe_load((ROOT / ".gitea/workflows/relay-agent-site-render.yaml").read_text(encoding="utf-8"))["jobs"]

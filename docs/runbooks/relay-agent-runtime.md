@@ -190,7 +190,9 @@ The second one writes nothing as long as `check` would refuse the result. The pu
 ## The switches
 
 What the merges turn on, one by one, with how to see that it is right. `python3 scripts/relay_agent_runtime.py check` runs in
-CI and refuses a switch that is on without what is in its row.
+CI and refuses a switch that is on without what is in its row. **No switch from 1 on is turned on before
+`scripts/relay_agent_chart_contract.py` is on `main`**: its `check` holds `scripts/relay-agent-chart-contract.json` to the release of the hub,
+and the program above does not.
 
 | # | Switch | Where | It needs |
 | --- | --- | --- | --- |
