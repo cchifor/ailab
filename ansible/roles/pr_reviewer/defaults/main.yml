@@ -638,6 +638,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - .gitea/workflows/relay-agent-vm-image.yaml
     - .gitea/workflows/relay-agent-vnet-dns.yaml
     - scripts/relay-admin-call.py
+    - scripts/relay-agent-chart-contract.json
     - scripts/relay-agent-host-run/
     - scripts/relay-agent-host-sign.py
     - scripts/relay-agent-host-tag-check.py
@@ -671,6 +672,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/relay_agent_pairing_collector.py
     - scripts/relay_agent_plan_review.py
     - scripts/relay_agent_report.py
+    - scripts/relay_agent_runtime.py
     - scripts/relay_agent_sdn.py
     - scripts/relay_agent_site.py
     - scripts/relay_agent_sitting.py
@@ -718,6 +720,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/tests/test_relay_agent_recovery.py
     - scripts/tests/test_relay_agent_plan_review.py
     - scripts/tests/test_relay_agent_release_manifests.py
+    - scripts/tests/test_relay_agent_runtime.py
     - scripts/tests/test_relay_agent_sdn.py
     - scripts/tests/test_relay_agent_sdn_guard.py
     - scripts/tests/test_relay_agent_site.py

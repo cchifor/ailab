@@ -13,7 +13,8 @@
 #                    not exist, and `check` passes in exactly that state;
 #   the relay release  the block of ansible/relay-agent-vm-image-inputs.yml that follows from `relay_artifact`, and the
 #                    pin of its parity probe in kubernetes/apps/relay-agent-jobs/probe-config.yaml, when the
-#                    pull request changes that file or what verifies it. The artifact is read from the estate's registry
+#                    pull request changes that file or what verifies it, and what the VM site states of the same
+#                    release (kubernetes/infra/relay-agent-identity/vm-guest-release.json). The artifact is read from the estate's registry
 #                    by its digest, and ITS SIGNATURE IS VERIFIED HERE: the pull request that changes the digest is where
 #                    it is judged. It fails when the registry cannot be read, a digest does not match, neither key
 #                    verifies (a release is signed after it is published: run this job again then), or the release does
@@ -41,6 +42,9 @@
 #     means somebody merged past the check: the same pull request repairs it, and the run fails so that it is
 #     seen. A run is not cut off by the next one: between its push and its pull request nobody would know of
 #     the branch.
+#
+# The input of the VM site and its copies (scripts/relay_agent_runtime.py) are rendered in the same run, by the same rules.
+# Its `check` also holds the order of that site's switches, and a pull request that breaks it fails here. It is compared with main too.
 #
 # A STANDING APPROVAL HOLDS THE PIN: while a plan is approved, a new pin would change what was approved
 # (scripts/relay_agent_approval.py refuses it). Main's job then proposes nothing, says so, and closes the pull request
@@ -92,7 +96,22 @@ on:
       - "kubernetes/apps/relay-agent-source/forge.asc"
       - "scripts/owner-ops/relay-agent-host-tag-protection.json"
       - "scripts/relay_agent_site.py"
+      # the VM site (scripts/relay_agent_runtime.py): its sources, its files and its switches
+      - "ansible/roles/openbao_agent/files/ailab-root-ca.crt"
+      - "kubernetes/apps/apps/relay/kustomization.yaml"
+      - "kubernetes/apps/apps/relay/relay.yaml"
+      - "kubernetes/apps/clusters/ai/relay-agent-guards.yaml"
+      - "kubernetes/apps/clusters/ai/relay-agent-pairing.yaml"
+      - "kubernetes/apps/clusters/ai/relay-agent-runtime.yaml"
       - "kubernetes/apps/relay-agent-runtime/**"
+      - "kubernetes/apps/relay-researcher/agent/config.json"
+      - "kubernetes/apps/relay-researcher/agent/hub-ca/**"
+      - "kubernetes/components/relay-cluster-release/release.json"
+      - "kubernetes/components/relay-fleet-*/**"
+      - "kubernetes/components/relay-vm-*/**"
+      - "scripts/relay_agent_pairing.py"
+      - "scripts/relay_agent_runtime.py"
+      - "scripts/relay-agent-chart-contract.json"
       - "scripts/relay_agent_approval.py"
       - "scripts/relay_agent_guards.py"
       - "scripts/relay_agent_source.py"
@@ -140,7 +159,22 @@ on:
       - "kubernetes/apps/relay-agent-source/forge.asc"
       - "scripts/owner-ops/relay-agent-host-tag-protection.json"
       - "scripts/relay_agent_site.py"
+      # the VM site (scripts/relay_agent_runtime.py): its sources, its files and its switches
+      - "ansible/roles/openbao_agent/files/ailab-root-ca.crt"
+      - "kubernetes/apps/apps/relay/kustomization.yaml"
+      - "kubernetes/apps/apps/relay/relay.yaml"
+      - "kubernetes/apps/clusters/ai/relay-agent-guards.yaml"
+      - "kubernetes/apps/clusters/ai/relay-agent-pairing.yaml"
+      - "kubernetes/apps/clusters/ai/relay-agent-runtime.yaml"
       - "kubernetes/apps/relay-agent-runtime/**"
+      - "kubernetes/apps/relay-researcher/agent/config.json"
+      - "kubernetes/apps/relay-researcher/agent/hub-ca/**"
+      - "kubernetes/components/relay-cluster-release/release.json"
+      - "kubernetes/components/relay-fleet-*/**"
+      - "kubernetes/components/relay-vm-*/**"
+      - "scripts/relay_agent_pairing.py"
+      - "scripts/relay_agent_runtime.py"
+      - "scripts/relay-agent-chart-contract.json"
       - "scripts/relay_agent_approval.py"
       - "scripts/relay_agent_guards.py"
       - "scripts/relay_agent_source.py"
@@ -192,6 +226,10 @@ jobs:
         scripts/relay-image-sign.py
         docs/keys/relay-image-signing.pub
         docs/keys/relay-image-signing-standby.pub
+        kubernetes/infra/relay-agent-identity/vm-guest-release.json
+        kubernetes/infra/relay-agent-identity/vm-agent-release.yaml
+        kubernetes/infra/relay-agent-identity/vm-agent-pair.yaml
+        scripts/relay_agent_runtime.py
     steps:
       # The pull request's head commit itself, with the whole history, every branch and the tags: main is compared with, the two
       # commit ids come from there, and a shallow clone is refused by the generator. The clone keeps no token.
@@ -263,14 +301,30 @@ jobs:
           if [ -d "${work}/release" ]; then
             ARTIFACT=(--artifact "${work}/release")
             python3 scripts/relay_agent_guest_units.py signature "${ARTIFACT[@]}"
+            # The VM agent and its installer of the same release, found by its commit and verified the same way.
+            python3 scripts/relay_agent_guest_units.py images "${ARTIFACT[@]}"
+            # What that release says of a VM site, printed by its own installer.
+            python3 scripts/relay_agent_guest_units.py part "${ARTIFACT[@]}"
           fi
-          if python3 scripts/relay_agent_guest_units.py check "${ARTIFACT[@]}"; then
+          # What RUNS at the VM site can be an older release than the pinned one: its two images are verified by themselves.
+          python3 scripts/relay_agent_guest_units.py running
+          if ! python3 scripts/relay_agent_guest_units.py check "${ARTIFACT[@]}"; then
+            # Fails (and so does the job) when the release does not fit the image role.
+            python3 scripts/relay_agent_guest_units.py render "${ARTIFACT[@]}"
+            python3 scripts/relay_agent_guest_units.py check "${ARTIFACT[@]}"
+          fi
+          # While a person said yes to a newer agent in this guest (vm-agent-pair.yaml): the agent's release, read and verified the same way.
+          python3 scripts/relay_agent_guest_units.py agent --into "${work}/agent"
+          AGENT=()
+          [ ! -d "${work}/agent" ] || AGENT=(--agent "${work}/agent")
+          # After the block, which it reads: what the VM site states of the same release. With a pair it compares the two guests.
+          python3 scripts/relay_agent_runtime.py guest "${ARTIFACT[@]}" "${AGENT[@]}"
+          # It makes the file also when this branch deletes it, and git compares only what it tracks.
+          git add --intent-to-add -- kubernetes/infra/relay-agent-identity/vm-guest-release.json
+          if git diff --quiet -- ${RELEASE_INPUTS}; then
             echo "The committed block is current."
             exit 0
           fi
-          # Fails (and so does the job) when the release does not fit the image role.
-          python3 scripts/relay_agent_guest_units.py render "${ARTIFACT[@]}"
-          python3 scripts/relay_agent_guest_units.py check "${ARTIFACT[@]}"
           # For the review: what is in the release, file by file.
           python3 scripts/relay_agent_guest_units.py show "${ARTIFACT[@]}"
           for module in relay_agent_guest_units relay_agent_vm_build_seed relay_agent_vm_image relay_agent_jobs_manifests; do
@@ -284,12 +338,17 @@ jobs:
           python3 -c 'import yaml'
           CHECK=0
           python3 scripts/relay_agent_site.py check || CHECK=$?
+          python3 scripts/relay_agent_runtime.py check --against-main || CHECK=$?
           # Fails (and so does the job) when a source is malformed; it writes nothing then.
           python3 scripts/relay_agent_site.py render
+          python3 scripts/relay_agent_runtime.py render
           # A file that is not tracked yet counts as a difference: a first lock file, a first table, a site file that this branch
           # deletes or does not have. No other is taken. Each list comes by a file: a failure inside `< <(...)` would not be seen.
           python3 scripts/relay_agent_site.py files >"${RUNNER_TEMP}/files"
           test -s "${RUNNER_TEMP}/files"
+          python3 scripts/relay_agent_runtime.py files >"${RUNNER_TEMP}/more"
+          test -s "${RUNNER_TEMP}/more"
+          cat "${RUNNER_TEMP}/more" >>"${RUNNER_TEMP}/files"
           mapfile -t FILES <"${RUNNER_TEMP}/files"
           git ls-files --others --exclude-standard -- "${FILES[@]}" 'kubernetes/infra/relay-agent-*/.terraform.lock.hcl' \
             ansible/roles/relay_agent_outer_filter/files/generated >"${RUNNER_TEMP}/first"
@@ -302,6 +361,7 @@ jobs:
           git --no-pager diff --stat
           # A tree that these refuse gives no patch.
           python3 scripts/relay_agent_site.py check
+          python3 scripts/relay_agent_runtime.py check --against-main
           python3 scripts/relay_agent_identity.py check
           python3 scripts/relay_agent_outer_filter.py check
           APPROVAL=0
@@ -371,12 +431,17 @@ jobs:
           # Passes when nothing is stale, and also when only the pin is behind.
           CHECK=0
           python3 scripts/relay_agent_site.py check || CHECK=$?
+          python3 scripts/relay_agent_runtime.py check || CHECK=$?
           # Fails (and so does the job) when a source is malformed; it writes nothing then.
           python3 scripts/relay_agent_site.py render
-          # What the generator writes. One of them that is not tracked yet counts as a difference, too. Each list comes by a file: a
+          python3 scripts/relay_agent_runtime.py render
+          # What the two generators write. One of them that is not tracked yet counts as a difference, too. Each list comes by a file: a
           # failure inside `< <(...)` would not be seen, and the open pull request would be closed as if main were current.
           python3 scripts/relay_agent_site.py files >"${RUNNER_TEMP}/files"
           test -s "${RUNNER_TEMP}/files"
+          python3 scripts/relay_agent_runtime.py files >"${RUNNER_TEMP}/more"
+          test -s "${RUNNER_TEMP}/more"
+          cat "${RUNNER_TEMP}/more" >>"${RUNNER_TEMP}/files"
           mapfile -t FILES <"${RUNNER_TEMP}/files"
           git ls-files --others --exclude-standard -- "${FILES[@]}" >"${RUNNER_TEMP}/first"
           mapfile -t FIRST <"${RUNNER_TEMP}/first"
@@ -396,6 +461,7 @@ jobs:
           fi
           # The checks a person's push would start, on the rendered tree (see the header).
           python3 scripts/relay_agent_site.py check
+          python3 scripts/relay_agent_runtime.py check
           python3 scripts/relay_agent_identity.py check
           python3 scripts/relay_agent_outer_filter.py check
           APPROVAL=0

@@ -77,12 +77,12 @@ spec:
       expression: >-
         {
           'relay-vm-agent': [
-            'config configMap relay-vm-agent-config-[a-z0-9]{10}',
+            'config configMap relay-vm-agent-config-[2456789bcdfghkmt]{10}',
             'enrollment-token secret relay-vm-agent-enrollment-token',
             'fleet-policy configMap relay-vm-agent-fleet-policy',
             'fleet-tls secret relay-vm-agent-fleet-tls',
             'hub-client-ca configMap relay-vm-agent-hub-client-ca',
-            'installation-key secret relay-vm-agent-installation-key-[0-9a-f]{12}',
+            'installation-key secret relay-vm-agent-installation-key-[0123456789abcdef]{12}',
             'kubernetes serviceAccountToken, configMap kube-root-ca[.]crt',
             'liveness-key secret relay-vm-agent-liveness-key',
             'proxmox-ca configMap relay-vm-agent-proxmox-ca',
@@ -92,14 +92,14 @@ spec:
           'relay-vm-agent-install': [
             'hub emptyDir',
             'kubernetes serviceAccountToken, configMap kube-root-ca[.]crt, downwardAPI',
-            'scripts configMap relay-vm-agent-runtime-scripts-[a-z0-9]{10}',
+            'scripts configMap relay-vm-agent-runtime-scripts-[2456789bcdfghkmt]{10}',
             'site emptyDir',
-            'site-input configMap relay-vm-agent-site-input-[0-9a-f]{12}',
+            'site-input configMap relay-vm-agent-site-input-[0123456789abcdef]{12}',
             'tmp emptyDir'
           ],
           'relay-vm-agent-recovery': [
             'kubernetes serviceAccountToken, configMap kube-root-ca[.]crt',
-            'scripts configMap relay-vm-agent-recovery-scripts-[a-z0-9]{10}'
+            'scripts configMap relay-vm-agent-recovery-scripts-[2456789bcdfghkmt]{10}'
           ]
         }
     # What each container runs, and where it mounts what. A number in `args` is the policy's epoch: any. The agent's image is
@@ -227,7 +227,7 @@ spec:
             variables.name.startsWith('relay-vm-agent-recovery-scripts-') ||
             variables.name.matches('^relay-vm-agent-site-input-[0-9a-f]{12}$') ||
             variables.name in ['relay-vm-agent-openbao-ca', 'relay-vm-agent-fleet-policy'])) ||
-          (variables.installer && (variables.name.matches('^relay-vm-agent-config-[a-z0-9]{10}$') || variables.name in [
+          (variables.installer && (variables.name.matches('^relay-vm-agent-config-[2456789bcdfghkmt]{10}$') || variables.name in [
             'relay-vm-agent-proxmox-ca', 'relay-vm-agent-hub-client-ca', 'relay-vm-site-approval-request',
             'relay-vm-agent-install-state'])))) ||
         (variables.what == 'secrets' && (

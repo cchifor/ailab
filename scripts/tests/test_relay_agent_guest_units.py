@@ -56,6 +56,13 @@ class Fixture(unittest.TestCase):
         self.inputs.write_bytes((INPUTS_TEXT + tool.block(tool.NO_RELEASE) + "\n# after the block\n").encode())
         self.jobs = self.root / tool.JOBS
         self.jobs.write_bytes(tool.jobs_text(self.root, tool.NO_RELEASE)[1].encode())
+        self.pair()
+
+    def pair(self, **over):
+        """vm-agent-pair.yaml with these values, or with none."""
+        path = self.root / tool.PAIR
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(tool.pair_text({**dict.fromkeys(tool.PAIR_SHAPES), **over}), encoding="utf-8")
 
     def lock(self, of):
         """The role has an npm lock for <tool>/<version>."""
@@ -539,12 +546,16 @@ class ArtifactFile(Fixture):
 
 
 class Registry(http.server.BaseHTTPRequestHandler):
-    """Serves `answers` = {path below /v2/relay/vm-guest/: (status, body)} and records every request."""
+    """Serves `answers` = {path below /v2/relay/vm-guest/, or below /v2/ for another repository: (status, body)} and records
+    every request."""
 
     def do_GET(self):  # noqa: N802
         self.server.asked.append((self.path, dict(self.headers)))
-        status, body = self.server.answers.get(self.path.removeprefix("/v2/relay/vm-guest/"), (404, b"{}"))
+        status, body = self.server.answers.get(self.path.removeprefix("/v2/").removeprefix("relay/vm-guest/"), (404, b"{}"))
         self.send_response(status)
+        if self.path in getattr(self.server, "paged", ()):
+            self.send_header("Link", "")  # a header may come more than once, and the first one may say nothing
+            self.send_header("Link", f'<{self.path}?last=x>; rel="next"')
         if status in (301, 302, 307):
             self.send_header("Location", body.decode())
             body = b""
@@ -639,8 +650,45 @@ with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
 key = next(a for a in sys.argv if a.startswith("type=bind"))
 if os.environ["STUB_SIGNED_BY"] not in key:
-    sys.exit("no matching signatures")
+    print("no matching signatures", file=sys.stderr)
+    sys.exit(int(os.environ.get("STUB_EXIT", "12")))
 print("\\nVerification for ...\\n" + json.dumps([{"critical": {"image": {"docker-manifest-digest": os.environ["STUB_DIGEST"]}}}]))
+"""
+
+
+# Signs the digests of STUB_SIGNED, whatever the key. And it is the two images of a release that are run: the worker's prints
+# its manifest, and the installer's makes the part of it, or says STUB_PART.
+SIGNED = """#!/usr/bin/env python3
+import json, os, sys
+sys.path.insert(0, """ + repr(str(ROOT / "scripts/tests")) + """)
+with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+if "exec kubectl version --client" in sys.argv:
+    print("sh: 1: exec: kubectl: not found", file=sys.stderr)
+    sys.exit(int(os.environ.get("STUB_KUBECTL", "0")))
+if "--entrypoint" in sys.argv:
+    print(json.dumps({"by": "the worker image"}), end="")
+    sys.exit(0)
+if "release" in sys.argv:
+    import relay_guest_release as made
+    assert json.loads(sys.stdin.read()) == {"by": "the worker image"}
+    version = os.environ.get("STUB_VERSION", made.VERSION)
+    print(os.environ.get("STUB_PART") or json.dumps(made.part(version, os.environ.get("STUB_COMMIT", made.COMMIT), *sys.argv[-2:])))
+    sys.exit(int(os.environ.get("STUB_EXIT", "0")))
+digest = sys.argv[-1].split("@")[1]
+if digest not in os.environ["STUB_SIGNED"].split():
+    print("no signatures found", file=sys.stderr)
+    sys.exit(int(os.environ.get("STUB_VERIFY_EXIT", "10")))
+print(json.dumps([{"critical": {"image": {"docker-manifest-digest": digest}}}]))
+"""
+
+
+HANGS = """#!/usr/bin/env python3
+import json, os, sys, time
+with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+if sys.argv[1] == "run":
+    time.sleep(60)
 """
 
 
@@ -679,7 +727,8 @@ class Signature(Fixture):
             "-a", "repo=relay/vm-guest", "-a", f"version={made.VERSION}", "-a", f"commit={made.COMMIT}", "-o", "json",
             f"registry.chifor.me/relay/vm-guest@{tool.pinned(self.root)}"])
         # Nothing but the public key goes into the container, and no credential.
-        self.assertEqual(call[:at], ["run", "--rm", "--mount",
+        self.assertRegex(call[2], r"^relay-agent-[0-9a-f]{16}$")
+        self.assertEqual(call[:at], ["run", "--name", call[2], "--rm", "--mount",
                                      f"type=bind,source={(self.root / tool.PUBLIC_KEYS[0]).resolve()},target=/key.pub,readonly"])
 
     def test_the_sha256_the_host_checks_is_the_one_the_signature_covers(self):
@@ -713,6 +762,18 @@ class Signature(Fixture):
         for digest in ("sha256:" + "0" * 64, ""):
             with self.subTest(digest=digest), mock.patch.dict(os.environ, {"STUB_DIGEST": digest}):
                 self.refused("no signature of", "signature", *self.args)
+
+    def test_a_check_that_did_not_run_is_not_a_missing_signature(self):
+        """The release would be waited for, every hour and in green, and nobody would look at the check."""
+        for code in tool.NOT_SIGNED:
+            with mock.patch.dict(os.environ, {"STUB_SIGNED_BY": "nobody", "STUB_EXIT": str(code)}):
+                self.refused("no signature of", "signature", *self.args)
+        for code in (1, 125, 127):
+            with self.subTest(code=code), mock.patch.dict(os.environ, {"STUB_SIGNED_BY": "nobody", "STUB_EXIT": str(code)}):
+                self.refused(f"is signed could not be found out: cosign's container ended with exit {code}: no matching", "signature", *self.args)
+                with self.assertRaises(tool.Problem) as caught:
+                    tool.signature(self.root, pathlib.Path(self.args[1]))
+                self.assertNotIsInstance(caught.exception, tool.Unsigned)
 
     def test_a_missing_key_or_a_missing_docker_fails(self):
         with mock.patch.dict(os.environ, {"PATH": str(self.tmp / "empty")}):
@@ -752,10 +813,302 @@ class BuildWrapper(unittest.TestCase):
         self.assertEqual(done.stdout.splitlines()[-1], "ALL PASSED")
 
 
+@unittest.skipUnless(os.name == "posix", "the stand-in docker is a script with a shebang")
+class Images(Served):
+    """The VM agent and its installer of the pinned release, found by its commit. The stand-in signs what STUB_SIGNED names."""
+
+    def setUp(self):
+        super().setUp()
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "docker").write_text(SIGNED, encoding="utf-8")
+        (bin_dir / "docker").chmod(0o755)
+        self.assertEqual(self.run_tool("fetch", "--into", str(self.tmp / "fetched"))[0], 0)
+        patch = mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "STUB_SIGNED": "",
+                                             "STUB_LOG": str(self.tmp / "calls")})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.args = ("images", "--artifact", str(self.tmp / "fetched"))
+        for line in ((1, 2), (1, 3)):
+            made.contract(self.root / tool.SIGNER, line, agent=True)
+
+    def publish(self, repository, *bodies, commit=made.COMMIT):
+        """Puts images of a commit into the registry. -> the digests a release would sign."""
+        tags, digests = [f"source-{'b' * 40}-1", "latest"], []
+        for number, body in enumerate(bodies):
+            tags.append(f"source-{commit}-{number}")
+            self.server.answers[f"{repository}/manifests/{tags[-1]}"] = (200, body)
+            document = json.loads(body)
+            digests += [one["digest"] for one in document["manifests"] if one["platform"]["os"] == "linux"] if "manifests" in document \
+                else [made.digest(body)]
+        self.server.answers[f"{repository}/tags/list"] = (200, json.dumps({"name": repository, "tags": tags}).encode())
+        return digests
+
+    @staticmethod
+    def index(digest, *more):
+        rows = [("linux", "amd64", digest), ("unknown", "unknown", "sha256:" + "9" * 64), *more]
+        return json.dumps({"schemaVersion": 2, "manifests": [{"digest": d, "platform": {"os": o, "architecture": a}} for o, a, d in rows]}).encode()
+
+    def sign(self, *digests):
+        os.environ["STUB_SIGNED"] = " ".join(digests)
+
+    def found(self):
+        return json.loads((self.tmp / "fetched" / tool.IMAGES).read_text(encoding="utf-8"))
+
+    def test_the_signature_decides_and_the_tag_only_says_where_to_look(self):
+        agent, installer = "sha256:" + "4" * 64, b'{"schemaVersion": 2, "config": {}}'
+        self.publish("relay/vm-agent", self.index("sha256:" + "5" * 64), self.index(agent))
+        self.publish("relay/vm-agent-install", installer)
+        self.sign(agent, made.digest(installer))
+        code, said = self.run_tool(*self.args)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.found(), {"relay/vm-agent": agent, "relay/vm-agent-install": made.digest(installer)})
+        calls = [json.loads(line) for line in (self.tmp / "calls").read_text(encoding="utf-8").splitlines()]
+        for call in calls:
+            repository = call[-1].split("/", 1)[1].split("@")[0]
+            for claim in (f"repo={repository}", f"version={made.VERSION}", f"commit={made.COMMIT}"):
+                self.assertIn(claim, call)
+        for _, headers in self.server.asked:
+            self.assertNotIn("Authorization", headers)
+
+    def test_the_signing_contract_says_whether_a_release_has_them(self):
+        """Not the registry: one that lists nothing would make every release one without them, in green."""
+        made.contract(self.root / tool.SIGNER, (1, 2), agent=False)
+        self.server.asked.clear()
+        self.assertEqual((self.run_tool(*self.args)[0], self.server.asked), (0, []))
+        self.assertEqual(self.found(), dict.fromkeys(tool.AGENT_IMAGES))
+        (self.tmp / "fetched" / tool.IMAGES).unlink()
+        made.contract(self.root / tool.SIGNER, (1, 2), agent=True)
+        for name in tool.AGENT_IMAGES:  # it knows neither repository, and then only images of another release
+            self.assertIn(f"lists no image of relay/vm-agent from commit {made.COMMIT}, and relay v1.2.3 has one", self.run_tool(*self.args)[1])
+            self.publish(name, b"{}", commit="c" * 40)
+        self.assertIn("lists no image of relay/vm-agent from", self.run_tool(*self.args)[1])
+        # A line that the contract does not know, and one with half of the two, say nothing about the release.
+        text = (self.root / tool.SIGNER).read_text(encoding="utf-8")
+        for after, said in (("del SIGNED_REPOS_BY_LINE[1, 2]", "signs nothing"),
+                            ("SIGNED_REPOS_BY_LINE[1, 2] = ('relay/vm-agent', 'relay/vm-guest')", "signs relay/vm-agent\n"),
+                            ("del SIGNED_REPOS_BY_LINE", "does not say SIGNED_REPOS_BY_LINE (AttributeError)")):
+            (self.root / tool.SIGNER).write_text(f"{text}\n{after}\n", encoding="utf-8")
+            code, out = self.run_tool(*self.args)
+            self.assertEqual((code, said in out), (1, True), out)
+        self.assertFalse((self.tmp / "fetched" / tool.IMAGES).exists())
+        # The lines of the real one, which main's pin and the next one are of.
+        for version, has in (("v0.29.4", False), ("v0.30.0", False), ("v0.31.3", True)):
+            self.assertEqual(tool.has_agent(ROOT, version), has, version)
+
+    def test_reading_the_signing_contract_leaves_no_cache_file_beside_it(self):
+        """However this was started: the switch is off here, and some who run these tests have it on."""
+        with mock.patch.object(sys, "dont_write_bytecode", False):
+            tool.cosign_image(self.root)
+            self.assertFalse(sys.dont_write_bytecode, "and it is as it was")
+        self.assertEqual(list(self.root.rglob("__pycache__")), [])
+
+    def test_what_nobody_signed_or_what_is_not_clear_is_refused(self):
+        digest = "sha256:" + "4" * 64
+        self.publish("relay/vm-agent", self.index(digest))
+        self.publish("relay/vm-agent-install", self.index(digest))
+        self.assertIn("0 of the 1 images of relay/vm-agent", self.run_tool(*self.args)[1])
+        self.sign(digest)
+        both = self.publish("relay/vm-agent", self.index(digest), self.index("sha256:" + "5" * 64))
+        self.sign(*both)
+        self.assertIn("2 of the 2 images of relay/vm-agent", self.run_tool(*self.args)[1])
+        self.sign(digest)
+        for body in (self.index(digest, ("linux", "amd64", digest)), self.index("latest"), b"[]", b"{"):
+            with self.subTest(body=body[:40]):
+                self.server.answers["relay/vm-agent/manifests/source-" + made.COMMIT + "-0"] = (200, body)
+                self.assertIn("names no single linux/amd64 image", self.run_tool(*self.args)[1])
+        self.publish("relay/vm-agent", self.index(digest))
+        self.server.paged = ["/v2/relay/vm-agent-install/tags/list"]
+        self.assertIn("tags/list of relay/vm-agent-install is not the whole list", self.run_tool(*self.args)[1])
+        self.server.paged = []
+        self.server.answers["relay/vm-agent-install/tags/list"] = (404, b"{}")
+        self.assertIn("lists no image of relay/vm-agent-install from", self.run_tool(*self.args)[1])
+        self.server.answers["relay/vm-agent/tags/list"] = (500, b"{}")
+        self.assertEqual(self.run_tool(*self.args)[0], 1, "a registry that cannot be read is not one without the image")
+        self.assertFalse((self.tmp / "fetched" / tool.IMAGES).exists())
+
+    def test_the_release_part_is_what_the_installer_of_the_release_prints(self):
+        """Two images of the release are run for it, by signed digests, and they get nothing: no network, no volume, no right."""
+        part = ("part", *self.args[1:])
+        self.assertIn("run it first", self.run_tool(*part)[1])
+        made.contract(self.root / tool.SIGNER, (1, 2), agent=False)
+        self.assertEqual(self.run_tool(*self.args)[0], 0)
+        self.assertEqual(self.run_tool(*part)[0], 0)
+        where = self.tmp / "fetched" / tool.PART
+        self.assertIsNone(json.loads(where.read_text(encoding="utf-8")), "a release without a VM agent has none")
+        where.unlink()
+        made.contract(self.root / tool.SIGNER, (1, 2), agent=True)
+        self.assertIn("run it first", self.run_tool(*part)[1])
+        self.assertFalse(where.exists(), "a file that says so does not make it one without")
+        agent, installer, worker = ("sha256:" + digit * 64 for digit in "456")
+        self.publish("relay/vm-agent", self.index(agent))
+        self.publish("relay/vm-agent-install", self.index(installer))
+        self.sign(agent, installer, worker)
+        self.assertEqual(self.run_tool(*self.args)[0], 0)
+        self.assertIn("lists no image of relay/worker-runtime-pi from", self.run_tool(*part)[1])
+        tags = [f"{made.VERSION}-terminal-7", "v0.0.1-terminal-6", f"source-{made.COMMIT}-1"]
+        self.server.answers["relay/worker-runtime-pi/tags/list"] = (200, json.dumps({"tags": tags}).encode())
+        self.server.answers[f"relay/worker-runtime-pi/manifests/{tags[0]}"] = (200, self.index(worker))
+        self.sign(agent, installer)
+        self.assertIn("0 of the 1 images of relay/worker-runtime-pi", self.run_tool(*part)[1])
+        self.sign(agent, installer, worker)
+        (self.tmp / "calls").unlink()
+        code, said = self.run_tool(*part)
+        self.assertEqual(code, 0, said)
+        image, driver = tool.reference("relay/vm-agent", agent), tool.sha256(made.content()[tool.TURN_DRIVER])
+        self.assertEqual(json.loads(where.read_text(encoding="utf-8")), made.part(made.VERSION, made.COMMIT, image, driver))
+        calls = [json.loads(line) for line in (self.tmp / "calls").read_text(encoding="utf-8").splitlines()]
+        ran = [call for call in calls if "verify" not in call]
+        self.assertEqual({call.pop(1) for call in ran}, {"--name"})
+        self.assertEqual(len({call.pop(1) for call in ran}), 3, "each run has a name of its own")
+        sealed = list(tool.SEALED[1:])
+        self.assertEqual([call[:len(sealed)] for call in ran], [sealed] * 3)
+        for limit in ("--memory", "--pids-limit"):
+            self.assertIn(limit, sealed)
+        self.assertRegex(sealed[sealed.index("--user") + 1], r"^[1-9]\d*:[1-9]\d*$", "not root, whatever the image says")
+        # The Job of the VM site starts the installer's image with its shell first, and that calls kubectl.
+        (job,) = [d for d in yaml.safe_load_all((ROOT / "kubernetes/apps/relay-agent-runtime/installer.yaml").read_text(encoding="utf-8"))
+                  if d and d["kind"] == "Job"]
+        (shell,) = [c for c in job["spec"]["template"]["spec"]["initContainers"] if c.get("command", [""])[0] == "sh"]
+        self.assertEqual(shell["image"], job["spec"]["template"]["spec"]["containers"][0]["image"])
+        self.assertRegex(" ".join(shell["command"] + shell.get("args", [])), r"^sh -euc? exec kubectl ")
+        self.assertEqual(ran[0][len(sealed):], ["--entrypoint", "sh", tool.reference("relay/vm-agent-install", installer), "-euc",
+                                                "exec kubectl version --client"])
+        self.assertEqual(ran[1][len(sealed):-1], ["--entrypoint", "/opt/relay/node", tool.reference("relay/worker-runtime-pi", worker), "-e"])
+        self.assertEqual(ran[2][len(sealed):], ["-i", tool.reference("relay/vm-agent-install", installer), "release", image, driver])
+        where.unlink()
+        for code, what in (("127", "does not start kubectl from sh"), ("125", "could not be pulled or run")):
+            with mock.patch.dict(os.environ, {"STUB_KUBECTL": code}):
+                self.assertIn(f"{what} (exit {code}): sh: 1: exec: kubectl: not found", self.run_tool(*part)[1])
+        # What the file beside the artifact names is not run before its own signature verifies, and it names exactly the two.
+        images, found = self.tmp / "fetched" / tool.IMAGES, self.found()
+        for name in tool.AGENT_IMAGES:
+            (self.tmp / "calls").unlink()
+            images.write_text(json.dumps({**found, name: "sha256:" + "7" * 64}), encoding="utf-8")
+            self.assertIn(f"names {name}@sha256:{'7' * 64}, and no signature of it verifies for relay v1.2.3", self.run_tool(*part)[1])
+            self.assertEqual({"verify" in json.loads(line) for line in (self.tmp / "calls").read_text(encoding="utf-8").splitlines()}, {True})
+        for has, over in ((True, {"relay/vm-agent": None}), (True, {"relay/vm-agent-install": "latest"}), (True, {"relay/another": agent}),
+                          (False, {"relay/vm-agent": None})):
+            with self.subTest(has=has, over=over):
+                made.contract(self.root / tool.SIGNER, (1, 2), agent=has)
+                images.write_text(json.dumps({**found, **over}), encoding="utf-8")
+                self.assertIn("run it first", self.run_tool(*part)[1])
+        made.contract(self.root / tool.SIGNER, (1, 2), agent=True)
+        self.assertFalse(where.exists())
+        self.assertEqual(self.run_tool(*self.args)[0], 0)
+        for env, word in (({"STUB_EXIT": "2", "STUB_PART": '{"event": "release_refused"}'}, "release_refused"), ({"STUB_VERSION": "v0.0.1"}, "the hub's release"),
+                          ({"STUB_PART": "not JSON"}, "not the members"), ({"STUB_PART": "{}"}, "not the members")):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                code, said = self.run_tool(*part)
+                self.assertEqual((code, where.exists()), (1, False), said)
+                self.assertIn(word, said)
+
+    def test_what_runs_at_the_vm_site_is_signed_whatever_is_pinned(self):
+        """vm-agent-release.yaml is changed by a proposal of its own, and nothing else asks who made the image that it names."""
+        path = self.root / tool.RUNNING
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text((ROOT / tool.RUNNING).read_text(encoding="utf-8"), encoding="utf-8")
+        none = {"relay": {"version": None, "commit": None}, "agent_image": None, "installer_image": None}
+        path.write_text(yaml.safe_dump(none), encoding="utf-8")
+        code, said = self.run_tool("running")
+        self.assertEqual((code, (self.tmp / "calls").exists()), (0, False), said)
+        agent, installer = "sha256:" + "4" * 64, "sha256:" + "5" * 64
+        release = {"relay": {"version": "v0.9.0", "commit": "c" * 40}, "agent_image": tool.reference("relay/vm-agent", agent),
+                   "installer_image": tool.reference("relay/vm-agent-install", installer)}
+        path.write_text(yaml.safe_dump(release), encoding="utf-8")
+        for signed, missing in (((), "relay/vm-agent"), ((agent,), "relay/vm-agent-install"), ((installer,), "relay/vm-agent")):
+            self.sign(*signed)
+            code, said = self.run_tool("running")
+            self.assertEqual((code, f"{missing}@sha256:" in said and "no signature of it verifies for relay v0.9.0" in said), (1, True), said)
+        self.sign(agent, installer)
+        (self.tmp / "calls").unlink()
+        self.assertEqual(self.run_tool("running")[0], 0)
+        calls = [json.loads(line) for line in (self.tmp / "calls").read_text(encoding="utf-8").splitlines()]
+        for call, repository in zip(calls, tool.AGENT_IMAGES, strict=True):
+            for claim in (f"repo={repository}", "version=v0.9.0", "commit=" + "c" * 40):
+                self.assertIn(claim, call)
+        with mock.patch.dict(os.environ, {"STUB_SIGNED": "", "STUB_VERIFY_EXIT": "1"}):
+            self.assertIn("could not be found out", self.run_tool("running")[1])
+        for change in ({"agent_image": None}, {"installer_image": release["agent_image"]}, {"relay": None}, {"relay": {"version": "0.9.0", "commit": "c" * 40}},
+                       {"agent_image": "ghcr.io/" + release["agent_image"].partition("/")[2]}, {"agent_image": release["agent_image"].partition("@")[0] + ":latest"}):
+            with self.subTest(change=change):
+                path.write_text(yaml.safe_dump({**release, **change}), encoding="utf-8")
+                self.assertIn("is not one release of the VM agent", self.run_tool("running")[1])
+
+    def test_the_newer_release_of_a_named_pair_is_read_and_verified_like_the_pinned_one(self):
+        """vm-agent-pair.yaml: agents of a newer release in the guest image of the pinned one."""
+        self.assertEqual(self.run_tool("render", "--artifact", str(self.tmp / "fetched"))[0], 0)
+        into, commit = self.tmp / "agent", "b2" * 20
+        code, said = self.run_tool("agent", "--into", str(into))
+        self.assertEqual((code, into.exists()), (0, False), said)
+        parts = made.make(version="v1.3.0", commit=commit)
+        digest = made.digest(parts[0])
+        for name, data in zip(("manifests", "blobs", "blobs"), parts):
+            self.server.answers[f"{name}/{made.digest(data)}"] = (200, data)
+        named = {"guest_release": made.VERSION, "guest_artifact": self.digest, "agent_release": "v1.3.0", "agent_commit": commit,
+                 "agent_artifact": digest, "differs": "none"}
+        agent, installer, worker = ("sha256:" + digit * 64 for digit in "456")
+        self.publish("relay/vm-agent", self.index(agent), commit=commit)
+        self.publish("relay/vm-agent-install", self.index(installer), commit=commit)
+        self.server.answers["relay/worker-runtime-pi/tags/list"] = (200, json.dumps({"tags": ["v1.3.0-terminal-7"]}).encode())
+        self.server.answers["relay/worker-runtime-pi/manifests/v1.3.0-terminal-7"] = (200, self.index(worker))
+        self.pair(**named)
+        with mock.patch.dict(os.environ, {"STUB_VERSION": "v1.3.0", "STUB_COMMIT": commit}):
+            self.sign(agent, installer, worker)
+            self.assertIn("no signature of relay/vm-guest@", self.run_tool("agent", "--into", str(self.tmp / "unsigned"))[1])
+            self.sign(digest, agent, installer, worker)
+            self.pair(**{**named, "agent_commit": "0" * 40})
+            self.assertIn(f"and {tool.PAIR} says it is of v1.3.0, commit {'0' * 40}", self.run_tool("agent", "--into", str(self.tmp / "other"))[1])
+            self.pair(**named)
+            code, said = self.run_tool("agent", "--into", str(into))
+        self.assertEqual(code, 0, said)
+        self.assertEqual(json.loads((into / tool.IMAGES).read_text(encoding="utf-8")), {"relay/vm-agent": agent, "relay/vm-agent-install": installer})
+        self.assertEqual(json.loads((into / tool.PART).read_text(encoding="utf-8"))["hubRelease"], "1.3.0")
+        for over in ({"guest_release": "v1.2.2"}, {"guest_artifact": "sha256:" + "0" * 64}):
+            with self.subTest(over=over):
+                self.pair(**{**named, **over})
+                self.assertIn("nothing was fetched", self.run_tool("agent", "--into", str(self.tmp / "old"))[1],
+                              "the pin went on, and an older pair may still run")
+
+    def test_a_pair_is_one_pair_or_none_and_its_guest_is_the_older_one(self):
+        named = {"guest_release": "v1.2.3", "guest_artifact": "sha256:" + "c" * 64, "agent_release": "v1.3.0", "agent_commit": "b2" * 20,
+                 "agent_artifact": "sha256:" + "a" * 64, "differs": "none"}
+        self.pair(**named)
+        self.assertEqual(tool.pair(self.root), named)
+        for over, said in (({"guest_release": "v1.3.0"}, "never of a newer one"), ({"guest_release": "v1.10.0"}, "never of a newer one"),
+                           ({"agent_artifact": None}, "one pair or none"), ({"agent_release": "1.3.0"}, "one pair or none"),
+                           ({"guest_release": None}, "one pair or none"), ({"agent_commit": "HEAD"}, "one pair or none"),
+                           ({"guest_artifact": None}, "one pair or none")):
+            with self.subTest(over=over):
+                self.pair(**{**named, **over})
+                self.assertRaisesRegex(tool.Problem, said, tool.pair, self.root)
+        (self.root / tool.PAIR).write_text(tool.pair_text().replace("agent_commit: null\n", ""), encoding="utf-8")
+        self.assertRaisesRegex(tool.Problem, "expected exactly", tool.pair, self.root)
+
+    def test_a_container_that_hangs_does_not_outlive_its_time(self):
+        docker = self.tmp / "bin" / "docker"
+        docker.write_text(HANGS, encoding="utf-8")
+        with mock.patch.object(tool, "LIMIT", 2), self.assertRaisesRegex(tool.Problem, "docker could not be run: TimeoutExpired"):
+            tool.run([*tool.SEALED, "image"])
+        started, removed = [json.loads(line) for line in (self.tmp / "calls").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(removed, ["rm", "--force", started[started.index("--name") + 1]])
+
+    def test_the_releases_by_number_and_not_by_letter(self):
+        tags = ["v0.9.0-7", "v0.30.0-12", "v0.30.0-9", "v0.31.0-13", "v1", "latest", "v0.40.0", "sha256-" + "a" * 64 + ".sig"]
+        self.server.answers["tags/list"] = (200, json.dumps({"tags": tags}).encode())
+        self.assertEqual(tool.published(), [("v0.31.0", "v0.31.0-13"), ("v0.30.0", "v0.30.0-12"), ("v0.30.0", "v0.30.0-9"), ("v0.9.0", "v0.9.0-7")])
+        self.server.answers["manifests/v0.31.0-13"] = (200, self.parts[0])
+        self.assertEqual(tool.tagged("v0.31.0-13"), self.digest)
+        del self.server.answers["tags/list"]
+        self.assertEqual(tool.published(), [])
+
+
 @unittest.skipUnless(os.name == "posix" and shutil.which("git"), "needs git and a stand-in docker")
 class Workflow(Served):
     """The step of a pull request, which writes the block, and the step of main, which only compares. Run as they stand: the
     registry on the loopback and a stand-in docker. (That everything written comes as one patch: test_relay_agent_ci_workflows.)"""
+
+    SITE = "kubernetes/infra/relay-agent-identity/vm-guest-release.json"
 
     def setUp(self):
         super().setUp()
@@ -768,6 +1121,20 @@ class Workflow(Served):
         text = script.read_text(encoding="utf-8")
         self.assertEqual(text.count('REGISTRY = "https://registry.chifor.me"'), 1)
         script.write_text(text.replace("https://registry.chifor.me", self.address), encoding="utf-8")
+        made.contract(self.root / tool.SIGNER, (1, 2), agent=False)
+        # What the VM site states of the artifact has tests of its own (test_relay_agent_runtime.py) and needs the whole
+        # tree: here it is a stand-in that writes the one file.
+        (self.root / "scripts/relay_agent_runtime.py").write_text(
+            "import pathlib, sys\nassert sys.argv[1] == 'guest'\n"
+            f"assert ('commit: null' in pathlib.Path('{tool.INPUTS}').read_text()) == (len(sys.argv) == 2)\n"
+            "assert len(sys.argv) == 2 or pathlib.Path(sys.argv[3], 'images.json').is_file()\n"
+            f"pathlib.Path('{self.SITE}').write_text('of the artifact\\n' if sys.argv[2:] else 'of none\\n')\n", encoding="utf-8")
+        self.assertIn(self.SITE, job["env"]["RELEASE_INPUTS"].split())
+        self.assertIn(tool.RUNNING, job["env"]["RELEASE_INPUTS"].split())
+        self.runs(self.root, None)
+        site = self.root / self.SITE
+        site.parent.mkdir(parents=True, exist_ok=True)
+        site.write_text("of none\n", encoding="utf-8")
         # Not the modules' own tests again, but the fact that they are run on the tree that is pushed.
         for module in re.findall(r"relay_agent_[a-z_]+", re.search(r"for module in (.*); do", self.step).group(1)):
             (self.root / f"scripts/tests/test_{module}.py").write_text(
@@ -799,6 +1166,15 @@ class Workflow(Served):
         return subprocess.run(["git", "-C", str(where), "-c", "user.name=t", "-c", "user.email=t@invalid", "-c", "commit.gpgsign=false",
                                *args], capture_output=True, text=True, check=True, env=env).stdout.strip()
 
+    @staticmethod
+    def runs(root, digest):
+        """What runs at the VM site: nothing, or two images with this digest."""
+        names = [digest and tool.reference(name, digest) for name in tool.AGENT_IMAGES]
+        path = root / tool.RUNNING
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(yaml.safe_dump({"relay": {"version": digest and "v0.9.0", "commit": digest and "c" * 40}, "agent_image": names[0],
+                                        "installer_image": names[1]}), encoding="utf-8")
+
     def run_step(self, step=None, **env):
         done = subprocess.run(["bash", "-c", step or self.step], cwd=self.head, env={**self.env, **env}, capture_output=True, text=True, check=False)
         return done.returncode, done.stdout + done.stderr
@@ -806,16 +1182,37 @@ class Workflow(Served):
     def changed(self):
         return self.git(self.head, "diff", "--name-only").split()
 
+    def test_an_image_that_runs_and_that_nobody_signed_stops_both(self):
+        """The stand-in signs one digest. A pull request that names another one in vm-agent-release.yaml alone starts the step."""
+        self.assertEqual(self.run_step()[0], 0)
+        self.git(self.head, "commit", "-q", "-a", "-m", "the block")
+        self.git(self.head, "push", "-q", "origin", "HEAD:main")
+        self.git(self.head, "fetch", "-q", "origin")
+        self.assertIn("Nothing of the relay release changes here", self.run_step()[1])
+        registry = 'REGISTRY = "' + self.address + '"'
+        for digest, code in (("sha256:" + "0" * 64, 1), (self.digest, 0)):
+            self.runs(self.head, digest)
+            text = (self.head / tool.RUNNING).read_text(encoding="utf-8").replace("registry.chifor.me", self.address.split("//")[1])
+            (self.head / tool.RUNNING).write_text(text, encoding="utf-8")
+            self.assertIn(registry, (self.head / "scripts/relay_agent_guest_units.py").read_text(encoding="utf-8"))
+            self.git(self.head, "commit", "-q", "-a", "-m", "another image")
+            for step in (self.step, self.main):
+                with self.subTest(digest=digest, main=step is self.main):
+                    ended, said = self.run_step(step)
+                    self.assertEqual(ended, code, said)
+                    self.assertIn("are signed: relay v0.9.0" if code == 0 else "no signature of it verifies for relay v0.9.0", said)
+
     def test_a_new_digest_brings_the_block_into_the_tree(self):
         code, said = self.run_step(self.main)
         self.assertEqual(code, 1, "main refuses a block that is not the release's")
         self.assertEqual(self.changed(), [])
         code, said = self.run_step()
         self.assertEqual(code, 0, said)
-        self.assertEqual(self.changed(), [tool.INPUTS, tool.JOBS])
+        self.assertEqual(self.changed(), [tool.INPUTS, tool.JOBS, self.SITE])
         self.assertIn(f"  commit: {made.COMMIT}", (self.head / tool.INPUTS).read_text(encoding="utf-8"))
         self.assertEqual(sorted(p.name for p in (self.tmp / "ran").iterdir()),
                          ["relay_agent_guest_units", "relay_agent_jobs_manifests", "relay_agent_vm_build_seed", "relay_agent_vm_image"])
+        self.git(self.head, "commit", "-q", "--all", "-m", "fixup")
         # The next run finds it current, and so does main.
         self.assertIn("is current", self.run_step()[1])
         self.assertEqual(self.run_step(self.main)[0], 0)
@@ -827,6 +1224,72 @@ class Workflow(Served):
         self.assertEqual(self.run_step()[0], 0)
         for step in (self.step, self.main):
             self.assertEqual(self.run_step(step, STUB_SIGNED_BY="nobody")[0], 1)
+
+    def test_a_release_that_is_listed_without_its_vm_agent_is_red(self):
+        """Green with empty values would say that there is nothing to have. The contract says that there is."""
+        self.assertEqual(self.run_step()[0], 0)
+        made.contract(self.head / tool.SIGNER, (1, 2), agent=True)
+        self.git(self.head, "commit", "-q", "-a", "-m", "the block, and its release line signs a VM agent")
+        for listed in (None, ["latest", f"source-{'c' * 40}-1"]):
+            for name in tool.AGENT_IMAGES if listed else ():
+                self.server.answers[f"{name}/tags/list"] = (200, json.dumps({"tags": listed}).encode())
+            for step in (self.step, self.main):
+                with self.subTest(listed=listed, main=step is self.main):
+                    code, said = self.run_step(step)
+                    self.assertEqual((code, self.changed()), (1, []), said)
+                    self.assertIn(f"lists no image of relay/vm-agent from commit {made.COMMIT}, and relay v1.2.3 has one", said)
+
+    def test_a_file_that_the_commit_took_away_is_a_difference(self):
+        """The step makes it anew, and git compares no file that it does not track."""
+        self.assertEqual(self.run_step()[0], 0)
+        self.git(self.head, "commit", "-q", "-a", "-m", "the block")
+        self.assertEqual((self.run_step(self.main)[0], self.run_step()[0], self.changed()), (0, 0, []))
+        self.git(self.head, "rm", "-q", self.SITE)
+        self.git(self.head, "commit", "-q", "-m", "without what the VM site states")
+        code, said = self.run_step(self.main)
+        self.assertEqual((code, "+of the artifact" in said), (1, True), said)
+        self.git(self.head, "reset", "-q", "--hard")
+        (self.head / self.SITE).unlink(missing_ok=True)
+        code, said = self.run_step()
+        self.assertEqual((code, "is current" in said, self.changed()), (0, False, [self.SITE]), said)  # the next step prints it, and is red
+
+    def test_main_names_what_to_do_when_the_vm_agent_came_after_the_pin(self):
+        """Its images are looked up at every push. So main can turn red without a commit, and with it every release of the hosts."""
+        prints = yaml.safe_load((WORKFLOW.parent / "relay-agent-site-render.yaml").read_text(encoding="utf-8"))
+        self.assertIn(self.SITE, prints["jobs"][prints["name"]]["env"]["RELEASE_INPUTS"].split())
+        way = f"a pull request that touches {self.SITE.rpartition('/')[2]} gets it printed by {prints['name']}"
+        self.assertEqual(self.run_step()[0], 0)
+        self.git(self.head, "commit", "-q", "-a", "-m", "the block")
+        code, said = self.run_step(self.main)
+        self.assertEqual((code, way in said), (0, False), said)
+        # Its line signs one now. Published, and not signed yet.
+        made.contract(self.head / tool.SIGNER, (1, 2), agent=True)
+        without, tag = dict(self.server.answers), f"source-{made.COMMIT}-1"
+        index = {"manifests": [{"digest": "sha256:" + "4" * 64, "platform": {"os": "linux", "architecture": "amd64"}}]}
+        for name in tool.AGENT_IMAGES:
+            self.server.answers[f"{name}/tags/list"] = (200, json.dumps({"tags": [tag]}).encode())
+            self.server.answers[f"{name}/manifests/{tag}"] = (200, json.dumps(index).encode())
+        code, said = self.run_step(self.main)
+        self.assertEqual((code, "0 of the 1 images of relay/vm-agent " in said, way in said), (1, True, True), said)
+        # Signed: they are found, and main's file is not what follows from them. (`guest` is a stand-in here, so another file stands for it.)
+        self.server.answers = without
+        made.contract(self.head / tool.SIGNER, (1, 2), agent=False)
+        (self.head / self.SITE).write_text("of none\n", encoding="utf-8")
+        self.git(self.head, "commit", "-q", "-a", "-m", "as it was before the VM agent came")
+        code, said = self.run_step(self.main)
+        self.assertEqual((code, "-of none" in said, way in said), (1, True, True), said)
+        # Two images of one name are signed: that job finds the same two again, so the pin moves.
+        both, signed = [tag, f"source-{made.COMMIT}-2"], ["sha256:" + digit * 64 for digit in "45"]
+        for name in tool.AGENT_IMAGES:
+            self.server.answers[f"{name}/tags/list"] = (200, json.dumps({"tags": both}).encode())
+            for one, digest in zip(both, signed):
+                index["manifests"][0]["digest"] = digest
+                self.server.answers[f"{name}/manifests/{one}"] = (200, json.dumps(index).encode())
+        (self.tmp / "bin/docker").write_text(SIGNED, encoding="utf-8")
+        made.contract(self.head / tool.SIGNER, (1, 2), agent=True)
+        code, said = self.run_step(self.main, STUB_SIGNED=" ".join([self.digest, *signed]))
+        self.assertEqual((code, "2 of the 2 images of relay/vm-agent " in said), (1, True), said)
+        self.assertIn("with two signed images of one name the pin has to move to another release", said)
 
     def test_a_pull_request_that_changes_nothing_of_the_release_asks_no_registry(self):
         self.git(self.head, "update-ref", "refs/remotes/origin/main", "HEAD")
@@ -843,6 +1306,7 @@ class Workflow(Served):
     def test_nothing_pinned_is_nothing_fetched_and_nothing_verified(self):
         inputs = self.head / tool.INPUTS
         inputs.write_text(re.sub(r"(?m)^  relay_artifact: .*$", "  relay_artifact: null", inputs.read_text(encoding="utf-8")), encoding="utf-8")
+        self.git(self.head, "commit", "-q", "--all", "-m", "none")
         for step in (self.step, self.main):
             code, said = self.run_step(step)
             self.assertEqual(code, 0, said)
@@ -1058,7 +1522,9 @@ class WorkflowFile(unittest.TestCase):
         self.assertTrue(run.startswith("set -euo pipefail\n"))
         # The signature is judged before anything is written, and before the file is called current.
         self.assertLess(run.index("units.py fetch"), run.index("units.py signature"))
-        self.assertLess(run.index("units.py signature"), run.index("units.py check"))
+        self.assertLess(run.index("units.py signature"), run.index("units.py images"))
+        self.assertLess(run.index("units.py images"), run.index("units.py part"))
+        self.assertLess(run.index("units.py part"), run.index("units.py check"))
 
 
 if __name__ == "__main__":
