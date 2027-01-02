@@ -573,7 +573,9 @@ results += [
 # reason to write one here), the replicaset-controller's as a PUT (its role grants update, not patch).
 
 def put(name, path, change, user, want):
-    for _ in range(3):  # a 409 (the deployment-controller wrote in between) is retried, never a verdict
+    for attempt in range(5):  # a 409 (a controller wrote the object in between) is retried after a pause, never a verdict
+        if attempt:
+            time.sleep(0.5 * attempt)
         body = get(path)
         change(body)
         ok = rs_write(name, "PUT", path, body, user, "application/json", want)
@@ -609,6 +611,9 @@ results += [
 assert "initContainers" not in get(ordinary_path)["spec"]["template"]["spec"], "the ordinary ReplicaSet became a carrying one"
 rec["ok"] = all(results)
 print("replicaset guard:", json.dumps({k: v.get("outcome", v.get("code")) for k, v in rec["checks"].items()}))
+for k, v in rec["checks"].items():  # each failed check with the API server's answer, for the log
+    if v.get("pass") is False:
+        print(f"FAILED CHECK {k}: HTTP {v.get('code', '-')}, {v.get('outcome')}, wanted {v.get('want')}: {v.get('message', '')[:300]}")
 assert rec["ok"], [k for k, v in rec["checks"].items() if v.get("pass") is False]
 PYX
 
@@ -754,9 +759,16 @@ def rs_write(name, method, path, body, user, ctype, want):
                            "pass": outcome == want, "message": msg[:600]}
     return outcome == want
 
-def scaled_to_zero(obj):
-    obj["spec"]["replicas"] = 0
-    return obj
+def put(name, path, change, user, want):
+    for attempt in range(5):  # a 409 (a controller wrote the object in between) is retried after a pause, never a verdict
+        if attempt:
+            time.sleep(0.5 * attempt)
+        body = get(path)
+        change(body)
+        ok = rs_write(name, "PUT", path, body, user, "application/json", want)
+        if rec["checks"][name]["code"] != 409:
+            break
+    return ok
 
 def replicaset(v, spec):
     return {"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": {"name": f"wbimg-cnpg-{v}", "namespace": NS, "labels": lab(v)},
@@ -807,13 +819,17 @@ results += [
           {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "wbimg-cnpg-ordinary-pod", "namespace": NS,
                                                            "labels": lab("ordinary"), "ownerReferences": [oref]},
            "spec": plain}, SA + "replicaset-controller", "application/json", "kyverno/digest"),
-    # An UPDATE (PUT), as the deployment-controller scales: its role grants update on replicasets.
-    rs_write("scale-down of the ordinary ReplicaSet as the deployment-controller", "PUT", f"{rs_path}/wbimg-cnpg-ordinary",
-             scaled_to_zero(get(f"{rs_path}/wbimg-cnpg-ordinary")), SA + "deployment-controller", "application/json", "admit"),
+    # An UPDATE (PUT), as the deployment-controller scales: its role grants update on replicasets. The
+    # replicaset-controller writes the same ReplicaSet's status meanwhile (its pods are refused), so put() reads it again.
+    put("scale-down of the ordinary ReplicaSet as the deployment-controller", f"{rs_path}/wbimg-cnpg-ordinary",
+        lambda b: b["spec"].update(replicas=0), SA + "deployment-controller", "admit"),
 ]
 rec["ok"] = all(results)
 json.dump(rec, open(out, "w"), indent=2)
 print("cnpg controllers:", json.dumps({k: v.get("outcome", v.get("code")) for k, v in rec["checks"].items()}))
+for k, v in rec["checks"].items():  # each failed check with the API server's answer, for the log
+    if v.get("pass") is False:
+        print(f"FAILED CHECK {k}: HTTP {v.get('code', '-')}, {v.get('outcome')}, wanted {v.get('want')}: {v.get('message', '')[:300]}")
 assert rec["ok"], [k for k, v in rec["checks"].items() if v.get("pass") is False]
 PYX
 

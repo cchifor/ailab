@@ -224,6 +224,21 @@ class RegistrySchema(unittest.TestCase):
     def test_routes_default_required(self):
         self.assert_rejected(lambda r: r["hosts"]["id"].pop("routes_default"), "routes_default: backend or 404")
 
+    def test_route_max_body_shape(self):
+        # a size in KiB or MiB, on a route the app is proxied on; no other key on a route
+        msg = "max_body: <n>KiB or <n>MiB, at most 1024MiB, on a proxied route"
+        for bad in ("25MB", "25", "0MiB", "25 MiB", 26214400, "1GiB", "25MiB\n", "\n25MiB", "1025MiB", "25000MiB",
+                    "1048577KiB", "01MiB"):
+            self.assert_rejected(lambda r, v=bad: r["hosts"]["id"]["routes"][0].update(to="default", max_body=v), msg)
+        self.assert_rejected(lambda r: r["hosts"]["id"]["routes"][0].update(to="404", max_body="1MiB"), msg)
+        for good in ("1KiB", "25MiB", "1024MiB", "1048576KiB"):
+            reg = raw()
+            reg["hosts"]["id"]["routes"][0].update(to="default", max_body=good)
+            self.assertEqual([e for e in render.validate(reg) if "max_body" in e], [], good)
+        self.assertEqual(render.route_max_body_bytes("25MiB"), 26214400)
+        self.assert_rejected(lambda r: r["hosts"]["id"]["routes"][0].update(body="1MiB"),
+                             "{match: {path_regexp}, to[, max_body]}")
+
     def test_access_gated_needs_real_auth(self):
         self.assert_rejected(lambda r: r["hosts"]["proxmox"].update(auth="none"), "access_gated host needs authelia or native")
 
@@ -2316,6 +2331,26 @@ class Rendering(unittest.TestCase):
         rest = body[body.index("handle {"):]
         self.assertIn("reverse_proxy http://llm-router", rest)
 
+    def test_a_route_body_cap_holds_on_that_route_alone(self):
+        # nibe's history import carries the app's own 25 MiB cap; no other route, and no other host, has a body cap
+        routes = self.reg["hosts"]["nibe"]["routes"]
+        capped = [(i, r) for i, r in enumerate(routes) if "max_body" in r]
+        self.assertEqual(capped, [(capped[0][0], {"match": {"path_regexp": "^/api/settings/history/import$"},
+                                                  "to": "default", "max_body": "25MiB"})])
+        self.assertEqual([n for n, h in self.reg["hosts"].items() for r in h.get("routes") or [] if "max_body" in r],
+                         ["nibe"])
+        i = capped[0][0]
+        for listener in ("direct", "tunnel"):
+            body = "\n".join(render._host_body(self.reg, "nibe", listener, None))
+            self.assertEqual(body.count("request_body {"), 1, listener)
+            block = body[body.index(f"handle @rt_nibe_{i} {{"):]
+            block = block[:block.index("\n\t\t\t\t}")]
+            self.assertIn("\t\t\t\t\trequest_body {\n\t\t\t\t\t\tmax_size 25MiB\n\t\t\t\t\t}", block)
+            self.assertLess(block.index("request_body"), block.index("reverse_proxy"))
+        # the rendered Caddyfile: one cap per listener, nowhere else
+        self.assertEqual(self.text.count("request_body {"), 2)
+        self.assertEqual(self.text.count("max_size 25MiB"), 2)
+
     def test_forwarded_port_on_every_proxy_of_the_host(self):
         reg = committed()
         reg["hosts"]["id"]["backend"]["forwarded_port"] = True
@@ -2348,6 +2383,86 @@ class Rendering(unittest.TestCase):
             self.assertIn(field, render.LOG_DELETE)
             self.assertEqual(self.text.count(f"\t\t\t\t{field} delete\n"), 2, field)
         self.assertNotIn("log_credentials", self.text)
+
+    def test_log_uri_rewrites(self):
+        # One multi_regexp filter on request>uri, twice (the site access logs and the default logger), its rules in
+        # order: the share path segment, the fallback for deeper encodings, then the query string. No other filter on the
+        # field.
+        block = ("\t\t\t\trequest>uri multi_regexp {\n"
+                 + "".join(f"\t\t\t\t\tregexp `{p}` `{r}`\n" for p, r in render.LOG_URI_REWRITES)
+                 + "\t\t\t\t}\n")
+        self.assertEqual(self.text.count(block), 2)
+        self.assertEqual(self.text.count("request>uri "), 2)
+        self.assertEqual([r for _, r in render.LOG_URI_REWRITES], ["/share/REDACTED", "/REDACTED", "?REDACTED"])
+        for pattern, _ in render.LOG_URI_REWRITES:
+            self.assertNotIn("`", pattern)
+
+        def logged(uri):
+            # Caddy applies each rule as Go's ReplaceAllString. These patterns use only what RE2 and Python's re read
+            # alike ((?i), groups, alternation, classes, a counted repeat), and the replacements are literal.
+            for pattern, replacement in render.LOG_URI_REWRITES:
+                uri = re.sub(pattern, lambda _m: replacement, uri)
+            return uri
+
+        link = "eyJ2IjoxLCJpYXQiOjE3OTgwMDAwMDAsImV4cCI6MTc5ODAwMzYwMCwiaHJzIjoyNH0" + "_-" + "A" * 41
+        for uri, want in (
+            (f"/share/{link}", "/share/REDACTED"),
+            (f"/share/{link}?download=1", "/share/REDACTED"),
+            (f"/share/{link}/", "/share/REDACTED"),
+            (f"/share/{link}/x", "/share/REDACTED"),
+            (f"/share//{link}", "/share/REDACTED"),
+            (f"/share/./{link}", "/share/REDACTED"),
+            (f"/share/x/{link}", "/share/REDACTED"),
+            (f"/share/={link}", "/share/REDACTED"),
+            (f"/Share/{link}", "/share/REDACTED"),
+            (f"/SHARE/{link}", "/share/REDACTED"),
+            (f"//share/{link}", "//share/REDACTED"),
+            (f"/%73hare/{link}", "/share/REDACTED"),
+            (f"/%53%48%41%52%45/{link}", "/share/REDACTED"),
+            (f"/share%2F{link}", "/share/REDACTED"),
+            (f"/%2573hare/{link}", "/share/REDACTED"),
+            (f"/%252573hare/{link}", "/share/REDACTED"),
+            (f"/share%252F{link}", "/share/REDACTED"),
+            (f"http%3A//team%2Fuser@nibe.chifor.me/share/{link}", "http%3A//team%2Fuser@nibe.chifor.me/share/REDACTED"),
+            (f"/share/%41{link}", "/share/REDACTED"),
+            (f"/./share/{link}", "/./share/REDACTED"),
+            (f"/x/../share/{link}", "/x/../share/REDACTED"),
+            (f"https://nibe.chifor.me/share/{link}", "https://nibe.chifor.me/share/REDACTED"),
+            (f"/share/{'A' * 48}", "/share/REDACTED"),
+            # past rule 1 (the hex digits encoded too): the fallback, a %25 and a link-length run
+            (f"/%25%37%33hare/{link}", "/REDACTED"),
+            (f"/%25%37%33hare/{link}?x=1", "/REDACTED?REDACTED"),
+            (f"/%2525%37%33hare%25%32%46{link}", "/REDACTED"),
+            (f"/%25%32%46share/{link}", "/REDACTED"),
+            (f"/files/{'a' * 48}/100%25.txt", "/REDACTED"),
+            # what stays: shorter segments (nibe's own settings routes among them) and other paths; queries as before
+            (f"/share/{'A' * 47}", f"/share/{'A' * 47}"),
+            ("/share/", "/share/"),
+            ("/share", "/share"),
+            ("/api/settings/share", "/api/settings/share"),
+            ("/api/settings/share/link", "/api/settings/share/link"),
+            ("/api/settings/share/revoke", "/api/settings/share/revoke"),
+            ("/api/settings/share/download", "/api/settings/share/download"),
+            (f"/shared/{link}", f"/shared/{link}"),
+            (f"/shares/{link}", f"/shares/{link}"),
+            ("http://team%2Fshare%2Fuser@nibe.chifor.me/api/health", "http://team%2Fshare%2Fuser@nibe.chifor.me/api/health"),
+            (f"/api/settings/share/link?x={link}", "/api/settings/share/link?REDACTED"),
+            ("/x?token=SENTINEL", "/x?REDACTED"),
+            ("/files/100%25.txt", "/files/100%25.txt"),
+            (f"/files/100%25/{'a' * 47}", f"/files/100%25/{'a' * 47}"),
+            (f"/auth/login?next=/share/{link}", "/auth/login?REDACTED"),
+            ("/", "/"),
+        ):
+            with self.subTest(uri=uri):
+                self.assertEqual(logged(uri), want)
+
+        # Every path the nibe host's share route admits is written /share/REDACTED (its minimum is the rule's 48).
+        share_routes = [r["match"]["path_regexp"] for r in self.reg["hosts"]["nibe"]["routes"]
+                        if r["match"].get("path_regexp", "").startswith("^/share/")]
+        self.assertEqual(share_routes, ["^/share/[A-Za-z0-9_-]{48,}$"])
+        for path in (f"/share/{'A' * 48}", f"/share/{link}", "/share/" + "-_" * 24):
+            self.assertRegex(path, share_routes[0])
+            self.assertEqual(logged(path), "/share/REDACTED", path)
 
     def test_https_upstreams_send_the_public_host(self):
         direct = self.site("https://:8443 {")

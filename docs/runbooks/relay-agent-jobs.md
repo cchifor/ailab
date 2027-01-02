@@ -642,36 +642,242 @@ Run 2 (relay repository, `docs/plans/2026-12-25-vm-provider/releases.md`) is a p
 `scripts/relay_agent_trial_check.py` reads beside it, changes nothing and writes one record with one line for each row.
 It runs where `scripts/relay-operator.py` runs, and needs no login of its own.
 
+### The run, step by step
+
+Everything that a person does or looks at, in order. **Approver** is the person who clicks in the product, **operator** the one at the
+commands; it may be one person. The letters are the commands and texts below the table. The words of the product's pages are those of Relay
+v0.31.5 and v0.31.6.
+
+**There is one clock. Minute 0 is the approval (8), and every minute of this list counts from it.** What comes before it is counted in lines
+of the watch. The numbers under "When" are what the plan expects. These are the limits, and **the operator keeps the clock**: writes down the
+time of minute 0, and calls out each of them.
+
+- **Minute 8**: the agent is "Ready" by then, or it is stopped (9).
+- **Minute 15**: "Stop agent" is clicked and confirmed on its review by then, whatever is missing (14). So the wait for the task's answer ends
+  at minute 12 (12).
+- **Minute 25**: the VM is gone by then. If it is not, the operator pauses the site at once and decides, as for a reason of safety (15).
+
+**The watch has a time of its own**: an hour from its start at the latest. The approval comes in the first ten minutes of it (8), so fifty are
+left for the rest, and the longest way that this list allows is over before that. It ends by itself: five minutes after the removal (17) at the
+earliest, and only when nothing but the empty fleet holds the place of the site (18). Once the agent is approved, nobody ends the watch by
+hand, also when the run has failed: it only reads, and once the VM is gone, nothing of the run is left on the host.
+
+| No. | When | Who | What exactly | Where | How long | If it does not fit |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | before | operator | The line `components: [recovery]` is on main, and its merge is the last one before the run. The Job's log (A) ends with the line `following` | Git, operator's machine | "Stop" (14) has to come within six hours of that merge | One pull request takes the line away, another one brings it back; then look again |
+| 2 | before | operator | Write down the id and the name of the installation (B), the route of the local model (`model_policy` of `python3 scripts/relay_agent_runtime.py show`; that program comes to main with the wiring of the site's agent), and the line L. Put the three acts of C ready, each with an id of its own. The task is the one in the relay repository, `docs/plans/2026-12-25-vm-provider/releases.md`, "The task of run 2": put its message, its scope and its brief ready to copy, and once minute 0 is known (8), write down the time of minute 12 in the approver's local time | operator's machine | no limit | Do not begin |
+| 3 | before | operator | Read the counters of the outer filter (D) and keep what it prints: they still count what the earlier runs did | host `ai-node3` | until the agent's VM is made (8) | Do not begin |
+| 4 | right before the pause (5) | operator | No VM between 9100 and 9159 is on `ai-node3`, and no fleet of an earlier run is on the site: what the watch sees counts from its first line on. Look at the Job's log (A) and write down the pod that its line `following` names. Then start the watch (E) in a terminal of its own, write down the time, and leave it on. It first compares the clock of this machine with the one of Prometheus, says how far they are apart, and begins only within half a minute. It prints one line after each look, and then waits twenty seconds; a look is two calls of some seconds, so the lines are further apart than that. After its first line compare the two images that the program reads itself (F): `equal` | operator's machine | The approval (8) has to come within ten minutes of this start. The watch ends by itself (18), an hour after its start at the latest | Such a VM or such a fleet is there: do not begin. `do not begin` is the answer of F: end the watch with Ctrl-C. The watch itself ends with `do not begin`: it has left no file. When the clocks are too far apart, set the one of this machine through its own time service. When Prometheus did not say its time, look why. Then the same command again |
+| 5 | after 4 | operator | When the watch has said "The site was seen offered", pause the site (C, the first act), right after a line of the watch | operator's machine, the second terminal | the twenty seconds after that line: then the watch asks the hub again | Exit 7 with `refusing`: nothing was sent. The same command again right after the next line. The watch has not said it after five lines, for example because they name the `fleet-limit` of an old fleet: do not begin, and end the watch with Ctrl-C |
+| 6 | after the first line with `cluster-not-ready` | approver | "New conversation", type the line L and click "Send", **not Enter**. The review says "Approval blocked" and "This VM site is paused. Ask the installation operator to end the pause, then refresh this review.", "Installation" begins with "Unavailable", and the button "Approve fleet and agent" cannot be clicked (`refused-cluster-not-ready`; that word is the watch's, the page does not have it). Then "Cancel": while a review is open the Assistant takes no other request | the product, Assistant | until the operator ends the pause (7), which waits for the "Cancel" | "Installation" names a site, or the button can be clicked: do not click it, the run has failed. "Cancel", then 7, and no 8: tell the operator, who ends the pause. Another reason below "Approval blocked" is not this refusal: the same, "Cancel", then 7, and no 8. A list of fleets and no review: Enter was pressed, so the line again with "Send" |
+| 7 | after the second line with `cluster-not-ready`, and after 6 | operator | Look at the Job's log (A) again: it still ends with `following`, and names the pod of 4. Say so to the approver, and end the pause (C, the second act), right after a line of the watch | operator's machine | twenty seconds, as in 5 | Exit 7: as in 5, with the same id. No `following`: tell the approver that there is no 8, end the pause all the same, and begin again with 1 on another day. Another pod than in 4: there is no 8 either, as a third pod in the watch fails the run. End the pause, end the watch with Ctrl-C, and begin again with 3, with other files and new ids. 6 did not fit: end the pause all the same, and there is no 8 |
+| 8 | after the operator's word that the Job follows (7), and the first line after the pause that says `agent: none` and `offered` | approver | A line that says `fleets not read` is not enough: one answer has to show that the pause left no fleet (`no-fleet-made`), and after the approval none can. Then the line L again, with "Send", and **no task in it**. The review has under "Fleet" the name of the watch and "limit of 1 agent", under "Installation" the site, and under "Approved token limit" a sentence that begins with "No token limit". Write down the last two for the file G. **Of "Installation" only the name before the first ` · `**: what is free and the time stand behind it, and they are not the name. Then "Approve fleet and agent": **this is minute 0**. Write down who approved and when, in UTC (`approval-names-site-no-limit`), and tell the operator that time | the product, Assistant | within ten minutes of the start of the watch (4). A review stands for fifteen minutes | The ten minutes are over, or the watch has ended: do not approve any more. "Cancel", end the watch with Ctrl-C, and begin again with 3, with other files and new ids. Another installation or a limit: do not approve, the run has failed. The button says "Approve fleet": the agent is missing, so "Cancel" and the line again. Still "Approval blocked": "Check again" after the next such line. A review that is over: make it again |
+| 9 | 0 to 4 | operator | Write down the number of the new VM: it is between 9100 and 9159, and the only one there | Proxmox, `ai-node3` | By minute 8 the agent is "Ready". **These eight minutes are a deadline of their own**: the record has its own limit, the same eight when the watch got no other one (`--ready-seconds`), and that one moves nothing here. **For these eight minutes nobody stops, deletes or removes anything, unless the page says "Ready" or "Failed"**. That holds for an ordinary stop. A reason of safety does not wait for it (below the table). In this time, and after a stop or a pause until the VM is gone, nobody restarts or replaces the pod of the site's agent: it alone remembers the start | At minute 8 neither "Ready" nor "Failed", with a VM or without one: the operator says stop, and the approver clicks "Stop agent" (the clicks of 14, and nothing else of it). The VM is gone within about five minutes; an earlier click ends nothing sooner. A VM is still there at minute 15: read the host, change nothing, and ask the authors of this list. The agent says "Failed": **no "Retry start", a second start never passes**: run 2 shows one clean start. The watch runs on through the clean-up and ends by itself: nobody ends it by hand. The approver clicks "Manage <fleet>" and "Delete fleet" **in the Assistant, on the card of 8**, and approves it. The page Fleet refuses it while an agent is in the fleet. It has to go: the site allows one fleet, and an empty one counts. When the fleet is gone, read the host, and look at the Job's log (A). It still ends with `following`: once the watch has ended, begin again with 3, with two new words for the fleet and the agent, other files and new ids. Otherwise begin again with 1 on another day. Each start counts against the limits of the site's policy, also one that failed |
+| 10 | as soon as that VM is there, **before the first task** | operator | Read the whole `imageDigest` of that VM (H) and give it to I. Only when I says `equal: the agent may get its first task`, say yes to the approver (`vm-has-the-approved-image`). Read the line `relay-image-digest=` of the template too (H) and write it down beside the record, as a note of yours: Relay's own refusal `image-mismatch` rests on that line, and the program does not compare it | host `ai-node3`, then operator's machine | Until the yes the agent waits, and minute 15 stays (14) | `THEY DIFFER`: **run 2 is void. No task, and the operator pauses the site at once (C, the third act), whatever the page says**: a VM with an image that nobody approved is a reason of safety (below the table). `one was not read`: the same command again, and no yes before it says `equal`. An error about the file of `--out`: the look was not kept, so there is no yes. The same command again with another name, which goes into J as well. The line of the template is another one than the three: the same as `THEY DIFFER`, and tell it with the record |
+| 11 | 4 to 7, while the VM runs | operator | Read the counters again (D) and compare with 3: the rule that accepts the edge on port 443 has counted more, the rule `drop_registry` has not | host `ai-node3` | until "Stop" (14) | Keep both readings. More at `drop_registry` is a finding (`relay-agent-outer-filter.md`, "Reading the logs"); the run goes on |
+| 12 | 4 to 7 | approver | **After the operator's yes (10), not before**: on the agent's card, which says "Ready", click "Give task". Put the brief of 2 under "Task brief", and the message under "Task message": without a message the button stays grey. The page has filled in "Task scope" and "Deadline (local time)": replace them by the scope of 2 and by the time of minute 12. Then click "Show messages and send" ("Send", when the messages are shown already). Its `docker compose up` and its test end well (`compose-ran-its-test`), and the answer holds the change as text (`answer-holds-the-change`) | the product, Assistant: the card of 8 shows the agent, and "Give task" opens its conversation there | three minutes in the plan, and until minute 12 at the latest: the stop has to be confirmed by minute 15 (14). The messages are shown for ten minutes, and "Show messages" opens them again | No "Give task": a review is open, or the agent is not "Ready" yet, and then 9 says until when. No answer by minute 12, or the "Ready" came too late for the task: the operator says stop, and the approver clicks "Stop agent" (the clicks of 14, and nothing else of it). What was not seen stays `not read`. The test or the answer is wrong: the same. The agent asks for a login, or reaches something that it must not: the operator pauses the site at once (below the table) |
+| 13 | 7, after the answer (12) and before "Stop agent" | operator | Read the requests of this agent's key, chosen as Source. At least one is a request that the local model answered: the page says "Answered" (`local-model-answered`). Every one of them went to the local model (`only-the-local-model`). Write both down | the Router's console, Activity | until "Stop agent" (14): that revokes the key, and the page then offers it no more | Another model: the run has failed, and the operator pauses the site at once (below the table). None says "Answered": read it again right before 14. Without the look the checks stay `not read` |
+| 14 | 7, after 11 and 13 | approver | The operator sees that the Job's log (A) still ends with `following`, and that the watch has at least four lines that say `ready` or `running`: from the first to the fourth is more than a minute, and Proxmox's VMs are read once a minute. At least two of them came after the `equal` of 10: the look of the second one began after it. Then "Back to Assistant", on the agent's card "Manage <agent>" and "Stop agent" (**not "Remove agent"**, which stands there too), and on the review "Stop agent" once more. Write down the time. Nobody deletes a pod by hand | the product, Assistant | as soon as 11 and 13 are done and these lines are there. **The last click, on the review, comes by minute 15 at the latest, whatever is missing by then**. After the click the agent can be `stopping` until its last lease is over. When it still is seven minutes after the click, the operator looks as 15 says. The VM has to be gone by minute 25 all the same. A review stands for fifteen minutes | These lines are not there in time for that: stop all the same. `vm-has-the-approved-image` and `one-delete-sent` can stay `not read` then, and the run has not passed. No `following`: the run cannot pass, and **the agent is stopped all the same, with "Stop agent" as here**: the stop needs no Job. Wait until the watch says `stopped`. Then the operator looks at the host: the VM of 9 is gone, Proxmox's list (K) has one delete of it with `OK`, and its disk is on its holder (16). Then the approver removes the agent (17), and only after that deletes the fleet (22). Begin again with 1 on another day |
+| 15 | 7 to 10 | both | Wait until the watch says `stopped`. Until then it says `stopping`, also when the VM is long gone: the hub waits until the agent's last lease is over, and that is up to five minutes | operator's machine | until the agent's last lease is over. Seven minutes after the click (14) the operator begins to look | `failed` or `held`: stop the run. `unknown` with `offer-expired` every thirty seconds in the log of the site's agent is no fault: the VM still shuts down. Still `stopping` seven minutes after the click: the operator reads the Job's log and the log of the site's agent (A), and the log of the delete on `ai-node3` (K). The VM is gone and it still says `stopping`: wait, nothing of the run is left on the host. **The VM is still there at minute 25**: no "Remove". The operator pauses the site at once (C, the third act) and decides, as for a reason of safety (below the table), and the run has not passed. The pause leaves a stop that is under way alone. See whether the pod of the site's agent runs (A): it alone deletes the VM |
+| 16 | 10, before "Remove" | operator | The agent's VM is gone, and its disk is on its holder: of the VMs 9160 to 9179 the one whose description has the agent's id as `assetId` and the number of 9 as `at` has the disk as `scsi1` (`disk-on-its-holder`). The watch prints the id. Then tell the approver that 17 may begin | Proxmox, `ai-node3` | until "Remove" (17). The disk stays there after it too, so a look that was forgotten can still be made before another agent starts | No such holder, or no disk: no "Remove", and read the host |
+| 17 | 10 to 12, after the operator's word from 16 | approver | On the agent's card, which says "Stopped": "Manage <agent>" and "Remove agent", and on the review "Remove agent" once more | the product, Assistant. On the page Fleet the same is "Delete agent" and then "Review in Assistant" | at once after 16: the watch needs at least five minutes after it, and ends an hour after its start at the latest | No "Manage <agent>": the card still says "Stopping", so "Refresh". Otherwise read the host; the agent no longer runs |
+| 18 | after 17 | both | Nothing: no other agent, no other fleet and no pause, until the watch ends by itself. It looks on until only the empty fleet holds the place of the site, and for five minutes at least. Nobody ends it by hand. Until 22 it says `not offered: fleet-limit`, and that is no fault | operator's machine | until an hour after the start of the watch at the latest | It ended by then and something else held the place: `slot-free` has not passed, and the operator finds the reason before the next fleet. It ended before: what it did not see is `not read` |
+| 19 | after the run | operator | In the list, find "Queued an environment lifecycle action" beside the name of the approver, from the time of 14, and open it. Its detail shows its number as "event <number>", and the hub's address with `/api/activity/<number>` shows its `details`: the action `destroy` and an `operationId`, which goes to J (`recovery-of-this-delete`) | the product, Activity, in the same browser | no limit | Another action than `destroy`: it is not this event. Two with `destroy`: neither is taken, and the check stays `not read` |
+| 20 | after the run, the same day | operator | Save Proxmox's list of the deletes (K), for "exactly one delete was sent" (`one-delete-sent`). Its whole output goes into `run2-deletes.json` on the machine where the record is made (J) | host `ai-node3`, then operator's machine | the same day: the list holds the newest fifty | No delete of an agents' VM (9100 to 9159) from the time of the watch is in it: it was saved too late, or from another host. No log or metric has it, so the check stays `not read`. Two of them: the check is `failed`. One of another VM than the one of 9: `failed` too when Proxmox's exporter showed the VM of 9, and otherwise `not read` |
+| 21 | after the run | operator | Write the record (J), and give `--seen` only for what somebody really saw: the names stand in a table of their own below. Below each check that a person can answer, and that is `not read`, the record says what to read, and where | operator's machine | within seven days: Loki keeps the logs so long | It may be asked again, with another `--out`. A record is never written over |
+| 22 | after the record is accepted | approver | Delete the empty fleet: "Manage <fleet>" and "Delete fleet", and approve it. It holds the one place of the site, and the next fleet needs it | the product, Assistant | before the trial's first project | The fleet still has an agent: 17 comes first |
+| 23 | after the run | operator | Take the line of 1 away | Git | with the next pull request | Nothing waits for it |
+
+**For a reason of safety the operator pauses the site at once (C, the third act), also in the first eight minutes, and whatever the page
+says.** What is such a reason stands in the relay repository, `docs/plans/2026-12-25-vm-provider/trial.md`, "It stops the trial". **The pause
+is the order, and not the end.** The command ends with 0 when the hub has taken it. With another end it says what to do, and the same id is used
+again. From then on Relay makes no new machine. The guest of a start that is under way gets no key, but its VM can run on without one until
+about six minutes after the approval, and the page goes on saying "Starting", also when it is gone. An agent that is "Ready" loses its key for
+Relay at once. The one for the model is withdrawn at the Router, which can take longer, and the site's agent removes its VM. All of that is
+done when `call list-fleets` says `stopped` or `failed` for the agent, and not before. Until then it says `held`, for up to five minutes after
+the VM is gone, and after a pause that is no fault. When its removal, or "Delete fleet", was approved before the pause, it says neither of the
+two: then all of that is done when the VM is gone from the host and the agent is no longer in `call list-fleets`. So the operator looks at the
+host, and changes nothing there. The VM of a start is still there at minute 15, or another one five minutes after the pause: ask the authors of
+this list. **While the pod of the site's agent does not run (A), nothing stops or deletes a paused VM**: the operator looks at that pod first.
+If it cannot be brought back at once, a last resort on the host is the operator's own decision.
+
+**Stop the run** means: the approver clicks "Stop agent" and approves it (as in 14), or the operator pauses the site (C, the third act), and
+the site's agent then removes an agent that runs. For an ordinary reason neither is done before the page says "Ready" or minute 8 has come
+(9). It is the same where this list says stop in 9 and 12: only the clicks of 14 count there. What 14 waits for, the looks of 11 and 13,
+`following` and the lines of the watch, belongs to a good run, and nobody waits for it here. Then read the host. A machine that nobody can
+account for is left standing for the operator. Both ways ask the site's agent for the same delete, and neither needs the Job of 1. An agent
+that says "Failed" has no "Stop agent": for it there is 9. After the third act the site stays paused. To end that is an act of its own, with a
+new id: the one of 7 was carried out, and it ends no later pause.
+
+**After a stopped run** the approver removes the agent (17) and deletes the fleet (22), after the operator's word on the host (16): an empty
+fleet holds the one place of the site. The Job of 1 acts once, so before the next run both pull requests of 1 are needed again: one takes the
+line away, another one brings it back.
+
+**The watch ended during the run**: this run cannot pass. A second watch needs another file, and the record takes one. The agent is stopped
+and removed all the same (14 to 17); its card says what the watch would have said.
+
 ```sh
+# A  the Job that deletes the pod of the site's agent
+kubectl --context admin@ai -n relay-vm-agent logs job/relay-vm-agent-recovery
+# the pod of the site's agent itself and its log, when a stop does not end (14, 15), and after a pause for a reason of safety
+kubectl --context admin@ai -n relay-vm-agent get pods
+kubectl --context admin@ai -n relay-vm-agent logs deployment/relay-vm-agent -c agent
+# B
+python scripts/relay-operator.py call list-installations
+# C  in the second terminal, where these ids are set: E keeps its own busy. An id for each act, made before; the same one again when the
+#    same act is repeated. The third act is for a reason of safety, for "Stop the run" and for a stop that does not end (15)
+pause=$(python3 -c 'import uuid; print(uuid.uuid4())'); resume=$(python3 -c 'import uuid; print(uuid.uuid4())')
+stop=$(python3 -c 'import uuid; print(uuid.uuid4())')
+python scripts/relay-operator.py call pause-vm-site <installation id> --expect-name <its name> --operation-id "$pause"
+python scripts/relay-operator.py call resume-vm-site <installation id> --expect-name <its name> --operation-id "$resume"
+python scripts/relay-operator.py call pause-vm-site <installation id> --expect-name <its name> --operation-id "$stop"
+# D  on ai-node3
+nft list chain inet relay_agent_outer forward_from_agent
+# E  in a terminal of its own; everything else goes into a second one
 python scripts/relay_agent_trial_check.py watch --site <installation id> --fleet <name of the new fleet> --out run2.jsonl
+# F
+python scripts/relay_agent_trial_check.py image --in run2.jsonl
+# H  on ai-node3; the same value stands in the VM's Notes, in the first line
+pvesh get /nodes/ai-node3/qemu/<number>/config --output-format json | grep -oE 'imageDigest[^0-9a-f]+[0-9a-f]{64}'
+# the line of the template, which Relay compares itself
+pvesh get /nodes/ai-node3/qemu/9300/config --output-format json | grep -oE 'relay-image-digest=[0-9a-f]{64}'
+# I
+python scripts/relay_agent_trial_check.py image --in run2.jsonl --vm <number> --vm-image <64 hex digits> --out run2-image.json
+# J  and `--seen <name>` for each thing of the table below that somebody really saw
+python scripts/relay_agent_trial_check.py record --in run2.jsonl --out run2.json --route <route of the local model> \
+  --image run2-image.json --approval run2-approval.json --tasks run2-deletes.json --stop-operation <operationId>
+# K  on ai-node3; its whole output goes into run2-deletes.json on the machine where the record is made (J)
+pvesh get /nodes/ai-node3/tasks --typefilter qmdestroy --output-format json
+# on ai-node3, the log of one delete, only when a stop does not end (15); the first one also lists a delete that still runs, with its <upid>
+pvesh get /nodes/ai-node3/tasks --typefilter qmdestroy --source all
+pvenode task log <upid>
 ```
 
-Start it before the first click. It prints one line for each look at the hub. **Wait for its line between two clicks**: the
-pause has to be seen (`not offered`) before it is ended, and the site has to be offered again before the fleet is made. Each
-look is two calls of `relay-operator.py`, and each of them gives the automation identity admin and takes it back. When that
+| Name for `--seen` | What somebody saw | Step |
+| --- | --- | --- |
+| `refused-cluster-not-ready` | The review of the paused site says "Approval blocked", and its button cannot be clicked | 6 |
+| `compose-ran-its-test` | `docker compose up` and the test of the task ended well | 12 |
+| `answer-holds-the-change` | The agent's answer holds the change as text | 12 |
+| `only-the-local-model` | Every request of the agent's key went to the local model | 13 |
+| `disk-on-its-holder` | The VM is gone, and its disk is on its holder | 16 |
+| `no-vm-made` | No VM was made between the pause and the approval | only after a `not read` |
+| `ready-in-time` | The agent was ready within the limit after the approval: eight minutes, or what the watch got (`--ready-seconds`) | only after a `not read` |
+| `local-model-answered` | The agent's key has a request that the local model answered | 13, and only after a `not read` |
+| `agent-pod-replaced-once` | One pod of the site's agent was replaced in the stop, and only one | only after a `not read` |
+| `agent-gone` | After "Remove" the agent is not in the fleet any more | only after a `not read` |
+| `no-vm-left` | After "Remove" no VM of the agents is there | only after a `not read` |
+| `agents-log-has-no-alarm` | The log of the site's agent has no alarm | only after a `not read` |
+
+The first five no source has. The last seven the record reads itself. One that is `not read` has a sentence in the record: a person reads what
+that names, and writes the record again with the name. Such an answer is recorded as the person's. **It changes no `failed`**, and the record
+keeps it all the same.
+
+L is the one line that the approver types in the Assistant, in 6 and again in 8:
+
+```text
+/fleet create quartz with an agent iris
+```
+
+`quartz` stands for the name that the watch was given (E), spelled the same, and `iris` is the agent's name. Take one word of letters and
+digits for each. Relay answers this line itself and asks no model. **Enter does not send it**: a text that begins with `/` opens a list of
+commands, and Enter takes the first one of them, `/fleets`. When no review comes, the sentence `Create a fleet quartz with agent iris.` asks
+for the same one; that one the Assistant's model reads, and Enter sends it. The form on the page Fleet is no other way: it makes an empty
+fleet only, and while the site is paused it offers no place for one.
+
+G is the file `run2-approval.json`. `installation` is the name before the first ` · ` and nothing behind it, and `tokenLimit` the sentence
+as it stands on the page:
+
+```json
+{"approvedBy": "<name>", "approvedAt": "<2027-01-31T14:05:00Z>", "installation": "<name of the site>", "tokenLimit": "<sentence>"}
+```
+
+**The record has the name of the person who approved in it: it and this file go into no repository, no request, no message, no log and no
+public place.**
+
+`--ready-seconds` of the watch is another limit of `ready-in-time` than eight minutes after the approval, when the plan got one. It stands
+before the run begins, and the record names it (`readySeconds`). It does not move the eight minutes of 9: after those nobody waits any longer
+for an agent of which nothing is heard.
+
+Each look of the watch is two calls of `relay-operator.py`, and each of them gives the automation identity admin and takes it back. When that
 cannot be confirmed the watch ends at once and says so. It does the same when a call did not take the admin back because its
 Lease was not surely its own any more: then run `relay-operator.py revoke`, but only once the Lease is free (`relay.md`). Only
-one such call runs at a time: another call of the operator during a look, such as the pause of the site, is refused with exit
-code 7, "refusing" in its message and nothing sent. Repeat it right after the watch has printed its next line; twenty seconds
-are free then. A look of the watch that is refused in the same way is not read, and the watch goes on. The watch ends by itself
-about five minutes after the agent is removed.
+one such call runs at a time, so another call of the operator during a look is refused (5). A look of the watch that is refused in the same
+way is not read, and the watch goes on.
 
-```sh
-python scripts/relay_agent_trial_check.py record --in run2.jsonl --out run2.json --route <Router route of the local model> \
-  --tasks deletes.json --seen <name> ...
-```
+### What the record says
 
-This reads the log of the site's agent, Proxmox's list of VMs and the Router's counter for that time, from Loki and
-Prometheus, and judges. It may be asked again; a record is never written over.
+`record` reads the log of the site's agent and of the Job that deletes its pod (`relay-agent-runtime.md`, "Run 2"), Proxmox's list of VMs
+and the Router's counter for the time of the watch, from Loki and Prometheus, and judges.
 
-- **A check is `passed`, `failed` or `not read`, and only a run in which everything passed has passed.**
-- `--tasks` is Proxmox's list of the deletes, for "exactly one delete was sent". No log or metric has it. Whoever may read
-  the host saves it: `pvesh get /nodes/<node>/tasks --typefilter qmdestroy --output-format json`.
-- `--seen` is for what only the person sees, once for each: `refused-cluster-not-ready`,
-  `approval-names-site-image-no-limit`, `answer-holds-the-change`, `only-the-local-model` (the Router's own list of
-  requests of this agent's key; the counter in Prometheus has no key). The record says that a person said it.
-- `ready-in-time` counts eight minutes from the last look without the agent. When the true time lies between two looks and
-  the limit too, it is `not read`.
+- **A check is `passed`, `failed` or `not read`, and only a run in which everything passed has passed.** Each check is judged in this order.
+  Something that speaks against it, at any time of the watch and in any source, makes it `failed`. Where too little was read to say that
+  something is absent, or a thing is not confirmed, it is `not read`. Otherwise it is `passed`. So an observation that is missing can make a
+  `passed` a `not read`, and never a `failed`; and it takes nothing away from what does speak against a check. The program has a table with
+  what speaks against each check, and with what has to be there for `passed` (above `class Run`).
+- What the sources do not say is not guessed from them. Where a person can read it instead, the record says in one sentence what and where
+  (`byHand`). Where nobody's answer fills a check, it says why (`notFilled`). A check without either is the hub's own word, and the watch missed
+  it. A source that did not answer stands in `unread`: then write the record again (J). Loki gives at most 5000 lines, the oldest first: of a
+  longer log `unread` says `only its oldest lines`. What these have counts, and nothing is absent because they do not have it. The record keeps
+  the times of the log as Loki has them, in nanoseconds. What a person said is named as that. It fills what is `not read`, and it changes no
+  `failed`. `answers` has every `--seen` that was given, and which of them filled a `not read`.
+- The watch keeps when each of its calls began and when it ended, because an answer is of some moment between the two. What a look shows
+  counts from the end of its call on, and up to the start of it. Prometheus is asked for what it read, each value with the time at which it
+  read it: every minute Proxmox's list of VMs (`no-vm-made`, `no-vm-left`), every thirty seconds the Router. Without such a value from the
+  time that a check is about, the check is `not read`. A VM of the agents that is there makes `no-vm-made` `failed` from the first line of the
+  watch up to a minute before the last look before the agent, and `no-vm-left` from two and a half minutes after the removal to the end of the
+  watch.
+- **The clocks of Prometheus and Loki can be a minute away from the one of the operator's machine**, which gives the looks their times. When the
+  watch begins it compares that one with the clock of Prometheus, and with more than half a minute between them it does not begin. Its file and
+  the record keep the difference in seconds (`clockAhead`, with a minus when the machine was behind). The other half is for what changes during
+  the watch, and for the clocks that nobody compares: the one of the host, and those of the nodes that give Loki's lines their times. What lies
+  within that minute says nothing, for or against: a VM in the last minute before the agent leaves `no-vm-made` `not read`, a report with the VM
+  or without a disk in the first minute after `stopped` leaves `disk-on-its-holder` `not read`, and a rise of the Router's counter in the first
+  or the last minute of the running agent is none.
+- The run is one agent: the first one of the fleet, by its id, in its first life. Another one on the same installation, a second VM of the
+  agents, or the same one started anew, fails the run. The fleet may get another name.
+- `vm-has-the-approved-image` compares three whole values: what the operator read on the host, the record of the build (ConfigMap
+  `relay-agent-vm-image`) and the approved input of the site on main. `image` does that before the first task and keeps the values and the
+  time; `record` adds that it was the one VM of this run, and that a look which began after it still has the agent running (14). **Nothing in
+  the product holds the task back, and no source says when it was sent**: that it came after the operator's yes is the word of the two persons.
+- `ready-in-time` is `passed` when the time from the start of the last look without the agent to the end of the first one that says ready is
+  within the limit (`readySeconds`). It is `failed` when a look that began after the limit still has the agent waiting, counted from the first
+  look with it, and when the agent failed before it was ready. It is `not read` when the limit lies between the two, and when no look says
+  ready: it can have been ready in one that was not read. Then the hub's Activity has both times to the second.
+- `local-model-answered` is a rise of the Router's counter from one value to the next, both read at least a minute after the agent was ready and
+  at least a minute before the last look at the running agent. A rise before or after that, and a counter that fell, say nothing: the check is
+  `not read`. The counter has no key, so whose requests they were is step 13.
+- `recovery-of-this-delete` compares two ids: the operation that the Job acted on, and the one that the hub queued at the click (19). A line
+  of the Job with another operation makes it `failed`.
+- `agent-pod-replaced-once` needs the Job's word that it deleted the pod, and one other pod whose first line is not older than the Job's line on
+  that. Pods are counted over the whole watch, and not the starts of their containers. A third pod, another one that was there more than a
+  minute before the Job's line, and a line of the deleted pod from two and a half minutes after the Job's line or later are `failed`. The rest is
+  `not read`. **So is a log without another pod**, also when the Job confirms the deletion: the collection of the log can have stopped before
+  that pod came, and Loki's answer does not say so. Then look at the pod itself, at its name and its age (A).
+- `disk-on-its-holder` is step 16. The reports of the site's agent count the disks of the whole site: one that has a VM or no disk makes the
+  check `failed`, whatever the person saw, from a minute after the first look that says `stopped` to the end of the watch, or from a minute after
+  the removal on when no look says it. In the minute before that it leaves the check `not read`, and no `--seen` fills it. Relay deletes no disk,
+  also not when the agent is removed.
+- `one-delete-sent` is the one delete of an agents' VM in Proxmox's list from the time of the watch. It is of the VM that ran, and in the time
+  of the stop. The host's clock and the one of the operator's machine may be a minute apart. A list without any such delete is `not read`, and
+  so is one that does not say how it ended. Two of them, one of a VM that Proxmox's exporter did not show beside the one that it did, or one
+  that did not end with `OK` is `failed`.
+- `agent-gone`: the last look decides. When it still has the agent, the watch ended before the removal was seen, and the check is `not read`.
+  It is `failed` when the agent was missing in an earlier look and the last one has it again.
+- `slot-free` holds against the slot whatever the hub names, except the limit of fleets, the general channel and the spent uses of the
+  policy: the fleet stays when its agent is removed. The last look decides. Such a name makes the check `failed` when that call began two and
+  a half minutes after the removal or later: before that the hub can still wait for the stop. The slot has to be seen taken before
+  (`slots-in-use`). **And the watch has to reach its end**: one look that began five minutes after the removal or later, read the fleets, and found
+  nothing that holds the place. The removal is the first look without the agent after the last one that has it. A watch that was cut off before
+  has no such look. Then the check is `not read`, the record names the seconds that are missing, and no `--seen` fills them: the run has not
+  passed.
+- `agents-log-has-no-alarm`: the pod that the Job deleted ends with `admission_halted` and the code `stopped`. That one line is right when the
+  Job says that it deleted that pod, and when it is not older than the Job's line on it. Every other line that needs a person is an alarm. So
+  is a second end of this kind in the whole watch, whatever the Job says, and the end of a pod that starts again after it. One such end alone
+  is `not read` when the Job does not say that it deleted a pod, when its log was not read, and when the end is older than the Job's line.
+  **A log that stopped early has no alarm either.** So it has to show that it went on: with a report of the site's agent
+  (`inventory_reported`) that has no VM any more, after its line `destroy_sent`, and in the last seven and a half minutes of the watch. The
+  agent writes one every five minutes. Without such a report the check is `not read`, and the pod that runs now has the rest in its log (A).
+- `onlyInCi` lists what no live run shows.
 
 ## The change notice
 

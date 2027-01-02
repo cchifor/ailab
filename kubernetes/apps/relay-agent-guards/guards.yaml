@@ -140,7 +140,7 @@ spec:
           'relay-agent-sdn-controller': ['tofu-controller'],
           'relay-agent-vm-controller': ['tofu-controller'],
           'relay-agent-release': ['relay-agent-host-signer', 'relay-agent-pairing-collector', 'relay-agent-policy-signer', 'relay-agent-report'],
-          'relay-agent-gate': ['relay-agent-vm-gate-r1-r1-3'],
+          'relay-agent-gate': ['relay-agent-vm-gate-r1-r1-4'],
           'relay-agent-bootstrap': [],
           'relay-vm-agent': ['relay-vm-agent', 'relay-vm-agent-install', 'relay-vm-agent-recovery']
         }

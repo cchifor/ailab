@@ -728,6 +728,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/tests/test_relay_agent_outer_filter.py
     - scripts/tests/test_relay_agent_owner_bootstrap.py
     - scripts/tests/test_relay_agent_pairing.py
+    - scripts/tests/test_relay_agent_recovery.py
     - scripts/tests/test_relay_agent_plan_review.py
     - scripts/tests/test_relay_agent_policy_request.py
     - scripts/tests/test_relay_agent_policy_signer.py

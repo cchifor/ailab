@@ -82,7 +82,7 @@ image:
   # commit get the same packages from Ubuntu. With `none` they stay those of the Ubuntu image, and what it installs is of its day.
   # A FIRST TIME AND EVERY OTHER ONE REPLACE THE TEMPLATE. It is later than the day of the Ubuntu image above and never in the
   # future. How to move it: docs/runbooks/relay-agent-vm-image.md, "A new image of the same relay release".
-  apt_snapshot: none
+  apt_snapshot: 20270101T235959Z
   # WHICH HOST RELEASE THE IMAGE IS BUILT FROM is `image_release_tag` of host-facts.yaml, recorded by the automation's
   # pull request.
 
@@ -92,12 +92,12 @@ template:
   cores: 4
   memory_mib: 8192
   root_disk_gb: 40
-  # FOR THE IMAGE OF 31 DECEMBER 2026 PEOPLE TAKE THE PROTECTION OFF AND PUT IT BACK, and no request of the automation does:
-  # relay-vm/image-7-a-way-free sets `false` on 1 January 2027, so that the new image can replace the template, and
-  # relay-vm/image-7-d-image sets `true` again. RelayAgentVmTemplateNotReplaced tells when that takes longer than a day.
+  # THE PROTECTION GOES OFF BEFORE A BUILD VM IS REPLACED, AND COMES BACK WITH THE NEW ONE OR AFTER IT. One request sets `false`,
+  # and its plan is applied first: Proxmox refuses to remove a protected VM. The request for the new image may set `true` again,
+  # and the new VM then has the protection from the start. When it does not, the automation proposes `true` afterwards.
   # Proxmox `protection` on the build VM and the template. For a rebuild the automation proposes `false` and, once the
   # new template exists, `true` (pull request relay-agent/template-protection). A teardown sets it to false for good.
-  protection: false
+  protection: true
 
 test_vm:
   # VMID of the one test VM (R0, R1). Inside vmid.build_band of identity.yaml.
@@ -192,5 +192,5 @@ runs:
   # run": the gate Job is committed suspended with them, and `.invalid` never resolves (RFC 2606).
   # BEFORE A NEW VALUE IS MERGED HERE THE HOST HAS SAID THAT THE TEST VM IS GONE and that the template is protected: the gate's token
   # sees the test VM, and the gate fails beside it (docs/runbooks/relay-agent-jobs.md, "Before a run of the gate").
-  gate: r1-3
+  gate: r1-4
   gate_image: registry.chifor.me/relay/vm-provider-cli@sha256:966717b550d9067dca427196d3281444cf9ab1cbdf98e2466cb3e990383af6f3
