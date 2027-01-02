@@ -45,6 +45,91 @@ Read these; nothing is done by hand, and no pod is restarted for it.
   minutes, with the pod running, as it did on 2026-12-20. One that is still there after that is not waited out
   until a roll: read the logs of the `trident-node` pod on the node that has the volume.
 
+## Is an analysis run in progress
+
+A pin restarts the site (Recreate), and the restart ends an analysis that is running. Read this before the merge of
+a pin. The command only reads and prints counts: no name, host or path.
+
+```sh
+kubectl --context admin@ai -n specpulse exec -i deploy/specpulse -c specpulse -- python -I - <<'PY'
+import io, logging, sys
+from contextlib import closing, redirect_stderr
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+logging.disable(logging.CRITICAL)  # no library line, so nothing that names a server
+SQL = ("SELECT (SELECT count(*) FROM runs WHERE status = 'running'),"
+       " (SELECT count(*) FROM run_lease),"
+       " (SELECT count(*) FROM run_lease WHERE heartbeat_at >= ?),"
+       " (SELECT count(*) FROM run_lease l WHERE NOT EXISTS"
+       " (SELECT 1 FROM runs r WHERE r.id = l.run_id AND r.status = 'running'))")
+step = "setup"
+try:
+    with redirect_stderr(io.StringIO()):  # a refusal of the parser would quote an argument
+        from specpulse import __main__ as cli
+        from specpulse import store
+        from specpulse.pipeline import lease
+
+        # The database is the one the server was started with: its own command line, read by its own parser.
+        words = Path("/proc/1/cmdline").read_bytes().decode().split("\0")[:-1]
+        args = cli.build_parser().parse_args(words[words.index("serve"):])
+        cli._name_databases(args)  # as `main` does: the target of --db, with the password file's path
+        since = lease._stamp(datetime.now(UTC) - timedelta(seconds=lease.STALE_AFTER_S))  # as the scheduler decides
+        step = "read"
+        with closing(store.connect_read_only(args.db, connect_timeout=10, auth_wait=0, statement_timeout=30,
+                                             wait_limit=60)) as db:
+            row = tuple(db.execute(SQL, (since,)).fetchone())
+        if len(row) != 4 or not all(type(n) is int and n >= 0 for n in row):
+            raise TypeError
+except BaseException as exc:  # noqa: BLE001 - whatever it was, the answer is UNKNOWN: the class, never the message
+    print("UNKNOWN", step, type(exc).__name__)
+    sys.exit(2)
+print("rows: running", row[0], "leases", row[1], "live leases", row[2], "leases without a running run", row[3])
+runs = row[0] + row[3]
+print(f"RUNS {runs}" if runs else "NORUN")
+sys.exit(1 if runs else 0)
+PY
+```
+
+It prints one line of counts and then one last line; `kubectl exec` passes the exit code on:
+
+```text
+rows: running 0 leases 0 live leases 0 leases without a running run 0
+NORUN
+```
+
+| Last line | Exit code | What to do |
+|---|---|---|
+| `NORUN` | 0 | No run is in progress: the pin can be merged. |
+| `RUNS <n>` | 1 | Do not merge; read again when the run has ended (**Runs**). With `live leases 0` in the line of counts, read again after two minutes: a run that is alive shows `live leases 1` again. One that stays at 0 has stopped beating, and its row stays `running` until the next run starts: note both readings in the pull request of the pin. |
+| `UNKNOWN <reason>` | 2 | Do not roll. Something could not be read, and that is never taken as `NORUN`. The reason is the step (`setup`: the program did not get as far as the database; `read`: the database did not answer the question) and the class of the error, never its message. There is no line of counts then. |
+
+**What counts.** A run is in progress when a row of `runs` has the status `running`, or when the single row of
+`run_lease` names no such run (the lease is held outside a run); `n` is the sum of both. A lease is live while its
+heartbeat is younger than 120 seconds, and a `running` row whose lease is stale or gone is counted all the same: one
+read cannot tell a run that is slow to beat from one that has died.
+
+**How it finds the database.** Its text holds no address and no password. It reads the command line of the server
+(process 1 of the container) with the application's own parser, which gives the database and the path of the password
+file as the server got them, and opens it with the application's read-only opener: on PostgreSQL a session that is
+read-only, on an SQLite file `mode=ro`. Logging is off, and an error shows as its class alone. A server that does not
+answer costs about ten seconds.
+
+**It depends on internals of the build that is deployed** (`build_parser` and `_name_databases` of
+`src/specpulse/__main__.py`, `connect_read_only` of `src/specpulse/store`, `_stamp` and `STALE_AFTER_S` of
+`src/specpulse/pipeline/lease.py`, the tables `runs` and `run_lease`) and is verified again for each pin. In the
+application's repository
+
+```sh
+git diff --stat <deployed commit> <commit of the pin> -- \
+  src/specpulse/__main__.py src/specpulse/store src/specpulse/pipeline/lease.py
+```
+
+prints nothing, or the program is read against what changed and run on both builds. A name that is missing or
+different shows as `UNKNOWN`, never as `NORUN`. It was run in containers on main `6c503e1b` and on main `bc1d82e1`,
+with the same answers (between the two the store differs: it counts the statements of a request); it has not been run
+on the site yet, so the first reading there is compared with **Runs**.
+
 ## Update to a new specpulse release
 
 Before replacing the pod, check `kubectl -n specpulse get pvc specpulse-data` and
@@ -114,7 +199,7 @@ the digest and its provenance change.
 release without a migration does not wait for a dump.
 
 The merge restarts the site (Recreate): it answers 503 until the new pod is Ready. It is not merged while an analysis
-is running.
+is running: "Is an analysis run in progress" (above) reads that, and the pin waits for its `NORUN`.
 
 **After the merge**, every command reads only. The fifth is run on a machine that the site answers (the admin tier of
 the LAN):
