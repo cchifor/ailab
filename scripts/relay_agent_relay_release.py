@@ -59,6 +59,8 @@ import relay_agent_runtime as runtime  # noqa: E402
 
 BRANCH = "relay-agent/relay-release"
 CLOSED = "Closed by the automation"  # so each comment begins that the automation leaves on what it closes, here and in relay_agent_forge.py
+# The login and the id under which the forge shows what a workflow writes with its own token. scripts/gitea-owner-merge.sh has the login too.
+ACTIONS_USER, ACTIONS_ID = "gitea-actions", -2
 MODULE = "kubernetes/infra/relay-agent-template/main.tf"  # `former_rootfs`: the files of former releases, which the applier may not delete
 LOOK = 3  # how many runs above the pinned release are looked at, the newest first: each one is a download
 # The suites that read what follows from the digest: the ones the workflow of a typed digest runs before it prints its patch.
@@ -220,6 +222,11 @@ BRANCH_OF_THEIRS = ("Do that on a branch of your own that starts from this one, 
                     "After any other merge, start one by hand; it takes no input.")
 
 
+def declines(digest):
+    """The sentence by which `declined` finds the digest of a pull request. The text of a pair names the one of the older release too."""
+    return f"Closing this without a merge declines `{digest}`"
+
+
 def pair_body(new, digest, said):
     older, newer = new["guest_image.release"], new["relay.version"]
     return "\n".join([
@@ -232,7 +239,7 @@ def pair_body(new, digest, said):
         f"The pair is named in `{units.PAIR}`: `guest_release: {older}` with its guest artifact `{new['guest_image.artifact']}`, and the newer "
         f"release with its own, `{digest}`.", "",
         f"{installers_part(newer)} {BRANCH_OF_THEIRS}", "",
-        "Closing this without a merge declines this digest: it is not proposed again.", "", said])
+        f"{declines(digest)}: it is not proposed again.", "", said])
 
 
 def body(release, digest, shown, agent):
@@ -250,8 +257,14 @@ def body(release, digest, shown, agent):
         "`scripts/tests/test_relay_agent_network_rows.py`.", "",
         *((installers_part(release), "") if agent else ()),
         BRANCH_OF_THEIRS, "",
-        "Closing this without a merge declines this digest: it is not proposed again.", "",
+        f"{declines(digest)}: it is not proposed again.", "",
         "## What is in the guest artifact", "", review.fence(shown), ""])
+
+
+def by_the_automation(comment):
+    """Whether a workflow wrote COMMENT. Anybody can write its words, and nobody else has its account."""
+    user = comment.get("user") or {}
+    return user.get("login") == ACTIONS_USER and user.get("id", ACTIONS_ID) == ACTIONS_ID
 
 
 def closed_by_itself(forge, pull):
@@ -260,8 +273,15 @@ def closed_by_itself(forge, pull):
     said, at = forge.call("GET", f"/issues/{int(pull['number'])}/comments"), datetime.datetime.fromisoformat
     if not isinstance(said, list):
         raise Problem(f"the forge's comments of pull request {pull['number']} are not a list")
-    return any((row.get("body") or "").startswith(CLOSED)
+    return any(by_the_automation(row) and (row.get("body") or "").startswith(CLOSED)
                and at(row["created_at"].replace("Z", "+00:00")) >= at(pull["closed_at"].replace("Z", "+00:00")) for row in said)
+
+
+def of_the_branch(pull):
+    """Whether PULL is from the BRANCH of this repository into main. A fork can have a branch of that name, and what becomes of its pull request
+    is no answer. Of the open ones `open_pulls` of relay_agent_forge.py asks the same."""
+    head, base = pull.get("head") or {}, pull.get("base") or {}
+    return head.get("ref") == BRANCH and base.get("ref") == "main" and head.get("repo_id") == base.get("repo_id")
 
 
 def declined(root, forge, digest):
@@ -269,14 +289,13 @@ def declined(root, forge, digest):
     answer: somebody opened it again. One for another digest says nothing of this one. Without an open one the branch is there only when a
     person closed the last one: the automation deletes the branch of what it closes."""
     now = forge.open_pulls().get(BRANCH)
-    if now and digest in (now.get("body") or "") or not now and not forge_api.git(root, "ls-remote", "origin", f"refs/heads/{BRANCH}"):
+    if now and declines(digest) in (now.get("body") or "") or not now and not forge_api.git(root, "ls-remote", "origin", f"refs/heads/{BRANCH}"):
         return None
     rows = forge.call("GET", "/pulls?state=closed&sort=recentupdate&limit=50&page=1")
     if not isinstance(rows, list):
         raise Problem("the forge's closed pull requests are not a list")
     for row in rows:
-        if (row.get("head") or {}).get("ref") == BRANCH and not row.get("merged") and digest in (row.get("body") or "") \
-                and not closed_by_itself(forge, row):
+        if of_the_branch(row) and not row.get("merged") and declines(digest) in (row.get("body") or "") and not closed_by_itself(forge, row):
             return f"pull request {row['number']} was closed. To have it after all, " + (
                 f"close pull request {now['number']} first, which is open for another digest, and open that one again" if now else
                 f"open that one again or delete the branch {BRANCH}")
