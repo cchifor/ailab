@@ -30,7 +30,7 @@ ENV = jinja2.Environment(loader=jinja2.FileSystemLoader(str(ROLE / "templates"))
 # Every directive of the sandbox, with its exact value. A slot and its probe must carry all of them.
 SANDBOX = {
     "SupplementaryGroups": "", "Slice": "gitea-light.slice", "UMask": "0077", "ProtectSystem": "strict",
-    "ProtectHome": "tmpfs", "PrivateDevices": "yes", "PrivateIPC": "yes", "ProtectProc": "invisible", "NoNewPrivileges": "yes",
+    "ProtectHome": "yes", "PrivateDevices": "yes", "PrivateIPC": "yes", "ProtectProc": "invisible", "NoNewPrivileges": "yes",
     "CapabilityBoundingSet": "", "AmbientCapabilities": "", "RestrictSUIDSGID": "yes", "RestrictNamespaces": "yes",
     "LockPersonality": "yes", "RestrictRealtime": "yes", "ProtectKernelTunables": "yes", "ProtectKernelModules": "yes",
     "ProtectKernelLogs": "yes", "ProtectControlGroups": "yes", "ProtectClock": "yes", "ProtectHostname": "yes",
@@ -410,6 +410,52 @@ class SlotCountFromTheCommandLine(unittest.TestCase):
         with handle:
             handle.write(text)
         return handle.name
+
+
+class TemplateOnlyVariables(unittest.TestCase):
+    """ansible-core 2.19 and later define `ansible_managed` only in the template action. VARS above hands it to the
+    plain-jinja2 renders, so a task that names it renders here and fails on the VM (2027-01-01, ansible-core 2.21.7)."""
+
+    def test_no_task_or_handler_names_ansible_managed(self):
+        for path in (ROLE / "tasks/main.yml", ROLE / "handlers/main.yml"):
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if re.match(r"\s*#", line) and "{{" not in line:  # prose, not a templated header
+                    continue
+                self.assertNotRegex(line, r"\bansible_managed\b", f"{path.relative_to(REPO)}:{number}")
+
+    def test_the_sysctl_pin_still_sets_the_scope(self):
+        tasks = yaml.safe_load((ROLE / "tasks/main.yml").read_text(encoding="utf-8"))
+        pin = next(t for t in tasks if t.get("name", "").startswith("Pin kernel.yama.ptrace_scope"))
+        self.assertIn("kernel.yama.ptrace_scope = 1", pin["ansible.builtin.copy"]["content"].splitlines())
+
+
+class HomeDirectories(unittest.TestCase):
+    """On ci-runner-2's systemd (255.4-1ubuntu8.19) ProtectHome=tmpfs mounted a writable 1777 tmpfs on /home, /root
+    and /run/user, and the probe refused the first slot (2027-01-01). ProtectHome=yes (SANDBOX) makes them
+    inaccessible; the probe must keep trying to write all three, at every converge."""
+
+    def test_the_probe_tries_to_write_every_home_directory(self):
+        probe = render("gitea-light-probe.py.j2", n=1)
+        loop = re.search(r"for path in \(([^)]*)\):\n\s+ok, why = refused\(lambda p=path: open\(os\.path\.join\(p, "
+                         r"\"\.gitea-light-probe\"\), \"w\"\)", probe)
+        self.assertIsNotNone(loop, "the probe's write loop")
+        for path in ("/home", "/root", "/run/user"):
+            self.assertIn(f'"{path}"', loop.group(1))
+
+
+class DockerSocketFile(unittest.TestCase):
+    """The stopped docker.socket keeps /run/docker.sock, and a slot sees a path that exists even where it cannot open
+    it; the canary refused the first pool for that (2027-01-01). The file goes right after the daemon is masked."""
+
+    def test_the_socket_file_is_deleted_after_the_mask(self):
+        tasks = yaml.safe_load((ROLE / "tasks/main.yml").read_text(encoding="utf-8"))
+        names = [t.get("name", "") for t in tasks]
+        mask = names.index("Stop and mask docker and containerd (no daemon, no socket, no bridge, no published port)")
+        delete = next(i for i, t in enumerate(tasks) if t.get("loop") == "{{ gitea_light_docker_sockets }}")
+        self.assertEqual(delete, mask + 1)
+        self.assertEqual(tasks[delete]["ansible.builtin.file"], {"path": "{{ item }}", "state": "absent"})
+        self.assertIn("/run/docker.sock", DEFAULTS["gitea_light_docker_sockets"])
+
 
 if __name__ == "__main__":
     unittest.main()

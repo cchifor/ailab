@@ -997,7 +997,7 @@ the day. The moved jobs gave back about 0.1 slot of heavy time on average.
 ### The design: a VM to itself
 
 - The pool has the VM to itself. On ci-runner-2 the heavy act_runner is drained, stopped, disabled and
-  masked, and so are docker and containerd. The light role deletes the heavy registration, work trees, caches,
+  masked, and so are docker and containerd; the socket file the stopped docker.socket keeps is deleted. The light role deletes the heavy registration, work trees, caches,
   docker client config, and what trusted jobs left in /tmp, /var/tmp and /dev/shm. No trusted heavy push job
   runs on that kernel any more. The heavy role refuses a host with `gitea_light_runner_enabled: true`, and the
   light role refuses one with `gitea_runner_enabled: true`. The chunked trim timer keeps running: it reads
@@ -1027,7 +1027,7 @@ the day. The moved jobs gave back about 0.1 slot of heavy time on average.
 - **Filesystem.** HOME, the work tree and act's action and tool caches live in a tmpfs (2G) that each start
   creates empty and each stop discards. /tmp (1G), /var/tmp (256M) and /dev/shm (256M) are tmpfs mounts of the
   slot's own, so nothing a job writes reaches the VM's disk, and the slot's 3G MemoryMax caps them all together. The rest of the system is read-only
-  (ProtectSystem=strict), /home is hidden (ProtectHome=tmpfs), and the docker, containerd, system bus and snapd
+  (ProtectSystem=strict), /home, /root and /run/user are inaccessible (ProtectHome=yes), and the docker, containerd, system bus and snapd
   paths are inaccessible, along with the heavy instance's state. Also set: no capabilities, NoNewPrivileges,
   RestrictSUIDSGID and RestrictNamespaces. Each slot's config in `/etc/gitea-light` is root 0644, so a job
   cannot change the label its next start declares.
@@ -1101,9 +1101,9 @@ started is still running when the next job begins. For a slot:
   but waited 25-27 minutes. It has no secret and no docker. It uses the job token (contents: write,
   pull-requests: write, on ailab) to post its review status, so it is the one trusted job among PR jobs. It
   opens no listener, which should be confirmed once with `sudo ss -xlp; sudo ss -ltnp` during one of its runs.
-  The routing line is in relay's file, so relay makes it:
-  `runs-on: ${{ vars.LIGHT_RUNNER_LABEL || vars.RUNNER_LABEL || 'self-hosted-hv' }}`, with the ailab repo
-  variable `LIGHT_RUNNER_LABEL=self-hosted-light`.
+  It runs here while the ailab repo variable `PLAN_REVIEW_RUNNER_LABEL` is `self-hosted-light`, and on the
+  heavy runners without it. No other job reads that variable. While it is set there is no fallback: with no
+  light runner online the job waits. The way back is under "Rollback".
 - **Not moving:** platform's orphaned-push-guard (a forge token secret) and eval-evidence trusted-evidence
   (pull_request_target, two secrets). None of ailab's own short jobs moves either: each runs a docker image.
 
@@ -1131,16 +1131,23 @@ started is still running when the next job begins. For a slot:
 6. Delete the heavy `ci-runner-2` runner row in Gitea. It is offline, and its token is gone from the VM.
 7. Switch: on cchifor/platform set the repo variable `STATIC_RUNNER_LABEL=self-hosted-light` (Settings,
    Actions, Variables). The org variable stays `self-hosted-hv` for every other repo.
-8. relay: its one-line change and the ailab repo variable above, when relay wants it.
+8. relay: set the ailab repo variable above, then dispatch `relay-agent-plan-review`. If an older run of it is
+   still queued, cancel that one: it keeps its old label, and newer runs wait behind it. See that the new run is
+   green on a light runner, and look for a listener during it (above). If it is not green, go back at once:
+   step 1 of "Rollback".
 
 **Rollback.** Delete the platform repo variable, and the jobs go back to the org's `self-hosted-hv` at
-once. To give the VM back to the heavy pool:
+once. The same for the plan review with step 1 alone, also whenever no light runner is online for longer than a
+few of its quarter hours. To give the VM back to the heavy pool, all steps:
 
-1. `systemctl disable --now gitea-light-{1..6} gitea-light-nft`, then `rm -rf /etc/gitea-light` (the
+1. Delete the ailab repo variable `PLAN_REVIEW_RUNNER_LABEL` and dispatch `relay-agent-plan-review`. Then cancel
+   a run of it that is still queued with the light label: no runner would take it any more, and newer runs wait
+   behind it.
+2. `systemctl disable --now gitea-light-{1..6} gitea-light-nft`, then `rm -rf /etc/gitea-light` (the
    registration token and the conversion marker).
-2. `systemctl unmask docker.socket docker.service containerd.service gitea-act-runner`.
-3. Take the host out of `gitea_light_runners` and drop the two lines of its host_vars.
-4. `just runners && just gitea-runners`. The heavy role writes its unit file again, and its registration is
+3. `systemctl unmask docker.socket docker.service containerd.service gitea-act-runner`.
+4. Take the host out of `gitea_light_runners` and drop the two lines of its host_vars.
+5. `just runners && just gitea-runners`. The heavy role writes its unit file again, and its registration is
    created anew, since its `.runner` is gone.
 
 ### Operations

@@ -27,8 +27,8 @@
 #   relay-agent-site-render   ON A PULL REQUEST. It can only read. What holds it to that is the right: the forge gives the token of
 #     the job what `permissions` names, and every other scope is none. The runner hands every step such a token by itself
 #     (ACTIONS_RUNTIME_TOKEN); this job passes none on, and its clone keeps none.
-#     When a generated file is stale it ends red and prints ONE patch with everything. Whoever holds the branch
-#     applies it and pushes (docs/runbooks/relay-agent-automation.md, "What is generated, and is never typed"), so the copies
+#     When a generated file is stale it ends red and prints ONE patch with everything, packed. Whoever holds the branch takes it out
+#     of the log, applies it and pushes (docs/runbooks/relay-agent-automation.md, "What is generated, and is never typed"), so the copies
 #     are reviewed in the same diff as their source, the checks of that push start by themselves, and no head changes under an
 #     approval;
 #   relay-agent-site-values   ON MAIN, after a merge. It has the write rights, and pushes to one branch only, its own.
@@ -310,11 +310,36 @@ jobs:
             echo "This change alters what a standing approval covers: clear the approval first."
             exit 1
           fi
-          echo "A generated file is stale, and this job pushes nothing. Apply the patch between the two lines on this branch, commit it and push."
-          echo "The command that takes it out of the log: docs/runbooks/relay-agent-automation.md, \"What is generated, and is never typed\"."
-          echo "----- BEGIN PATCH -----"
-          git --no-pager diff --no-color --no-ext-diff --full-index
-          echo "----- END PATCH -----"
+          # Packed, with its number of rows and its sum: the log of a job can lose its end, and nobody may apply a part. In
+          # hexadecimal digits, because a runner may change words in a log.
+          git --no-pager diff --no-color --no-ext-diff --full-index >"${RUNNER_TEMP}/patch"
+          SUM="$(sha256sum <"${RUNNER_TEMP}/patch")"
+          if ! gzip -9n <"${RUNNER_TEMP}/patch" | od -An -v -tx1 -w80 | tr -d ' ' >"${RUNNER_TEMP}/packed"; then
+            echo "A generated file is stale, and this job could not pack the patch (gzip, od, tr), so it prints none."
+            echo "What to do then: docs/runbooks/relay-agent-automation.md, \"What is generated, and is never typed\"."
+            exit 1
+          fi
+          ROWS="$(wc -l <"${RUNNER_TEMP}/packed")"
+          {
+            echo "----- BEGIN PATCH: ${ROWS} rows, sha256 ${SUM%% *} -----"
+            cat "${RUNNER_TEMP}/packed"
+            echo "----- END PATCH -----"
+          } >"${RUNNER_TEMP}/printed"
+          # Taken out again with the runbook's own command before it is printed, so a fault of the packing is not taken for one of the log.
+          if ! python3 scripts/relay_agent_site.py patch "${RUNNER_TEMP}/printed" >"${RUNNER_TEMP}/again"; then
+            echo "A generated file is stale, and this job prints no patch: the command that takes it out refuses the ${ROWS} rows that were packed."
+            echo "Its reason stands above, and the log is not the cause."
+            echo "What to do then: docs/runbooks/relay-agent-automation.md, \"What is generated, and is never typed\"."
+            exit 1
+          fi
+          echo "A generated file is stale, and this job pushes nothing. Take the patch out of this log, apply it on this branch, commit it and push."
+          echo "The command, and what to do when it refuses the patch: docs/runbooks/relay-agent-automation.md,"
+          echo "\"What is generated, and is never typed\"."
+          cat "${RUNNER_TEMP}/printed"
+          echo "The log is whole up to here."
+          # The runner drops what it has not read yet when a step ends, and lost the last rows of a long patch that way. Five seconds
+          # are a guess from that one case. They are looked at again after the first real run that prints in this form.
+          sleep 5
           exit 1
 
   relay-agent-site-values:
