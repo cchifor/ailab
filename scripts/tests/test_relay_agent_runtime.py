@@ -2223,8 +2223,12 @@ class TheHubsPatch(unittest.TestCase):
 
     def test_the_policy_and_the_key_that_verifies_it_are_two_objects(self):
         """Whoever could write one object with both would sign their own policy."""
-        made_here = {row["name"]: [name.split("=")[0] for name in row["files"]]
-                     for row in yaml.safe_load((ROOT / tool.POLICY / "kustomization.yaml").read_text(encoding="utf-8"))["configMapGenerator"]}
+        rows = yaml.safe_load((ROOT / tool.POLICY / "kustomization.yaml").read_text(encoding="utf-8"))["configMapGenerator"]
+        # Whole: the hub gets the file behind the `=`, whatever the name before it says.
+        self.assertEqual(rows, [{"name": name, "namespace": "relay", "files": [file], "options": {"labels": {"app.kubernetes.io/part-of": "relay"}}}
+                                for name, file in (("relay-fleet-policy", "policy.json"),
+                                                   ("relay-vm-site-policy-key", "policy-public-key.pem=policy-public-key.pub"))])
+        made_here = {row["name"]: [name.split("=")[0] for name in row["files"]] for row in rows}
         (volume,) = of(f"{tool.POLICY}/deployment.yaml", "Deployment")["spec"]["template"]["spec"]["volumes"]
         sources = [source["configMap"] for source in volume["projected"]["sources"]]
         self.assertEqual([[row["key"] for row in source["items"]] for source in sources], [["policy.json"], ["policy-public-key.pem"]])

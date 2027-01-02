@@ -3,7 +3,8 @@
 #
 # WHAT IT SIGNS COMES FROM THE VERIFIED COMMIT OF MAIN ALONE. The settings below name that source, the mirror, OpenBao and the one ConfigMap
 # it writes. None of them, and no argument, holds anything that is signed, so a Job that somebody starts of this one signs nothing else.
-# The guards (kubernetes/apps/relay-agent-guards) admit no other workload with this account, and none that Flux did not write.
+# The guards (kubernetes/apps/relay-agent-guards) take a CronJob here from Flux alone, under a name that they know, and with an image of its
+# account.
 #
 # ITS LOGIN IS ITS SERVICEACCOUNT, with a token of an audience of its own: the API server does not take it, and OpenBao takes no other. What
 # it gets there lives for ten minutes or two requests, and may sign with one key and read its public half.

@@ -315,7 +315,7 @@ keeps no other change from its merge.
 
 ### Who signs the policy
 
-**The owner's word is the merge of the unsigned policy. A program in the cluster signs exactly that, and no person holds the key.**
+**The owner says yes by merging the unsigned policy. A program in the cluster signs the one that `main` has, and no person holds the key.**
 CronJob `relay-agent-policy-signer` (`scripts/relay_agent_policy_signer.py`) looks every five minutes:
 
 1. It asks source-controller which commit of `main` has the forge's signature. Without one it ends there.
@@ -343,9 +343,10 @@ request, and verifies the signature again with another program.
 
 **A later policy** is a new `policy-request.json` with a higher epoch, and so is a return to an older one: the old content under a new number.
 The agents go on with the policy they have until the new one is signed and merged. An older signed policy is never put back: its signature is
-still good, and the hub remembers no epoch. The check of a pull request takes a signed policy that main does not have only when it is exactly
-the request that main has at that moment, and has not ended by then. So merge E is refused when its request was taken back or replaced, by a
-check that runs afterwards: an older green one stands until the review job that main's push starts has closed the pull request.
+still good, and the hub remembers no epoch. The check of a pull request takes a signed policy that main does not have only when it says the
+same as the request that main has at that moment, and has not ended by then. So merge E is refused when its request was taken back or
+replaced, by a check that runs afterwards: an older green one stands until the review job that main's push starts has closed the pull request.
+The other way round, a request is not taken away while main has a signed policy: [the signed file goes back first](#going-back).
 
 **Another key is an act of its own that does not exist yet.** The check of a pull request refuses to change a committed public half, and
 compares the first one with the half in the cluster's report (`check --with-the-cluster`, which the workflow sets; without that option `check`
@@ -357,11 +358,12 @@ half does not verify, and the ConfigMap is empty, the run fails and the report s
 that it took, and the next one makes the same signature: an Ed25519 signature of the same text is the same 64 bytes.
 
 **When `RelayAgentPolicyNotSigned` fires**, no run has succeeded for more than two hours. The log of the last Job says why, and a refusal is in the
-report too, as `/v1/fleet-policy-refused.json`. A refused policy is repaired by a new pull request, never at the key. Nothing here turns the key,
-and a key that somebody turned signs nothing.
+report too, as `/v1/fleet-policy-refused.json`. A refused policy is repaired by a new pull request, never at the key. Nothing here turns the key.
+The signer asks for a signature by the version that it compared with the committed half, so a version that somebody makes later signs nothing.
 
-**To stop it**: `suspend: true` in `spec` of the CronJob, by a commit. What is signed already stays valid until its end;
-[Going back](#going-back) is what ends an agent.
+**To stop it**: `suspend: true` in `spec` of the CronJob, by a commit that Flux has applied. A run that has begun goes on: its Job ends within five
+minutes, and its login at most ten minutes later. What is signed already stays valid until its end; [Going back](#going-back) is what ends an
+agent, and says how far the signer itself goes back.
 
 ### Run 2
 
@@ -413,7 +415,7 @@ rights. The Job has ended by itself before, so this can ride on another change. 
 run**: the policy allows one fleet, and removing the agent leaves it.
 
 **What it may do**: list and delete the pods of `relay-vm-agent` and read their logs. No Secret, no other namespace, and of the
-network only the Kubernetes API. The guards know its one container, and nothing else can run with its account.
+network only the Kubernetes API. The guards know its one container, by its account and its image.
 
 ### No token limit
 
@@ -530,13 +532,22 @@ up, and a VM would be left that nobody ends.
 
 | From | Do | It is done when |
 | --- | --- | --- |
-| 4 | Stop and remove the agent at the hub, and **wait until the hub shows no agent of the site and the VM is gone from the pool**. The pull request takes the policy from the agent's pod, which cannot start again without it, and nothing else ends the VM. Only then, in one pull request, take `relay-fleet-policy` out and put the placeholder back into `policy.json`, as it was before switch 4: `check` refuses the one without the other, because the installer would go on with that policy. `policy-request.json` stays, in row 3 too: the next policy counts on from its epoch | the hub is ready without the policy |
-| 3 | Revoke the installation at the hub; take its entry out of `approvals.json`; suspend the pairing unit | the hub refuses the agent |
+| 4 | Stop and remove the agent at the hub, and **wait until the hub shows no agent of the site and the VM is gone from the pool**. The pull request takes the policy from the agent's pod, which cannot start again without it, and nothing else ends the VM. Only then, in one pull request, take `relay-fleet-policy` out, put the placeholder back into `policy.json`, as it was before switch 4, and make the line of [run 2](#run-2) a comment again if it is none: `check` refuses the first two without each other, because the installer would go on with that policy, and both without the third. While nothing has changed these files since, the revert of merge E is that change. `policy-request.json` stays, in row 3 too: the next policy counts on from its epoch. **The automation then opens `relay-agent/fleet-policy` again**, with the same signature and with run 2 switched on. **Nobody merges it** | the hub is ready without the policy |
+| 3 | Revoke the installation at the hub; take its entry out of `approvals.json`; suspend the pairing unit. Then close `relay-agent/fleet-policy`: with the pairing off the automation closes nothing and opens nothing | the hub refuses the agent |
 | 2 | Suspend the unit. **That stops nothing that runs**: the agent's Deployment stays | see below |
 | 1 | Take both components out, together. `check` refuses it while a site is approved | the hub is ready without `vm-binding-link` |
 
 `RELAY_VM_AGENT_ASSERTED_BINDING` stays on while a site is paired, because it goes only with switch 1. A VM that lost its proof
 would end after its lease.
+
+**[The signer](#who-signs-the-policy) goes back as far as it has come.** Its key and its ConfigMap stay each time: the ConfigMap is the memory of
+the highest epoch.
+
+| How far it has come | The way back |
+| --- | --- |
+| It was never on | Revert the merge that brought it |
+| It is on, and `main` has no policy | `suspend: true` first, in a change of its own. Fifteen minutes after Flux has applied it, no run and no login of it is left. The merge that brought it can be reverted then, but not while [R2 is on](#merge-c-r2-on): the files that it brought have the site's values by then |
+| The site is approved, and its policy is signed | Rows 4 and 3 of the table above, then the row before this one |
 
 **The agent's namespace is not pruned** (`prune: disabled`), because the site's keys are in it and nowhere else. To remove
 the agent for good, do rows 4 and 3, and then, **with the unit still on** (Flux carries no change of a suspended unit into the cluster, and

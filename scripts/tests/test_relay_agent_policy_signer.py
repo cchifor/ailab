@@ -40,7 +40,8 @@ READ_NOW = {signer.READ_AT: "2026-02-01T00:00:00Z"}  # at sample.NOW
 
 
 class FakeBao:
-    """The three calls the signer makes, answered as OpenBao does; every request is recorded. A token is good for two."""
+    """The three calls the signer makes, answered as OpenBao does; every request is recorded. A token is good for two, and there is one for the
+    role and the token of the account alone."""
 
     def __init__(self):
         self.calls, self.key, self.half, self.left = [], {}, sample.SAMPLES[0][0], 0
@@ -49,7 +50,7 @@ class FakeBao:
     def __call__(self, method, path, body, headers):
         body = json.loads(body) if body else None
         self.calls.append((method, path, body))
-        if path == "/v1/auth/kubernetes/login":
+        if (method, path, body) == ("POST", "/v1/auth/kubernetes/login", {"role": "role", "jwt": JWT}):
             self.left = 2
             return 200, json.dumps({"auth": {"client_token": TOKEN}}).encode()
         if headers.get("X-Vault-Token") != TOKEN or not self.left:
@@ -164,6 +165,7 @@ class Sign(unittest.TestCase):
         request = sample.request()
         commit = self.approve(request)
         code, said = self.run_it()
+        self.assertEqual(self.bao.calls[-1][2], {"input": base64.b64encode(fleet.message(request)).decode("ascii"), "key_version": 1})
         self.assertEqual((code, self.asked()), (0, [self.LOGIN, self.KEY, self.SIGN]))
         found = self.signature()
         self.assertEqual(found, {"version": 1, "epoch": 1, "digest": fleet.digest(request), "signature": sample.sign(fleet.message(request)), "key_version": 1,
@@ -382,6 +384,20 @@ class Sign(unittest.TestCase):
         self.bao.key = {"latest_version": None}
         self.assertIsInstance(self.run_it()[0], signer.Refusal)
 
+    def test_a_key_that_is_turned_after_it_was_read_signs_with_the_version_that_was_compared(self):
+        """OpenBao takes the newest version when a request names none."""
+        self.approve(sample.request())
+        good = self.bao.signed
+        self.bao.signed = lambda message: good(message).replace("vault:v1:", f"vault:v{self.bao.calls[-1][2].get('key_version', 2)}:")
+        self.assertEqual((self.run_it()[0], self.signature().get("key_version")), (0, 1))
+
+    def test_the_same_reason_for_another_epoch_is_another_refusal(self):
+        for epoch in (4, 5):
+            commit = self.approve(sample.request(epoch=epoch, maxAgents=2))
+            self.assertEqual(self.run_it()[0], 1)
+            said = json.loads(self.stored[signer.REFUSED])
+            self.assertEqual((said["epoch"], said["commit"]), (epoch, commit))
+
     def test_a_committed_half_that_is_not_the_published_one_is_said_before_a_policy_is_merged(self):
         """Merge C with a wrong half: the next run says so, and not only the first one that has something to sign."""
         self.assertEqual((self.run_it()[0], self.stored[signer.HALF]), (0, PUBLIC))
@@ -442,9 +458,10 @@ class Sign(unittest.TestCase):
         self.approve(sample.request())
         good = {"version": 1, "epoch": 1, "digest": "a" * 64, "signature": "b" * 128, "key_version": 1, "commit": "c" * 40}
         took = {name: good[name] for name in ("version", "epoch", "digest")}
-        for text in ("", "{}", "[]", "x", *(json.dumps(other) for other in (
+        for text in ("", "{}", "[]", "x", '{"version": 1, "epoch": 9, "epoch": 0}', *(json.dumps(other) for other in (
                 {**good, "epoch": "1"}, {**good, "digest": None}, {**good, "more": 1}, {**good, "signature": None}, {**took, "epoch": "1"},
-                {**took, "digest": None}, {**took, "version": 2}, {**took, "signature": good["signature"]}, {"version": 1, "epoch": 1}))):
+                {**took, "digest": None}, {**took, "version": 2}, {**took, "signature": good["signature"]}, {"version": 1, "epoch": 1},
+                {"version": True, "epoch": 0}, {"version": 1, "epoch": False}, {**took, "version": True}, {**took, "epoch": True}))):
             self.stored = {signer.SIGNATURE: text}
             code, _ = self.run_it()
             self.assertIsInstance(code, signer.Refusal, text)

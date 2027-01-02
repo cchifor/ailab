@@ -25,6 +25,7 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+import relay_agent_fleet_policy as fleet  # noqa: E402
 import relay_agent_host_release as release  # noqa: E402
 import relay_agent_host_signer as signer  # noqa: E402
 import relay_agent_report as report  # noqa: E402
@@ -436,15 +437,26 @@ class Report(unittest.TestCase):
             with self.assertRaises(report.Problem, msg=path):
                 report.fetch(path, where)
         self.assertEqual(len(signer.REPORTS), 9)
+        (directory / "policy/signature.json").write_text('{"version": 1, "epoch": 9, "epoch": 0}', encoding="ascii")
+        with self.assertRaisesRegex(report.Problem, "is not JSON"):
+            report.fetch_json("/v1/fleet-policy-signature.json", where)
 
     def test_the_public_half_of_the_policys_key_is_read_from_its_own_file(self):
         directory, where = self.serve()
-        for sub, text in (("signatures", "the host releases' key"), ("policy", "the policy's key")):
+        half = fleet.public_pem(base64.b64encode(bytes(range(32))).decode("ascii"))
+        for sub, text in (("signatures", "the host releases' key"), ("policy", half)):
             (directory / sub / "public-key.pem").write_text(text, encoding="ascii")
-        for command, text in (("public-key", b"the host releases' key"), ("policy-key", b"the policy's key")):
+        for command, text in (("public-key", "the host releases' key"), ("policy-key", half)):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(report.main([command, "--out", str(self.dir / command)], where), 0)
-            self.assertEqual((self.dir / command).read_bytes(), text)
+            self.assertEqual((self.dir / command).read_text(encoding="ascii"), text)
+        # Anything but one public Ed25519 key is refused, and the file that is there stays. What came is not printed.
+        for text in ("", "OWNER-FILLS: not yet\n", half * 2, half[:-1], half.replace("PUBLIC", "PRIVATE"), half.replace("MCow", "MFkw")):
+            with self.subTest(text), redirect_stderr(io.StringIO()) as said:
+                (directory / "policy/public-key.pem").write_text(text, encoding="ascii")
+                self.assertEqual(report.main(["policy-key", "--out", str(self.dir / "policy-key")], where), 1)
+                self.assertEqual((self.dir / "policy-key").read_text(encoding="ascii"), half)
+                self.assertEqual(said.getvalue(), "relay_agent_report: /v1/fleet-policy-key.pem is not one public Ed25519 key, and nothing was written\n")
 
     def test_another_name_or_another_ca_is_refused(self):
         _, where = self.serve("wrong")

@@ -34,6 +34,9 @@ import time
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import relay_agent_fleet_policy as fleet  # noqa: E402
+
 SERVER = "kubernetes/apps/relay-agent-release/report-server.yaml"
 NODES = "ansible/roles/openbao_agent/defaults/main.yml"
 CA_FILE = "ansible/roles/openbao_agent/files/ailab-root-ca.crt"
@@ -109,9 +112,10 @@ def fetch(path, where=None):
 
 
 def fetch_json(path, where=None):
+    """A name that comes twice is no JSON here either."""
     try:
-        document = json.loads(fetch(path, where))
-    except ValueError:
+        document = json.loads(fetch(path, where), object_pairs_hook=fleet._once)
+    except (ValueError, fleet.Problem):
         raise Problem(f"{path} is not JSON") from None
     if not isinstance(document, dict):
         raise Problem(f"{path} is not a JSON object")
@@ -155,6 +159,8 @@ def main(argv=None, where=None):
             body = fetch("/v1/public-key.pem", where)
         elif args.command == "policy-key":
             body = fetch(POLICY_KEY, where)
+            if not fleet.PEM.fullmatch(body.decode("ascii", "replace")):
+                raise Problem(f"{POLICY_KEY} is not one public Ed25519 key, and nothing was written")
         else:
             body = json.dumps(fetch_json("/v1/approvals.json", where), sort_keys=True).encode("utf-8")
     except (Problem, UnicodeEncodeError) as error:

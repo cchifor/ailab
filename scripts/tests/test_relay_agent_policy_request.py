@@ -209,12 +209,16 @@ class Compose(Clone):
         """Called in a way it does not expect, the program prints nothing and ends with 0."""
         def twice(found):
             found.update(installationId="11111111-1111-4111-8111-111111111111")
+
+        def a_member_twice(command, **_):
+            """The good answer, which the last one of the two names makes."""
+            return subprocess.CompletedProcess(command, 0, made.hub_says(command).stdout.replace("{", '{"tokenLimit": 5000,', 1), "")
         for what, run in (("nothing, and exit 0", self.program(text="")), ("a refusal", self.program(code=1, text="")),
                           ("an answer, and exit 1", self.program(code=1)), ("a member less", self.program(lambda found: found.pop("tokenLimit"))),
                           ("a member more", self.program(lambda found: found.update(budgetId="x"))), ("another site", self.program(twice)),
                           ("another tenant", self.program(lambda found: found.update(tenantId="x"))),
                           ("another size", self.program(lambda found: found.update(sizeProfile="big"))),
-                          ("a member twice", self.program(text='{"tenantId": "x", "tenantId": "y"}')), ("no object", self.program(text="[]\n")),
+                          ("a member twice", a_member_twice), ("no object", self.program(text="[]\n")),
                           ("no docker", mock.Mock(side_effect=FileNotFoundError()))):
             with self.subTest(what), self.assertRaisesRegex(tool.Problem, "`vm seed` (gave no answer for this site|did not run)"):
                 self.compose(run=run)
@@ -444,6 +448,33 @@ class AgainstMain(Clone):
         self.tree.write(fleet.REQUEST, none)
         self.assertIn("is new, and this change asks for no policy", self.main("check")[1])
 
+    def test_a_request_is_not_taken_away_while_main_has_a_signed_policy(self):
+        """Going back, the signed file is first, and the request comes in a change of its own after it."""
+        none, unsigned, policy = self.tree.read(fleet.REQUEST), self.tree.read(fleet.SIGNED), self.compose()
+        gone = (0, "relay_agent_policy_request: OK (no policy is asked for)\n")
+        self.write(policy)
+        self.commit()
+        self.git("checkout", "-q", "-b", "change")
+        self.tree.write(fleet.REQUEST, none)
+        self.save()
+        self.assertEqual(self.main(*ALL), gone, "nothing is signed yet")
+        self.git("checkout", "-q", "main")
+        self.signed(policy)
+        self.commit()
+        # That change, which began before the signed file came in, and one that takes both back.
+        for branch, files in (("change", {}), ("main", {fleet.REQUEST: none, fleet.SIGNED: unsigned})):
+            with self.subTest(branch):
+                self.git("checkout", "-q", branch)
+                for rel, text in files.items():
+                    self.tree.write(rel, text)
+                code, said = self.main(*ALL)
+                self.assertEqual((code, "main has a signed policy, and its request goes back after it" in said), (1, True), said)
+        self.write(policy)
+        self.assertEqual(self.main(*ALL), (0, "relay_agent_policy_request: OK (no policy is signed)\n"))
+        self.commit()
+        self.tree.write(fleet.REQUEST, none)
+        self.assertEqual(self.main(*ALL), gone)
+
     def test_a_change_that_began_at_two_commits_is_compared_with_both(self):
         """It and main have merged the same two, each for itself. What it takes back of either one is new, whichever of them Git names first."""
         policy, key, other = self.compose(), self.tree.read(fleet.PUBLIC), pem(SAMPLES[1][0])
@@ -579,7 +610,7 @@ class TheRequest(Clone):
 
     def test_without_the_last_epoch_nothing_is_proposed(self):
         """A report that says nothing is not one that says 0: epoch 1 could be one that another policy has taken."""
-        for given in (report_api.Problem("HTTP 503"), {}, {"version": 1}, {"version": 2, "epoch": 0},
+        for given in (report_api.Problem("HTTP 503"), {}, {"version": 1}, {"version": 2, "epoch": 0}, {"version": True, "epoch": 0},
                       *({"version": 1, "epoch": epoch} for epoch in ("0", None, True, -1))):
             with self.subTest(given=str(given)):
                 for more in (API, ("--dry-run",)):

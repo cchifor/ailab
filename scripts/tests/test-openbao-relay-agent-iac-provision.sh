@@ -315,11 +315,11 @@ AUD=relay-agent-bootstrap
 WHO="the login that signs the policy"
 look="$(bao token lookup -format=json -accessor "$ACCESSOR" | flat)"
 echo "$look" | grep -q '"orphan":true' && echo "$look" | grep -q "\"policies\":\[\"$FLEET\"\]" && echo "$look" | grep -q '"num_uses":2[,}]' || fail "$WHO is not orphan, with that policy alone and two uses"
-# The bytes of a policy, as the signer sends them: the schema, a zero byte, the policy.
+# The bytes of a policy, as the signer sends them: the schema, a zero byte, the policy. And the version of the key with them.
 BYTES="$(printf 'relay.standard-fleets/v1\000{"schema":"relay.standard-fleets/v1"}' | base64 | tr -d '\n')"
 half="$(BAO_TOKEN="$T" bao read -format=json transit/keys/$FLEET_KEY | flat | sed -n 's/.*"public_key":"\([^"]*\)".*/\1/p')"
 [ "$(printf '%s' "$half" | base64 -d | wc -c)" -eq 32 ] || fail "the public half is not 32 bytes in base64"
-signed="$(BAO_TOKEN="$T" bao write -field=signature transit/sign/$FLEET_KEY input="$BYTES")" || fail "$WHO may not sign"
+signed="$(BAO_TOKEN="$T" bao write -field=signature transit/sign/$FLEET_KEY input="$BYTES" key_version=1)" || fail "$WHO may not sign"
 case "$signed" in vault:v1:*) ;; *) fail "the signature begins with $(printf '%.10s' "$signed")" ;; esac
 [ "$(printf '%s' "${signed#vault:v1:}" | base64 -d | wc -c)" -eq 64 ] || fail "the signature is not 64 bytes in base64"
 bao write -format=json transit/verify/$FLEET_KEY input="$BYTES" signature="$signed" | flat | grep -q '"valid":true' || fail "the server does not verify the signature"

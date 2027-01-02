@@ -18,8 +18,8 @@ WHAT IT REFUSES, before it logs in to OpenBao, each with its reason in the repor
   * an epoch below the highest one that was taken, and another policy under an epoch that was. RELAY DOES NOT GUARD AGAINST GOING BACK.
     Going back is a newer request with the older content;
 and after the login:
-  * a key with another setting than the provision Job gives it, or whose public half is not the committed one. A key that somebody turned
-    signs nothing until a merge brings its new half;
+  * a key with another setting than the provision Job gives it, or whose public half is not the committed one. The signature is asked of the
+    version that was compared, and of no other;
   * its own signature, when the committed half does not verify it.
 
 ITS MEMORY is the ConfigMap that it publishes: the highest epoch with the digest of its bytes, and when it is there the signature, the
@@ -134,9 +134,10 @@ class Bao(host.Bao):
             raise Refusal(f"OpenBao does not say the version of the key {policy.KEY}")
         return version, policy.public_pem(((data.get("keys") or {}).get(str(version)) or {}).get("public_key"))
 
-    def signature(self, message):
-        answer = self.call("POST", f"transit/sign/{policy.KEY}", {"input": base64.b64encode(message).decode("ascii")}).get("data") or {}
-        return policy.signature_of(answer.get("signature"))
+    def signature(self, message, version):
+        """By that VERSION of the key. Without one OpenBao takes the newest, which can be another one than `half` has read."""
+        answer = self.call("POST", f"transit/sign/{policy.KEY}", {"input": base64.b64encode(message).decode("ascii"), "key_version": version})
+        return policy.signature_of((answer.get("data") or {}).get("signature"))
 
 
 def taken(epoch, digest, **signed):
@@ -150,13 +151,14 @@ def remembered(data):
     if raw is None:
         return None
     try:
-        found = json.loads(raw)
-        if found == NOTHING:
+        found = policy.document(raw, SIGNATURE)
+        numbers = {type(found["version"]), type(found["epoch"])} == {int}  # for Python `true` is 1, and `false` is 0
+        if numbers and found == NOTHING:
             return None
         more = set(found) - {"version", "epoch", "digest"}
-        fine = more in (set(), {"signature", "key_version", "commit"}) and found["version"] == 1 and type(found["epoch"]) is int \
+        fine = numbers and more in (set(), {"signature", "key_version", "commit"}) and found["version"] == 1 \
             and re.fullmatch(policy.DIGEST, found["digest"]) and (not more or policy.SIGNATURE.fullmatch(found["signature"]))
-    except (ValueError, TypeError, KeyError):
+    except (policy.Problem, TypeError, KeyError):
         fine = False
     if not fine:
         raise Refusal(f"{SIGNATURE} of the result ConfigMap is not what this signer writes, and it is its memory of the highest epoch")
@@ -255,7 +257,7 @@ def sign(environ, tree=None, bao=None, now=None):
                 result, data = read_result(config)  # the next write names the version of this one
                 if data != new:
                     raise Refusal("another run wrote the result meanwhile")
-            by, signature = bao.signature(message)
+            by, signature = bao.signature(message, version)
             if by != version or not policy.verifies(public, message, signature):
                 raise Refused(f"the signature does not verify with {policy.PUBLIC}")
             new[SIGNATURE] = taken(epoch, digest, signature=signature, key_version=version, commit=commit)
@@ -265,9 +267,13 @@ def sign(environ, tree=None, bao=None, now=None):
     if reason:
         new[REFUSED] = json.dumps({"commit": commit, "epoch": epoch if type(epoch) is int else None, "reason": reason}, sort_keys=True)
         host.emit("failed", commit=commit, epoch=epoch if type(epoch) is int else None, reason=reason)
-    # Its commit moves with every merge: a refusal that stays the same is written once.
-    was = json.loads(data[REFUSED]).get("reason") if data.get(REFUSED) else None
-    if {**new, REFUSED: reason} != {**data, REFUSED: was}:
+
+    def but_its_commit(found):
+        """That one moves with every merge: a refusal of the same epoch for the same reason is written once."""
+        said = json.loads(found.get(REFUSED) or "{}")
+        return {**found, REFUSED: (said.get("epoch"), said.get("reason"))}
+
+    if but_its_commit(new) != but_its_commit(data):
         host.write_result(config["RESULT_NAMESPACE"], result, new)
         host.emit("published", names=sorted(new))
     if not reason:

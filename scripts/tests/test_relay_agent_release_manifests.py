@@ -173,13 +173,12 @@ class Pods(unittest.TestCase):
         env = {e["name"]: e["value"] for e in container["env"]}
         mounts = {m["mountPath"]: m["name"] for m in container["volumeMounts"]}
         volumes = {v["name"]: v for v in spec["volumes"]}
-        for path in signer.REPORTS.values():
-            directory, _, _ = path.partition("/")
-            source = volumes[mounts[f"{env['REPORT_DIR']}/{directory}"]]["configMap"]
-            # The third belongs to a unit that ships suspended (test_relay_agent_pairing.py): its absence stops nothing.
-            self.assertIn((source["name"], source.get("optional", False)),
-                          (("relay-agent-host-signatures", False), ("relay-agent-approval-report", False),
-                           ("relay-agent-pairing-report", True), ("relay-agent-fleet-policy-signed", False)))
+        sources = {directory: volumes[mounts[f"{env['REPORT_DIR']}/{directory}"]]["configMap"]
+                   for directory in {path.partition("/")[0] for path in signer.REPORTS.values()}}
+        # The pairing's belongs to a unit that ships suspended (test_relay_agent_pairing.py): its absence stops nothing.
+        self.assertEqual({directory: (source["name"], source.get("optional", False)) for directory, source in sources.items()},
+                         {"signatures": ("relay-agent-host-signatures", False), "approvals": ("relay-agent-approval-report", False),
+                          "pairing": ("relay-agent-pairing-report", True), "policy": ("relay-agent-fleet-policy-signed", False)})
         served = {path.partition("/")[2] for path in signer.REPORTS.values() if path.startswith("policy/")}
         self.assertEqual(served, {policy_signer.SIGNATURE, policy_signer.HALF, policy_signer.REFUSED}, "every name that the signer publishes")
         self.assertTrue(all(m.get("readOnly") for m in container["volumeMounts"]))

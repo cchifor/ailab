@@ -8,9 +8,9 @@ VM-per-agent provider (relay issue 1051). docs/runbooks/relay-agent-runtime.md, 
         the commit of main at which the change began, and neither is one that is main's byte for byte: main's own may be newer, over or
         broken, and a change that only stops the signer passes. Each of the two policies is, byte for byte, what this tool writes. A new
         request says what kubernetes/infra/relay-agent-identity/site.yaml says, for the approved site, with dates that are still good and an
-        epoch above that of main as it is now; one that repairs the form of main's alone keeps its epoch. A new signed policy is exactly the
-        request that holds, and has not ended. In a pull request that is main's as it is now: scripts/relay_agent_runtime.py
-        `check --against-main` refuses the two in one. A key is main's, or the first one.
+        epoch above that of main as it is now; one that repairs the form of main's alone keeps its epoch. None is taken away while main has a
+        signed policy. A new signed policy says the same as the request that holds, and has not ended. In a pull request that is main's as it
+        is now: scripts/relay_agent_runtime.py `check --against-main` refuses the two in one. A key is main's, or the first one.
         --with-the-hub asks the hub's own program for the pins too, which needs Docker and the hub's image. --with-the-cluster asks the
         cluster's report whether a first key is its own; without it nothing is asked over a network.
         .gitea/workflows/relay-agent-pairing-check.yaml has both
@@ -122,8 +122,8 @@ def reading(where=None):
         report = report_api.fetch_json(SIGNATURE, where)
     except report_api.Problem as problem:
         raise NoAnswer(f"{said}: {problem}") from None
-    epoch, digest = report.get("epoch"), report.get("digest")
-    if report.get("version") != 1 or type(epoch) is not int or epoch < 0 \
+    version, epoch, digest = (report.get(name) for name in ("version", "epoch", "digest"))
+    if {type(version), type(epoch)} != {int} or version != 1 or epoch < 0 \
             or epoch and not (isinstance(digest, str) and re.fullmatch(fleet.DIGEST, digest)):
         raise NoAnswer(f"{said}: {SIGNATURE} does not say it")
     return report
@@ -308,6 +308,9 @@ def check_key(root, with_the_cluster, where):
 def check_request(root, with_the_hub, now, run):
     request, main = fleet.ours(runtime.text_of(root, fleet.REQUEST), fleet.REQUEST), request_of_main(root)
     if request is None:
+        signed = of_main(root, fleet.SIGNED)
+        if signed is not None and fleet.document(signed.decode("utf-8", "replace"), f"{fleet.SIGNED} of main") is not None:
+            return [f"main has a signed policy, and its request goes back after it: first {fleet.SIGNED}, then {fleet.REQUEST} in a change of its own"], ""
         return [], "no policy is asked for"
     found = fleet.problems_of_the_form(request)
     if found:
