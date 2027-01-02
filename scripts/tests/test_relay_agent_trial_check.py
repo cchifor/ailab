@@ -3,6 +3,7 @@ read keeps it from passing. No hub, no Loki, no Prometheus, no cluster and no fo
 import argparse
 import contextlib
 import copy
+import datetime
 import functools
 import fractions
 import io
@@ -178,8 +179,8 @@ def against():
         "pause.not-offered-while-paused": ((site(0, **again), "site 0"), (site(-1, **again), "site 19")),
         "pause.no-fleet-made": ((sees(0, None, fleet=True), "fleets 0, site 1"),
                                 (paused_to_the_end(sees(1, None, place=PAUSED, fleet=True)), "fleets 1, site 1")),
-        "pause.no-vm-made": ((vm(first), "vms"), (report(first, 1), "log, log -60"), (paused_to_the_end(vm(T0 + 80)), "vms, site 1"),
-                             (paused_to_the_end(report(T0 + 80, 1)), "log, log 80, site 1"), (nobody_saw_the_agent, "vms")),
+        "pause.no-vm-made": ((vm(first), "vms"), (report(first, 1), "log, log -60"), (paused_to_the_end(vm(T0 + 20)), "vms, site 1"),
+                             (paused_to_the_end(report(T0 + 20, 1)), "log, log 20, site 1"), (nobody_saw_the_agent, "vms")),
         "create.one-agent-on-the-site": ((sees(0, "ready", id="b"), "fleets 0"), (sees(19, "ready", id="b"), "fleets 19"), (vm(first), "vms"),
                                          (vm(last), "vms"), (report(first, 2), "log, log -60"), (report(last, 2), "log, log 1160")),
         "create.approval-names-site-no-limit": tuple(  # a person's file has no time in the watch: here no look has a fleet
@@ -197,10 +198,10 @@ def against():
             (line(T0 + 538, "pod-2", "site_reported"), "log, log 538, job"), (no_new_pod, "log, job, job 601, more lines than one answer holds")),
         "stop.recovery-of-this-delete": ((job(first, "job-0", "deleting", None, OTHER, None, "pod-1"), "job, job -60, operation"),
                                          (job(last, "job", "deleting", None, OTHER, None, "pod-1"), "job, job 1160, operation")),
-        "stop.disk-on-its-holder": ((report(T0 + 660, 0, 0), "log, log 660, fleets 11"), (report(last, 0, 0), "log, log 1160"),
+        "stop.disk-on-its-holder": ((report(T0 + 720, 0, 0), "log, log 720, fleets 11"), (report(last, 0, 0), "log, log 1160"),
                                     (report(last, 1), "log, log 1160"),
                                     # The report of 602 has a VM, and is from after this `stopped` as well.
-                                    (lambda run: sees(5, "stopped")(run) or report(T0 + 325, 0, 0)(run), "log, fleets 5")),
+                                    (lambda run: sees(5, "stopped")(run) or report(T0 + 365, 0, 0)(run), "log, fleets 5")),
         "stop.one-delete-sent": tuple((lambda run, at=at: run["tasks"].append({**deletes, "starttime": at}), "tasks") for at in (first, last)),
         "remove.agent-gone": ((sees(19, "stopped"), "fleets 19"),),
         "remove.slot-free": ((site(-1, **TAKEN), "site 19"),),
@@ -273,7 +274,7 @@ class Judge(unittest.TestCase):
                     seen[name] += 600
         cases = {
             "pause.no-fleet-made": sees(1, "pending", place=PAUSED),
-            "pause.no-vm-made": lambda run: run["read"]["vms"].append(["qemu/9102", [T0 + 90.0]]),
+            "pause.no-vm-made": lambda run: run["read"]["vms"].append(["qemu/9102", [T0 + 50.0]]),
             "create.one-agent-on-the-site": two_agents,
             "create.approval-names-site-no-limit": lambda run: run["approval"][0].update(installation="another-site"),
             "ready.ready-in-time": slow,
@@ -281,7 +282,7 @@ class Judge(unittest.TestCase):
             "stop.hub-has-the-evidence": lambda run: [sees(m, "held")(run) for m in (11, 12)] and run["looks"].__delitem__(slice(13, None)),
             "stop.agent-pod-replaced-once": no_new_pod,
             "stop.recovery-of-this-delete": lambda run: run.update(operation=OTHER),
-            "stop.disk-on-its-holder": lambda run: run["read"]["log"][-2].__setitem__(4, 0),
+            "stop.disk-on-its-holder": lambda run: run["read"]["log"][-1].__setitem__(4, 0),
             "stop.one-delete-sent": lambda run: run["tasks"].append({**run["tasks"][0], "starttime": T0 + 640}),
             "remove.slot-free": lambda run: [seen["installations"][0].update(TAKEN) for seen in run["looks"][13:]],
             "remove.no-vm-left": lambda run: run["read"]["vms"][2][1].append(T0 + 13 * 60 + 200.0),
@@ -412,17 +413,22 @@ class Judge(unittest.TestCase):
                 self.assertEqual((check["result"], "byHand" in check), (result, result == NOT_READ))
 
     def test_only_a_rise_that_was_seen_while_the_agent_ran_is_an_answer(self):
-        """The hub says ready at 360 seconds, and the last look at the running agent began at 535. The counter has no key, so both samples of a
-        rise are from between the two. What rose later can be of another key: the VM is gone at 611, and the hub says stopped at 660."""
+        """The hub says ready at 240 seconds, and the last look at the running agent began at 535. The counter has no key, so both samples of a
+        rise are from between the two, and a minute away from either: they have another clock. What rose later can be of another key: the VM is gone
+        at 611, and the hub says stopped at 660."""
         def counter(first, *values):
             """From `first` seconds on, one sample every 30 seconds; the last value stays. None: this one was not read."""
             values = [*values, *[values[-1]] * (39 - len(values) - first // 30)]
             return [[float(T0 + first + 30 * i), float(n)] for i, n in enumerate(values) if n is not None]
         for what, rows, result, rose in (
-                ("asked before the agent was ready", [counter(0, *[5] * 11, 8)], NOT_READ, 0),
-                ("up to the first sample of the agent that is ready", [counter(0, *[5] * 12, 8)], NOT_READ, 0),
-                ("the same, and once while it ran", [counter(0, *[5] * 12, 8, 9)], PASSED, 1),
-                ("up to the last look at the running agent", [counter(0, *[5] * 17, 6)], PASSED, 1),
+                ("asked before the agent was ready", [counter(0, *[5] * 8, 8)], NOT_READ, 0),
+                ("in the minute after that", [counter(0, *[5] * 9, 8)], NOT_READ, 0), ("up to its end", [counter(0, *[5] * 10, 8)], NOT_READ, 0),
+                ("the same, and once while it ran", [counter(0, *[5] * 10, 8, 9)], PASSED, 1),
+                ("the first second and the last one", [[[T0 + 300.0, 5.0], [T0 + 475.0, 6.0]]], PASSED, 1),
+                ("a second before the first", [[[T0 + 299.0, 5.0], [T0 + 475.0, 6.0]]], NOT_READ, 0),
+                ("a second after the last", [[[T0 + 300.0, 5.0], [T0 + 476.0, 6.0]]], NOT_READ, 0),
+                ("a minute before the last look at the running agent", [counter(0, *[5] * 15, 6)], PASSED, 1),
+                ("in the minute before that look", [counter(0, *[5] * 16, 6)], NOT_READ, 0),
                 ("first seen when that look ended", [counter(0, *[5] * 18, 6)], NOT_READ, 0),
                 ("between the last sample with a VM and the look that says stopped", [counter(0, *[5] * 22, 6)], NOT_READ, 0),
                 ("after that look", [counter(0, *[5] * 23, 6)], NOT_READ, 0),
@@ -436,6 +442,8 @@ class Judge(unittest.TestCase):
                 ("no counter was read while the agent ran", [counter(0, 5)[:9]], NOT_READ, 0), ("no counter at all", [], NOT_READ, 0)):
             with self.subTest(what):
                 run = right()
+                for minute in (4, 5):
+                    sees(minute, "ready")(run)
                 run["read"].update(requests=rows)
                 check = checked(run)["task.local-model-answered"]
                 self.assertEqual((check["result"], check["why"]["requests"]), (result, rose))
@@ -446,19 +454,19 @@ class Judge(unittest.TestCase):
             """Read every 60 seconds from `start` on, and the last value stays."""
             return [[float(T0 + at), values[min(n, len(values) - 1)]] for n, at in enumerate(range(start, 1140, 60))]
         looks = [look(0), look(46 / 60, place=PAUSED), look(76 / 60, place=PAUSED), look(122 / 60)]  # paused in the answers of 66 and of 96
-        guests, router = series(-26, 1), [[T0 + at, n] for at, n in ((320.0, 5), (350.0, 5), (410.0, 6), (440.0, 6), (470.0, 6), (500.0, 6), (530.0, 6))]
-        for what, name, vms, requests, result in (
-                # The counter rose at 355, before the agent was ready at 360, and was not read between 350 and 410.
-                ("a request from before the agent", "task.local-model-answered", guests, router, NOT_READ),
-                ("one while it ran", "task.local-model-answered", guests, [*router[:-1], [T0 + 530.0, 7]], PASSED),
-                # The last look without the agent began at 117. Proxmox was read at 34, and at 94 with the VM.
-                ("a VM during the pause", "pause.no-vm-made", guests, router, FAILED),
-                ("the VM is there only after it", "pause.no-vm-made", None, router, PASSED),
-                ("Proxmox was not read during the pause", "pause.no-vm-made", [one for one in guests if one[0] != T0 + 94], router, NOT_READ)):
+        guests, router = series(-26, 1), [[T0 + at, n] for at, n in ((320.0, 5), (350.0, 5), (430.0, 6), (440.0, 6), (470.0, 6), (500.0, 6), (530.0, 6))]
+        for what, name, others, first, requests, result in (
+                # The counter rose at 355, before the agent was ready at 360, and was not read between 350 and 430. A rise counts from 420 to 475.
+                ("a request from before the agent", "task.local-model-answered", guests, 94, router, NOT_READ),
+                ("one while it ran", "task.local-model-answered", guests, 94, [[at, n + (at == T0 + 470)] for at, n in router], PASSED),
+                # The last look without the agent began at 117. Proxmox was read at 34 and at 94, and the last minute before 117 is for the clocks.
+                ("a VM before the agent", "pause.no-vm-made", guests, 34, router, FAILED),
+                ("a VM in the last minute before it", "pause.no-vm-made", guests, 94, router, NOT_READ),
+                ("the VM is there only after it", "pause.no-vm-made", guests, 120, router, PASSED),
+                ("Proxmox was not read during the pause", "pause.no-vm-made", [one for one in guests if one[0] != T0 + 94], 120, router, NOT_READ)):
             run = right()
             run["looks"][:3] = looks
-            others = vms or guests
-            mine = [one for one in others if T0 + (94 if vms else 120) <= one[0] <= T0 + 610]
+            mine = [one for one in others if T0 + first <= one[0] <= T0 + 610]
             raw = {"pve_guest_info": [({"id": "qemu/9000"}, others), ({"id": VM}, mine)], "llm_router_requests_total": [({}, requests)]}
             read = trial.sources(T0 - 60, T0 + 1160, "local", lambda base, path, **query: prometheus(raw, path, **query) if "{job=" in query["query"] else [])
             run["read"].update(vms=read["vms"], requests=read["requests"])
@@ -538,7 +546,7 @@ class Judge(unittest.TestCase):
             return lambda run: run.update(looks=[look(0), look(1, place=PAUSED), look(2), look(3, "starting"),
                                                  *(look(m, "starting") for m in minutes[:-1]), look(minutes[-1], "ready")])
         cases = {  # one change after which the sources say nothing, and one after which they speak against it
-            "pause.no-vm-made": (lambda run: run["read"].update(vms=None), lambda run: run["read"]["vms"].append(["qemu/9102", [T0 + 90.0]])),
+            "pause.no-vm-made": (lambda run: run["read"].update(vms=None), lambda run: run["read"]["vms"].append(["qemu/9102", [T0 + 50.0]])),
             "remove.no-vm-left": (lambda run: run["read"].update(vms=None), lambda run: run["read"]["vms"][2][1].append(T0 + 13 * 60 + 200.0)),
             "ready.ready-in-time": (waits(9, 11), waits(11.5, 12)),
             "task.local-model-answered": (lambda run: run["read"].update(requests=None), None),  # this source never speaks against it
@@ -572,17 +580,17 @@ class Judge(unittest.TestCase):
                                                  "image.vm-has-the-approved-image")}, {NOT_READ})
 
     def test_the_vm_of_the_agent_is_none_of_the_pause(self):
-        """The last look without the agent began at 115 seconds. Its VM can be there right after that."""
+        """The last look without the agent began at 115 seconds. Its VM can be there right after that, and by another clock a minute before it."""
         def long_pause(read):
-            """Paused in the answers of 65 and 140, and a VM at 130. `read`: the next look at the fleets, before the one with the agent."""
+            """Paused in the answers of 65 and 140, and a VM at 80. `read`: the next look at the fleets, before the one with the agent."""
             def change(run):
                 run["looks"][:3] = [look(0), look(45 / 60, place=PAUSED), look(2, place=PAUSED), look(2.5) if read else {**look(2.5), "fleets": None}]
-                run["read"]["vms"].append(["qemu/9102", [T0 + 130.0]])
+                run["read"]["vms"].append(["qemu/9102", [T0 + 80.0]])
             return change
         for what, change, result in (
                 ("the agent's own VM, right after that look began", lambda run: run["read"]["vms"][2][1].insert(0, T0 + 116.0), PASSED),
-                ("a VM after the pause and before the agent", lambda run: run["read"]["vms"].append(["qemu/9102", [T0 + 115.0]]), FAILED),
-                ("a VM before the pause", lambda run: run["read"]["vms"].append(["qemu/9102", [T0 + 60.0]]), FAILED),
+                ("a VM after the pause and before the agent", lambda run: run["read"]["vms"].append(["qemu/9102", [T0 + 115.0]]), NOT_READ),
+                ("a VM before the pause", lambda run: run["read"]["vms"].append(["qemu/9102", [T0 + 50.0]]), FAILED),
                 ("a VM in the pause, and the next look was read", long_pause(True), FAILED), ("the same, and it was not", long_pause(False), FAILED),
                 # No look at the fleets has the run's agent, so nobody knows whose VM it is.
                 ("no fleet was read", lambda run: [seen.update(fleets=None) for seen in run["looks"]], NOT_READ),
@@ -591,6 +599,23 @@ class Judge(unittest.TestCase):
                 ("the agent is there in the first look", lambda run: run["looks"].__setitem__(slice(0, 3), [look(1, "pending", PAUSED)]), NOT_READ)):
             with self.subTest(what):
                 self.assertEqual(self.after(change)["pause.no-vm-made"], result)
+
+    def test_a_vm_in_the_minute_before_the_agent_is_no_word(self):
+        """Prometheus and Loki have another clock than the looks. With the one of this PC ahead, the agent's own VM stands before the last look
+        without the agent, which began at 115 seconds."""
+        for at, result, seen in ((55, FAILED, FAILED), (55.5, NOT_READ, PASSED), (115, NOT_READ, PASSED), (115.5, PASSED, PASSED)):
+            for source, change in (("Prometheus", lambda run: run["read"]["vms"][2][1].insert(0, T0 + at)),
+                                   ("Loki", adds([T0 + at, "pod-1", "inventory_reported", 1, 1, None]))):
+                with self.subTest(source, at=at):
+                    run = right()
+                    change(run)
+                    check = checked(run)["pause.no-vm-made"]
+                    unclear = {"vms": [9100] if source == "Prometheus" else [], "reported": int(source == "Loki"), "clocks": 60}
+                    self.assertEqual(check["result"], result)
+                    if result != FAILED:
+                        self.assertEqual(check["why"].get("unclear"), unclear if result == NOT_READ else None)
+                    run["seen"].append("no-vm-made")  # a person's word fills it, as it fills everything that was not read
+                    self.assertEqual(judged(run)["pause.no-vm-made"], seen)
 
     def test_a_vm_has_some_time_to_go_after_the_removal(self):
         """The agent is gone in the look of 780 seconds. What the exporter and a report still show in the 150 seconds after it is no VM left."""
@@ -667,7 +692,7 @@ class Judge(unittest.TestCase):
             with self.subTest(blockers):
                 self.assertEqual(self.after(after(*blockers))["remove.slot-free"], result)
         # The last look that has a count decides, and one without says nothing.
-        self.assertEqual(self.after(lambda run: run["looks"][-1]["installations"][0].update(REPLACED))["remove.slot-free"], PASSED)
+        self.assertEqual(self.after(lambda run: run["looks"].append(look(20, place=REPLACED, fleet=True)))["remove.slot-free"], PASSED)
         self.assertEqual(self.after(lambda run: run["looks"][13]["installations"][0].update(TAKEN))["remove.slot-free"], PASSED)
         # Until the site's agent was asked again the hub names a stop that it waits for, also right after the agent is gone.
         self.assertEqual(self.after(lambda run: [seen["installations"][0].update(said_of_the_site(1, 0, ["fleet-limit"], ["pending-settlement"]))
@@ -683,6 +708,36 @@ class Judge(unittest.TestCase):
         for place in (REPLACED, said_of_the_site(1, 0, ["fleet-limit"], ["agent-limit"])):
             self.assertEqual(self.after(lambda run: [seen["installations"][0].update(place) for seen in run["looks"][3:13]])["remove.slot-free"],
                              NOT_READ)
+
+    def test_a_watch_that_was_cut_off_does_not_pass(self):
+        """The agent is gone in the look of 780 seconds, and one look comes every twenty. From 930 on there is a value of Proxmox, and the place is free
+        at once: everything passes but the time. The watch ends by itself with the look of 1100, as the one of 1080 began at 1075."""
+        def until(last, **end):
+            def change(run):
+                run["looks"][13:] = [look(at / 60, place=REMOVED, fleet=True) for at in range(780, last + 1, 20)]
+                run["looks"][-1].update(end)
+            return change
+        unread, no_count = {"fleets": None, "fleetsUnread": "exit 7"}, [{"installationId": SITE, "name": "site", **REPLACED}]
+        for what, change, seconds in (
+                ("three minutes after the removal", until(940), 145), ("one look before the end", until(1080), 5), ("its end", until(1100), 0),
+                ("its last look did not read the fleets", until(1100, **unread), 5), ("nor the site", until(1100, installations=None), 5),
+                ("its last look has no count", until(1100, installations=no_count), 5),
+                ("the agent was there again", lambda run: until(1400)(run) or run["looks"].__setitem__(17, look(860 / 60, "stopped", REMOVED)), 0),
+                ("the same, and the time after that is too short", lambda run: until(1160)(run) or run["looks"].__setitem__(17, look(860 / 60, "stopped", REMOVED)),
+                 25)):
+            for seen in ([], trial.ANSWERED):
+                with self.subTest(what, seen=bool(seen)):
+                    run = right()
+                    change(run)
+                    run["seen"] += seen
+                    got = checked(run)
+                    self.assertEqual({name: check["result"] for name, check in got.items() if check["result"] != PASSED},
+                                     {"remove.slot-free": NOT_READ} if seconds else {})
+                    slot = got["remove.slot-free"]
+                    self.assertEqual((slot["why"]["missingSeconds"], f" {seconds} of the 300 seconds " in slot.get("notFilled", ""), "byHand" in slot),
+                                     (seconds, bool(seconds), False))
+        # What speaks against the slot stays the word, also on a watch that was cut off.
+        self.assertEqual(self.after(lambda run: until(960)(run) or run["looks"][-1]["installations"][0].update(TAKEN))["remove.slot-free"], FAILED)
 
     def test_a_recovery_that_had_nothing_to_act_on_is_no_failed_clean_up(self):
         def job(result, operation=None, deleted=False):
@@ -864,15 +919,25 @@ class Judge(unittest.TestCase):
             return adds([T0 + at, "pod-2", "inventory_reported", instances, volumes, None])
         for what, change, result in (
                 ("no report at all", lambda run: without(run, "inventory_reported"), PASSED),
-                ("no disk of the site, after a report that has one", report(715, 0), FAILED), ("the VM is still there", report(715, 1, 1), FAILED),
-                ("no disk before Stopped", report(659, 0), PASSED), ("no disk when the first look says it", report(660, 0), FAILED),
+                ("no disk of the site, after a report that has one", report(725, 0), FAILED), ("the VM is still there", report(725, 1, 1), FAILED),
+                ("no disk before Stopped", report(659, 0), PASSED), ("no disk when the first look says it", report(660, 0), NOT_READ),
+                # The report has another clock than the look. In the minute after it, it can be from before the stop.
+                ("no disk in the minute after it", report(719, 0), NOT_READ), ("the VM in that minute", report(719, 1, 1), NOT_READ),
+                ("no disk after that minute", report(720, 0), FAILED), ("the VM after it", report(720, 1, 1), FAILED),
+                ("one in that minute and one after it", lambda run: report(700, 0)(run) or report(725, 0)(run), FAILED),
                 # Relay deletes no disk, also not when the agent is removed.
                 ("no disk after the removal", report(800, 0), FAILED),
                 ("it was never seen stopped", lambda run: [sees(m, "stopping")(run) for m in (11, 12)], NOT_READ),
-                ("the same, and no disk after the removal", lambda run: [sees(m, "stopping")(run) for m in (11, 12)] and report(780, 0)(run), FAILED),
-                ("the same, and no disk before it", lambda run: [sees(m, "stopping")(run) for m in (11, 12)] and report(779, 0)(run), NOT_READ)):
+                ("the same, and no disk after the removal", lambda run: [sees(m, "stopping")(run) for m in (11, 12)] and report(840, 0)(run), FAILED),
+                ("the same, and no disk before it", lambda run: [sees(m, "stopping")(run) for m in (11, 12)] and report(839, 0)(run), NOT_READ)):
             with self.subTest(what):
                 self.assertEqual(self.after(change)["stop.disk-on-its-holder"], result)
+        # The person's word was given there, and it is no answer to such a report. The record says so, and does not ask for the same word again.
+        run = right()
+        report(690, 1, 1)(run)
+        check = checked(run)["stop.disk-on-its-holder"]
+        self.assertEqual((check["result"], check["why"], "byHand" in check, "source" in check), (NOT_READ, {"instances": 1, "volumes": 1}, False, False))
+        self.assertIn(" 30 seconds after the first look that has the agent stopped. ", check["notFilled"])
         self.assertEqual(checked(right())["stop.disk-on-its-holder"], {"result": PASSED, "source": "a person"})
 
     def test_the_verdict_is_the_worst_row(self):
@@ -1084,6 +1149,34 @@ class Commands(unittest.TestCase):
                 (self.dir / "w").unlink()
                 self.assertEqual(json.loads(written[-1])["fleetsAt"], T0 + last * 60)
 
+    def test_the_time_after_the_removal_begins_anew_when_the_agent_is_there_again(self):
+        """Gone in the look of minute 21, there in the one of 24, and gone for good in the one of 26: the watch ends with the one of 32, the first
+        that began five minutes after that. The one of 25 did not read the fleets, so it says nothing of the agent. The record counts from the same
+        look."""
+        looks = [look(0), *(look(n, "ready") for n in range(1, 20)), look(20, "stopped"), *(look(n, place=REMOVED, fleet=True) for n in (21, 22, 23)),
+                 look(24, "stopped", REMOVED), {**look(25, place=REMOVED), "fleets": None, "fleetsUnread": "exit 7"},
+                 *(look(n, place=REMOVED, fleet=True) for n in range(26, 40))]
+        self.assertEqual(self.watch(looks), 0)
+        head, seen = trial.watched(self.dir / "w")
+        self.assertEqual(seen[-1]["fleetsAt"], T0 + 32 * 60)
+        run = trial.Run({**head, "until": seen[-1]["installationsAt"]}, seen, right()["read"], None, [], trial.agent_band())
+        self.assertEqual((run.gone, run.missing), (T0 + 26 * 60, 0))
+
+    def test_the_record_of_a_watch_that_was_cut_off_names_what_is_missing(self):
+        """Everything else is right, and a person answers whatever can be answered. A signal ends the watch 125 seconds too early."""
+        run, seen = right(), iter(range(99))
+        self.assertEqual(self.watch(run["looks"], during=lambda: signal.raise_signal(signal.SIGINT) if next(seen) == 15 else None), 1)
+        argv = ["record", "--in", str(self.dir / "w"), "--out", str(self.dir / "r"), "--route", "local", *self.person(run),
+                *(part for name in trial.ANSWERED for part in ("--seen", name))]
+        with mock.patch.object(trial.record, "__defaults__", (lambda *_: run["read"],)):
+            self.assertEqual(trial.main(argv), 1)
+        got = json.loads((self.dir / "r").read_text())
+        self.assertEqual(({name for row in got["rows"] for name, check in row["checks"].items() if check["result"] != PASSED}, got["verdict"]),
+                         ({"slot-free"}, NOT_READ))
+        self.assertIn("\n         slot-free: the watch did not reach its end, and no answer of a person replaces that. 125 of the 300 seconds after the "
+                      "removal are missing, ", self.out.getvalue())
+        self.assertIn("\nverdict: not read\n", self.out.getvalue())
+
     def test_the_limit_of_ready_is_given_before_the_run_begins(self):
         argv = ["watch", "--site", SITE, "--fleet", "trial", "--out", "x"]
         with mock.patch.object(trial, "watch", side_effect=lambda a: a.ready_seconds):
@@ -1129,8 +1222,8 @@ class Commands(unittest.TestCase):
     def test_the_record_keeps_every_answer_and_names_the_ones_that_filled(self):
         """A VM in the pause and a report without a disk speak against two of them, and nobody read the Router's counter."""
         run = right()
-        run["read"].update(vms=[*run["read"]["vms"], ["qemu/9102", [T0 + 90.0]]], requests=None)
-        adds([T0 + 700, "pod-2", "inventory_reported", 0, 0, None])(run)
+        run["read"].update(vms=[*run["read"]["vms"], ["qemu/9102", [T0 + 50.0]]], requests=None)
+        adds([T0 + 730, "pod-2", "inventory_reported", 0, 0, None])(run)
         given = ("no-vm-made", "local-model-answered", "disk-on-its-holder", "local-model-answered", "no-vm-left", "answer-holds-the-change")
         for seen, answers, asked in (((), {"given": [], "filled": []}, NOT_READ), (given, {
                 "given": ["answer-holds-the-change", "disk-on-its-holder", "local-model-answered", "no-vm-left", "no-vm-made"],
@@ -1226,6 +1319,56 @@ class Commands(unittest.TestCase):
         unread = [{"fleetsFrom": T0 - 5, "fleetsAt": T0, "fleets": [], "installationsAt": T0 + 1, "installations": None,
                    "installationsUnread": "exit 7"}]
         self.assertEqual(self.image(*of(BUILT), looks=unread)[::2], (2, None))
+
+    def test_the_yes_comes_only_after_the_look_was_kept(self):
+        """A task after a look that stands in no file is one that no record can prove. The warning waits for nothing, and comes also when the file does
+        not."""
+        yes, out, near = "may get its first task", self.dir / "image", BUILT[:-1] + "f"
+        said = []
+
+        class Kept(io.StringIO):
+            """The file of `--out`. What was printed up to its end is kept in `said`."""
+            full = False
+
+            def close(kept):
+                said.append(self.out.getvalue())
+                super().close()
+                if kept.full:
+                    raise OSError(28, "No space left on device")
+
+        class Full(Kept):
+            """The disk is full, and that is known only when the file is closed."""
+            full = True
+
+        def opened(result):
+            return lambda: mock.patch.object(trial, "open", create=True, side_effect=result)
+        for what, prepare, code in (
+                ("it is kept", opened(lambda *_, **__: Kept()), 0), ("the disk is full", opened(lambda *_, **__: Full()), 2),
+                ("the folder cannot be written", opened(PermissionError(13, "Permission denied", str(out))), 2),
+                ("there is no such folder", contextlib.nullcontext, 2), ("the file is there", lambda: contextlib.nullcontext(out.write_text("{}")), 2)):
+            for value, word in ((BUILT, yes), (near, f"THEY DIFFER: {trial.VOID}")):
+                with self.subTest(what, word=word):
+                    said.clear()
+                    into = self.dir / "none" / "image" if "no such" in what else out
+                    with prepare():
+                        got = self.image("--vm", "9100", "--vm-image", value, "--out", str(into))
+                    self.assertEqual((got[0], word in got[1]), (code or int(value == near), code == 0 or value == near), got[1])
+                    self.assertEqual([word in before for before in said], [value == near] * len(said))  # at the end of the file
+                    self.assertEqual("relay_agent_trial_check: " in got[1], code == 2)
+            out.unlink(missing_ok=True)
+
+    def test_the_time_of_the_approval_may_end_with_a_z(self):
+        """The runbook writes it so. Python before 3.11 does not know the letter."""
+        class Before(datetime.datetime):
+            @classmethod
+            def fromisoformat(cls, text):
+                if text.endswith("Z"):
+                    raise ValueError("Invalid isoformat string")
+                return super().fromisoformat(text)
+        (self.dir / "approval").write_text(json.dumps({**right()["approval"][0], "approvedAt": "2027-01-15T08:02:30Z"}))
+        for python in (datetime.datetime, Before):
+            with self.subTest(python), mock.patch.object(trial.datetime, "datetime", python):
+                self.assertEqual(trial.of_the_person(self.dir / "approval")[1], T0 + 150)
 
     def test_a_wrong_file_of_a_person_is_refused_without_a_word_of_it(self):
         """With 2, before Loki or Prometheus is asked. The file of the approval holds a person's name."""

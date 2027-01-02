@@ -353,7 +353,7 @@ def list_fleets(c: Client) -> list[dict]:
 
 def fleet_readiness(c: Client, installation: str) -> list[dict]:
     """The hub's word on this one installation (server/fleets/operator-readiness.ts). A count that is null is one it does not know."""
-    st, out = c.api("GET", f"/api/fleet-operator/readiness?installationId={installation}")
+    st, out = c.api("GET", "/api/fleet-operator/readiness?" + urllib.parse.urlencode({"installationId": installation}))
     rows = out.get("items") if isinstance(out, dict) else None
     sites = [some(row, READINESS_FIELDS) for row in rows] if isinstance(rows, list) else []
     if (st != 200 or [s["installationId"] for s in sites] != [installation]

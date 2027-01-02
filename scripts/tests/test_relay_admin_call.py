@@ -487,6 +487,10 @@ class Fleets(unittest.TestCase):
                 self.assertEqual(run_main(["fleet-readiness", self.SITE], FakeFleets(None, None, readiness={"items": items}))[:2], (2, ""))
         for status in (403, 404):
             self.assertEqual(run_main(["fleet-readiness", self.SITE], FakeFleets(None, None, status, {"items": [taken]}))[:2], (2, ""))
+        # The command takes only an id. The read by itself makes no second parameter of anything else either.
+        hub, odd = FakeFleets(None, None), "a b&after=c"
+        hub.answers["/api/fleet-operator/readiness?installationId=a+b%26after%3Dc"] = {"items": [{**taken, "installationId": odd}]}
+        self.assertEqual(rac.fleet_readiness(hub, odd)[0]["installationId"], odd)
         for argv in ([], ["site"], [self.SITE.replace("-", "")], [self.SITE, "more"], [self.SITE + "&after=" + self.SITE]):
             with self.subTest(argv), mock.patch.object(sys, "argv", ["relay-admin-call.py", "--username", "u@x", "fleet-readiness", *argv]), \
                     mock.patch.object(sys, "stdin", io.StringIO("pw\n")), mock.patch.object(sys, "stderr", io.StringIO()), \

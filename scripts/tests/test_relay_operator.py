@@ -88,6 +88,31 @@ class CallCleanup(unittest.TestCase):
         self.assertNotIn("shell", run.call_args.kwargs)
         self.assertEqual(argv[-len(op) - 2:], ["--username", CREDS["username"], *op])
 
+    def test_call_fleet_readiness_asks_the_hub_for_that_one_site(self):
+        """From the command line to the one request: the real relay-admin-call.py, with the arguments that Docker gives it, and no hub."""
+        site = "51730000-0000-4000-8000-000000000001"
+        spec = importlib.util.spec_from_file_location("relay_admin_call_inside", _MOD_PATH.parent / "relay-admin-call.py")
+        inside = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(inside)
+        hub = mock.Mock(**{"api.return_value": (200, {"items": [{"installationId": site, "newFleetBlockers": [], "firstAgentBlockers": []}]})})
+        for name, answer in (("Client", hub), ("login", None), ("logout", ("ok", True))):
+            mock.patch.object(inside, name, return_value=answer).start()
+        mock.patch.object(ro, "grant").start()
+        mock.patch.object(ro, "counts", return_value="1 memberships, 0 sessions").start()
+
+        def container(argv, **k):
+            with mock.patch.object(sys, "argv", argv[argv.index("-I") + 1:]), mock.patch.object(sys, "stdin", io.StringIO(k["input"].decode())), \
+                    mock.patch.object(sys, "stdout", io.StringIO()) as said:
+                rc = inside.main()
+            return subprocess.CompletedProcess([], rc, stdout=said.getvalue().encode(), stderr=b"")
+        mock.patch.object(ro.subprocess, "run", side_effect=container).start()
+        out = io.BytesIO()
+        with mock.patch.object(sys, "argv", ["relay-operator.py", "call", "fleet-readiness", site]), \
+                mock.patch.object(sys, "stdout", mock.Mock(buffer=out)):
+            self.assertEqual(ro.main(), 0)
+        hub.api.assert_called_once_with("GET", f"/api/fleet-operator/readiness?installationId={site}")
+        self.assertIn(f'"installationId": "{site}"'.encode(), out.getvalue())
+
     def test_unconfirmed_revoke_is_rc3_and_failed_sso_is_rc5(self):
         self.revoke.return_value = "1 memberships, 0 sessions"
         self.assertEqual(ro.cleanup(SUBJECT, UID, 0), 3)
