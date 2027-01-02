@@ -177,7 +177,7 @@ def build(kust_dir, site=None):
                 and d["metadata"].get("namespace") == target.get("namespace", d["metadata"].get("namespace"))]
         if len(hits) != 1:
             raise Problem(f"patch target {target} selects {len(hits)} objects")
-        for op in yaml.safe_load(patch["patch"]):
+        for op in yaml.load(patch["patch"], LOADER):
             if op["op"] not in ("add", "replace"):
                 raise Problem(f"patch operation {op['op']} is not one this tool renders")
             holder, key = _pointer(hits[0], op["path"])

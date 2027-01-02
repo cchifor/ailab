@@ -659,7 +659,7 @@ def network_settings(root, row, nodes, node):
 
 def network_counters(root, text, own):
     """What the outer table must have counted for all targets of the finished file, the typed ones too."""
-    (document,) = [doc for doc in yaml.safe_load_all(text) if doc and PROBE_NETWORK in (doc.get("data") or {})]
+    (document,) = [doc for doc in yaml.load_all(text, approval.LOADER) if doc and PROBE_NETWORK in (doc.get("data") or {})]
     network = json.loads(document["data"][PROBE_NETWORK])
     if network["dns"] is None:
         return dict.fromkeys(COUNTER_KEYS)
@@ -1105,7 +1105,7 @@ def _instance(node, namespace, workspaces, key=None):
 
 def prune_word(text, namespace):
     """What NAMESPACES says of Flux and this namespace: `disabled` until stage 4 of the teardown, then `enabled`."""
-    words = [(doc["metadata"].get("annotations") or {}).get(PRUNE) for doc in yaml.safe_load_all(text)
+    words = [(doc["metadata"].get("annotations") or {}).get(PRUNE) for doc in yaml.load_all(text, approval.LOADER)
              if doc and doc["metadata"]["name"] == namespace]
     if words not in (["disabled"], ["enabled"]):
         raise Problem(f"{NAMESPACES}: {PRUNE} of {namespace} is {words}, neither disabled nor enabled")
@@ -1155,7 +1155,7 @@ def controllers(root, read, problems):
             problems.append(f"{CONTROLLER} is not in this tree (ADR 0052's pull request is not merged), so the two "
                             f"controller instances cannot be checked, and {', '.join(running)} is not suspended")
         return {rel: read(rel) for rel in CONTROLLERS}
-    documents = [doc for name in CONTROLLER_FILES for doc in yaml.safe_load_all(read(f"{CONTROLLER}/{name}")) if doc]
+    documents = [doc for name in CONTROLLER_FILES for doc in yaml.load_all(read(f"{CONTROLLER}/{name}"), approval.LOADER) if doc]
     kept = read(NAMESPACES)
     return {rel: controller_text(documents, namespace, prune_word(kept, namespace)) for rel, namespace in CONTROLLERS.items()}
 

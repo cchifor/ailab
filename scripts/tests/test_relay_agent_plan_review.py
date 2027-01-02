@@ -31,7 +31,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from unittest import mock
 
 import yaml
@@ -1311,34 +1311,63 @@ class Image(Case):
 
 class Parser(unittest.TestCase):
     """The tools read YAML with libyaml where PyYAML has it, and with its own parser where it has not."""
+    TOOLS = (approval, site.guards, site.network_rows)  # each has a LOADER; relay_agent_site.py and the plan review take the first one's
 
-    def test_both_parsers_read_every_file_as_the_same_documents(self):
+    def both(self, text):
+        """What each parser makes of TEXT: its documents, or that it refuses it."""
         if not hasattr(yaml, "CSafeLoader"):
             self.skipTest("this PyYAML has no libyaml")
-        files = [ROOT / rel for rel in (*site.SOURCES, *site.GENERATED, *site.FLUX_UNITS) if rel.endswith((".yaml", ".yml"))]
+        out = []
+        for loader in (yaml.CSafeLoader, yaml.SafeLoader):
+            try:
+                out.append(repr(list(yaml.load_all(text, Loader=loader))))
+            except yaml.YAMLError:
+                out.append("refused")
+        return out
+
+    def test_both_parsers_read_every_file_as_the_same_documents(self):
+        files = [ROOT / rel for rel in (*site.SOURCES, *site.GENERATED, *site.FLUX_UNITS, *review.REPORTERS,
+                                        *(f"{site.CONTROLLER}/{name}" for name in site.CONTROLLER_FILES)) if rel.endswith((".yaml", ".yml"))]
         files += [path for tree in ("kubernetes/apps", "kubernetes/infra") for path in (ROOT / tree).glob("relay-agent-*/**/*.yaml")]
         files += (ROOT / "ansible/host_vars").glob("*.yml")
         self.assertGreater(len(files), 60)
+        patches = 0
         for path in files:
             text = path.read_text(encoding="utf-8")
-            fast, own = (repr(list(yaml.load_all(text, Loader=loader))) for loader in (yaml.CSafeLoader, yaml.SafeLoader))
+            fast, own = self.both(text)
             self.assertEqual(fast, own, path)
+            self.assertNotEqual("refused", own, path)
+            if path.name == "kustomization.yaml":  # the patches in it are YAML inside YAML
+                for patch in yaml.safe_load(text).get("patches") or ():
+                    self.assertEqual(*self.both(patch["patch"]), path)
+                    patches += 1
+        self.assertGreater(patches, 0)
+
+    def test_both_parsers_refuse_the_same_and_take_the_last_of_two_equal_keys(self):
+        for text in ("a: b: c", "a:\n\t- b", "a: 'b", "a: [b, c", "a: *b", "a: &b 1\nc: &b 2\nd: *b\n  e", "a: !!python/name:os.system", "- a\nb: c",
+                     "a: |\n b\nc", "a: \"\\q\"", "{a: b}}", "? [a]\n: b", "a: \x07", "%YAML 9.9\n---\na", "a: b\n c: d", "a: @b", "a: `b"):
+            self.assertEqual(["refused"] * 2, self.both(text), text)
+        self.assertEqual(["[{'a': 2, 'b': {'c': 4}}]"] * 2, self.both("a: 1\na: 2\nb: {c: 3, c: 4}"))
 
     def test_the_result_is_the_same_with_and_without_libyaml(self):
         def result():
             values, problems = site.stale(ROOT, Pinned())
             return repr((values, problems, approval.state(ROOT / review.IAC), approval.state(ROOT / review.IAC, True),
-                         approval.problems(ROOT / review.IAC)))
+                         approval.problems(ROOT / review.IAC), review.teardown_live(ROOT)))
 
-        with mock.patch.object(approval, "LOADER", yaml.SafeLoader):
+        with ExitStack() as without:
+            for tool in self.TOOLS:
+                without.enter_context(mock.patch.object(tool, "LOADER", yaml.SafeLoader))
             own = result()
         self.assertEqual(result(), own)
-        with mock.patch.dict(vars(yaml)):
-            vars(yaml).pop("CSafeLoader", None)
-            spec = importlib.util.spec_from_file_location("without_libyaml", approval.__file__)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-        self.assertIs(module.LOADER, yaml.SafeLoader)
+        for tool in self.TOOLS:
+            self.assertIs(tool.LOADER, getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+            with mock.patch.dict(vars(yaml)):
+                vars(yaml).pop("CSafeLoader", None)
+                spec = importlib.util.spec_from_file_location("without_libyaml", tool.__file__)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+            self.assertIs(module.LOADER, yaml.SafeLoader, tool.__name__)
 
 
 class ForgeHelper(Case):
