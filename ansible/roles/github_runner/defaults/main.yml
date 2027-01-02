@@ -196,3 +196,5 @@ github_runner_ci_job_packages:
   - postgresql-client
   - ffmpeg
   - python3-cryptography
+  # relay's programs read YAML with the C library (libyaml) through the system PyYAML (#3132)
+  - python3-yaml

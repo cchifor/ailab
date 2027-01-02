@@ -13,7 +13,7 @@
 #     existing key is a no-op in OpenBao (measured on 2.6.4: a second create with another type
 #     exits 0 and changes nothing), so the Job always creates, then READS BACK and refuses unless
 #     the key has exactly those settings.
-#   * six policies + six k8s-auth roles, OWNED WHOLE (each role carries the same-named policy):
+#   * seven policies + seven k8s-auth roles, OWNED WHOLE (each role carries the same-named policy):
 #       workbricks-c1-gatekeeper   SA gatekeeper@workbricks-c1        sign/verify + read pubkeys, jwks-root
 #       workbricks-c1-app-control  SA app-control@workbricks-c1       sign/verify + read pubkeys, release
 #       workbricks-c1-audit        SA audit@workbricks-c1             sign/verify + read pubkeys, audit
@@ -29,6 +29,13 @@
 #       workbricks-release-secrets SA release-secrets@workbricks-release (ADR 0051, C7): read
 #                                  af/data/workbricks/release/* (the signer's registry and forge
 #                                  credentials, C5/C6), audience-bound. No other policy here reads it.
+#       workbricks-release-forge-store SA workbricks-release-forge-store@openbao (ADR 0051, C6): create,
+#                                  update and read on af/data/workbricks/release/forge only (it writes
+#                                  the seed's token, and the read-back proves the stored value is the
+#                                  seed's), revoke-self. No delete, no metadata, no other document, no
+#                                  list. Audience-bound, a 5-minute non-renewable token, no `default`
+#                                  policy, four uses: the store of the operator's seed
+#                                  (security/openbao/workbricks-release-forge-store.yaml).
 #     No cell role names an image key: the cell's app-control, which signs release manifests, cannot
 #     sign an image (ADR 0051, keys table row C1).
 #   * RETIRED 2026-10-22: policy + role workbricks-c1-signing (SA signing@workbricks-c1, release AND
@@ -41,8 +48,8 @@
 #   * KV: one DERIVED field, nothing else. af/workbricks/c1/ is the prefix the secrets role may read;
 #     documents under it are written by operators (e.g. the identity-provider client secrets, OR-9).
 #     af/workbricks/release/ is the release-secrets role's prefix: its `forge` document (C6) is
-#     operator-written; `registry` field `password` (C5) is THIS JOB'S COPY of af/estate/registry
-#     `workbricks_ci_password` (section 7), never set by hand: the signer pushes signatures as
+#     written by the forge-store role, from the seed of the operator's script; `registry` field
+#     `password` (C5) is THIS JOB'S COPY of af/estate/registry `workbricks_ci_password` (section 7), never set by hand: the signer pushes signatures as
 #     workbricks-ci, and af/estate/registry, which also holds the global `ci` password, stays
 #     unreadable to every role here. A rotation changes the source; the next run follows it.
 #
@@ -55,7 +62,7 @@
 # absent Secret turns this Job red rather than skipping silently.
 #
 # THE OWNERSHIP CONTRACT:
-#   * GIT OWNS THE SIX POLICIES AND THE SIX ROLES WHOLE. `bao policy write` replaces the
+#   * GIT OWNS THE SEVEN POLICIES AND THE SEVEN ROLES WHOLE. `bao policy write` replaces the
 #     policy; each role write spells out every field, empty and default ones included (a role
 #     write is an update that keeps omitted fields), and reads each one back. A change made by hand
 #     is reverted on the next run; an emergency change must suspend this Job (or the `openbao`
@@ -92,10 +99,12 @@ data:
     SECRETS_POLICY=workbricks-c1-secrets
     IMAGE_POLICY=workbricks-c1-image-signer
     RELSEC_POLICY=workbricks-release-secrets
-    # The audiences the two workbricks-release roles demand. A token minted for any other audience
+    FSTORE_POLICY=workbricks-release-forge-store
+    # The audiences the three workbricks-release roles demand. A token minted for any other audience
     # (the API server's default, or one ESO asks for on another SecretStore's behalf) cannot log in.
     IMAGE_SIGNER_AUDIENCE=openbao-workbricks-image-signer
     RELSEC_AUDIENCE=openbao-workbricks-release-secrets
+    FSTORE_AUDIENCE=openbao-workbricks-release-forge-store
     # Retired policy + role (see the header). RETIRED_SIGN_FORM is the normalised document the
     # previous version of this Job wrote (its SIGN_DESIRED): the only form section 6 may delete.
     RETIRED_SIGN=workbricks-c1-signing
@@ -135,6 +144,9 @@ data:
     IMAGE_DESIRED="$IMAGE_BASELINE"
     RELSEC_BASELINE='path"af/data/workbricks/release/*"{capabilities=["read"]}'
     RELSEC_DESIRED="$RELSEC_BASELINE"
+    # The forge store (ADR 0051, C6) is new: no previous Job version wrote it, so its BASELINE is its DESIRED.
+    FSTORE_BASELINE='path"af/data/workbricks/release/forge"{capabilities=["create","update","read"]}path"auth/token/revoke-self"{capabilities=["update"]}'
+    FSTORE_DESIRED="$FSTORE_BASELINE"
 
     # An unreadable policy must NOT look like an absent one: absence is established from the
     # policy LIST, and once a policy is known to exist the read must succeed or the Job stops.
@@ -170,6 +182,7 @@ data:
     guard_policy "$SECRETS_POLICY" "$SECRETS_BASELINE" "$SECRETS_DESIRED"
     guard_policy "$IMAGE_POLICY" "$IMAGE_BASELINE" "$IMAGE_DESIRED"
     guard_policy "$RELSEC_POLICY" "$RELSEC_BASELINE" "$RELSEC_DESIRED"
+    guard_policy "$FSTORE_POLICY" "$FSTORE_BASELINE" "$FSTORE_DESIRED"
     # The retired policy: absent is fine (fresh vault, or already retired); present, it must still be
     # its last reviewed form, or the Job refuses here, before ANY write, and section 6 never deletes
     # a document somebody changed by hand.
@@ -303,8 +316,16 @@ data:
     bao policy write "$RELSEC_POLICY" - <<'EOF'
     path "af/data/workbricks/release/*" { capabilities = ["read"] }
     EOF
+    # The forge store (ADR 0051, C6): create and update on the one document, so each seed (a first run or a rerun)
+    # is written as a new version, and read on it, so the store deletes the seed only once the stored value is the
+    # seed's. No delete, destroy or metadata (the history stays), no other document, no list.
+    bao policy write "$FSTORE_POLICY" - <<'EOF'
+    path "af/data/workbricks/release/forge" { capabilities = ["create", "update", "read"] }
+    path "auth/token/revoke-self" { capabilities = ["update"] }
+    EOF
     for pair in "$GK_POLICY:$GK_DESIRED" "$APPCTL_POLICY:$APPCTL_DESIRED" "$AUDIT_POLICY:$AUDIT_DESIRED" \
-      "$SECRETS_POLICY:$SECRETS_DESIRED" "$IMAGE_POLICY:$IMAGE_DESIRED" "$RELSEC_POLICY:$RELSEC_DESIRED"; do
+      "$SECRETS_POLICY:$SECRETS_DESIRED" "$IMAGE_POLICY:$IMAGE_DESIRED" "$RELSEC_POLICY:$RELSEC_DESIRED" \
+      "$FSTORE_POLICY:$FSTORE_DESIRED"; do
       policy="${pair%%:*}"; desired="${pair#*:}"
       raw="$(bao policy read "$policy")" || {
         echo "policy $policy could not be read back; aborting" >&2
@@ -315,7 +336,7 @@ data:
         exit 1
       }
     done
-    echo "policies $GK_POLICY, $APPCTL_POLICY, $AUDIT_POLICY, $SECRETS_POLICY, $IMAGE_POLICY, $RELSEC_POLICY written and verified"
+    echo "policies $GK_POLICY, $APPCTL_POLICY, $AUDIT_POLICY, $SECRETS_POLICY, $IMAGE_POLICY, $RELSEC_POLICY, $FSTORE_POLICY written and verified"
 
     # ---- 5. The auth roles, WRITTEN and OWNED WHOLE -----------------------------------------------
     # The shape af-app-strive-pg-harness has live: the ServiceAccount's uid as the entity alias, a
@@ -424,6 +445,10 @@ data:
     write_role workbricks-c1-image-signer workbricks-image-signer workbricks-release "$IMAGE_POLICY" \
       "$IMAGE_SIGNER_AUDIENCE" 600 600 13 true
     write_role workbricks-release-secrets release-secrets workbricks-release "$RELSEC_POLICY" "$RELSEC_AUDIENCE"
+    # ADR 0051, C6. The forge store: its audience only, a 5-minute token, no `default` policy, four uses: one run
+    # reads the document's version, writes with check-and-set on it, reads the document back and revokes itself.
+    write_role workbricks-release-forge-store workbricks-release-forge-store openbao "$FSTORE_POLICY" \
+      "$FSTORE_AUDIENCE" 300 300 4 true
 
     # ---- 6. Retire workbricks-c1-signing: the role first, then the policy -------------------------
     # After the replacements exist. The ROLE goes whatever it holds: deleting a login path only
@@ -569,7 +594,7 @@ spec:
         # inputs are the env below and the CA in /tls, which a re-run need not follow. Recipe, pinned by
         # scripts/tests/test_workbricks_release.py:
         #   yq -r 'select(.kind == "ConfigMap") | .data."provision.sh"' workbricks-c1-provision-job.yaml | sha256sum | cut -c1-12
-        checksum/provision-script: "004b8c0b7549"
+        checksum/provision-script: "7beae13cd735"
       labels:
         app.kubernetes.io/name: openbao-workbricks-c1-provision
         app.kubernetes.io/component: bootstrap

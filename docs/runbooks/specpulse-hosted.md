@@ -3076,6 +3076,98 @@ the comment over `IMAGE` included. With no Job listed it runs nothing but the si
 the same schema and store the same rows, so `679ecf76` reads everything that `81900531` wrote. Under `679ecf76` the
 list of the validation page fails again for a window with a negative size.
 
+2027-01-02: moves from `81900531` (specpulse `bb7d0e9c`, publish run 222605) to `509ecd82` (specpulse `a08c8596`,
+publish run 225370). In between are #296 and #299. The standalone has had the same build since 2027-01-02, by a pull
+request of its own (#3126 of this repository), and this one follows the operator's read of that site. It is not
+merged while a run is in progress on this site. The merge restarts the site (Recreate): visitors see 503 until the
+new pod is Ready.
+
+- **The first document of a page carries what the UI asks for next** (#299). A first load took three requests: the
+  document, then `/api/v1/bootstrap`, then the page's read under `/api/v1/pages/`. The document now ends with two
+  inert `<template>` blocks that hold both answers, `sp-bootstrap` and `sp-projection`. They are made for the same
+  request, through the same permission and redaction checks as the two reads.
+- **That holds on this site too.** The gateway chooses the workspace by the session, never by the address, and hands
+  the request to the workspace's own application, which is the one that the standalone runs; `SPECPULSE_UI` is `all`
+  here as well. The address that the document names beside the blocks is therefore the browser's own, which the UI
+  compares before it uses them. The application's tests hold the address and the bootstrap's block through the
+  gateway; the page's own block is tested on the application without the gateway. The gateway's own pages (`/login`,
+  `/signup` and those under `/auth/`) have no signed-in user and carry no block.
+- **Where a block is left out, the UI sends its read as before.** That is so for an address with a query field that
+  is not listed for its page, for one that the redaction would change, for a client that sends
+  `X-SpecPulse-First: plain`, and for page data that cannot be built: that document carries the bootstrap alone. A
+  page that is not listed, like **Plugins**, carries the bootstrap alone too. A click inside the application is no
+  first load, and works as it did.
+- **The log does not say when a page's data was left out.** The application logs
+  `The first document of <page> carries no projection: <error>`, and the hosted web process disables logging, so that
+  line never appears here. Its absence from `K logs` says nothing, and no command counts it. The check of this
+  release on this site is the one in the browser (below), and nothing else.
+- **#296 changes tests alone.**
+- **No migration**, for a workspace or for the identity database, and no change of the schema. No new dependency,
+  setting, environment variable or Secret key.
+- **No restore point is taken for this roll, and no Job runs.** A release without a migration does not wait for a
+  dump, and `kubernetes/apps/specpulse-hosted-move` lists no Job.
+- **The nightly copy of the registry runs in this image too**, as before: `copy.py` imports the standard library
+  alone, and the application's `Dockerfile` did not change.
+- **Pins:** the four image lines of `app/deployment.yaml` (`prepare`, `migrate`, `web` and `provision`), the digest
+  in `kubernetes/apps/specpulse-hosted-move/kustomization.yaml`, which a test keeps equal to them, `IMAGE` in
+  `scripts/tests/test_specpulse_hosted_phase2.py`, and the digest in `registry-copy/kustomization.yaml`, which the
+  nightly copy of the registry runs in and a test keeps equal to the site's. Never the install Job.
+
+**After the merge** the steps are those of the entry "2026-12-30: moves from `c44c86b9`" (above), with its five
+commands unchanged and these values in its steps. Of its seven steps, 1, 2, 3 and 5 read what a command prints
+(step 1 the first and the second, step 2 the third, step 3 the fourth, step 5 the fifth); step 4 is made by a member
+in a browser, step 6 compares times, and step 7 reads the Job of the registry's copy:
+
+- Steps 1 and 2: the digest that the first and the third command print is
+  `sha256:509ecd8250305dd50303dc244668d0ad351e4799d86ce570f4a9687820bffd2d`. While the first still prints
+  `81900531...`, Flux has not applied the merge yet. When `rollout status` ends with
+  `error: deployment "specpulse-hosted" exceeded its progress deadline`, it is not run again as a wait: the pod is
+  watched as the entry "2027-01-01: moves from `679ecf76`" (above) says, in the sentence that begins with the same
+  error line: `K get pod -l app.kubernetes.io/name=specpulse-hosted -w`, for at most 10 minutes more and only while
+  the pod is still starting with 0 restarts.
+- Step 4: the member also opens **Validation**, **Runs** and **Settings**, as far as the member's role shows them,
+  and then a member whose role shows **Runs** makes the check of this release. It needs a signed-in session, so no
+  command stands in for it. With the network list of the browser's developer tools open,
+  `https://specpulse.ai/runs` is entered in the address bar (a click on **Runs** is no first load). The list has
+  the document `runs`, and neither `/api/v1/bootstrap` nor `/api/v1/pages/runs`. The response of that document
+  contains `id="sp-bootstrap"` and `id="sp-projection"`.
+
+  This is the only check of the release on this site, so it is read in a way that cannot mislead. The row of the
+  document `runs` has status 200 and a size that came over the network: a row marked as served from a cache, or a
+  tab that the browser restored, shows a document from before the roll and looks like the first case below; the
+  address is then loaded again with the cache switched off in the developer tools. The blocks are looked for in the
+  **response body** of that row, not in the page's live elements, where the UI has removed them once it has read
+  them.
+
+  Anything else is a failed check of the release, and it is one of three:
+  - both requests are there and the document has neither block: the UI fell back to the way it worked before;
+  - `/api/v1/pages/runs` alone is there and the document has `sp-bootstrap` without `sp-projection`: the page's data
+    was left out of the document. The log of this site cannot say why;
+  - the blocks are there and were not used: the document has one or both, and the browser still sends
+    `/api/v1/bootstrap`, `/api/v1/pages/runs` or both. The UI refused what the document carried, which is what an
+    address beside the blocks that differs from the browser's own would do behind the gateway. That case is the one
+    that no test of the application covers through the gateway, so it is reported with the address that was
+    entered and the `data-page` and `data-route` attributes of the `sp-bootstrap` block as the response body has
+    them, which the UI compares with the page and the address of the browser (they hold a page name and an address, no
+    data of the workspace).
+
+  In all three the page shows its runs, because the UI then asks as it did before this release, and the site is
+  good: the release does not do what it is for, and the owner of the application is told which of the three it is.
+  None of them alone is a reason to go back. A page that does not show its runs, or an error in the browser's
+  console on that load, is another matter: that is a fault of the site, not of the check, and the way back below is
+  weighed for it.
+- Step 5 is done as written. Its counts are of the lines that the process writes without logging, so they do not
+  cover the check of step 4.
+- Step 6, the comparison of the times, is not repeated: no readings are taken before this merge, so there are none to
+  compare with.
+- Step 7, the first copy of the registry on the new image, is done as written.
+
+**Going back to `81900531` is the revert of this pin's pull request**, which puts
+`sha256:81900531e1cd7015aa6fad87e55895d69e262be72ab26ad166e6e0567686b78b` back in the places that "Pins" names,
+the comment over `IMAGE` included. With no Job listed it runs nothing but the site's own Recreate. Both builds have
+the same schema and store the same rows, so `81900531` reads everything that `509ecd82` wrote. Under `81900531` a
+first load takes its three requests again.
+
 ## Delete the old restore points
 
 **All but the newest two are deleted**, by the owner's decision of 2026-12-26. That replaces the earlier decision that the

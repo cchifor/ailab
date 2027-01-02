@@ -15,6 +15,10 @@ OPs (the allowlist; nothing else is reachable):
                                         FLEET_FIELDS and its agents to FLEET_AGENT_FIELDS (ids, names, states, times
                                         and the hub's own words about a state, `blockers` and `detail`; never a
                                         task, an instruction or a message)
+    fleet-readiness ID                  GET  /api/fleet-operator/readiness?installationId=ID: what the hub says of this
+                                        one installation to an operator, reduced to READINESS_FIELDS (id, name, its
+                                        places, and by name what blocks a new fleet or a first agent). fleet-options
+                                        has only the installations whose policy lets the caller make a fleet
     fleet-options                       GET  /api/fleets/options: where a new fleet can be made now. Each
                                         installation's id, name, free places and the ids and names of its templates
     read-report BUS THREAD [--message ID]
@@ -29,6 +33,19 @@ OPs (the allowlist; nothing else is reachable):
                                         message, GET its attachment when it is a report; then DELETE .../disclosure,
                                         and the attachment again: the report is handed out only when Relay now
                                         refuses it (disclosure_required)
+    send-task                           ONE task to the only agent of the approved VM site. It has no arguments: what
+                                        it sends stands on stdin, behind the password, and only relay-operator.py's
+                                        own `send-task` puts it there. GET /api/fleets: the site's only agent must
+                                        have the id and the name that were asked for, and be ready. GET
+                                        /api/conversations/buses/BUS/messages/preflight: a first try goes on only
+                                        when the task starts a turn now. Then the opening as for read-report, ONE
+                                        POST .../buses/BUS/messages, which is never repeated here, and the closing.
+                                        A repeat, which relay-operator.py starts with --ask-relay alone, has one POST
+                                        more before it. That cannot become a message, and tells whether Relay has the
+                                        task of an earlier try (`_has_it`). When it has not, the repeat needs a deadline
+                                        to come and the preflight, like a first try.
+                                        Stdout is one JSON object: `outcome` is sent, not sent or unknown, and with
+                                        the first one the ids of Relay's receipt. Never a word of the task
     enrollment-token ID [--ttl S]       POST /api/infrastructure/installations/ID/enrollment-token
                                         (new operationId each time; ONLY the raw token goes to stdout)
     list-agent-keys [--match TEXT]      GET  /api/agent-keys, each key reduced to KEY_FIELDS (the list
@@ -150,8 +167,8 @@ OPs (the allowlist; nothing else is reachable):
                                         again at every use (`approver_invalid`), so they stay out of this tool
 
 Exit codes: 0 done; 1 a plain GET that is not 200, or an exception that is not this tool's own; 2 refused, or not
-confirmed; 6 approve-host was sent and is not confirmed; 4 the logout did not close the session (only when nothing else
-failed).
+confirmed; 6 approve-host or the task of send-task was sent and is not confirmed; 8 the message text that send-task opened
+is not confirmed closed; 4 the logout did not close the session (only when nothing else failed).
 
 Flow: Relay /api/auth/oidc -> Keycloak login form (#kc-form-login) -> Relay /api/auth/callback ->
 relay_session (memory only) -> /api/auth/me must say role admin -> the OP -> POST /api/auth/logout
@@ -163,6 +180,7 @@ enrollment-token, whose stdout is the raw token only and whose redacted receipt 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import html
 import http.client
 import http.cookiejar
@@ -194,6 +212,8 @@ FLEET_FIELDS = ("id", "name", "state", "installationId", "installation", "templa
                 "available", "blockers", "observedAt")
 FLEET_AGENT_FIELDS = ("id", "name", "state", "templateId", "template", "generation", "workerId", "runDeadline",
                       "detail", "observedAt")
+# What fleet-readiness prints (packages/contracts/fleet-diagnostics.ts). The names of the blockers are a closed list there.
+READINESS_FIELDS = ("installationId", "name", "capacity", "availableForNewFleet", "newFleetBlockers", "firstAgentBlockers")
 RECENT_USE_S = 24 * 3600  # revoke-agent-key refuses a key used more recently unless --allow-recently-used
 OBSERVED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")  # the hub's exact microsecond text
 # A variable of the container that only relay-operator.py's `read_report` sets, which puts stdout into a file. Its `call`
@@ -206,8 +226,13 @@ class Fail(Exception):
 
 
 class NotConfirmed(Fail):
-    """approve-host was sent, and what is known afterwards is not the approval it asked for."""
+    """It was sent, and what is known afterwards is not what it asked for: approve-host's approval, send-task's receipt."""
     rc = 6
+
+
+class StillOpen(Fail):
+    """send-task opened message text, and it is not confirmed closed."""
+    rc = 8
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -338,11 +363,27 @@ def some(row, fields) -> dict:
     return {f: row.get(f) for f in fields}
 
 
-def list_fleets(c: Client) -> list[dict]:
+def fleets_raw(c: Client) -> list[dict]:
     st, out = c.api("GET", "/api/fleets")
     if st != 200 or not isinstance(out, list) or not all(isinstance(f, dict) and isinstance(f.get("agents"), list) for f in out):
         raise Fail(f"GET /api/fleets: HTTP {st}, or not a list of fleets with their agents")
-    return [{**some(f, FLEET_FIELDS), "agents": [some(a, FLEET_AGENT_FIELDS) for a in f["agents"]]} for f in out]
+    return out
+
+
+def list_fleets(c: Client) -> list[dict]:
+    return [{**some(f, FLEET_FIELDS), "agents": [some(a, FLEET_AGENT_FIELDS) for a in f["agents"]]} for f in fleets_raw(c)]
+
+
+def fleet_readiness(c: Client, installation: str) -> list[dict]:
+    """The hub's word on this one installation (server/fleets/operator-readiness.ts). A count that is null is one it does not know."""
+    st, out = c.api("GET", "/api/fleet-operator/readiness?" + urllib.parse.urlencode({"installationId": installation}))
+    rows = out.get("items") if isinstance(out, dict) else None
+    sites = [some(row, READINESS_FIELDS) for row in rows] if isinstance(rows, list) else []
+    if (st != 200 or [s["installationId"] for s in sites] != [installation]
+            or not all(isinstance(names, list) and all(isinstance(name, str) for name in names)
+                       for names in (sites[0]["newFleetBlockers"], sites[0]["firstAgentBlockers"]))):
+        raise Fail(f"GET /api/fleet-operator/readiness: HTTP {st}, or not this one installation with its blockers")
+    return sites
 
 
 def fleet_options(c: Client) -> list[dict]:
@@ -433,36 +474,165 @@ def close_text(c: Client, bus: str, message: str, view: dict, is_report: bool) -
     return seen
 
 
-def read_report(c: Client, bus: str, thread: str, message: str | None) -> dict:
-    """One answer with its report. Relay opens message text for a whole bus, one person and one view, for ten minutes
-    (server/conversations/disclosure.ts). Here the view is a new random id that nobody else has, two reads use it, and
-    it is closed before anything is handed out."""
-    found = find_answer(c, bus, thread, message)
-    view = {"x-relay-view": str(uuid.uuid4())}
-    # Until Relay has answered the opening, it may still carry it out, also after the DELETE and the read that follow it.
-    # So they do not show then that the text is closed. An HTTP 5xx can be a gateway's, and is no such answer.
-    unsure = "the opening got no answer"
-    is_report = False  # until Relay's record of the answer says so
-    try:  # from here on the text may be open
-        st, out = c.api("POST", f"/api/conversations/buses/{bus}/disclosure", {}, view)
-        unsure = f"the opening got {_coded(st, out)}" if st >= 500 else None
-        if st != 200 or not isinstance(out, dict) or out.get("text") is not True:
-            raise Fail(f"read-report: the text was not opened: {_coded(st, out)}")
-        print(f"relay-admin-call: read-report: opened bus {bus}, at the latest until {_show(out.get('textUntil'))}",
-              file=sys.stderr)
-        summary = _summary(c, bus, found, view)
-        is_report = True
-        report = _report(c, bus, found, view)
-    finally:
-        still = close_text(c, bus, found["id"], view, is_report) or unsure
-        print("relay-admin-call: read-report: " + ("closed again" if still is None else
-              f"NOT CONFIRMED CLOSED ({still}): this identity loses access with its membership, which is taken away next; "
+class OpenText:
+    """Message text of one bus, open for the length of a `with`. Relay opens it for a whole bus, one person and one view, for
+    ten minutes (server/conversations/disclosure.ts). Here the view is a new random id that nobody else has. Whatever ends
+    the `with`, also an opening that failed, the text is closed again. Then `still` is None, or why that is not confirmed."""
+
+    def __init__(self, c: Client, op: str, bus: str, message: str):
+        self.c, self.op, self.bus, self.message = c, op, bus, message
+        self.view = {"x-relay-view": str(uuid.uuid4())}
+        # Until Relay has answered the opening, it may still carry it out, also after the DELETE and the read that follow it.
+        # So they do not show then that the text is closed. An HTTP 5xx can be a gateway's, and is no such answer.
+        self.unsure = "the opening got no answer"
+        self.is_report = False  # until Relay's record of the message says so
+        self.still = None
+
+    def __enter__(self):
+        try:  # from here on the text may be open
+            st, out = self.c.api("POST", f"/api/conversations/buses/{self.bus}/disclosure", {}, self.view)
+            self.unsure = f"the opening got {_coded(st, out)}" if st >= 500 else None
+            if st != 200 or not isinstance(out, dict) or out.get("text") is not True:
+                raise Fail(f"{self.op}: the text was not opened: {_coded(st, out)}")
+            print(f"relay-admin-call: {self.op}: opened bus {self.bus}, at the latest until {_show(out.get('textUntil'))}",
+                  file=sys.stderr)
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self.still = close_text(self.c, self.bus, self.message, self.view, self.is_report) or self.unsure
+        print(f"relay-admin-call: {self.op}: " + ("closed again" if self.still is None else
+              f"NOT CONFIRMED CLOSED ({self.still}): this identity loses access with its membership, which is taken away next; "
               "the opening itself ends after its ten minutes"), file=sys.stderr)
-    if still is not None:
+
+
+def read_report(c: Client, bus: str, thread: str, message: str | None) -> dict:
+    """One answer with its report. Two reads use the opening, and it is closed before anything is handed out."""
+    found = find_answer(c, bus, thread, message)
+    with OpenText(c, "read-report", bus, found["id"]) as text:
+        summary = _summary(c, bus, found, text.view)
+        text.is_report = True
+        report = _report(c, bus, found, text.view)
+    if text.still is not None:
         raise Fail("read-report: the report is not handed out, because its opening was not confirmed closed")
     return {"version": 1, "kind": "relay-task-report", "threadId": found["threadId"], "messageId": found["id"],
             "sentAt": round(epoch_s(found["createdAt"]) * 1000), "scope": report["scope"], "summary": summary,
             "report": report["text"]}
+
+
+def site_agent(c: Client, asked: dict) -> dict:
+    """The agent that a task may go to: the only one of the approved site, ready, with the id AND the name that were asked
+    for. Relay's list has no fleet and no agent that is deleted, and looks at every agent's readiness anew."""
+    site, refused = asked["site"], "send-task: refused, nothing was opened or sent"
+    here = [(f, a) for f in fleets_raw(c) if f.get("installationId") == site["id"] for a in f["agents"]]
+    if len(here) != 1:
+        raise Fail(f"{refused}: the approved site has {len(here)} agents, and exactly one is needed")
+    fleet, agent = here[0][0], some(here[0][1], ("id", "name", "state", "principalId", "busId"))
+    wrong = [what for what, right in (
+        ("the site's name", fleet.get("installation") == site["name"]),
+        ("the kind of the site", fleet.get("vmSite") is True),
+        ("the fleet's state", fleet.get("state") == "active"),
+        ("the agent's id", agent["id"] == asked["agentId"]),
+        ("the agent's name", agent["name"] == asked["agentName"]),
+        ("the agent's state", agent["state"] == "ready"),
+        ("the agent's address", all(UUID_RE.fullmatch(str(agent[k])) for k in ("principalId", "busId")))) if not right]
+    if wrong:
+        raise Fail(f"{refused}: not as it has to be: {', '.join(wrong)}. The site's only agent is {_show(agent['id'])}, "
+                   f"{_show(agent['name'])}, {_show(agent['state'])}")
+    return agent
+
+
+def starts_a_turn(c: Client, agent: dict, so_far: str = "nothing was opened or sent") -> None:
+    """Whether a task starts a turn now, by Relay's own word, which has no text in it. Else it would only lie there."""
+    st, out = c.api("GET", f"/api/conversations/buses/{agent['busId']}/messages/preflight?to={agent['principalId']}")
+    rows = out.get("recipients") if isinstance(out, dict) else None
+    row = rows[0] if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else {}
+    if st != 200 or row.get("id") != agent["principalId"] or row.get("wake") is not True or out.get("blocked", "unknown") is not None:
+        why = [str(v) for v in (row.get("reason"), out.get("blocked") if isinstance(out, dict) else None)
+               if isinstance(v, str) and re.fullmatch("[a-z_-]{1,60}", v)]
+        raise Fail(f"send-task: refused, {so_far}: it would start no turn now: {', '.join([_coded(st, out), *why])}")
+
+
+# Relay has looked for the operation id, and found no message of it, before it refuses with one of these
+# (server/conversations/person.ts, `postAsPerson`; attachments.ts, `checkTask`). Each is a 409 but reply_unavailable, a 404.
+ID_IS_UNUSED = {"bus_off", "reply_unavailable", "member_paused", "member_removed", "recipient_unavailable", "no_recipients",
+                "invalid_request"}
+
+
+def _has_it(c: Client, agent: dict, asked: dict, view: dict) -> bool:
+    """Whether Relay has a message with this operation id, from an earlier try. It is asked with a POST that cannot become a
+    message: it names nobody, and answers a message that is not there, under a new random id. Relay looks for the operation id
+    before it looks for that message. Used: another content has it (409, operation_reused). Not used: 404, reply_unavailable. Nothing
+    is written for either one. Any other answer says nothing of the earlier try, also one of ID_IS_UNUSED: it can be about the shape
+    of this question. That order is the whole proof, so relay-operator.py comes here for a repeat with --ask-relay alone."""
+    st, out = c.api("POST", f"/api/conversations/buses/{agent['busId']}/messages", {
+        "replyTo": str(uuid.uuid4()), "intent": "note", "operationId": asked["operationId"],
+        "body": "Has this operation id a message? This one answers nothing, so it is refused."}, view)
+    code = out.get("code") if isinstance(out, dict) else None
+    if st == 409 and code == "operation_reused":
+        return True
+    if st == 404 and code == "reply_unavailable":
+        return False
+    raise Fail(f"send-task: refused, nothing was sent: Relay did not say whether it has the task of an earlier try: {_coded(st, out)}")
+
+
+def _post_task(c: Client, agent: dict, asked: dict, view: dict, told: dict) -> None:
+    """ONE POST, never repeated here. What Relay keeps of an operation id makes a second one harmless: the same content gets
+    the first receipt, and another one a refusal (operation_reused)."""
+    unused = told.pop("unused", False)  # what Relay has said already of the earlier tries
+    told["outcome"] = "unknown"  # from here on Relay may have it
+    try:
+        st, out = c.api("POST", f"/api/conversations/buses/{agent['busId']}/messages", {
+            "to": [agent["principalId"]], "intent": "instruction", "body": asked["message"], "operationId": asked["operationId"],
+            "task": {"brief": asked["brief"], "scope": asked["scope"], "deadline": asked["deadline"]},
+            **({"replyTo": asked["answerTo"]} if asked["answerTo"] else {})}, view)
+    except Exception as e:  # noqa: BLE001 - Relay may have the task all the same
+        raise NotConfirmed(f"send-task: the task got no answer: {_failure(e)}") from None
+    if 400 <= st < 500:  # a refusal is rolled back, or came from in front of Relay
+        code = out.get("code") if isinstance(out, dict) else None
+        told.update(outcome="not sent", unused=unused or st in (404, 409) and code in ID_IS_UNUSED)
+        raise Fail(f"send-task: refused: {_coded(st, out)}" + (
+            ". Relay has a message with this operation id already, and its text, agent or deadline is another one"
+            if code == "operation_reused" else ""))
+    if st != 200 or not isinstance(out, dict) or not all(UUID_RE.fullmatch(str(out.get(k))) for k in ("id", "threadId")):
+        raise NotConfirmed(f"send-task: the task got no receipt: {_coded(st, out)}")
+    told.update(outcome="sent", busId=agent["busId"], threadId=out["threadId"], messageId=out["id"],
+                sentAt=_scalar(out.get("createdAt")), replayed=out.get("replayed") is True)
+
+
+def send_task(c: Client, asked: dict, told: dict) -> None:
+    """One task to the one agent of the approved site. TOLD is what is known of it at every moment: the caller prints it,
+    whatever this ends with. A repeat (`again`) asks Relay first whether it has the task of an earlier try. If it has, the agent
+    may be busy with this very task, and the POST only gets the receipt. If it has not, this one is a first try after all."""
+    agent = site_agent(c, asked)
+    if not asked["again"]:
+        starts_a_turn(c, agent)
+    text = OpenText(c, "send-task", agent["busId"], asked["operationId"])  # no message has this id, which the check allows
+    try:
+        with text:
+            if asked["again"] and not _has_it(c, agent, asked, text.view):
+                told["unused"] = True
+                so_far = "nothing was sent, and Relay has no message of an earlier try"
+                if asked["deadline"] <= time.time() * 1000:
+                    raise Fail(f"send-task: refused, {so_far}: the deadline of the first try has passed. The same command again sets a new one")
+                starts_a_turn(c, agent, so_far)
+            _post_task(c, agent, asked, text.view, told)
+    finally:
+        if text.still is not None:  # comes before every other outcome, and `told` has that one
+            told["notClosed"] = True  # the exit code can be lost on its way, such as when the container runs out of time
+            raise StillOpen(f"send-task: the opening was not confirmed closed. This try of the task: {told['outcome']}")
+
+
+def _hand_out(told: dict) -> None:
+    """send-task's line on stdout. When nobody takes it, what comes next runs all the same, and the exit code stands:
+    relay-operator.py reads a line that is missing as an outcome that is not known."""
+    try:
+        print(json.dumps(told), flush=True)
+    except (OSError, ValueError):
+        with contextlib.suppress(OSError, ValueError):  # or Python's own flush at the end makes the exit code 120
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
 def key_view(k) -> dict:
@@ -1594,8 +1764,10 @@ def main() -> int:
     sub.add_parser("me")
     sub.add_parser("list-installations")
     sub.add_parser("list-fleets")
+    sub.add_parser("fleet-readiness").add_argument("id")
     sub.add_parser("fleet-options")
     rr = sub.add_parser("read-report"); rr.add_argument("bus"); rr.add_argument("thread"); rr.add_argument("--message")
+    sub.add_parser("send-task")
     g = sub.add_parser("get-installation"); g.add_argument("id")
     t = sub.add_parser("enrollment-token"); t.add_argument("id"); t.add_argument("--ttl", type=int, default=900)
     lk = sub.add_parser("list-agent-keys"); lk.add_argument("--match")
@@ -1676,6 +1848,12 @@ def main() -> int:
     password = sys.stdin.readline().rstrip("\r\n")
     if not password:
         p.error("password expected on stdin")
+    asked, told = None, {"outcome": "not sent"}
+    if a.op == "send-task":
+        behind = sys.stdin.readline()
+        if not behind.strip():
+            p.error("send-task: refused, nothing sent: only relay-operator.py's own `send-task` starts it, which checks the text and keeps the record")
+        asked = json.loads(behind)
 
     c = Client(a.relay)
     rc, lost = 0, ""
@@ -1698,10 +1876,14 @@ def main() -> int:
             sys.stdout.flush()
         elif a.op == "list-fleets":
             print(json.dumps({"status": 200, "fleets": list_fleets(c)}, indent=1))
+        elif a.op == "fleet-readiness":
+            print(json.dumps({"status": 200, "installations": fleet_readiness(c, a.id)}, indent=1))
         elif a.op == "fleet-options":
             print(json.dumps({"status": 200, "installations": fleet_options(c)}, indent=1))
         elif a.op == "read-report":
             print(json.dumps(read_report(c, a.bus, a.thread, a.message)))
+        elif a.op == "send-task":
+            send_task(c, asked, told)
         elif a.op == "list-agent-keys":
             keys = [k for k in list_keys(c) if not a.match or key_matches(k, a.match)]
             print(json.dumps({"status": 200, "count": len(keys), "keys": keys}, indent=1))
@@ -1835,12 +2017,16 @@ def main() -> int:
         rc = 1
     finally:
         try:
-            msg, closed = logout(c)
-        except Exception as e:  # noqa: BLE001 - no answer to the logout must not hide what the OP ended with
-            msg, closed = f"logout failed: {_failure(e)}", False
-        print(f"relay-admin-call: {msg}", file=sys.stderr)
-        if not closed:
-            rc = rc or 4  # the operator's DB revoke still deletes the session; the caller must know
+            if asked is not None:  # also after a login that failed, and before a logout that may take long
+                _hand_out(told)
+        finally:  # whatever became of that line, the session is closed
+            try:
+                msg, closed = logout(c)
+            except Exception as e:  # noqa: BLE001 - no answer to the logout must not hide what the OP ended with
+                msg, closed = f"logout failed: {_failure(e)}", False
+            print(f"relay-admin-call: {msg}", file=sys.stderr)
+            if not closed:
+                rc = rc or 4  # the operator's DB revoke still deletes the session; the caller must know
     return rc
 
 

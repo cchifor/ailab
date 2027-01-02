@@ -1,0 +1,41 @@
+# The Workbricks image signer's forge-token seed (ADR 0051, C6) must not stay in the cluster.
+#
+# The operator's script (scripts/workbricks-release-reader-seed.sh) puts the token in Secret
+# workbricks-release/workbricks-release-forge-seed, and the CronJob openbao/workbricks-release-forge-store
+# (security/openbao/workbricks-release-forge-store.yaml, every 10 minutes) checks it, writes it into
+# af/workbricks/release/forge and deletes the seed once the stored value has the seed's sha256. A seed still there after
+# an hour is not stored yet, or it is stored and only its delete failed, or the store refused it: the document holds a
+# token of the same or a later generation, or one written by hand (the store never writes over either). The store's
+# Jobs fail (KubeJobFailed) and log which, and this alert is the backstop if they do not run at all. The remedy: a
+# document written by hand is deleted first (the runbook); then the script runs again with --execute. The signer's
+# token works meanwhile: every run rotates it, new one first.
+#
+# Source: kube-state-metrics kube_secret_info (metadata only, never the value).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: workbricks-release-forge
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: workbricks-release-forge
+      rules:
+        - alert: WorkbricksReleaseForgeSeedStale
+          expr: count(kube_secret_info{namespace="workbricks-release", secret="workbricks-release-forge-seed"}) > 0
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "workbricks-release/workbricks-release-forge-seed has existed for an hour"
+            description: >-
+              The Secret workbricks-release/workbricks-release-forge-seed has existed for an hour. The
+              openbao/workbricks-release-forge-store CronJob (every 10 minutes) deletes it once the token is
+              in af/workbricks/release/forge, so this one is not stored yet, or it is stored and the seed's
+              delete failed, or the store refused it (the document holds a token of the same or a later
+              generation, or one written by hand). Read the store's logs (`kubectl --context admin@ai -n openbao logs -l app.kubernetes.io/name=workbricks-release-forge-store --tail=-1`):
+              they name the token and say why, never its value. If they say the document was written by hand,
+              delete it first (the runbook says how). Then run
+              `scripts/workbricks-release-reader-seed.sh --execute` again (without it, the script only checks).
+              See docs/runbooks/workbricks-cell.md, "The seed and the store".
