@@ -1035,9 +1035,14 @@ class SendTask(unittest.TestCase):
         others = [(f"{code} {st}", (st, {**words, "code": code}), 2) for code in sorted(rac.ID_IS_UNUSED) for st in (404, 409)
                   if (code, st) != ("reply_unavailable", 404)]
         self.assertGreater(len(others), 10)
+        # The last value is the exit code of this program alone. The earlier try stays open, so `relay-operator.py send-task` ends with 6
+        # (test_relay_operator.py, test_a_refusal_says_nothing_of_an_earlier_try_unless_relay_has_looked_for_it).
         for name, answer, rc in (*others, ("an error", (500, {**words, "code": "internal"}), 2), ("a gateway", (502, {"nonJson": "SECRETIVE"}), 2),
                                  ("too often", (429, words), 2), ("no right", (403, {**words, "code": "forbidden"}), 2),
                                  ("another 404", (404, {**words, "code": "not_found"}), 2), ("another 409", (409, {**words, "code": "project_managed"}), 2),
+                                 ("a gateway's page with 404", (404, {"nonJson": "<!DOCTYPE html><title>404 SECRETIVE</title>"}), 2),
+                                 ("a 404 without a body", (404, None), 2), ("a 404 with an empty object", (404, {}), 2),
+                                 ("a 404 with an object without a code", (404, {"message": "SECRETIVE words"}), 2),
                                  ("the word with another status", (400, {**words, "code": "invalid_request"}), 2),
                                  ("a reuse with another status", (400, {**words, "code": "operation_reused"}), 2),
                                  ("a receipt", (200, {"id": TASK, "threadId": THREAD}), 2), ("no answer", TimeoutError("timed out"), 1)):
