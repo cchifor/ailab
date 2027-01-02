@@ -1608,7 +1608,7 @@ try:
 
     if not ROOT.is_dir():
         unknown("the workspaces directory is not there")
-    realms = sorted({path.name for path in ROOT.glob("sp-*")} | set(runtime.servers()))
+    realms = sorted({path.name for path in ROOT.iterdir() if path.name.startswith("sp-")} | set(runtime.servers()))
     since = lease._stamp(datetime.now(UTC) - timedelta(seconds=lease.STALE_AFTER_S))  # as the scheduler decides
 except SystemExit:
     raise
@@ -1675,10 +1675,33 @@ The last line is the answer, and `kubectl exec` passes the exit code on:
   workspace on PostgreSQL nothing in this runbook reads them.
 - **What it touches:** for a workspace on its file, SQLite notes the reader in the lock file `app.db-shm`, as with
   every read-only check here. Nothing else is written, on either kind.
-- **Not yet run on this site.** It was tested on the application's source at `6c503e1b` against a PostgreSQL 17
-  server and file workspaces in throwaway containers: no run, a run with a live, a stale and a missing lease, a
-  lease without a run, and ten ways of a workspace that cannot be read, each of which gave `UNKNOWN`. Not
-  exercised there: `kubectl exec` itself, the image, TLS to the data server, the real role and its connection
+- **A workspaces directory that cannot be listed** is `UNKNOWN setup PermissionError`, never `NORUN`. The names
+  are read with `iterdir()`, which raises when the directory cannot be read; they are the names that begin with
+  `sp-`, files and directories alike. A workspace's own directory that cannot be opened is one workspace "not
+  read", so `UNKNOWN` as well.
+- **It depends on internals of the build that is deployed**, and before a roll that is the build the roll
+  replaces, not the one it brings. It calls `runtime.servers()` and `runtime.database()`
+  (`src/specpulse/hosted/runtime.py`), `store.refuse_fence`, `store.missing_file` and `store.connect_read_only`
+  with its four keyword arguments (`src/specpulse/store/`), and `lease._stamp` and `lease.STALE_AFTER_S`
+  (`src/specpulse/pipeline/lease.py`). **Verify it again for each pin:** in the application's repository,
+  `git diff --stat <deployed commit> <new commit> -- src/specpulse/hosted/runtime.py src/specpulse/store
+  src/specpulse/pipeline/lease.py` must print nothing. If it prints a file, the program is read against that
+  change and tested on both builds before an entry points here. A name that is missing or different in the
+  deployed build shows as `UNKNOWN setup <class>`, or as every workspace "not read", never as `NORUN`.
+- **How it was verified for the roll from `a08c8596` to `6c503e1b`** (2027-01-02). That diff prints nothing: the
+  three modules are the same in both builds. Importing `runtime` also loads the web application, where files
+  under `src/specpulse/web/` differ between the two; the program calls nothing in them. The program was run on a
+  checkout of each commit, in throwaway containers, against a PostgreSQL 17 server and file workspaces, with the
+  same output on both: no run gives `NORUN`; a run in a workspace on PostgreSQL, and one in a workspace on its
+  file, each give `RUNS 1`; a workspace whose database is another generation's gives `UNKNOWN`; the workspaces
+  directory with mode 000 or 111, read as a user who is not root, gives `UNKNOWN setup PermissionError` with exit
+  code 2, also while a run is in progress in a file workspace. Before that, on `6c503e1b` alone and with the
+  names still read by `glob`: a stale and a missing lease, a lease without a run, and ten ways of a workspace
+  that cannot be read, each of which gave `UNKNOWN`.
+- **On the site itself** it was read once, on the deployed build (`a08c8596`), on 2027-01-02 at 08:45 UTC: one
+  workspace read, on PostgreSQL, no rows, `NORUN`, exit code 0. That was the program as it stood before the
+  names were read with `iterdir()`; the program above is read on the site again before the merge. Not exercised
+  in the local test: `kubectl exec` itself, the image, TLS to the data server, the real role and its connection
   limit. Any of these failing gives `UNKNOWN`, which is then told to the developers with its reason.
 
 **The comparison with the restore point.** It only reads. It takes the label of the pair, and looks up every row of the
