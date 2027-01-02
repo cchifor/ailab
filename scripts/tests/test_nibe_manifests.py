@@ -2602,6 +2602,16 @@ PREFLIGHT = ('STOP=; [ -n "$K" ] && type secs held idle flux >/dev/null 2>&1 '
 STOPPED_BEFORE = ['if [ -n "$STOP" ]; then',
                   'echo "STOPPED before any hold: this paste held nothing and released nothing"',
                   "else"]
+# Before the first hold of the restore and of the rollback: neither nibe-operator nor nibe is still held (annotated
+# reconcile) by an earlier procedure. Both releases resume nibe-operator, which applies the three bindings a restore
+# lifts, so a rollback pasted during a restore (or a second restore) would release them mid-restore.
+EARLIER_HOLDS = [
+    "for u in nibe-operator nibe; do",
+    'if got=$($K -n flux-system get kustomization "$u" '
+    "-o jsonpath='{.metadata.annotations.kustomize\\.toolkit\\.fluxcd\\.io/reconcile}'); then",
+    "[ -z \"$got\" ] || { echo \"STOP: kustomization $u is held (reconcile '$got'): see 'An earlier hold'\"; STOP=1; }",
+    'else echo "STOP: kustomization $u could not be read; it shows no hold: release nothing, paste again"; STOP=1; fi',
+    "done"]
 # Each release block's first lines: without the helpers, it releases nothing.
 RELEASE_GUARD = ["LEFT=",
                  'if [ -z "$K" ] || ! type resumed >/dev/null 2>&1; then',
@@ -2614,8 +2624,9 @@ RELEASE_GUARD = ["LEFT=",
 def sequences():
     """Each procedure of the runbook, by its marker's id, line by line and block by block (END ends each block): the
     order is the procedure. Before any hold, step 0 reads all that the procedure needs (the helpers and the tools;
-    for the restore also no earlier hold of nibe-operator or nibe, a Completed backup of a schedule that holds nibe,
-    no restore named nibe-restore-* still running, the HelmRelease's lookup and the restore's name), and a STOP there
+    for the restore and the rollback also no earlier hold of nibe-operator or nibe; for the restore also a Completed
+    backup of a schedule that holds nibe, no restore named nibe-restore-* still running, the HelmRelease's lookup and
+    the restore's name), and a STOP there
     holds and releases nothing (the restore's leaves R, HR and UNSURE as they were). The
     HelmRelease nibe (when a read finds it; a failed read is a STOP) is held before the unit nibe and the unit nibe
     before nibe-operator (a run of nibe depends on nibe-operator); the HelmRelease is checked again once nibe is idle;
@@ -2633,12 +2644,7 @@ def sequences():
             '[ -n "$K" ] && type secs held idle ended quiet resumed release_restore flux velero timeout awk '
             '>/dev/null 2>&1 '
             '|| { echo "STOP: the helpers above (K among them), flux, velero, timeout or awk are missing"; STOP=1; }',
-            "for u in nibe-operator nibe; do",
-            'got=$($K -n flux-system get kustomization "$u" '
-            "-o jsonpath='{.metadata.annotations.kustomize\\.toolkit\\.fluxcd\\.io/reconcile}') || got=\"(no read)\"",
-            "[ -z \"$got\" ] || { echo \"STOP: kustomization $u reads reconcile '$got': release the earlier hold first\"; "
-            "STOP=1; }",
-            "done",
+        ] + EARLIER_HOLDS + [
             "got=$($K -n velero get backups.velero.io \"$BACKUP\" "
             "-o jsonpath='{.status.phase} {.metadata.labels.velero\\.io/schedule-name}') || got=\"(no read)\"",
             'case "$got" in',
@@ -2685,7 +2691,7 @@ def sequences():
             LEFT_CHECK,
             "fi",
             END],
-        "rollback": [PREFLIGHT] + STOPPED_BEFORE + operator + [
+        "rollback": [PREFLIGHT] + EARLIER_HOLDS + STOPPED_BEFORE + operator + [
             'if [ -z "$STOP" ]; then held kustomization nibe-operator flux-system || STOP=1; fi',
             'if [ -z "$STOP" ]; then',
             "$K delete validatingadmissionpolicybinding nibe-heat-pump-probe-hosts || STOP=1",
@@ -2790,6 +2796,25 @@ class Runbook(unittest.TestCase):
                         continue
                     with self.subTest(procedure=pid, line=lines[i], change=what):
                         self.assertNotEqual(sequence_problems({**blocks, pid: new}, markers), [])
+
+    def test_a_procedure_that_resumes_nibe_operator_stops_while_it_is_held(self):
+        # A release that resumes nibe-operator applies the three bindings a restore lifts. So each procedure whose
+        # blocks resume it (the rollback's release, and the restore's through release_restore) first checks, before
+        # its first hold, that no earlier hold of nibe-operator or nibe is in place; a rollback pasted while a restore
+        # runs is then a STOP, and holds and releases nothing.
+        blocks, _ = runbook_procedures(RUNBOOK.read_text(encoding="utf-8"))
+        resumes = sorted(pid for pid, lines in blocks.items() if pid != "helpers" and any(
+            re.search(r"\bresume kustomization nibe-operator\b|\brelease_restore\b", x) for x in lines))
+        self.assertEqual(resumes, ["restore", "rollback"])
+        for pid in resumes:
+            lines = blocks[pid]
+            holds = [i for i, x in enumerate(lines) if "reconcile=disabled" in x]
+            self.assertTrue(holds, f"{pid} holds nothing")
+            first_hold = holds[0]
+            at = [i for i in range(first_hold) if lines[i:i + len(EARLIER_HOLDS)] == EARLIER_HOLDS]
+            with self.subTest(procedure=pid):
+                self.assertEqual(len(at), 1, "the check of earlier holds, once, before the first hold")
+                self.assertIn("nibe-operator nibe", lines[at[0]])
 
     def test_the_parser_sees_every_fence_and_marker(self):
         # Every case is built from the parsed runbook (runbook_tokens), or appended to it: none names a heading or
