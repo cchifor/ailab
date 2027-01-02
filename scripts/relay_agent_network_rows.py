@@ -37,6 +37,7 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "scripts" / "edge"))
+import relay_agent_approval as approval  # noqa: E402
 import relay_agent_outer_filter as outer  # noqa: E402
 import render as edge_render  # noqa: E402
 
@@ -61,7 +62,6 @@ HOST_PREFIX = 24  # of the network on a Proxmox host's own interface
 # than is expected here, and the Jobs fail until it is named.
 PROBE_NODEPORTS = tuple(f"192.168.0.{node}:30820" for node in (41, 42, 43, 47, 48, 49, 52))
 IPV4 = r"[0-9]+(?:\.[0-9]+){3}"
-LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)  # as in relay_agent_approval.py: libyaml where PyYAML has it
 
 
 class Problem(Exception):
@@ -93,7 +93,7 @@ def cluster(root):
 
 def edge(root):
     """The edge section of the probe's configuration."""
-    pins = yaml.load(_text(root, EDGE_PINS), LOADER)
+    pins = yaml.load(_text(root, EDGE_PINS), approval.LOADER)
     served = sorted(json.loads(_text(root, LAN_HOSTS))["hosts"])
     registry = edge_render.load(text=_text(root, EDGE_NAMES))
     names = {pin["host"]: edge_render.fqdn(registry, pin["host"]) for pin in pins["pins"] if pin.get("kind") == "edge"}
@@ -110,8 +110,8 @@ def probe_settings(root, row, nodes, registry):
     """{key: value} of probe-network.json that repeat a source. `row` is the VNet's of the test VM's host, `nodes` the
     address of each Proxmox host, `registry` the address of the LAN registry."""
     vip, planes = cluster(root)
-    zot = yaml.load(_text(root, REGISTRY), LOADER)["registry_zot_port"]
-    ports = [port["nodePort"] for doc in yaml.load_all(_text(root, OPENBAO), LOADER) if doc and doc["kind"] == "Service"
+    zot = yaml.load(_text(root, REGISTRY), approval.LOADER)["registry_zot_port"]
+    ports = [port["nodePort"] for doc in yaml.load_all(_text(root, OPENBAO), approval.LOADER) if doc and doc["kind"] == "Service"
              for port in doc["spec"]["ports"]]
     if len(ports) != 1:
         raise Problem(f"{OPENBAO}: expected one NodePort")
