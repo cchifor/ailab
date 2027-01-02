@@ -282,29 +282,47 @@ def _let_go(stream) -> None:
             os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
 
 
-def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=False, ready=None, behind=None, on_standing=None) -> int:
+def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=False, ready=None, behind=None, on_standing=None,
+         on_login=None) -> int:
     """One allowlisted call. Its stdout goes to `sink` (a binary stream) when given, else to stdout. `pending` (a
     batch's held-signal check) is asked once this call's own handlers are in place: a signal held before that
     point stops the call before the Lease, the grant or the admin call (rc 130). A signal deferred during the
     cleanup does not change the call's rc (the work finished); `on_deferred(n)` tells a batch, which then stops.
     `report` is for `read_report` alone: relay-admin-call.py reads no message text without the variable that it sets in
-    the container. What a person typed stands behind the image, as arguments of that program, and sets none. The last three are
+    the container. What a person typed stands behind the image, as arguments of that program, and sets none. The last four are
     for `send_task` alone. `ready` is asked once the Lease is taken and before anything is granted: whatever it raises ends the
     call there. `behind` is asked once, at the moment the container starts, for what follows the password on its stdin.
     `on_standing()` tells it that this call did not revoke, because its Lease was not confirmed: the rc is 7 then, as it is
     for a Lease that was not free at the start and for one whose release failed. One that could not be asked for is a 2.
+    `on_login()` tells it that the account's login at Keycloak was not ended, which is a 5 only when nothing else failed.
     The rc 3 comes before every other: the membership is not confirmed gone. That is also so when the end of the grant is not
-    known, whatever the revoke after it finds: the membership may still come."""
+    known, whatever the revoke after it finds: the membership may still come.
+    The rc is 120 when the operation did what it was asked for, the membership is gone, and stdout did not take its output: that
+    can be the only copy, as with enrollment-token. 120 is what Python itself ends with when its last flush fails."""
     ros, o = ops()
     holder = "call-" + secrets.token_hex(6)
     container = "relay-admin-" + holder
-    state = {"cleanup": False, "deferred": 0}
+    state = {"cleanup": False, "deferred": 0, "standing": False, "lost": False}
 
     def on_signal(*_):  # the same lifecycle as `session`: interrupt the work, never the cleanup
         if state["cleanup"]:
             state["deferred"] += 1
             return
         raise _Interrupted()
+
+    def handed_on(out: bytes | None, err: bytes | None) -> bool:
+        """What the container said, to where it belongs. False: stdout did not take its output."""
+        sys.stderr.write((err or b"").decode("utf-8", "replace"))
+        if sink is not None:
+            sink.write(out or b"")
+        elif out:
+            try:
+                saved_streams[0].buffer.write(out)
+                saved_streams[0].buffer.flush()
+            except (AttributeError, OSError, ValueError):  # the first one: there is no stdout
+                print("relay-operator: THE OUTPUT OF THIS CALL IS LOST: stdout did not take it. What the call did stays done", file=sys.stderr)
+                return False
+        return True
 
     prev = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
     for s in prev:
@@ -348,15 +366,11 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
                                     "--username", username, *op_args],
                                    input=(pw + "\n").encode() + (behind() if behind else b""), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    timeout=CALL_DOCKER_TIMEOUT_S)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as e:  # a receipt or a token can be in it already. Python has it as bytes, or None
+                handed_on(e.stdout, e.stderr)
                 raise SystemExit(f"the admin call exceeded {CALL_DOCKER_TIMEOUT_S}s")
             pw = None
-            sys.stderr.write(p.stderr.decode("utf-8", "replace"))
-            if sink is not None:
-                sink.write(p.stdout)
-            else:
-                sys.stdout.buffer.write(p.stdout)
-                sys.stdout.flush()
+            state["lost"] = not handed_on(p.stdout, p.stderr) and p.returncode in (0, 4)  # with these two it did what it was asked for
             rc = p.returncode
         except BaseException as e:  # noqa: BLE001 - grant/count/docker/signal: report it; cleanup's verdict decides
             state["cleanup"] = True  # first of all: a signal cuts short neither these words nor the cleanup
@@ -378,7 +392,10 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
                 owned = ros.lease_secure(o, holder, CLEANUP_SECURE_S)
                 if owned is True:
                     try:
-                        rc = cleanup(subject, uid, rc)
+                        left = cleanup(subject, uid, 0)  # its own code, which another one could hide
+                        rc = 3 if left == 3 else rc or left
+                        if left == 5 and on_login is not None:
+                            on_login()
                     except BaseException as e:  # noqa: BLE001 - cleanup() never raises by contract; be sure
                         print(f"relay-operator: cleanup raised {type(e).__name__}; REVOKE NOT CONFIRMED",
                               file=sys.stderr)
@@ -388,6 +405,7 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
                           if owned is False else "unknown") + "); not revoking: run `relay-operator.py revoke` "
                           "once the Lease is free (the reaper also clears it)", file=sys.stderr)
                     rc = rc if rc == 3 else 7
+                    state["standing"] = True
                     if on_standing is not None:
                         on_standing()
             # 3. the Lease
@@ -403,7 +421,9 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
     finally:
         try:
             state["cleanup"] = True  # until the handlers are back a signal is counted, and hides no rc
-            streams = [x for x in saved_streams if x is not None and rc != 0]  # after a 0 an output that was lost is still an error
+            if state["lost"] and rc != 3 and not state["standing"]:  # a membership that may stand comes before it
+                rc = 120
+            streams = [x for x in saved_streams if x is not None and rc != 0]  # after a 0 nothing of the call was lost
             for stream in streams:
                 _let_go(stream)
             if state["deferred"]:
@@ -788,15 +808,18 @@ def _utc(seconds: float | None = None) -> str:
 
 
 def _told(raw: bytes) -> dict:
-    """What relay-admin-call.py said of the task. Anything else than one of its answers says nothing."""
+    """What relay-admin-call.py said of the task. Anything else than one of its answers says nothing, but that its text is not
+    confirmed closed counts with every outcome."""
     try:
         told = json.loads(raw)
     except ValueError:
         return {}
     ids = ("busId", "threadId", "messageId")
-    if not isinstance(told, dict) or told.get("outcome") not in ("sent", "not sent") or (
-            told["outcome"] == "sent" and not all(re.fullmatch(UUID, str(told.get(k))) for k in ids)):
+    if not isinstance(told, dict):
         return {}
+    if told.get("outcome") not in ("sent", "not sent") or (
+            told["outcome"] == "sent" and not all(re.fullmatch(UUID, str(told.get(k))) for k in ids)):
+        return {"notClosed": True} if told.get("notClosed") is True else {}
     return told
 
 
@@ -837,15 +860,27 @@ def _locked(fd: int) -> bool:
     return True
 
 
+def _one_name(path: str) -> None:
+    """The lock follows a symbolic link, and not a second name of the same file (a hard link): each would have a lock of its own.
+    Windows counts the names of a file as well. ValueError when there are more than one."""
+    with contextlib.suppress(FileNotFoundError):  # a new record, which gets its one name when its first line is written
+        names = os.stat(path).st_nlink
+        if names > 1:
+            raise ValueError(f"{path} is a file with {names} names (hard links), and a lock for each of them would not keep two calls apart: "
+                             "leave it one name")
+
+
 def send_task(a) -> int:
     """One task from a file to the only agent of the VM site that the owner approved. One call at a time for each record: before its
     first look at the record and until its last words it holds the lock of RECORD.lock, an empty file that stays. Exit codes:
-    0 sent, now or by an earlier try; 2 refused, nothing was sent by this try, and the record has no other one without a known
-    end, or it was not read, which the words say then; 6 it is not known whether the task was sent, or it was sent and that line
+    0 sent, now or by an earlier try; 2 refused, nothing was sent by this try, and no earlier one is without a known end, or the
+    record was not read, which the words say then; 6 it is not known whether the task was sent, or it was sent and that line
     is not confirmed in the record; 8 the message text was not confirmed closed; 3, before every other, the membership is not
-    confirmed gone. Any other is that of `call`: with 7 the Lease was not free at the start and this try sent nothing, or
-    only its release failed. 7 also means that another call has the record, and then there is no line on stdout. With 3, 7 and 8
-    that line has the outcome."""
+    confirmed gone; 4 sent, and what came after the receipt is not confirmed: the end of the tool's session at Relay, which the
+    revoke ends as well. Any other is that of `call`: 5 sent, and the login at Keycloak was not ended; with 7 the Lease was not
+    free at the start and this try sent nothing, or only its release failed. 7 also means that another call has the record, and
+    then there is no line on stdout. With 3, 7 and 8 that line has the outcome. With every code it has `keycloakLogin` when that
+    login was not ended."""
     fd, before = None, {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
     try:
         if os.path.exists(a.record) and os.path.exists(a.brief_file) and os.path.samefile(a.record, a.brief_file):
@@ -855,6 +890,7 @@ def send_task(a) -> int:
             _last(None, "another send-task uses this record: nothing is granted and nothing is sent by this one. Once that one has ended: "
                   f"the same command again, with the SAME --operation-id {a.operation_id}")
             return 7
+        _one_name(a.record)
         tries = _tries(a.record, a.operation_id)
     except (OSError, ValueError) as e:
         _last(None, f"refused, this try sent nothing: {e}",
@@ -876,7 +912,9 @@ def _send_task(a, tries: list[dict]) -> int:
     """As one `call`. The record gets a line `begun` before anything is granted, `asked` before the container starts, and the
     outcome: ids, sums and times, no text. stdout has the last line that is known. From `call` on a signal waits until that is out."""
     went = [row for row in tries if row.get("what") != "begun"]  # `begun` asked Relay for nothing
-    open_try = went[-1] if went and went[-1].get("what") not in ("sent", "not sent") else None  # a try without a known end
+    open_try = None  # a try without a known end
+    if went and went[-1].get("what") not in ("sent", "not sent"):
+        open_try = {k: v for k, v in went[-1].items() if k != "keycloakLogin"}  # which is of that try alone
     begun = asked = False
     this = secrets.token_hex(4)  # in each line of this try
 
@@ -926,27 +964,36 @@ def _send_task(a, tries: list[dict]) -> int:
 
     def behind() -> bytes:  # the container starts next
         nonlocal asked, deadline
-        # What an open try told Relay, if there is one: Relay compares it.
+        # What an open try told Relay, if there is one: Relay compares it. When it has passed and Relay has no message of that try,
+        # relay-admin-call.py says so, which ends it. The next one sets a new deadline.
         deadline = (open_try or {}).get("deadline") or int(time.time() * 1000) + a.minutes * 60_000
         _noted(a.record, line("asked"))
         asked = True
         return json.dumps({**task, "deadline": deadline, **texts, "site": site, "again": open_try is not None}).encode("ascii") + b"\n"
 
-    deadline, buf, standing, held = None, io.BytesIO(), [], []
+    deadline, buf, standing, login, held = None, io.BytesIO(), [], [], []
     for s in (signal.SIGTERM, signal.SIGINT):  # `call` has its own, and gives these back: none comes between it and the last words
         signal.signal(s, lambda *_: held.append(True))
-    rc = call(["send-task"], sink=buf, pending=lambda: bool(held), ready=ready, behind=behind, on_standing=lambda: standing.append(True))
+    rc = call(["send-task"], sink=buf, pending=lambda: bool(held), ready=ready, behind=behind, on_standing=lambda: standing.append(True),
+              on_login=lambda: login.append(True))
     if standing:
         rc = 3  # not the 7 of `call`, which also stands for a try without any membership
     told = _told(buf.getvalue()) if asked else {"outcome": "not sent"}
     what = this_try = told.pop("outcome", "unknown")
-    unused = told.pop("unused", False)
+    unused, not_closed = told.pop("unused", False), told.pop("notClosed", False)
     if what == "not sent" and open_try is not None and unused is not True:
         what = "unknown"  # this try sent nothing, which says nothing of the earlier one
     if what == "unknown":
         told["thisTry"] = this_try
-    if what != "sent" and rc not in (3, 7, 8):
-        rc = 2 if what == "not sent" else 6
+    if login:
+        told["keycloakLogin"] = "not ended"  # the 2, the 4 and the 6 below hide the 5 that says so
+    if rc not in (3, 7, 8):
+        if not_closed:
+            rc = 8  # the container told it, and did not get as far as its own 8
+        elif what != "sent":
+            rc = 2 if what == "not sent" else 6
+        elif rc not in (0, 5):
+            rc = 4  # the receipt is out before the logout, so whatever ended the container after it left only that open
     done, said = line(what, **told, exit=rc), []
     try:
         if begun:

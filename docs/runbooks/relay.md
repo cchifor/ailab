@@ -1117,6 +1117,8 @@ account with **no Relay membership at rest**:
    logout). A Relay logout that did not close the session exits 4. When the end of the grant is not known, the code is 3
    too, whatever is read back: the membership may still come. A signal waits until all of this is done, and hides no 3.
    When the Lease cannot be asked for at all, for example without `kubectl`, the code is 2, and nothing was granted.
+   120 means that the operation is done and its output did not arrive: after `enrollment-token` ask for a new token,
+   because that one is lost. A call that runs out of time still hands on what its container had printed.
 
 **It must never approve grants, creation policies or delegations.** Relay re-checks the approver's CURRENT
 admin membership at every use of a worker grant, creation policy, management authority, delegation or
@@ -1259,6 +1261,10 @@ name are the two on the command line. A first try also needs Relay's word that a
 is opened and nothing is sent. Then it is one `call`, with its grant and its revoke: the tool opens the text of that agent's
 bus, because Relay lets nobody write on a bus without it, sends the task once, and closes the text as `read-report` does.
 
+After a try without a known end, the same command asks Relay first whether it has the task already, with a request that cannot
+become a message. If Relay has it, the command gets the first receipt, also when the agent is busy. If Relay has not, the command
+needs what a first try needs: an agent that starts a turn now, and a deadline that has not passed.
+
 A follow-up is a task of its own, with a new file and a new operation id, and `--answer-to <uuid>`: the `messageId` of the
 agent's answer that `read-report` printed. The agent can still be busy for some seconds after its answer. Then the tool refuses
 with `it would start no turn now: HTTP 200, session-busy`, and nothing is sent: run the same command again a little later.
@@ -1270,19 +1276,24 @@ cannot be written, nothing is granted. The outcome is printed too; its `busId` a
 same operation id with another file, agent, scope, time or answer is refused.
 
 One `send-task` at a time uses a record. It holds a lock on `<record>.lock`, an empty file beside it that stays there. The system
-frees the lock when the command ends, also when it is killed.
+frees the lock when the command ends, also when it is killed. A record with a second name (a hard link) is refused, because each
+name would have a lock of its own.
 
 | Exit code | What it means | What to do |
 | --- | --- | --- |
 | 0 | Sent. When the record has it as sent already, nothing is sent and this is the first receipt | Wait for the answer |
-| 2 | Refused. This try sent nothing, and the record has no earlier one without a known end. Also when the Lease could not be asked for, for example because there is no `kubectl` | Do what the line says. The same command can run again with the same operation id; another file, scope or time needs a new one. When the tool says that the record was not read, the code says nothing of an earlier try: put right what it names, and do not take a new operation id |
-| 6 with `unknown` | It is not known whether the task was sent, by this try or by an earlier one. `thisTry` in the line says what this one did | When the tool says that something is wrong on this side, put that right first. Then run the same command again, unchanged and **with the same operation id**. Relay gives the first receipt, or takes the task for the first time |
+| 2 | Refused. This try sent nothing, and no earlier one is without a known end: the record has none, or Relay said that it has no message of it. Also when the Lease could not be asked for, for example because there is no `kubectl` | Do what the line says. The same command can run again with the same operation id, and sets a new deadline, also when the line says that the one of the first try has passed; another file, scope or time needs a new operation id. When the tool says that the record was not read, the code says nothing of an earlier try: put right what it names, and do not take a new operation id |
+| 6 with `unknown` | It is not known whether the task was sent, by this try or by an earlier one. `thisTry` in the line says what this one did | When the tool says that something is wrong on this side, put that right first. Then run the same command again, unchanged and **with the same operation id**. It gets the first receipt, or sends the task for the first time, or ends with 2 because Relay has no such message and the task cannot start now |
 | 6 with `sent` | The task was sent, and the printed line is its receipt. Only its line in the record could not be confirmed on the disk, and it may be missing there | See that the record can be written. Then run the same command again, with the same operation id: nothing is sent twice, and the record has the receipt for certain |
 | 8 | The message text was not confirmed closed. The printed line has the outcome of the task | Nothing for the text: the revoke took the access away, and the opening ends after its ten minutes. Then the task (below) |
 | 3 | The membership is not confirmed gone. Either the revoke failed, or the end of the grant is not known, so that the membership may still come: both are a 3 for every `call`. Or the tool did not revoke because it could not confirm its Lease: that is a 3 for `send-task` alone, and a 7 for any other `call`. A 3 comes before every other code. The printed line has the outcome of the task | Do what the tool says: `python scripts/relay-operator.py revoke`, as soon as the Lease is free (below). `status` must say `0 memberships, 0 sessions` afterwards. Then the task (below) |
 | 7 | Another `send-task` uses this record, which the tool says: no line is printed then. Or the Lease was not free at the start, or `kubectl` failed on it. In these cases this try granted and sent nothing. Or only the release of the Lease failed, and the membership is gone. The printed line has the outcome of the task | `sent`: wait for the answer. Otherwise run the same command again later, with the same operation id |
-| 4 | Sent. Relay did not confirm that the tool's own login is closed | Nothing: the revoke that came after it took the login and the membership away, and that is confirmed. Wait for the answer |
+| 4 | Sent. Relay did not confirm that the tool's own login is closed, or the container ended before it could ask, for example because its time was up | Nothing: the revoke that came after it took the login and the membership away, and that is confirmed. Wait for the answer |
 | 5 | Sent, and the membership is gone. Only the account's login at Keycloak could not be ended | Wait for the answer. That login has no rights in Relay without a membership, and it ends by itself when it is idle for long enough. To end it now: `python scripts/relay-operator.py revoke`, as soon as the Lease is free (below) |
+
+A code of this table can stand before a 4 or a 5. The 4 needs nothing then either. What the 5 says stands in the printed line and
+in the record, whatever the code is: `"keycloakLogin": "not ended"`. Do then what the row of the code says, and for the login what
+the row of the 5 says. After a 3 the `revoke` by hand does both.
 
 An exit code that is not in this table says nothing of the task, and nothing of the membership. First
 `python scripts/relay-operator.py status`: it must say `0 memberships, 0 sessions`, otherwise do what stands at 3. Then look at the

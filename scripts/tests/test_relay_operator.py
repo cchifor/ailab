@@ -1273,10 +1273,18 @@ class SendTask(ThroughCall):
         """`call enrollment-token` prints the only copy of a token. With no stdout to print it on, that is no 0."""
         self.docker.side_effect = None
         self.docker.return_value = subprocess.CompletedProcess([], 0, stdout=b"{}", stderr=b"")
+        closed = io.TextIOWrapper(io.BytesIO())
+        closed.close()
         with mock.patch.object(sys, "argv", ["relay-operator.py", "call", "enrollment-token", "x"]):
-            with mock.patch.object(sys, "stdout", None):
-                self.assertEqual(ro.main(), 1)
+            for name, gone in (("none", None), ("closed", closed)):
+                with self.subTest(name), mock.patch.object(sys, "stdout", gone), mock.patch.object(sys, "stderr", io.StringIO()) as err:
+                    self.assertEqual(ro.main(), 120)
+                    self.assertIn("relay-operator: THE OUTPUT OF THIS CALL IS LOST: stdout did not take it. What the call did stays done\n", err.getvalue())
             self.assertEqual(ro.main(), 0)
+            # A command that printed nothing has lost nothing.
+            self.docker.return_value = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+            with mock.patch.object(sys, "stdout", None):
+                self.assertEqual(ro.main(), 0)
 
     def test_the_exit_code_tells_what_is_not_closed_and_the_line_the_outcome(self):
         unknown, refused = {"outcome": "unknown"}, {"outcome": "not sent"}
@@ -1291,6 +1299,72 @@ class SendTask(ThroughCall):
         self.revoke.side_effect = None
         self.says(4, self.sent)
         self.assertEqual(self.send(operation_id=self.ANSWER)[0], 4)
+
+    def test_a_login_that_was_not_ended_stands_in_the_line_whatever_the_code_is(self):
+        """5 is the code for it only when nothing else failed."""
+        cases = ((0, self.sent, 5), (4, self.sent, 4), (8, self.sent, 8), (2, {"outcome": "not sent"}, 2), (6, {"outcome": "unknown"}, 6), (0, b"", 6))
+        for ends, more in ((SystemExit("kcadm failed"), {"keycloakLogin": "not ended"}), (None, {})):
+            ro.end_sso.side_effect = ends
+            for inside, told, rc in cases:
+                rc = 0 if rc == 5 and not more else rc
+                with self.subTest(more=more, inside=inside, rc=rc):
+                    self.record.unlink(missing_ok=True)
+                    self.says(inside, told)
+                    got, line, err = self.send()
+                    self.assertEqual((got, line["exit"], self.lines()[-1]), (rc, rc, line), err)
+                    self.assertEqual({k: v for k, v in line.items() if k == "keycloakLogin"}, more)
+                    self.assertEqual("Keycloak logout failed" in err, bool(more))
+        # It is of the try that left it. The next one says what it did itself, here and in the record.
+        ro.end_sso.side_effect = SystemExit("kcadm failed")
+        self.record.unlink()
+        self.says(6, {"outcome": "unknown"})
+        first = self.send()[1]
+        self.assertEqual(first["keycloakLogin"], "not ended")
+        approvals, self.approvals = self.approvals, []
+        rc, line, err = self.send()
+        self.assertEqual((rc, line["what"], line["thisTry"], "keycloakLogin" in line), (6, "unknown", "not sent", False), err)
+        self.approvals, ro.end_sso.side_effect = approvals, None
+        self.assertNotIn("keycloakLogin", self.send()[1])
+        # A membership that stands comes before it, and its `revoke` by hand ends the login too.
+        ro.end_sso.side_effect = SystemExit("kcadm failed")
+        self.revoke.side_effect = [ro.REVOKED, "1 memberships, 0 sessions"]
+        self.assertEqual(self.send()[0], 3)
+
+    def test_what_the_container_said_before_its_time_was_up_is_not_thrown_away(self):
+        def ran_out(told, rc=None):
+            out = told if told is None or isinstance(told, bytes) else self.json.dumps(told).encode() + b"\n"
+            self.says(rc, subprocess.TimeoutExpired("docker", 300, output=out, stderr=b"its words\n"))
+        open_text, unknown, refused = {"notClosed": True}, {"outcome": "unknown"}, {"outcome": "not sent"}
+        for name, told, what, rc in (("a receipt", self.sent, "sent", 4), ("a refusal", refused, "not sent", 2), ("no answer", unknown, "unknown", 6),
+                                     ("nothing", None, "unknown", 6), ("half a line", b'{"outcome": "se', "unknown", 6),
+                                     ("a receipt, and the text is open", {**self.sent, **open_text}, "sent", 8),
+                                     ("a refusal, and the text is open", {**refused, **open_text}, "not sent", 8),
+                                     ("no answer, and the text is open", {**unknown, **open_text}, "unknown", 8)):
+            with self.subTest(name):
+                self.record.unlink(missing_ok=True)
+                ran_out(told)
+                got, line, err = self.send()
+                self.assertEqual((got, line["what"], line["exit"], self.lines()[-1]), (rc, what, rc, line), err)
+                self.assertNotIn("notClosed", line)
+                self.assertIn("its words\nrelay-operator: SystemExit: the admin call exceeded 300s\n", err)
+                self.assertIn("relay-operator: revoked (0 memberships, 0 sessions)\n", err)
+                if what == "sent":  # so a repeat asks nobody
+                    self.assertEqual({k: line[k] for k in ("busId", "threadId", "messageId")}, {k: self.sent[k] for k in ("busId", "threadId", "messageId")})
+                    calls = self.docker.call_count
+                    self.assertEqual((self.send()[:2], self.docker.call_count), ((0, line), calls))
+        # For every other command too: a token is out before the logout, and there is no other copy.
+        self.docker.side_effect = subprocess.TimeoutExpired("docker", 300, output=b"the-token", stderr=None)
+        self.out.buffer.seek(0)
+        self.out.buffer.truncate()
+        self.assertEqual((ro.call(["enrollment-token", "x"]), self.out.buffer.getvalue()), (1, b"the-token"))
+
+    def test_a_receipt_stands_whatever_ends_the_container_after_it(self):
+        for inside in (1, 2, 125, 137):
+            with self.subTest(inside):
+                self.record.unlink(missing_ok=True)
+                self.says(inside, self.sent)
+                rc, line, err = self.send()
+                self.assertEqual((rc, line["what"], line["exit"]), (4, "sent", 4), err)
 
     def test_a_membership_that_was_left_standing_is_a_3_whatever_became_of_the_task(self):
         ros = ro._session_module()
@@ -1437,6 +1511,22 @@ class SendTask(ThroughCall):
         # A lock that cannot be had for another reason is no other call, and nothing was read.
         with mock.patch.object(ro, "_locked", side_effect=OSError(37, "No locks available")):
             self.refused("No locks available\nrelay-operator: send-task: the record was not read, so this says nothing of an earlier try")
+
+    def test_a_record_with_a_second_name_is_refused(self):
+        """A hard link is another name of the same file, and would have a lock of its own."""
+        self.says(6, {"outcome": "unknown"})
+        self.send()
+        before, calls, other = self.record.read_bytes(), self.docker.call_count, self.dir / "other.jsonl"
+        os.link(self.record, other)
+        for name in (self.record, other):
+            with self.subTest(name.name):
+                self.refused(f"{name} is a file with 2 names (hard links), and a lock for each of them would not keep two calls apart: leave it one name\n"
+                             "relay-operator: send-task: the record was not read, so this says nothing of an earlier try: put that right, and keep the operation id\n",
+                             record=name)
+        self.assertEqual((self.record.read_bytes(), self.docker.call_count), (before, calls))
+        other.unlink()
+        self.says(0, {**self.sent, "replayed": True})
+        self.assertEqual(self.send()[0], 0)
 
     def test_what_the_lock_is_on_each_system(self):
         """Windows has a library of its own for it. Here stands what it is asked, and that its word for a taken lock is understood."""
@@ -1622,27 +1712,39 @@ class SendTask(ThroughCall):
                 ro.main()
         self.assertEqual((self.docker.call_count, self.revoke.call_count), (0, 0))
 
-    def test_the_two_programs_fit(self):
-        """The real relay-admin-call.py in the container's place, with a hub that has the one agent."""
+    def both_programs(self):
+        """The real relay-admin-call.py in the container's place, with a hub that has the one agent and keeps one message for each
+        operation id, in the order of Relay's own look (server/conversations/person.ts). -> that hub"""
         spec = importlib.util.spec_from_file_location("relay_admin_call_inside", _MOD_PATH.parent / "relay-admin-call.py")
         inside = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(inside)
-        to, posted = self.BUS.replace("d", "9"), []
+        to, now = self.BUS.replace("d", "9"), self.time
 
         class Hub:
-            def api(_, method, path, payload=None, headers=None):
+            busy, posted = False, []  # the messages that it has
+
+            def api(hub, method, path, payload=None, headers=None):
                 if path == "/api/fleets":
                     return 200, [{"installationId": self.SITE, "installation": "site-one", "vmSite": True, "state": "active", "agents": [
                         {"id": self.AGENT, "name": "runner one", "state": "ready", "principalId": to, "busId": self.BUS}]}]
                 if "preflight" in path:
-                    return 200, {"recipients": [{"id": to, "wake": True, "reason": None}], "blocked": None}
+                    return 200, {"recipients": [{"id": to, "wake": not hub.busy, "reason": "session-busy" if hub.busy else None}], "blocked": None}
                 if path.endswith("/messages"):
-                    posted.append(payload)
-                    return 200, {"id": self.MESSAGE, "threadId": self.THREAD, "createdAt": "2027-01-15T08:00:01.000Z", "replayed": False}
+                    (kept,) = [one for one in hub.posted if one["operationId"] == payload["operationId"]] or [None]
+                    if kept not in (None, payload):
+                        return 409, {"code": "operation_reused"}
+                    if kept is None and payload.get("replyTo") not in (None, self.ANSWER):
+                        return 404, {"code": "reply_unavailable"}
+                    if kept is None and payload["task"]["deadline"] <= now() * 1000:
+                        return 409, {"code": "invalid_request"}
+                    if kept is None:
+                        hub.posted.append(payload)
+                    return 200, {"id": self.MESSAGE, "threadId": self.THREAD, "createdAt": "2027-01-15T08:00:01.000Z", "replayed": kept is not None}
                 return 200, {"text": method == "POST" and path.endswith("/disclosure")}
+        hub = Hub()
         mock.patch.object(inside, "login").start()
         mock.patch.object(inside, "logout", return_value=("ok", True)).start()
-        mock.patch.object(inside, "Client", return_value=Hub()).start()
+        mock.patch.object(inside, "Client", return_value=hub).start()
 
         def container(argv, **k):
             out = io.StringIO()
@@ -1651,11 +1753,63 @@ class SendTask(ThroughCall):
                 rc = inside.main()
             return subprocess.CompletedProcess([], rc, stdout=out.getvalue().encode(), stderr=b"")
         self.docker.side_effect = container
+        return hub
+
+    def test_the_two_programs_fit(self):
+        hub = self.both_programs()
         rc, line, err = self.send(answer_to=self.ANSWER)
         self.assertEqual((rc, line["what"], line["busId"], line["threadId"], line["messageId"]), (0, "sent", self.BUS, self.THREAD, self.MESSAGE), err)
-        self.assertEqual((posted[0]["to"], posted[0]["replyTo"], posted[0]["task"]["brief"]), ([to], self.ANSWER, self.TEXT))
+        (posted,) = hub.posted
+        self.assertEqual((posted["to"], posted["replyTo"], posted["task"]["brief"]), ([self.BUS.replace("d", "9")], self.ANSWER, self.TEXT))
         self.assertEqual(self.send(operation_id=self.THREAD, agent=self.BUS)[0], 2)  # not the site's agent
-        self.assertEqual(len(posted), 1)
+        self.assertEqual(len(hub.posted), 1)
+
+    def test_a_repeat_is_as_careful_as_a_first_try_when_no_earlier_one_reached_relay(self):
+        """The record says `asked` before the container starts, and that it did not start at all is not known from it."""
+        hub = self.both_programs()
+        container = self.docker.side_effect
+
+        def lost():
+            self.record.unlink(missing_ok=True)
+            hub.posted.clear()
+            self.docker.side_effect = lambda *_, **__: subprocess.CompletedProcess([], 125, stdout=b"", stderr=b"docker: no such image\n")
+            rc, line, err = self.send()
+            self.assertEqual((rc, line["what"], self.whats(), hub.posted), (6, "unknown", ["begun", "asked", "unknown"], []), err)
+            self.docker.side_effect = container
+            return line["deadline"]
+        for name, busy, later, said in (
+                ("the agent is busy", True, 0, "it would start no turn now: HTTP 200, session-busy"),
+                ("the first deadline is over", False, 31 * 60, "the deadline of the first try has passed. The same command again sets a new one"),
+                ("both", True, 31 * 60, "the deadline of the first try has passed. The same command again sets a new one")):
+            with self.subTest(name):
+                first = lost()
+                hub.busy = busy
+                self.time.return_value += later
+                rc, line, err = self.send()
+                self.assertEqual((rc, line["what"], line["exit"], hub.posted), (2, "not sent", 2, []), err)
+                self.assertIn(f"send-task: refused, nothing was sent, and Relay has no message of an earlier try: {said}\n", err)
+                self.assertNotIn("NOT KNOWN", err)
+                # So that is the end of the earlier one. The same command is a first try again, with a deadline of its own.
+                hub.busy = False
+                self.time.return_value += 60
+                rc, line, err = self.send()
+                self.assertEqual((rc, line["what"], line["replayed"], line["deadline"]), (0, "sent", False, first + (later + 60) * 1000), err)
+                self.assertEqual((self.whats(), len(hub.posted)), (["begun", "asked", "unknown", "begun", "asked", "not sent", "begun", "asked", "sent"], 1))
+
+        # The first try did reach Relay, and only its answer was lost. The agent is at it now, and its deadline is long over.
+        self.record.unlink()
+        hub.posted.clear()
+
+        def answer_lost(argv, **k):
+            container(argv, **k)
+            return subprocess.CompletedProcess([], 137, stdout=b"", stderr=b"")
+        self.docker.side_effect = answer_lost
+        rc, line, err = self.send()
+        self.assertEqual((rc, line["what"], len(hub.posted)), (6, "unknown", 1), err)
+        self.docker.side_effect, hub.busy = container, True
+        self.time.return_value += 10 ** 6
+        rc, line, err = self.send()
+        self.assertEqual((rc, line["what"], line["replayed"], len(hub.posted)), (0, "sent", True, 1), err)
 
     def test_a_signal_that_was_deferred_hides_no_exit_code(self):
         import signal
@@ -1688,7 +1842,7 @@ def leave(fds):  # what reads them is gone
         reader, writer = os.pipe()
         os.close(reader)
         os.dup2(writer, int(fd))
-def call(args, sink, pending, ready, behind, on_standing):
+def call(args, sink, pending, ready, behind, on_standing, on_login):
     ready()
     behind()
     if told == "hold":
@@ -1748,6 +1902,13 @@ sys.exit(ro.main())
                     self.assertIn("send-task: another send-task uses this record: nothing is granted and nothing is sent by this one. Once that one has "
                                   f"ended: the same command again, with the SAME --operation-id {SendTask.OPERATION}\n", err)
             self.assertEqual(self.run_it(self.dir / "other.jsonl", told)[0], 3)  # another record is free
+            # A hard link is no other record. Its lock would be free, so the command refuses it, and sees no answer to wait for.
+            second = self.dir / "second-name.jsonl"
+            os.link(record, second)
+            rc, out, err = self.run_it(second, told)
+            self.assertEqual((rc, out, record.read_bytes()), (2, "", before), err)
+            self.assertIn(f"send-task: refused, this try sent nothing: {second} is a file with 2 names (hard links), ", err)
+            second.unlink()
         finally:
             first.kill()
             first.communicate(timeout=60)
@@ -1807,34 +1968,47 @@ def release(*_):
     if at == "release":  # Ctrl+C ends what reads them as well
         leave()
         signal.raise_signal(signal.SIGINT)
-    return True
+    return at != "container, and the Lease is not given back"
 def docker(*_, **__):
-    if at == "container":
+    if at.startswith("container"):
         leave()
     return subprocess.CompletedProcess([], int(inside), stdout=b"an answer\\n", stderr=b"its words\\n")
-ro.ops = lambda: (types.SimpleNamespace(LeaseLost=RuntimeError, lease_acquire=acquire, lease_secure=lambda *_: True, lease_release=release), None)
+def end_sso(*_):
+    if revoked == "but not the login":
+        raise SystemExit("kcadm failed")
+ro.ops = lambda: (types.SimpleNamespace(LeaseLost=RuntimeError, lease_acquire=acquire, lease_secure=lambda *_: at != "container, and the Lease is lost",
+                                        lease_release=release), None)
 ro.creds = lambda: {"subject": "s", "username": "u", "password": "p", "keycloak_user_id": "k"}
-ro.grant = ro.end_sso = lambda *_: None
+ro.grant, ro.end_sso = lambda *_: None, end_sso
 ro.counts = lambda *_: "1 memberships, 0 sessions"
 ro.run = lambda *_, **__: b""
-answers = [ro.REVOKED, ro.REVOKED if revoked == "yes" else "1 memberships, 0 sessions"]
+answers = [ro.REVOKED, "1 memberships, 0 sessions" if revoked == "no" else ro.REVOKED]
 ro.revoke = lambda *_: answers.pop(0)
 subprocess.run = docker
 sys.argv = ["relay-operator.py", "call", "me"]
 sys.exit(ro.main())
 """
 
-    def test_a_code_that_is_no_0_is_not_lost_at_the_end(self):
-        for name, at, inside, revoked, rc in (
-                ("not confirmed gone", "container", 0, "no", 3), ("a refusal", "container", 2, "yes", 2), ("no Lease", "acquire", 0, "yes", 2),
-                ("not confirmed gone, and a signal", "release", 0, "no", 3),  # the words about the signal find nobody
-                ("an output that is lost", "container", 0, "yes", 120)):  # Python's own code: as it was
+    def test_an_output_that_is_lost_hides_no_failure_and_a_success_does_not_hide_it(self):
+        """RC is the code of the call, and LOST the one when nobody took its output. That can be the only copy of a token: where the
+        call did what it was asked for and no membership stands, it is an error of its own."""
+        for name, at, inside, revoked, rc, lost in (
+                ("not confirmed gone", "container", 0, "no", 3, 3), ("a refusal", "container", 2, "yes", 2, 2), ("no Lease", "acquire", 0, "yes", 2, 2),
+                ("not confirmed gone, and a signal", "release", 0, "no", 3, 3),  # the words about the signal find nobody
+                ("not revoked", "container, and the Lease is lost", 0, "yes", 7, 7),
+                ("not revoked, after a session that was not closed", "container, and the Lease is lost", 4, "yes", 7, 7),
+                ("done", "container", 0, "yes", 0, 120), ("the session is not closed", "container", 4, "yes", 4, 120),
+                ("the login is not ended", "container", 0, "but not the login", 5, 120),
+                ("the Lease is not given back", "container, and the Lease is not given back", 0, "yes", 7, 120)):
             for gone in ("", "1", "2", "12"):
                 with self.subTest(name, gone=gone):
                     done = subprocess.run([sys.executable, "-c", self.PROGRAM, str(_MOD_PATH), gone, at, str(inside), revoked], capture_output=True, text=True,
                                           stdin=subprocess.DEVNULL, env={k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}, timeout=60)
-                    self.assertEqual(done.returncode, 0 if rc == 120 and not gone else rc, done.stderr)
+                    # After a 0 Python's own flush finds the closed stderr, and ends with 120 too.
+                    self.assertEqual(done.returncode, lost if "1" in gone else 120 if rc == 0 and gone else rc, done.stderr)
                     self.assertNotIn("Traceback", done.stderr)
+                    self.assertEqual("THE OUTPUT OF THIS CALL IS LOST" in done.stderr, gone == "1" and at.startswith("container"))
+                    self.assertEqual(done.stdout, "" if at == "acquire" or "1" in gone and at != "release" else "an answer\n")
 
 
 if __name__ == "__main__":

@@ -36,6 +36,9 @@ OPs (the allowlist; nothing else is reachable):
                                         /api/conversations/buses/BUS/messages/preflight: a first try goes on only
                                         when the task starts a turn now. Then the opening as for read-report, ONE
                                         POST .../buses/BUS/messages, which is never repeated here, and the closing.
+                                        A repeat has one POST more before it, which cannot become a message and tells
+                                        whether Relay has the task of an earlier try (`_has_it`). When it has not, the
+                                        repeat needs a deadline to come and the preflight, like a first try.
                                         Stdout is one JSON object: `outcome` is sent, not sent or unknown, and with
                                         the first one the ids of Relay's receipt. Never a word of the task
     enrollment-token ID [--ttl S]       POST /api/infrastructure/installations/ID/enrollment-token
@@ -172,6 +175,7 @@ enrollment-token, whose stdout is the raw token only and whose redacted receipt 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import html
 import http.client
 import http.cookiejar
@@ -521,7 +525,7 @@ def site_agent(c: Client, asked: dict) -> dict:
     return agent
 
 
-def starts_a_turn(c: Client, agent: dict) -> None:
+def starts_a_turn(c: Client, agent: dict, so_far: str = "nothing was opened or sent") -> None:
     """Whether a task starts a turn now, by Relay's own word, which has no text in it. Else it would only lie there."""
     st, out = c.api("GET", f"/api/conversations/buses/{agent['busId']}/messages/preflight?to={agent['principalId']}")
     rows = out.get("recipients") if isinstance(out, dict) else None
@@ -529,7 +533,7 @@ def starts_a_turn(c: Client, agent: dict) -> None:
     if st != 200 or row.get("id") != agent["principalId"] or row.get("wake") is not True or out.get("blocked", "unknown") is not None:
         why = [str(v) for v in (row.get("reason"), out.get("blocked") if isinstance(out, dict) else None)
                if isinstance(v, str) and re.fullmatch("[a-z_-]{1,60}", v)]
-        raise Fail(f"send-task: refused, nothing was opened or sent: it would start no turn now: {', '.join([_coded(st, out), *why])}")
+        raise Fail(f"send-task: refused, {so_far}: it would start no turn now: {', '.join([_coded(st, out), *why])}")
 
 
 # Relay has looked for the operation id, and found no message of it, before it refuses with one of these
@@ -538,9 +542,26 @@ ID_IS_UNUSED = {"bus_off", "reply_unavailable", "member_paused", "member_removed
                 "invalid_request"}
 
 
+def _has_it(c: Client, agent: dict, asked: dict, view: dict) -> bool:
+    """Whether Relay has a message with this operation id, from an earlier try. It is asked with a POST that cannot become a
+    message: it names nobody, and answers a message that is not there, under a new random id. Relay looks for the operation id
+    before it looks for that message. Used: another content has it (operation_reused). Not used: reply_unavailable. Nothing is
+    written for either one. Any other answer says nothing of the earlier try."""
+    st, out = c.api("POST", f"/api/conversations/buses/{agent['busId']}/messages", {
+        "replyTo": str(uuid.uuid4()), "intent": "note", "operationId": asked["operationId"],
+        "body": "Has this operation id a message? This one answers nothing, so it is refused."}, view)
+    code = out.get("code") if isinstance(out, dict) else None
+    if st == 409 and code == "operation_reused":
+        return True
+    if st in (404, 409) and code in ID_IS_UNUSED:
+        return False
+    raise Fail(f"send-task: refused, nothing was sent: Relay did not say whether it has the task of an earlier try: {_coded(st, out)}")
+
+
 def _post_task(c: Client, agent: dict, asked: dict, view: dict, told: dict) -> None:
     """ONE POST, never repeated here. What Relay keeps of an operation id makes a second one harmless: the same content gets
     the first receipt, and another one a refusal (operation_reused)."""
+    unused = told.pop("unused", False)  # what Relay has said already of the earlier tries
     told["outcome"] = "unknown"  # from here on Relay may have it
     try:
         st, out = c.api("POST", f"/api/conversations/buses/{agent['busId']}/messages", {
@@ -551,7 +572,7 @@ def _post_task(c: Client, agent: dict, asked: dict, view: dict, told: dict) -> N
         raise NotConfirmed(f"send-task: the task got no answer: {_failure(e)}") from None
     if 400 <= st < 500:  # a refusal is rolled back, or came from in front of Relay
         code = out.get("code") if isinstance(out, dict) else None
-        told.update(outcome="not sent", unused=st in (404, 409) and code in ID_IS_UNUSED)
+        told.update(outcome="not sent", unused=unused or st in (404, 409) and code in ID_IS_UNUSED)
         raise Fail(f"send-task: refused: {_coded(st, out)}" + (
             ". Relay has a message with this operation id already, and its text, agent or deadline is another one"
             if code == "operation_reused" else ""))
@@ -563,17 +584,35 @@ def _post_task(c: Client, agent: dict, asked: dict, view: dict, told: dict) -> N
 
 def send_task(c: Client, asked: dict, told: dict) -> None:
     """One task to the one agent of the approved site. TOLD is what is known of it at every moment: the caller prints it,
-    whatever this ends with."""
+    whatever this ends with. A repeat (`again`) asks Relay first whether it has the task of an earlier try. If it has, the agent
+    may be busy with this very task, and the POST only gets the receipt. If it has not, this one is a first try after all."""
     agent = site_agent(c, asked)
-    if not asked["again"]:  # a repeat asks for a receipt first of all, and the agent may be busy with this very task
+    if not asked["again"]:
         starts_a_turn(c, agent)
     text = OpenText(c, "send-task", agent["busId"], asked["operationId"])  # no message has this id, which the check allows
     try:
         with text:
+            if asked["again"] and not _has_it(c, agent, asked, text.view):
+                told["unused"] = True
+                so_far = "nothing was sent, and Relay has no message of an earlier try"
+                if asked["deadline"] <= time.time() * 1000:
+                    raise Fail(f"send-task: refused, {so_far}: the deadline of the first try has passed. The same command again sets a new one")
+                starts_a_turn(c, agent, so_far)
             _post_task(c, agent, asked, text.view, told)
     finally:
         if text.still is not None:  # comes before every other outcome, and `told` has that one
+            told["notClosed"] = True  # the exit code can be lost on its way, such as when the container runs out of time
             raise StillOpen(f"send-task: the opening was not confirmed closed. This try of the task: {told['outcome']}")
+
+
+def _hand_out(told: dict) -> None:
+    """send-task's line on stdout. When nobody takes it, what comes next runs all the same, and the exit code stands:
+    relay-operator.py reads a line that is missing as an outcome that is not known."""
+    try:
+        print(json.dumps(told), flush=True)
+    except (OSError, ValueError):
+        with contextlib.suppress(OSError, ValueError):  # or Python's own flush at the end makes the exit code 120
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
 def key_view(k) -> dict:
@@ -1954,15 +1993,17 @@ def main() -> int:
         print(f"relay-admin-call: {a.op}: {_failure(e)}{lost}", file=sys.stderr)
         rc = 1
     finally:
-        if asked is not None:  # also after a login that failed, and before a logout that may take long
-            print(json.dumps(told), flush=True)
         try:
-            msg, closed = logout(c)
-        except Exception as e:  # noqa: BLE001 - no answer to the logout must not hide what the OP ended with
-            msg, closed = f"logout failed: {_failure(e)}", False
-        print(f"relay-admin-call: {msg}", file=sys.stderr)
-        if not closed:
-            rc = rc or 4  # the operator's DB revoke still deletes the session; the caller must know
+            if asked is not None:  # also after a login that failed, and before a logout that may take long
+                _hand_out(told)
+        finally:  # whatever became of that line, the session is closed
+            try:
+                msg, closed = logout(c)
+            except Exception as e:  # noqa: BLE001 - no answer to the logout must not hide what the OP ended with
+                msg, closed = f"logout failed: {_failure(e)}", False
+            print(f"relay-admin-call: {msg}", file=sys.stderr)
+            if not closed:
+                rc = rc or 4  # the operator's DB revoke still deletes the session; the caller must know
     return rc
 
 

@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import time
 import unittest
@@ -506,9 +507,10 @@ class FakeBus:
     """The hub's rules for message text on a bus (relay server/conversations/disclosure.ts, bus.ts, attachments.ts):
     metadata for everybody; text of the whole bus while this view's opening is there, and only the DELETE ends it. A
     record says whether there is an opening, also when no text is asked for; with text it has the start of the message
-    that is answered. `broken` maps a call (METHOD and the end of its path; "POST records, no text" is a call of its own)
-    to what it answers, or raises, instead; a raise comes after the call was carried out, as when only the answer is
-    lost. `older` is the cursor of a thread that has more messages than the newest ones of its first page."""
+    that is answered. `broken` maps a call (METHOD and the end of its path; "POST records, no text" is a call of its own, and
+    so is "POST messages, no task") to what it answers, or raises, instead; a raise comes after the call was carried out, as
+    when only the answer is lost. `older` is the cursor of a thread that has more messages than the newest ones of its first
+    page."""
 
     def __init__(self, *messages, attachment="report", broken=None, times=99, older=None):
         self.messages = messages or (self.message(TASK, replyTo=None, sender={"kind": "person"}), self.message(ANSWER))
@@ -526,6 +528,7 @@ class FakeBus:
         self.calls.append((method, path.removeprefix("/api/conversations/"), payload))
         self.views.append(view)
         end = f"{method} {path.rsplit('/', 1)[1]}" + (", no text" if payload and payload.get("text") is False else "")
+        end += ", no task" if end == "POST messages" and "task" not in payload else ""
         answer = self.answer(end, payload, view)
         if end in self.broken and self.times > 0 and not (end == "GET attachment" and view not in self.open):
             self.times -= 1
@@ -806,10 +809,10 @@ class ReadReport(unittest.TestCase):
             ("GET", "https://relay.example/x", None, {})])
 
 
-def run_main(argv, client, logout=None, behind="", login=None):
+def run_main(argv, client, logout=None, behind="", login=None, out=None):
     """main() with a stand-in for the client, no login, and a logout that works (or `logout`, such as the real one). `behind`
-    is what follows the password on stdin."""
-    out, err = io.StringIO(), io.StringIO()
+    is what follows the password on stdin, and `out` another stdout."""
+    out, err = out or io.StringIO(), io.StringIO()
     with mock.patch.object(sys, "argv", ["relay-admin-call.py", "--username", "u@x", *argv]), \
             mock.patch.object(sys, "stdin", io.StringIO("pw\n" + behind)), mock.patch.object(sys, "stdout", out), \
             mock.patch.object(sys, "stderr", err), mock.patch.object(rac, "Client", return_value=client), \
@@ -827,7 +830,8 @@ TASK_SENT = {"outcome": "sent", "busId": BUS, "threadId": THREAD, "messageId": T
 
 class TaskBus(FakeBus):
     """The hub that a task goes to: its fleets, its word whether a message starts a turn now (`preflight`), and one message for
-    each operation id, which needs this view's opening (server/conversations/person.ts). What it refuses it says in words."""
+    each operation id, which needs this view's opening. It looks in the order of server/conversations/person.ts: the operation
+    id, then the message that is answered, then the deadline (attachments.ts, `checkTask`). What it refuses it says in words."""
     WAKES = f"GET preflight?to={TASK_AGENT['principalId']}"
 
     def __init__(self, *fleets, wakes=None, **more):
@@ -845,19 +849,26 @@ class TaskBus(FakeBus):
             return 200, self.fleets
         if end.startswith("GET preflight"):
             return 200, {"busId": BUS, "kind": "direct", "wakes": 1, **self.wakes}
-        if end != "POST messages":
+        if not end.startswith("POST messages"):
             return super().answer(end, payload, view)
         if view not in self.open:
             return 403, {"code": "disclosure_required", "error": "SECRETIVE words"}
-        kept = self.posted.setdefault(payload["operationId"], payload)
+        kept = self.posted.get(payload["operationId"])
+        if kept is None:
+            if payload.get("replyTo") not in (None, *(m["id"] for m in self.messages)):
+                return 404, {"code": "reply_unavailable", "error": "SECRETIVE words"}
+            if "task" in payload and payload["task"]["deadline"] <= time.time() * 1000:
+                return 409, {"code": "invalid_request", "error": "SECRETIVE words"}
+            kept = self.posted[payload["operationId"]] = payload
         if kept != payload:
             return 409, {"code": "operation_reused", "error": "SECRETIVE words"}
         receipt = {"id": TASK, "threadId": THREAD, "channelId": BUS, "createdAt": TASK_SENT["sentAt"], "replayed": kept is not payload}
         return 200, receipt
 
     def done(self):
-        """The calls without their payloads."""
-        return [f"{method} {path.removeprefix(f'buses/{BUS}/')}" for method, path, _ in self.calls]
+        """The calls without their payloads. A POST without a task is a question."""
+        return [f"{method} {path.removeprefix(f'buses/{BUS}/')}" + (", a question" if path.endswith("/messages") and "task" not in payload else "")
+                for method, path, payload in self.calls]
 
 
 class SendTask(unittest.TestCase):
@@ -865,7 +876,15 @@ class SendTask(unittest.TestCase):
              "brief": "SECRETIVE brief \u00fc\n", "scope": "SECRETIVE scope", "message": "SECRETIVE message", "deadline": 1798884000000,
              "answerTo": None}
     CLOSING = ["DELETE disclosure", "POST messages/records"]
-    WHOLE = ["GET /api/fleets", f"GET messages/preflight?to={TASK_AGENT['principalId']}", "POST disclosure", "POST messages", *CLOSING]
+    PREFLIGHT, QUESTION = f"GET messages/preflight?to={TASK_AGENT['principalId']}", "POST messages, a question"
+    WHOLE = ["GET /api/fleets", PREFLIGHT, "POST disclosure", "POST messages", *CLOSING]
+    # A repeat, when Relay has the task of an earlier try, and when it has not.
+    KNOWN = ["GET /api/fleets", "POST disclosure", QUESTION, "POST messages", *CLOSING]
+    ANEW = ["GET /api/fleets", "POST disclosure", QUESTION, PREFLIGHT, "POST messages", *CLOSING]
+
+    def setUp(self):
+        self.now = mock.patch.object(rac.time, "time", return_value=self.ASKED["deadline"] / 1000 - 60).start()
+        self.addCleanup(mock.patch.stopall)
 
     def send(self, hub, logout=None, login=None, **over):
         """(exit code, what stdout has, stderr). Nothing of the task is in either, nor a word of a refusal."""
@@ -874,6 +893,14 @@ class SendTask(unittest.TestCase):
         self.assertEqual(out.count("\n"), 1)
         self.assertLessEqual(hub.done().count("POST messages"), 1)
         return rc, json.loads(out), err
+
+    def reached(self, wakes=None, **over):
+        """A hub that has the task since a first try, with no call yet of the next one."""
+        hub = TaskBus()
+        self.assertEqual(self.send(hub, **over)[0], 0)
+        hub.calls.clear()
+        hub.wakes.update(wakes or {})
+        return hub
 
     def test_one_task_goes_to_the_one_agent_and_the_text_is_closed_again(self):
         hub = TaskBus()
@@ -924,7 +951,9 @@ class SendTask(unittest.TestCase):
         # An agent of another site does not count.
         self.assertEqual(self.send(TaskBus(fleet(other, installationId=SECOND), fleet()))[0], 0)
 
-    def test_a_first_try_needs_an_agent_that_starts_a_turn_now_and_a_repeat_does_not_ask(self):
+    def test_a_task_that_relay_does_not_have_yet_needs_an_agent_that_starts_a_turn_now(self):
+        """On a repeat as well: an earlier try may never have reached Relay. The task of one that did is what the agent may be busy
+        with, and then the repeat gets its receipt."""
         row = {"id": TASK_AGENT["principalId"], "wake": True, "reason": None}
         for name, wakes, said in (
                 ("busy", {"recipients": [{**row, "wake": False, "reason": "session-busy"}]}, "HTTP 200, session-busy"),
@@ -937,13 +966,73 @@ class SendTask(unittest.TestCase):
                 rc, told, err = self.send(hub)
                 self.assertEqual((rc, told, hub.done()), (2, {"outcome": "not sent"}, self.WHOLE[:2]), err)
                 self.assertIn(f"nothing was opened or sent: it would start no turn now: {said}\n", err)
-                self.assertEqual(self.send(TaskBus(wakes=wakes), again=True)[:2], (0, TASK_SENT))
+                hub = TaskBus(wakes=wakes)
+                rc, told, err = self.send(hub, again=True)
+                self.assertEqual((rc, told, hub.posted, hub.open), (2, {"outcome": "not sent", "unused": True}, {}, set()), err)
+                self.assertEqual(hub.done(), [*self.ANEW[:4], *self.CLOSING])
+                self.assertIn(f"refused, nothing was sent, and Relay has no message of an earlier try: it would start no turn now: {said}\n", err)
+                hub = self.reached(wakes)
+                self.assertEqual((self.send(hub, again=True)[:2], hub.done()), ((0, {**TASK_SENT, "replayed": True}), self.KNOWN))
         for answer in ((409, {"code": "recipient_unavailable"}), (500, None), (200, {"recipients": [row]})):
             hub = TaskBus(broken={TaskBus.WAKES: answer})
             self.assertEqual((self.send(hub)[:2], hub.done()), ((2, {"outcome": "not sent"}), self.WHOLE[:2]))
         hub = TaskBus()
-        self.send(hub, again=True)
-        self.assertEqual(hub.done(), [self.WHOLE[0], *self.WHOLE[2:]])
+        self.assertEqual((self.send(hub, again=True)[:2], hub.done(), len(hub.posted)), ((0, TASK_SENT), self.ANEW, 1))
+
+    def test_the_question_whether_relay_has_the_task_cannot_become_a_message(self):
+        asked = []
+        for hub in (TaskBus(), self.reached()):
+            self.assertEqual(self.send(hub, again=True)[0], 0)
+            (at,) = [n for n, what in enumerate(hub.done()) if what == self.QUESTION]
+            asked.append(hub.calls[at][2])
+            self.assertEqual(len(set(hub.views[-len(hub.calls) + 1:]) - {None}), 1)  # under this opening, and no other one
+            self.assertEqual(list(hub.posted.values())[0]["body"], self.ASKED["message"])
+        # It names no recipient and no task, and answers a message that is not there: a new random id each time.
+        for one in asked:
+            self.assertEqual(set(one), {"replyTo", "intent", "operationId", "body"})
+            self.assertEqual((one["operationId"], one["intent"]), (TASK_OPERATION, "note"))
+            self.assertRegex(one["replyTo"], rac.UUID_RE)
+            self.assertNotIn("SECRETIVE", json.dumps(one))
+        self.assertEqual(len({one["replyTo"] for one in asked} - {TASK, ANSWER}), 2)
+
+    def test_only_relays_own_word_says_whether_it_has_the_task(self):
+        words = {"error": "SECRETIVE words"}
+        for code in sorted(rac.ID_IS_UNUSED):
+            with self.subTest(code):
+                hub = TaskBus(broken={"POST messages, no task": (404 if code == "reply_unavailable" else 409, {**words, "code": code})})
+                self.assertEqual((self.send(hub, again=True)[:2], hub.done()), ((0, TASK_SENT), self.ANEW))
+        for name, answer, rc in (("an error", (500, {**words, "code": "internal"}), 2), ("a gateway", (502, {"nonJson": "SECRETIVE"}), 2),
+                                 ("too often", (429, words), 2), ("no right", (403, {**words, "code": "forbidden"}), 2),
+                                 ("another 404", (404, {**words, "code": "not_found"}), 2), ("another 409", (409, {**words, "code": "project_managed"}), 2),
+                                 ("the word with another status", (400, {**words, "code": "invalid_request"}), 2),
+                                 ("a reuse with another status", (400, {**words, "code": "operation_reused"}), 2),
+                                 ("a receipt", (200, {"id": TASK, "threadId": THREAD}), 2), ("no answer", TimeoutError("timed out"), 1)):
+            with self.subTest(name):
+                hub = TaskBus(broken={"POST messages, no task": answer})
+                got, told, err = self.send(hub, again=True)
+                self.assertEqual((got, told, hub.posted, hub.open), (rc, {"outcome": "not sent"}, {}, set()), err)
+                self.assertEqual(hub.done(), [*self.ANEW[:3], *self.CLOSING])
+                self.assertEqual("Relay did not say whether it has the task of an earlier try: HTTP " in err, rc == 2)
+        # What it said stands, whatever refuses the task after it, and is not told of a task that was sent or may have been.
+        for answer, rc, told in (((403, {**words, "code": "forbidden"}), 2, {"outcome": "not sent", "unused": True}),
+                                 ((500, words), 6, {"outcome": "unknown"}), (TimeoutError("timed out"), 6, {"outcome": "unknown"})):
+            self.assertEqual(self.send(TaskBus(broken={"POST messages": answer}), again=True)[:2], (rc, told))
+
+    def test_a_first_deadline_that_has_passed_is_said_when_relay_has_no_message(self):
+        """Relay would refuse it for good: 409, invalid_request (attachments.ts, `checkTask`)."""
+        known = self.reached()
+        for late in (0, 60, 10 ** 6):
+            with self.subTest(late):
+                self.now.return_value = self.ASKED["deadline"] / 1000 + late
+                hub = TaskBus()
+                rc, told, err = self.send(hub, again=True)
+                self.assertEqual((rc, told, hub.posted, hub.done()), (2, {"outcome": "not sent", "unused": True}, {}, [*self.ANEW[:3], *self.CLOSING]), err)
+                self.assertIn("refused, nothing was sent, and Relay has no message of an earlier try: the deadline of the first try has passed. "
+                              "The same command again sets a new one\n", err)
+                known.calls.clear()
+                self.assertEqual((self.send(known, again=True)[:2], known.done()), ((0, {**TASK_SENT, "replayed": True}), self.KNOWN))
+        # Relay's own clock can be ahead. Its refusal says the same of the id.
+        self.assertEqual(self.send(TaskBus())[:2], (2, {"outcome": "not sent", "unused": True}))
 
     def test_what_is_said_of_the_task_is_what_is_known_and_the_text_is_closed_each_time(self):
         gone = {"code": "x", "error": "SECRETIVE words"}
@@ -994,7 +1083,7 @@ class SendTask(unittest.TestCase):
             with self.subTest(name):
                 hub = TaskBus(broken=broken)
                 rc, said, err = self.send(hub)
-                self.assertEqual((rc, said, "POST messages" in hub.done()), (8, told, name != "the opening got no answer"), err)
+                self.assertEqual((rc, said, "POST messages" in hub.done()), (8, {**told, "notClosed": True}, name != "the opening got no answer"), err)
                 self.assertIn(f"send-task: the opening was not confirmed closed. This try of the task: {told['outcome']}\n", err)
                 self.assertNotIn("closed again", err)
 
@@ -1009,11 +1098,76 @@ class SendTask(unittest.TestCase):
         self.assertEqual(self.send(TaskBus(), logout=no_answer)[:2], (4, TASK_SENT))
         self.assertEqual(self.send(TaskBus(broken={"GET fleets": TimeoutError("timed out")}))[:2], (1, {"outcome": "not sent"}))
 
+    def test_an_outcome_that_nobody_takes_does_not_skip_the_logout(self):
+        class Closed(io.StringIO):
+            def __init__(self, ends):
+                super().__init__()
+                self.ends = ends
+
+            def flush(self):
+                raise self.ends
+        bad = (500, {"code": "internal"})
+        for broken, rc in (({}, 0), ({"POST messages": bad}, 6), ({"DELETE disclosure": bad}, 8), ({TaskBus.WAKES: bad}, 2)):
+            for closed, code in ((True, rc), (False, rc or 4)):
+                for ends in (BrokenPipeError(32, "Broken pipe"), ValueError("I/O operation on closed file")):
+                    with self.subTest(rc=rc, closed=closed, ends=type(ends).__name__):
+                        logout = mock.Mock(return_value=("ok", closed))
+                        got, _, err = run_main(["send-task"], TaskBus(broken=broken), logout, json.dumps(self.ASKED) + "\n", out=Closed(ends))
+                        self.assertEqual((got, logout.call_count), (code, 1), err)
+        # Ctrl+C at that very moment ends the program, and the session before it.
+        logout = mock.Mock(return_value=("ok", True))
+        with self.assertRaises(KeyboardInterrupt):
+            run_main(["send-task"], TaskBus(), logout, json.dumps(self.ASKED) + "\n", out=Closed(KeyboardInterrupt()))
+        self.assertEqual(logout.call_count, 1)
+
     def test_without_a_task_behind_the_password_nothing_is_asked(self):
         for behind in ("", "\n"):
             with self.subTest(behind), mock.patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit) as cm:
                 run_main(["send-task"], None, behind=behind, login=AssertionError("must not reach login"))
             self.assertEqual(cm.exception.code, 2)
+
+
+class ClosedOutput(unittest.TestCase):
+    """The program as a process of its own, when nobody reads its stdout any more: Python flushes once more at its end."""
+    PROGRAM = """
+import importlib.util, io, json, os, sys
+from unittest import mock
+path, size, *op = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("its_tests", path)
+tests = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tests)
+rac = tests.rac
+def logout(c):
+    print("the session is closed", file=sys.stderr, flush=True)
+    return "ok", True
+hub = tests.TaskBus() if op == ["send-task"] else tests.FakeBus()
+os.environ[rac.READ_REPORT_MARK] = "1"
+report = rac._report
+rac._report = lambda *given: {**report(*given), "text": "x" * int(size)}
+reader, writer = os.pipe()
+os.close(reader)
+os.dup2(writer, 1)
+sys.argv, sys.stdin = ["relay-admin-call.py", "--username", "u@x", *op], io.StringIO("pw\\n" + json.dumps(tests.SendTask.ASKED) + "\\n")
+with mock.patch.object(rac.time, "time", return_value=tests.SendTask.ASKED["deadline"] / 1000 - 60), mock.patch.object(rac, "Client", return_value=hub), \\
+        mock.patch.object(rac, "login"), mock.patch.object(rac, "logout", logout):
+    sys.exit(rac.main())
+"""
+
+    def run_it(self, size, *op):
+        done = subprocess.run([sys.executable, "-c", self.PROGRAM, __file__, str(size), *op], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                              env={k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}, timeout=60)
+        self.assertEqual(done.stderr.count("the session is closed\n"), 1, done.stderr)
+        return done.returncode, done.stderr
+
+    def test_the_exit_code_of_send_task_stands(self):
+        rc, err = self.run_it(0, "send-task")
+        self.assertEqual((rc, "Traceback" in err, "Exception ignored" in err), (0, False, False), err)
+
+    def test_read_report_closes_its_session_and_an_answer_that_is_lost_is_no_success(self):
+        """Its output comes before the logout too, and has always been inside the part whose errors are caught."""
+        for size in (10, 10 ** 6):  # what Python keeps until its end, and what it cannot keep
+            with self.subTest(size):
+                self.assertNotEqual(self.run_it(size, *ReadReport.OP)[0], 0)
 
 
 class ReviewRound1(unittest.TestCase):
