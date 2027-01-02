@@ -62,9 +62,11 @@ gitea_light_cache_port: 8088
 gitea_light_host_ports: [22, 53, 9100]
 # The probe's proof that the cache port is refused: a heavy runner whose cache server listens. The play tries
 # these in order from the host, before the conversion, and uses the first that answers; it stops if none does.
+# The order is the sorted addresses: `difference` goes through a set, whose order changes from one run to the
+# next, and the probe (which names the peer) would change, and report a change, at every converge.
 # `-e gitea_light_probe_cache_peer=ADDRESS` names the one to use instead (it must answer too).
 gitea_light_probe_cache_peer: ""
-gitea_light_probe_cache_peers: "{{ groups['gitea_runners'] | difference([inventory_hostname]) | map('extract', hostvars) | map(attribute='ansible_host', default='') | reject('equalto', '') | list }}"
+gitea_light_probe_cache_peers: "{{ groups['gitea_runners'] | difference([inventory_hostname]) | map('extract', hostvars) | map(attribute='ansible_host', default='') | reject('equalto', '') | sort }}"
 
 # The org runner-registration token (the same SOPS file as the heavy pool: ansible/secrets/gitea-runner.sops.yaml).
 # It stays on the VM, root 0600, because every start registers anew. Minting a NEW org token invalidates it:

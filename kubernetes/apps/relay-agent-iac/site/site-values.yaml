@@ -82,15 +82,15 @@ data:
   image_file_name: "ubuntu-24.04-server-cloudimg-amd64-20261213.qcow2"
   # site.yaml image.apt_snapshot: the state of Ubuntu's archives that the build brings the packages to, or
   # `none`. A change replaces the build VM.
-  apt_snapshot: "none"
+  apt_snapshot: "20261231T235959Z"
   # git: the commit of the release tag host-facts.yaml names (image_release_tag): the ailab commit
   # the build VM builds from, which the host tier verified when it wrote the seed.
-  source_commit: "78ff099c7d9f7a706896629fd2133a5449510e8f"
+  source_commit: "bf1a46fc58ed6c3508552f9a6703cb3a63e16657"
   # the seed of that release, one file per release: the seed role's snippet prefix (the node's
   # host_vars, else the role default) and the tag. The host tier writes it under snippets/ on the image storage.
-  seed_file_name: "relay-agent-vm-build-user-data-relay-agent-host-4.yaml"
+  seed_file_name: "relay-agent-vm-build-user-data-relay-agent-host-7.yaml"
   # the name of that release tag. A change replaces the build VM.
-  seed_version: "relay-agent-host-4"
+  seed_version: "relay-agent-host-7"
   # site.yaml template.cores
   cores: "4"
   # site.yaml template.memory_mib
@@ -100,6 +100,6 @@ data:
   # site.yaml test_vm.workspace_disk_gb
   workspace_disk_gb: "20"
   # site.yaml template.protection
-  protection: "false"
+  protection: "true"
   # site.yaml test_vm.enabled
-  test_vm_enabled: "false"
+  test_vm_enabled: "true"

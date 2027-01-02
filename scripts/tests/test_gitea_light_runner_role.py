@@ -457,5 +457,55 @@ class DockerSocketFile(unittest.TestCase):
         self.assertIn("/run/docker.sock", DEFAULTS["gitea_light_docker_sockets"])
 
 
+class CachePeerOrder(unittest.TestCase):
+    """ansible-core 2.21.7's `difference` is `list(set(a) - set(b))`, in an order that follows the string hash, which
+    changes with every process. The play uses the first peer that answers, so the probe named another peer from one
+    converge to the next and its task reported a change each time (2027-01-02: .19 at 23:28Z, .14 at 00:49Z)."""
+
+    # One play's worth of the default, rendered in a fresh process; the filters are the two ansible-core ones it uses.
+    SCRIPT = r"""
+import json, sys, yaml
+from jinja2 import StrictUndefined
+from jinja2.nativetypes import NativeEnvironment
+
+def difference(a, b):  # ansible-core 2.21.7, plugins/filter/mathstuff.py
+    try:
+        return list(set(a) - set(b))
+    except TypeError:
+        return [x for x in a if x not in b]
+
+env = NativeEnvironment(undefined=StrictUndefined)
+env.filters["difference"] = difference
+env.filters["extract"] = lambda item, container: container[item]
+defaults = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+hosts = json.loads(sys.argv[2])
+peers = env.from_string(defaults["gitea_light_probe_cache_peers"]).render(
+    groups={"gitea_runners": list(hosts)}, hostvars={h: {"ansible_host": a} for h, a in hosts.items()},
+    inventory_hostname=sys.argv[3])
+print(json.dumps(list(peers)))
+"""
+    HOSTS = {"ci-runner-1": "192.0.2.14", "ci-runner-2": "192.0.2.15", "ci-runner-3": "192.0.2.16",
+             "ci-runner-4": "192.0.2.17", "ci-runner-5": "192.0.2.18", "ci-runner-6": "192.0.2.19",
+             "ci-runner-9": "192.0.2.31"}
+
+    def peers(self, seed):
+        import json
+        import os
+        import sys
+        env = {**os.environ, "PYTHONHASHSEED": str(seed)}
+        out = subprocess.run([sys.executable, "-c", self.SCRIPT, str(ROLE / "defaults/main.yml"), json.dumps(self.HOSTS),
+                              "ci-runner-2"], env=env, capture_output=True, text=True, check=True).stdout
+        return json.loads(out)
+
+    def test_every_converge_tries_the_peers_in_the_same_order_and_renders_the_same_probe(self):
+        runs = [self.peers(seed) for seed in range(8)]  # a play per hash seed, as on the VM
+        self.assertEqual(runs[0], sorted(set(self.HOSTS.values()) - {"192.0.2.15"}))
+        probe = ENV.get_template("gitea-light-probe.py.j2")
+        probes = {probe.render(**{**VARS, "gitea_light_probe_peer": peers[0]}, n=1) for peers in runs}
+        for seed, peers in enumerate(runs):
+            self.assertEqual(peers, runs[0], f"hash seed {seed}")
+        self.assertEqual(len(probes), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
