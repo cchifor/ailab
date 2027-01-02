@@ -82,7 +82,7 @@ data:
   image_file_name: "ubuntu-24.04-server-cloudimg-amd64-20261213.qcow2"
   # site.yaml image.apt_snapshot: the state of Ubuntu's archives that the build brings the packages to, or
   # `none`. A change replaces the build VM.
-  apt_snapshot: "20261231T235959Z"
+  apt_snapshot: "20270101T235959Z"
   # git: the commit of the release tag host-facts.yaml names (image_release_tag): the ailab commit
   # the build VM builds from, which the host tier verified when it wrote the seed.
   source_commit: "bf1a46fc58ed6c3508552f9a6703cb3a63e16657"
@@ -100,6 +100,6 @@ data:
   # site.yaml test_vm.workspace_disk_gb
   workspace_disk_gb: "20"
   # site.yaml template.protection
-  protection: "false"
+  protection: "true"
   # site.yaml test_vm.enabled
   test_vm_enabled: "true"
