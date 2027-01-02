@@ -3246,14 +3246,20 @@ def alert_fires(section, change_id):
 
 def built_image(name, record, prefix):
     """What the image build published about the template that stands: {"template_name", "image_digest", "relay_commit"},
-    or None while there is none. Of these scripts/relay_agent_plan_review.py makes a pull request, so each has its form: the name is
-    PREFIX and twelve digits, as `build_or_wait` makes it. A build writes its state too, so a record without one has none of the three."""
-    image = {key: record["data"].get(key) for key in ("template_name", "image_digest", "relay_commit")}
-    state, nothing = (record["metadata"].get("labels") or {}).get(IMAGE_STATE), set(image.values()) == {None}
-    if state not in IMAGE_STATES and not (state is None and nothing):
-        raise Failure("image_record_invalid", name=name, key=IMAGE_STATE)
-    if nothing:
+    or None while no build has ended well. Of these scripts/relay_agent_plan_review.py makes a pull request, so each has its form: the
+    name is PREFIX and twelve digits, as `build_or_wait` makes it. A build writes the state `template` and the three in one, so neither
+    is there without the other. The record as Flux made it has no data and no state. Every other record is a fault, and ends here as
+    `image_record_invalid`: the caller takes a Failure and nothing else, and then reports the plans all the same."""
+    metadata, data = record["metadata"], record["data"]  # read_object gives both, and {} for the one that the object does not have
+    labels = metadata.get("labels") or {}
+    if not metadata or not isinstance(labels, dict):
+        raise Failure("image_record_invalid", name=name, key="metadata")
+    image = {key: data.get(key) for key in ("template_name", "image_digest", "relay_commit")}
+    state, nothing = labels.get(IMAGE_STATE), all(value is None for value in image.values())
+    if nothing and state in (None, BUILDING, FAILED):
         return None
+    if nothing or state not in IMAGE_STATES:
+        raise Failure("image_record_invalid", name=name, key=IMAGE_STATE)
     for key, shape in zip(image, (re.compile(re.escape(prefix) + "-[0-9a-f]{12}"), SHA256, COMMIT)):
         if not isinstance(image[key], str) or not shape.fullmatch(image[key]):
             raise Failure("image_record_invalid", name=name, key=key)
@@ -3360,6 +3366,8 @@ def notice(config):
                      "refusal": refusals.get(key, {}).get("reason")})
     # ONE read for all that is said of the image. A build writes its name, its digest, its state and its days together, and a build can
     # end at any moment: two reads could give the name of one template with the days of the next.
+    # Before the first build the record is there and empty. The unit that runs this has it among its objects (probe-config.yaml), and Flux
+    # makes it again when somebody deletes it. So one that is not there is a fault like any other of the reading, and never `none`.
     labels = image = broken = None
     try:
         record = read_object(config, image_configmap)

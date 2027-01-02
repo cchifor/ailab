@@ -9,7 +9,7 @@ can assert exactly which headers, request body (and which TLS server name) reach
 X-Test-Backend names the upstream the proxy chose. `X-Test-Reply: oauth` makes the echo answer 303
 with a Location and a Set-Cookie carrying fixed sentinels (REPLY_SENTINELS), the shape of a sign-in
 callback's answer, so the harness can assert they reach the client and never the proxy's logs.
-`X-Test-Reply: no-store` / `cacheable` answer with that Cache-Control, and every answer carries
+`X-Test-Reply: no-store` / `no-transform` / `cacheable` / `cacheable-no-transform` answer with that Cache-Control, and every answer carries
 X-Test-Seq, a per-server counter, so two identical requests are seen to reach the backend twice.
 `X-Test-Reply: clear-site-data` answers 200 with a Clear-Site-Data (CLEAR_SITE_DATA), which an App host must never
 pass to the browser. `X-Test-Reply: csp` answers 200 with a Content-Security-Policy of its own (OWN_POLICY, the shape
@@ -45,6 +45,8 @@ REPLIES = {**{str(n): (n, []) for n in (502, 503, 504)},
            "weak-csp": (200, [("Content-Security-Policy", WEAK_POLICY)]),
            # an upstream's own cache policy: the proxy must pass it unchanged
            "no-store": (200, [("Cache-Control", "no-store")]),
+           "no-transform": (200, [("Cache-Control", "no-store, no-transform")]),
+           "cacheable-no-transform": (200, [("Cache-Control", "No-Transform, public, max-age=3600")]),
            "cacheable": (200, [("Cache-Control", "public, max-age=3600")])}
 SEQ = [0]  # every answer carries X-Test-Seq, one more each time: two answers alike were two requests
 

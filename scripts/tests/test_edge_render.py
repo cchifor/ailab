@@ -398,6 +398,14 @@ class ZonesAndPublish(unittest.TestCase):
         reg["hosts"]["router"]["backend"]["no_store"] = "yes"
         self.assert_rejected(reg, "no_store: must be a bool")
 
+    def test_keep_no_transform_is_typed_and_needs_no_store(self):
+        reg = raw()
+        reg["hosts"]["specpulse-ai"]["backend"]["keep_no_transform"] = "yes"
+        self.assert_rejected(reg, "keep_no_transform: must be a bool")
+        reg = raw()
+        reg["hosts"]["router"]["backend"]["keep_no_transform"] = True
+        self.assert_rejected(reg, "keep_no_transform: needs no_store")
+
     def test_smoke_lists(self):
         reg = raw()
         reg["hosts"]["router"]["smoke"] = [{"status": 200}, {"path": "/healthz?x=1", "status": 404}]
@@ -997,7 +1005,8 @@ class SpecpulseHosts(unittest.TestCase):
                              {"exposure": "public", "edge": "tunnel", "auth": "native", "access_gated": False,
                               "cluster_access": True, "cluster_dns": None, "lan_dns": True, "publish": True,
                               "uri_guard": True}, hid)
-            self.assertEqual(h["backend"], {"url": url, "forwarded_port": True, "no_store": True}, hid)
+            keep = {"keep_no_transform": True} if hid == "specpulse-ai" else {}  # the app's no-transform is passed on
+            self.assertEqual(h["backend"], {"url": url, "forwarded_port": True, "no_store": True, **keep}, hid)
             self.assertNotIn("restricted_paths", h)
 
     def test_published_only_through_the_tunnel_in_every_switch_position(self):
@@ -1017,15 +1026,18 @@ class SpecpulseHosts(unittest.TestCase):
                 start = text.index("http://:8080 {")
                 tunnel = text[start:text.index("\n}\n", start)]
                 # served on the tunnel listener: each host's own matcher, routing to its own backend
-                for matcher, target in (("handle @h_specpulse_ai {",
-                                         "reverse_proxy http://specpulse-hosted.specpulse-hosted.svc.cluster.local:8000 {"),
+                for matcher, target, cache in (
+                                        ("handle @h_specpulse_ai {",
+                                         "reverse_proxy http://specpulse-hosted.specpulse-hosted.svc.cluster.local:8000 {",
+                                         "header >Cache-Control {edge_cache_control}"),
                                         ("handle @h_specpulse_ai_auth {",
-                                         "reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {")):
+                                         "reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {",
+                                         'header >Cache-Control "no-store"')):
                     self.assertEqual(tunnel.count(matcher), 1, (matcher, force, default))
                     block = tunnel[tunnel.index(matcher):]
                     block = block[:block.index("\n\t\t}\n")]
                     self.assertIn(target, block, (matcher, force, default))
-                    self.assertIn('header >Cache-Control "no-store"', block, (matcher, force, default))
+                    self.assertIn(cache, block, (matcher, force, default))
                 site = text[text.index("https://specpulse.ai:8443"):]
                 site = site[:site.index("\n}\n")]
                 self.assertEqual(site.count("respond @not_lan_or_cluster 403"), 2)  # never served to the WAN directly
@@ -2364,10 +2376,16 @@ class Rendering(unittest.TestCase):
         # agent tier's bare 403 aside, which stands before it while that tier is open);
         # `>` (deferred, replacing) overwrites an upstream's own Cache-Control, a cacheable one included
         agents = ["\t\t\t\trespond @agent 403"] if self.reg["agent_sources"] else []
-        for hid in ("specpulse-ai", "specpulse-ai-auth", "nibe"):
+        for hid in ("specpulse-ai-auth", "nibe"):
             body = render._host_body(self.reg, hid, "direct", None)
             self.assertEqual(body[1:2 + len(agents)], [*agents, '\t\t\t\theader >Cache-Control "no-store"'], hid)
             self.assertEqual(sum("Cache-Control" in ln for ln in body), 1, hid)
+        # keep_no_transform: the same place and the same replacement, by one of two values, both no-store
+        body = render._host_body(self.reg, "specpulse-ai", "direct", None)
+        keep = [f"\t\t\t\t{ln}" for ln in KEEP_NO_TRANSFORM]
+        self.assertEqual(body[1:1 + len(agents) + len(keep)], [*agents, *keep])
+        self.assertEqual(sum("Cache-Control" in ln for ln in body), 2)
+        self.assertEqual([h for h, v in self.reg["hosts"].items() if v["backend"].get("keep_no_transform")], ["specpulse-ai"])
         hosts = [h for h, v in self.reg["hosts"].items() if v["backend"].get("no_store")]
         self.assertEqual(sorted(hosts), ["nibe", "specpulse-ai", "specpulse-ai-auth"])
         self.assertNotIn("Cache-Control", "\n".join(render._host_body(self.reg, "router", "direct", None)))
@@ -2631,6 +2649,12 @@ def direct_answer(reg, name, ip, path="/"):
     return direct_walk(reg, name, ip, path)[0]
 
 
+# what backend keep_no_transform renders in place of no_store's one line, indented within the host's route
+KEEP_NO_TRANSFORM = ["map {http.response.header.Cache-Control} {edge_cache_control} {",
+                     '\t~(?i)(^|[\\s,])no-transform([\\s,]|$) "no-store, no-transform"',
+                     '\tdefault "no-store"', "}", "header >Cache-Control {edge_cache_control}"]
+
+
 def direct_walk(reg, name, ip, path="/"):
     """(answer, before): direct_answer's 403 or "served", and the directives of the site and of the host's route that
     stand before that refusal, the refusals of others aside: what the edge's own 403 carries. A model of the three
@@ -2791,7 +2815,8 @@ class AgentTier(unittest.TestCase):
         policy = ["header -Set-Cookie", "header -Clear-Site-Data", "header {",
                   f"+Content-Security-Policy {WORKER_POLICY}", "defer", "}",
                   f"header ?Content-Security-Policy {APP_POLICY}"]
-        own = {"specpulse-ai": no_store, "specpulse-ai-auth": no_store, "sandbox-c1-apps": policy, "nibe": no_store}
+        keep = [ln.strip() for ln in KEEP_NO_TRANSFORM]
+        own = {"specpulse-ai": keep, "specpulse-ai-auth": no_store, "sandbox-c1-apps": policy, "nibe": no_store}
         site = len(render.STRIP_ALWAYS + render.STRIP_DIRECT) + 1
         for state, more in (("whole", ()), ("closed", AGENT_SOURCES)):
             reg = with_agent_tier(state)
