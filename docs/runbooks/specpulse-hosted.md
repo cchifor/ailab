@@ -3114,26 +3114,48 @@ new pod is Ready.
   nightly copy of the registry runs in and a test keeps equal to the site's. Never the install Job.
 
 **After the merge** the steps are those of the entry "2026-12-30: moves from `c44c86b9`" (above), with its five
-commands unchanged and these values in its steps:
+commands unchanged and these values in its steps. Of its seven steps, 1, 2, 3 and 5 read what a command prints
+(step 1 the first and the second, step 2 the third, step 3 the fourth, step 5 the fifth); step 4 is made by a member
+in a browser, step 6 compares times, and step 7 reads the Job of the registry's copy:
 
 - Steps 1 and 2: the digest that the first and the third command print is
   `sha256:509ecd8250305dd50303dc244668d0ad351e4799d86ce570f4a9687820bffd2d`. While the first still prints
   `81900531...`, Flux has not applied the merge yet. When `rollout status` ends with
   `error: deployment "specpulse-hosted" exceeded its progress deadline`, it is not run again as a wait: the pod is
-  watched as the entry of 2027-01-01 says.
+  watched as the entry "2027-01-01: moves from `679ecf76`" (above) says, in the sentence that begins with the same
+  error line: `K get pod -l app.kubernetes.io/name=specpulse-hosted -w`, for at most 10 minutes more and only while
+  the pod is still starting with 0 restarts.
 - Step 4: the member also opens **Validation**, **Runs** and **Settings**, as far as the member's role shows them,
   and then a member whose role shows **Runs** makes the check of this release. It needs a signed-in session, so no
   command stands in for it. With the network list of the browser's developer tools open,
   `https://specpulse.ai/runs` is entered in the address bar (a click on **Runs** is no first load). The list has
   the document `runs`, and neither `/api/v1/bootstrap` nor `/api/v1/pages/runs`. The response of that document
-  contains `id="sp-bootstrap"` and `id="sp-projection"`; the page's live elements do not, because the UI removes the
-  blocks once it has read them. Anything else is a failed check of the release:
+  contains `id="sp-bootstrap"` and `id="sp-projection"`.
+
+  This is the only check of the release on this site, so it is read in a way that cannot mislead. The row of the
+  document `runs` has status 200 and a size that came over the network: a row marked as served from a cache, or a
+  tab that the browser restored, shows a document from before the roll and looks like the first case below; the
+  address is then loaded again with the cache switched off in the developer tools. The blocks are looked for in the
+  **response body** of that row, not in the page's live elements, where the UI has removed them once it has read
+  them.
+
+  Anything else is a failed check of the release, and it is one of three:
   - both requests are there and the document has neither block: the UI fell back to the way it worked before;
   - `/api/v1/pages/runs` alone is there and the document has `sp-bootstrap` without `sp-projection`: the page's data
-    was left out of the document. The log of this site cannot say why.
+    was left out of the document. The log of this site cannot say why;
+  - the blocks are there and were not used: the document has one or both, and the browser still sends
+    `/api/v1/bootstrap`, `/api/v1/pages/runs` or both. The UI refused what the document carried, which is what an
+    address beside the blocks that differs from the browser's own would do behind the gateway. That case is the one
+    that no test of the application covers through the gateway, so it is reported with the address that was
+    entered and the `data-page` and `data-route` attributes of the `sp-bootstrap` block as the response body has
+    them, which the UI compares with the page and the address of the browser (they hold a page name and an address, no
+    data of the workspace).
 
-  In both cases the page shows its runs and the site is good: the release does not do what it is for, and the owner
-  of the application is told which of the two it is. That alone is no reason to go back.
+  In all three the page shows its runs, because the UI then asks as it did before this release, and the site is
+  good: the release does not do what it is for, and the owner of the application is told which of the three it is.
+  None of them alone is a reason to go back. A page that does not show its runs, or an error in the browser's
+  console on that load, is another matter: that is a fault of the site, not of the check, and the way back below is
+  weighed for it.
 - Step 5 is done as written. Its counts are of the lines that the process writes without logging, so they do not
   cover the check of step 4.
 - Step 6, the comparison of the times, is not repeated: no readings are taken before this merge, so there are none to
