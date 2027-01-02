@@ -929,7 +929,8 @@ def part(root, directory, digest=None):
         # The Job of the VM site starts the same image with its shell, and that calls kubectl, before the installer itself.
         tried = run([*SEALED, "--entrypoint", "sh", reference(AGENT_IMAGES[1], installer), "-euc", "exec kubectl version --client"])
         if tried.returncode:
-            raise Problem(f"{AGENT_IMAGES[1]} of relay {artifact.version} does not start kubectl from sh (exit {tried.returncode}): "
+            what = "could not be pulled or run" if tried.returncode == 125 else "does not start kubectl from sh"  # 125 is Docker's own
+            raise Problem(f"{AGENT_IMAGES[1]} of relay {artifact.version} {what} (exit {tried.returncode}): "
                           f"{' '.join((tried.stderr or '').split())[-200:]}")
         worker = signed_image(root, artifact, WORKER_IMAGE, f"{artifact.version}-terminal-")
         read = run([*SEALED, "--entrypoint", "/opt/relay/node", reference(WORKER_IMAGE, worker), "-e",

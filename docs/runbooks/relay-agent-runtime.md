@@ -257,7 +257,8 @@ The approver first, with one command of the operator ([The approver](relay-agent
 to this pull request. Then as in [Pairing a site by a commit](relay-agent-automation.md#pairing-a-site-by-a-commit): the
 automation opens the pull request `relay-agent/site-approval`. The tool has compared the name, the cluster, the slots and the size with
 the site input before, and proposes nothing that differs. The merge is the approval. What was approved stands in
-`approved-input.json` beside it. **A change of a row there without a new key in `approvals.json` is never merged.**
+`approved-input.json` beside it. **A change of a row there without a new key in `approvals.json` is never merged**, also when
+`render` made the row anew: CI compares it with main's (`check --against-main`), and an older signed policy too.
 
 If it is merged and nothing happens, **the hub's log** says why, and the installer's does not: it goes on with
 `pairing_pending`. The line is `VM site not approved from the approvals file`, with a reason that Relay's runbook `vm-agent.md`
