@@ -136,6 +136,45 @@ LOG_REDACT = ["Cf-Access-Jwt-Assertion", "Cf-Access-Client-Id", "Cf-Access-Clien
 # one, query included (an OAuth code and state, a Keycloak action token); `request>uri` has its query redacted, these
 # are other fields. Cookie and Set-Cookie are redacted by Caddy unless log_credentials is set; deleted here as well.
 LOG_DELETE = ["request>headers>Referer", "request>headers>Cookie", "resp_headers>Location", "resp_headers>Set-Cookie"]
+# How `request>uri` is written, rule after rule (one multi_regexp filter: Caddy takes one filter per field).
+# 1. The share path segment is not logged: a path with a `share` segment and, anywhere after it, a run of at least 48
+#    characters of the link alphabet (the nibe host's /share/<link> route, hostnames.yaml; the app's minimum length)
+#    is written /share/REDACTED from the segment on, the rest of the uri included: in any letter case, plain or
+#    percent-encoded to any depth, in origin or absolute form. It reads the field, not the host, so it holds on every
+#    host; a path with no such run stays as it is, nibe's own /api/settings/share/(link|revoke|download) among them.
+#    The cost on other hosts: a path with a `share` segment and a link-length run after it (a long file name under a
+#    /share/ folder) loses its tail in the log.
+# 1b. Past what rule 1 reads (an encoding nested with the hex digits encoded as well, /%25%37%33hare/): a path that
+#    holds an encoded percent sign (%25) and a run of at least 48 link characters is written /REDACTED. Nesting needs
+#    a %25 (a bare % not followed by two hex digits is refused before anything is logged), so no encoding of a share
+#    link gets past the two; paths with a %25 and a long run are rare on any host.
+# 2. The query string is written ?REDACTED.
+# RE2 matches each in linear time.
+LOG_URI_REWRITES = [
+    (r"(?i)(/|%(25)*2f)(s|%(25)*[57]3)(h|%(25)*[46]8)(a|%(25)*[46]1)(r|%(25)*[57]2)(e|%(25)*[46]5)(/|%(25)*2f)"
+     r"[^?]*[a-z0-9_.%-]{48}.*$", "/share/REDACTED"),
+    (r"(?i)^(?:[^?]*%25[^?]*[a-z0-9_.%-]{48}|[^?]*[a-z0-9_.%-]{48}[^?]*%25)[^?]*", "/REDACTED"),
+    (r"\?.*$", "?REDACTED"),
+]
+# A route's request-body cap (hosts.<name>.routes[].max_body), in Caddy's binary units, the whole string (fullmatch:
+# no trailing newline); at most 1024MiB, since a cap above that is in effect none.
+ROUTE_MAX_BODY = r"([1-9][0-9]{0,6})(KiB|MiB)"
+ROUTE_MAX_BODY_CEILING = 1024 * 1024 * 1024
+
+
+def route_max_body_bytes(value):
+    """The cap in bytes, or None when `value` is not one validate accepts."""
+    m = re.fullmatch(ROUTE_MAX_BODY, value) if isinstance(value, str) else None
+    size = m and int(m.group(1)) * (1024 if m.group(2) == "KiB" else 1024 * 1024)
+    return size if m and size <= ROUTE_MAX_BODY_CEILING else None
+
+
+def _log_uri_filter(w) -> None:
+    """The `request>uri` field filter of the access and default loggers (LOG_URI_REWRITES, in order)."""
+    w("\t\t\t\trequest>uri multi_regexp {")
+    for pattern, replacement in LOG_URI_REWRITES:
+        w(f"\t\t\t\t\tregexp `{pattern}` `{replacement}`")
+    w("\t\t\t\t}")
 
 
 class RegistryError(Exception):
@@ -537,10 +576,14 @@ def validate(reg: dict) -> list[str]:
                 errors.append(f"{where}.routes: non-empty list")
             else:
                 for i, r in enumerate(routes):
-                    if set(r) != {"match", "to"} or set(r["match"]) != {"path_regexp"}:
-                        errors.append(f"{where}.routes[{i}]: {{match: {{path_regexp}}, to}}")
+                    if set(r) - {"max_body"} != {"match", "to"} or set(r["match"]) != {"path_regexp"}:
+                        errors.append(f"{where}.routes[{i}]: {{match: {{path_regexp}}, to[, max_body]}}")
                         continue
                     _regex(r["match"]["path_regexp"], f"{where}.routes[{i}]", errors)
+                    # max_body: a request-body cap on this route alone (Caddy request_body max_size), for one the app
+                    # proxies; no route has one otherwise
+                    if "max_body" in r and (r["to"] == "404" or route_max_body_bytes(r["max_body"]) is None):
+                        errors.append(f"{where}.routes[{i}].max_body: <n>KiB or <n>MiB, at most 1024MiB, on a proxied route")
                     # "404" answers at the edge (an explicit refusal, e.g. a health endpoint); the string, not 404
                     if r["to"] not in ("default", "404") and not (
                             isinstance(r["to"], str) and re.match(r"^https?://[A-Za-z0-9.-]+(:[0-9]+)?$", r["to"])):
@@ -1121,6 +1164,11 @@ def _host_body(reg, name, listener, profile):
                 url = b["url"] if r["to"] == "default" else r["to"]
                 # strip_cookies is the host's rule: it holds on every upstream the host's routes name
                 be = b if r["to"] == "default" else {"url": url, "strip_cookies": bool(b.get("strip_cookies"))}
+                if r.get("max_body"):
+                    # this route's request-body cap: a larger body is refused (413) before the upstream reads past it
+                    add("\t\t\t\t\trequest_body {")
+                    add(f"\t\t\t\t\t\tmax_size {r['max_body']}")
+                    add("\t\t\t\t\t}")
                 out.extend(_window(h, name, 5))
                 out.extend(_proxy(url, be, profile, 5))
             add("\t\t\t\t}")
@@ -1225,7 +1273,7 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("\t\tformat filter {")
     w("\t\t\twrap json")
     w("\t\t\tfields {")
-    w("\t\t\t\trequest>uri regexp `\\?.*$` `?REDACTED`")
+    _log_uri_filter(w)
     for hname in LOG_REDACT:
         w(f"\t\t\t\trequest>headers>{hname} delete")
     for field in LOG_DELETE:
@@ -1294,7 +1342,7 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("\t\tformat filter {")
     w("\t\t\twrap json")
     w("\t\t\tfields {")
-    w("\t\t\t\trequest>uri regexp `\\?.*$` `?REDACTED`")
+    _log_uri_filter(w)
     for hname in LOG_REDACT:
         w(f"\t\t\t\trequest>headers>{hname} delete")
     for field in LOG_DELETE:
