@@ -997,11 +997,13 @@ class SendTask(unittest.TestCase):
 
     def test_only_relays_own_word_says_whether_it_has_the_task(self):
         words = {"error": "SECRETIVE words"}
-        for code in sorted(rac.ID_IS_UNUSED):
-            with self.subTest(code):
-                hub = TaskBus(broken={"POST messages, no task": (404 if code == "reply_unavailable" else 409, {**words, "code": code})})
-                self.assertEqual((self.send(hub, again=True)[:2], hub.done()), ((0, TASK_SENT), self.ANEW))
-        for name, answer, rc in (("an error", (500, {**words, "code": "internal"}), 2), ("a gateway", (502, {"nonJson": "SECRETIVE"}), 2),
+        hub = TaskBus(broken={"POST messages, no task": (404, {**words, "code": "reply_unavailable"})})
+        self.assertEqual((self.send(hub, again=True)[:2], hub.done()), ((0, TASK_SENT), self.ANEW))
+        # Each of these says of the task itself that its id is unused. Of the question it may say only that its shape is wrong.
+        others = [(f"{code} {st}", (st, {**words, "code": code}), 2) for code in sorted(rac.ID_IS_UNUSED) for st in (404, 409)
+                  if (code, st) != ("reply_unavailable", 404)]
+        self.assertGreater(len(others), 10)
+        for name, answer, rc in (*others, ("an error", (500, {**words, "code": "internal"}), 2), ("a gateway", (502, {"nonJson": "SECRETIVE"}), 2),
                                  ("too often", (429, words), 2), ("no right", (403, {**words, "code": "forbidden"}), 2),
                                  ("another 404", (404, {**words, "code": "not_found"}), 2), ("another 409", (409, {**words, "code": "project_managed"}), 2),
                                  ("the word with another status", (400, {**words, "code": "invalid_request"}), 2),

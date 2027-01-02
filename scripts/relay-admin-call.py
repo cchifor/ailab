@@ -36,9 +36,10 @@ OPs (the allowlist; nothing else is reachable):
                                         /api/conversations/buses/BUS/messages/preflight: a first try goes on only
                                         when the task starts a turn now. Then the opening as for read-report, ONE
                                         POST .../buses/BUS/messages, which is never repeated here, and the closing.
-                                        A repeat has one POST more before it, which cannot become a message and tells
-                                        whether Relay has the task of an earlier try (`_has_it`). When it has not, the
-                                        repeat needs a deadline to come and the preflight, like a first try.
+                                        A repeat, which relay-operator.py starts with --ask-relay alone, has one POST
+                                        more before it. That cannot become a message, and tells whether Relay has the
+                                        task of an earlier try (`_has_it`). When it has not, the repeat needs a deadline
+                                        to come and the preflight, like a first try.
                                         Stdout is one JSON object: `outcome` is sent, not sent or unknown, and with
                                         the first one the ids of Relay's receipt. Never a word of the task
     enrollment-token ID [--ttl S]       POST /api/infrastructure/installations/ID/enrollment-token
@@ -545,15 +546,16 @@ ID_IS_UNUSED = {"bus_off", "reply_unavailable", "member_paused", "member_removed
 def _has_it(c: Client, agent: dict, asked: dict, view: dict) -> bool:
     """Whether Relay has a message with this operation id, from an earlier try. It is asked with a POST that cannot become a
     message: it names nobody, and answers a message that is not there, under a new random id. Relay looks for the operation id
-    before it looks for that message. Used: another content has it (operation_reused). Not used: reply_unavailable. Nothing is
-    written for either one. Any other answer says nothing of the earlier try."""
+    before it looks for that message. Used: another content has it (409, operation_reused). Not used: 404, reply_unavailable. Nothing
+    is written for either one. Any other answer says nothing of the earlier try, also one of ID_IS_UNUSED: it can be about the shape
+    of this question. That order is the whole proof, so relay-operator.py comes here for a repeat with --ask-relay alone."""
     st, out = c.api("POST", f"/api/conversations/buses/{agent['busId']}/messages", {
         "replyTo": str(uuid.uuid4()), "intent": "note", "operationId": asked["operationId"],
         "body": "Has this operation id a message? This one answers nothing, so it is refused."}, view)
     code = out.get("code") if isinstance(out, dict) else None
     if st == 409 and code == "operation_reused":
         return True
-    if st in (404, 409) and code in ID_IS_UNUSED:
+    if st == 404 and code == "reply_unavailable":
         return False
     raise Fail(f"send-task: refused, nothing was sent: Relay did not say whether it has the task of an earlier try: {_coded(st, out)}")
 

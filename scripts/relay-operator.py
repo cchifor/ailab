@@ -18,9 +18,10 @@
                                      # one agent's answer with its report into NEW_FILE, as one JSON object. It opens
                                      # message text on that bus for two reads and closes it again (relay-admin-call.py)
     python scripts/relay-operator.py send-task AGENT_ID --name NAME --brief-file FILE --scope TEXT --minutes N
-                                     --operation-id ID [--answer-to MESSAGE_ID] --record FILE
+                                     --operation-id ID [--answer-to MESSAGE_ID] --record FILE [--ask-relay]
                                      # one task to the only agent of the VM site that the owner approved. The same command
-                                     # again sends nothing twice: it gets the first receipt. Exit codes: see send_task
+                                     # again sends nothing twice: it gives the first receipt, or says what to do when it is
+                                     # not known whether the task was sent. Exit codes: see send_task
 
 `call` OPs are relay-admin-call.py's allowlist (me, list-installations, get-installation ID, list-fleets, fleet-options,
 enrollment-token ID [--ttl S], list-agent-keys [--match TEXT], revoke-agent-key ID --expect-name NAME
@@ -423,7 +424,7 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
             state["cleanup"] = True  # until the handlers are back a signal is counted, and hides no rc
             if state["lost"] and rc != 3 and not state["standing"]:  # a membership that may stand comes before it
                 rc = 120
-            streams = [x for x in saved_streams if x is not None and rc != 0]  # after a 0 nothing of the call was lost
+            streams = [x for x in saved_streams if x is not None]  # after a 0 too: what stdout did not take is a 120 by now
             for stream in streams:
                 _let_go(stream)
             if state["deferred"]:
@@ -803,6 +804,18 @@ def _noted(path: str, line: dict) -> None:
         os.fsync(file.fileno())
 
 
+def _name_kept(path: str) -> None:
+    """Syncs the folder of the file: only that keeps the name of a new one over a loss of power, and without its name the lines in it
+    are lost too. Not on Windows, where a folder cannot be opened for it."""
+    if os.name == "nt":
+        return
+    folder = os.open(os.path.dirname(os.path.realpath(path)), os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+
+
 def _utc(seconds: float | None = None) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))  # None is now
 
@@ -870,9 +883,24 @@ def _one_name(path: str) -> None:
                              "leave it one name")
 
 
+def _not_known(a, revoked: bool) -> str:
+    """What comes next when it is not known whether the task was sent. A person looks, unless they have asked for --ask-relay. They
+    look after the revoke: a POST that the hub has taken holds the row of its login until the message is stored, and the revoke, which
+    deletes that row, waits for it. So nothing arrives after that. Before it a message still can, beside one with a new id."""
+    if a.ask_relay:
+        return ("NOT KNOWN whether the task was sent. Put right what stands above, if anything does. Then the first command again, unchanged, "
+                f"with the SAME --operation-id {a.operation_id} and --ask-relay. It cannot send the task twice")
+    return ("NOT KNOWN whether the task was sent. " + ("Look" if revoked else "First `relay-operator.py status`: it must say `0 memberships, "
+            "0 sessions`. Then look") + " for it in the agent's conversation in Relay. It is there: it was sent, and nothing more is to do. "
+            "It is not there: the same file again, with a NEW --operation-id")
+
+
 def send_task(a) -> int:
-    """One task from a file to the only agent of the VM site that the owner approved. One call at a time for each record: before its
-    first look at the record and until its last words it holds the lock of RECORD.lock, an empty file that stays. Exit codes:
+    """One task from a file to the only agent of the VM site that the owner approved. An operation id whose last try has no known end
+    sends and asks nothing any more: the code is 6, and a person looks in Relay. Only --ask-relay lets the program ask Relay for that
+    try (`_has_it` in relay-admin-call.py), which rests on an order of Relay's checks that is proven for one release at a time
+    (docs/runbooks/relay.md, "Giving an agent a task"). One call at a time for each record: before its first look at the record and
+    until its last words it holds the lock of RECORD.lock, an empty file that stays. Exit codes:
     0 sent, now or by an earlier try; 2 refused, nothing was sent by this try, and no earlier one is without a known end, or the
     record was not read, which the words say then; 6 it is not known whether the task was sent, or it was sent and that line
     is not confirmed in the record; 8 the message text was not confirmed closed; 3, before every other, the membership is not
@@ -919,7 +947,14 @@ def _send_task(a, tries: list[dict]) -> int:
     this = secrets.token_hex(4)  # in each line of this try
 
     def unconfirmed(e: OSError) -> str:
-        return f"the line of the outcome could not be confirmed on the disk, in {a.record} ({type(e).__name__}): run the same command again"
+        return f"the line of the outcome could not be confirmed on the disk, in {a.record} ({type(e).__name__}), and may be missing there: " \
+               "keep the printed one"
+
+    def still_open(*said: str) -> int:
+        """This try sent nothing, and the one before it has no known end. A 3, or no outcome at all, leaves open what it had granted."""
+        _last({**open_try, "at": _utc(), "what": "unknown", "thisTry": "not sent", "exit": 6}, *said,
+              _not_known(a, open_try.get("what") == "unknown" and open_try.get("exit") != 3))
+        return 6
 
     try:
         task, texts = _task(a)
@@ -937,6 +972,8 @@ def _send_task(a, tries: list[dict]) -> int:
                 said.append(unconfirmed(e))
             _last(receipt, *said)
             return rc
+        if open_try is not None and not a.ask_relay:
+            return still_open("nothing is asked and nothing is sent now: the last try with this operation id has no known end")
         with open(a.record, "ab"):  # so nothing is granted where no line can be written
             pass
         site = approved_site()
@@ -945,10 +982,7 @@ def _send_task(a, tries: list[dict]) -> int:
         if open_try is None:
             _last(None, refused)
             return 2
-        _last({**open_try, "at": _utc(), "what": "unknown", "thisTry": "not sent", "exit": 6}, refused,
-              "NOT KNOWN whether an earlier try sent the task. Once the above is put right: the command of that try again, unchanged, with "
-              f"the SAME --operation-id {a.operation_id}. It cannot send the task twice")
-        return 6
+        return still_open(refused)
 
     def line(what, **more):
         until = deadline or (open_try or {}).get("deadline")  # in milliseconds, as Relay has it
@@ -958,9 +992,10 @@ def _send_task(a, tries: list[dict]) -> int:
         nonlocal begun
         try:
             _noted(a.record, line("begun"))
+            begun = True
+            _name_kept(a.record)
         except OSError as e:
-            raise SystemExit(f"{a.record} takes no line ({type(e).__name__}), so nothing is granted") from None
-        begun = True
+            raise SystemExit(f"{a.record} takes no line that is sure to stay ({type(e).__name__}), so nothing is granted") from None
 
     def behind() -> bytes:  # the container starts next
         nonlocal asked, deadline
@@ -1002,8 +1037,7 @@ def _send_task(a, tries: list[dict]) -> int:
         said.append(unconfirmed(e))
         rc = done["exit"] = rc or 6
     if what == "unknown":
-        said.append("NOT KNOWN whether the task was sent. Next: the same command again, with the SAME "
-                    f"--operation-id {a.operation_id}. It cannot send the task twice")
+        said.append(_not_known(a, rc != 3))
     _last(done, *said)
     if held:
         _last(None, f"{len(held)} signal(s) waited until the outcome was told. The exit code is that of the outcome")
@@ -1058,7 +1092,9 @@ def main() -> int:
     st.add_argument("--scope", required=True, help=f"the task in one line, at most {SCOPE_CHARS} characters. It is printed")
     st.add_argument("--minutes", required=True, type=int, help=f"the time for the task, 1 to {TASK_MINUTES}: Relay takes a "
                     "deadline in the future, and at most seven days away")
-    st.add_argument("--operation-id", required=True, help="a new lowercase UUID for each task, and the same one for a repeat")
+    st.add_argument("--operation-id", required=True, help="a new lowercase UUID for each task")
+    st.add_argument("--ask-relay", action="store_true", help="when the last try with this operation id has no known end: ask Relay whether "
+                    "it has the task, and send it if not. Only for a release of Relay that the runbook names")
     st.add_argument("--answer-to", help="the id of the agent's answer, for a follow-up in the same conversation")
     st.add_argument("--record", required=True, help="the file that gets the lines of each send: ids, sums and times, no text")
     a = p.parse_args()
