@@ -1570,6 +1570,117 @@ key in the order of the row numbers. For `members` the key is the subject. After
 stored `id`, so the same statement reads both states, and an equal digest shows that no row was lost, added or
 renumbered.
 
+**Is a run in progress in any workspace.** The roll check above opens each workspace's `app.db` file. A workspace
+that moved to PostgreSQL ("PostgreSQL server for the workspace data", below) has no such file: where its directory
+is still there, the roll check ends with an error at it and prints nothing for it or for the workspaces after it,
+and where the directory is gone the roll check passes it over without a word. Its `open work`
+lines, the waiting requests and the other counts among them, therefore **cover workspaces on their file only**, and
+none of them says that a site with a workspace on PostgreSQL is idle. Whether a run is in progress is read with this
+command instead, wherever an entry asks for it before a roll. It only reads, and it reads both kinds of workspace,
+each through the application's own read-only opener and at the place the application itself would open:
+
+```sh
+K exec -i deploy/specpulse-hosted -c web -- python -I - <<'PY'
+import logging, sys
+from collections import Counter
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+logging.disable(logging.CRITICAL)  # no library line, so nothing that names a server or a workspace
+ROOT = Path("/data/workspaces")
+SQL = ("SELECT (SELECT count(*) FROM runs WHERE status = 'running'),"
+       " (SELECT count(*) FROM run_lease),"
+       " (SELECT count(*) FROM run_lease WHERE heartbeat_at >= ?),"
+       " (SELECT count(*) FROM run_lease l WHERE NOT EXISTS"
+       " (SELECT 1 FROM runs r WHERE r.id = l.run_id AND r.status = 'running'))")
+
+
+def unknown(reason):
+    print("UNKNOWN", reason)
+    sys.exit(2)
+
+
+try:
+    from specpulse import store
+    from specpulse.hosted import runtime
+    from specpulse.pipeline import lease
+
+    if not ROOT.is_dir():
+        unknown("the workspaces directory is not there")
+    realms = sorted({path.name for path in ROOT.glob("sp-*")} | set(runtime.servers()))
+    since = lease._stamp(datetime.now(UTC) - timedelta(seconds=lease.STALE_AFTER_S))  # as the scheduler decides
+except SystemExit:
+    raise
+except BaseException as exc:  # noqa: BLE001 - the answer is UNKNOWN, whatever it was
+    unknown("setup " + type(exc).__name__)
+
+kinds, failed, totals = Counter(), Counter(), [0, 0, 0, 0]
+for realm in realms:
+    try:
+        found = runtime.database(ROOT, realm)  # the application's own target: the map, or the workspace's file
+        store.refuse_fence(found)
+        if store.missing_file(found):
+            kinds["without database"] += 1
+            continue
+        with closing(store.connect_read_only(found, connect_timeout=10, auth_wait=0, statement_timeout=30,
+                                             wait_limit=60)) as db:
+            row = tuple(db.execute(SQL, (since,)).fetchone())
+        if len(row) != 4 or not all(type(n) is int and n >= 0 for n in row):
+            raise TypeError
+        totals = [a + b for a, b in zip(totals, row)]
+        kinds["file" if found.server is None else "postgresql"] += 1
+    except BaseException as exc:  # noqa: BLE001 - one workspace that is not read makes the answer UNKNOWN
+        failed[type(exc).__name__] += 1
+
+read = kinds["postgresql"] + kinds["file"]
+print(f"workspaces {len(realms)}: read {read} ({kinds['postgresql']} postgresql, {kinds['file']} file),"
+      f" no database yet {kinds['without database']}, not read {sum(failed.values())}")
+print("rows: running", totals[0], "leases", totals[1], "live leases", totals[2], "leases without a running run", totals[3])
+if failed:
+    unknown(f"{sum(failed.values())} of {len(realms)} workspaces not read ("
+            + ", ".join(f"{name} x{n}" for name, n in sorted(failed.items())) + ")")
+runs = totals[0] + totals[3]
+print(f"RUNS {runs}" if runs else "NORUN")
+sys.exit(1 if runs else 0)
+PY
+```
+
+It prints three lines, counts only: no workspace name, path, host, role or message of an error, and logging is off
+for the same reason. The first two lines are sums over all workspaces:
+
+```text
+workspaces 4: read 3 (2 postgresql, 1 file), no database yet 1, not read 0
+rows: running 0 leases 0 live leases 0 leases without a running run 0
+NORUN
+```
+
+The last line is the answer, and `kubectl exec` passes the exit code on:
+
+| Last line | Exit code | Meaning |
+|---|---|---|
+| `NORUN` | 0 | Every workspace was read, and none has a run in progress. |
+| `RUNS <n>` | 1 | Every workspace was read, and `n` runs are in progress over all of them. Do not roll. |
+| `UNKNOWN <reason>` | 2 | Something could not be read. **It is never `NORUN`, whatever the other lines say: do not roll.** The reason is a count and the class names of the errors. |
+
+- **In progress** is what the application itself counts as work in flight: a row of `runs` with the status
+  `running`, and a row of `run_lease` that names no such run (somebody holds the workspace's one lease). The four
+  counts of a workspace come from one statement.
+- **`RUNS` with `live leases 0`** is a run whose process has not written its heartbeat for 120 seconds. It may be
+  slow, or it may have died: a run that died keeps its row as `running` until the next run starts. Read again after
+  two minutes. A run that is alive shows a live lease again; one that still shows none is stranded, and a roll
+  while it is counted is the operator's decision with the developers, not `NORUN`.
+- **Requests that wait** (`run_requests`, `schedule_fires` and the like) are not runs in progress, and this command
+  does not count them. For a workspace on its file the roll check's `open work` line still shows them; for a
+  workspace on PostgreSQL nothing in this runbook reads them.
+- **What it touches:** for a workspace on its file, SQLite notes the reader in the lock file `app.db-shm`, as with
+  every read-only check here. Nothing else is written, on either kind.
+- **Not yet run on this site.** It was tested on the application's source at `6c503e1b` against a PostgreSQL 17
+  server and file workspaces in throwaway containers: no run, a run with a live, a stale and a missing lease, a
+  lease without a run, and ten ways of a workspace that cannot be read, each of which gave `UNKNOWN`. Not
+  exercised there: `kubectl exec` itself, the image, TLS to the data server, the real role and its connection
+  limit. Any of these failing gives `UNKNOWN`, which is then told to the developers with its reason.
+
 **The comparison with the restore point.** It only reads. It takes the label of the pair, and looks up every row of the
 copies, by its number, in the live databases: in `members`, and in each workspace's `run_feature_sets` and `run_stages`.
 It compares every column except the new `id`, so it works before and after the migrations. It prints counts, row
@@ -3170,9 +3281,12 @@ first load takes its three requests again.
 
 2027-01-02: moves from `509ecd82` (specpulse `a08c8596`, publish run 225370) to `c5465f0e` (specpulse `6c503e1b`,
 publish run 226785). In between are #300 and #303. The standalone takes the same build first, in a pull request of its
-own (#3160 of this repository), and this one follows the operator's read of that site. It is not merged while a run is in
-progress on this site.
+own (#3160 of this repository), and this one follows the operator's read of that site.
 The merge restarts the site (Recreate): visitors see 503 until the new pod is Ready.
+
+**Before the merge** no run is in progress on this site. That is read with the command under "Is a run in progress
+in any workspace" ("Updating the image", above), right before the merge: its last line must be `NORUN`. `RUNS <n>`
+and `UNKNOWN <reason>` both mean that the merge waits, as it says there.
 
 - **The application compresses its own answers** (#303). An answer to a `GET` that is sent whole, has 1,024 bytes or
   more and is HTML, JSON, CSV, CSS, JavaScript or SVG goes out with gzip when the request's `Accept-Encoding` takes
@@ -3182,9 +3296,10 @@ The merge restarts the site (Recreate): visitors see 503 until the new pod is Re
   compression of its own here. The edge has none either. What Cloudflare does to an answer after that is its own
   matter: it may compress, decompress or code it again for the visitor.
 - **What the application leaves as it is:** every answer to another method (`HEAD` and `POST` among them), event
-  streams and whatever else is sent in parts, byte ranges, plain text, fonts and archives, the metrics endpoint
-  `/mcp`, and the pages at and under `/settings/mcp`. HTML, JSON and CSV also stay plain for a request that the
-  browser marks `Sec-Fetch-Site: cross-site`.
+  streams and whatever else is sent in parts, byte ranges, plain text, fonts and archives, and the settings pages
+  of the Metrics MCP server at and under `/settings/mcp`, the one path that the compression names as exempt. The
+  Metrics MCP endpoint itself, `/mcp`, is not an exempt path: it is served outside the compression, which never sees
+  it. HTML, JSON and CSV also stay plain for a request that the browser marks `Sec-Fetch-Site: cross-site`.
 - **`Vary` names `Accept-Encoding`** on every answer of the compressed kinds, also on one that went out plain because
   it is small or the client takes no gzip, and `Sec-Fetch-Site` too on HTML, JSON and CSV. A path that is left out has
   neither.
@@ -3194,6 +3309,15 @@ The merge restarts the site (Recreate): visitors see 503 until the new pod is Re
 - **Validation builds its view once for a version of the data** (#300). What the page reads of a run is kept in the
   memory of the process until the data changes, for each workspace by itself. Redaction, filter and search still run
   for each request. Nothing on the page changes but the time it takes.
+- **What bounds that memory**, as the application's source has it at `6c503e1b`. It is the store of read models that
+  each workspace's application already had; Validation now puts its own into it, one entry for each run and feature
+  set that is opened, of each of three kinds, and one for a run's verdicts. A workspace's store holds at most 256
+  entries, and the one used longest ago leaves first. All of a workspace's entries go when its data changes, when a
+  connection to the data server is lost, and when its application is closed. The gateway closes the application used
+  longest ago once more than 16 are open and that one serves no request. So one process holds at most 256 entries
+  for each open workspace, and a restart empties it. **The bound is a count of entries, not of bytes:** an entry is as
+  large as the run's Validation data, and nothing in the application limits the sum. The container's limit of 4Gi is
+  the only bound in bytes, so the memory of `web` is read after the roll ("Later: the memory of `web`", below).
 - **No migration**, for a workspace or for the identity database, and no change of the schema. No new dependency,
   setting, environment variable or Secret key: nothing switches the compression on or off.
 - **No restore point is taken for this roll, and no Job runs.** A release without a migration does not wait for a
@@ -3237,34 +3361,86 @@ commands):
 
 ```sh
 K exec -i deploy/specpulse-hosted -c web -- python - <<'PY'
-import gzip, urllib.request as u
+import gzip, sys, urllib.error, urllib.request as u, zlib
 H = {"Host": "specpulse.ai", "Accept-Encoding": "gzip"}
-with u.urlopen(u.Request("http://127.0.0.1:8000/login", headers=H), timeout=10) as r:
-    body = r.read()
-    print("status", r.status)
-    print("Content-Encoding", r.headers["Content-Encoding"])
-    print("Vary", r.headers["Vary"])
-    if r.headers["Content-Encoding"] == "gzip":
+try:
+    try:
+        r = u.urlopen(u.Request("http://127.0.0.1:8000/login", headers=H), timeout=10)
+    except urllib.error.HTTPError as answer:  # a 4xx or a 5xx is an answer of the application too
+        r = answer
+except Exception as exc:  # refused, timed out: nothing answered
+    reason = getattr(exc, "reason", None)
+    print("no answer:", type(reason if isinstance(reason, BaseException) else exc).__name__)
+    sys.exit(2)
+coding = r.headers["Content-Encoding"]
+vary = [name.strip().lower() for name in ",".join(r.headers.get_all("Vary") or []).split(",")]
+print("status", r.code)
+print("Content-Encoding", coding)
+print("Vary has Accept-Encoding:", "accept-encoding" in vary)
+print("Vary has Sec-Fetch-Site:", "sec-fetch-site" in vary)
+try:
+    with r:
+        body = r.read()
+except Exception as exc:  # the answer began and did not arrive whole
+    print("body: not read whole:", type(exc).__name__)
+    sys.exit(1)
+if coding == "gzip":
+    try:
         body = gzip.decompress(body)
-print("sign-in form", b'name="csrf_token"' in body)
+    except (OSError, EOFError, zlib.error):
+        print("body: gzip answer does not decompress")
+        sys.exit(1)
+elif coding is not None:
+    print("body: not decoded, so no sign-in form is looked for")
+    sys.exit(1)
+form = b'name="csrf_token"' in body
+print("sign-in form", form)
+sys.exit(0 if (r.code, coding, form) == (200, "gzip", True) and {"accept-encoding", "sec-fetch-site"} <= set(vary) else 1)
 PY
 ```
 
-It prints
+It prints these five lines, and ends with exit code 0 for them alone:
 
 ```text
 status 200
 Content-Encoding gzip
-Vary Cookie, Accept-Encoding, Sec-Fetch-Site, X-SpecPulse-Navigate, X-SpecPulse-Change-Details
+Vary has Accept-Encoding: True
+Vary has Sec-Fetch-Site: True
 sign-in form True
 ```
 
-The build before this one prints `Content-Encoding None` and a `Vary` without `Accept-Encoding` and
-`Sec-Fetch-Site`. That, with step 2 as expected, is a failed check: the site works, its answers leave the
-application larger than they need be, and the owner of the application is told. It alone is no reason to go back.
-`sign-in form False` beside `gzip` is another matter: the page does not decode to the sign-in page, which is a fault
-of the site, and the way back below is weighed for it. A Python traceback or an error of kubectl is no result: the
-pod is read as in step 1.
+The two `Vary` lines are the criterion: the header names more than these two, and the other names are not checked.
+The program prints a line for every outcome, never a traceback, and only class names of errors. Every outcome but
+the five lines above is one of these, by the line that shows it. "A fault of the site" means that the way back below
+is weighed for it; exit code 1 is an answer that is not the expected one, 2 is no answer:
+
+| What it prints | What it is |
+|---|---|
+| `Content-Encoding None`, both `Vary` lines `False`, `sign-in form True` | What the build before this one prints. With step 2 as expected it is a failed check: the site works, its answers leave the application larger than they need be, and the owner of the application is told. It alone is no reason to go back. |
+| `sign-in form False`, with `gzip` or with `None` | A fault of the site: the answer is not the sign-in page. |
+| `body: gzip answer does not decompress` | A fault of the site: the application said `gzip` and the body is not whole, valid gzip. |
+| `body: not read whole: <class>` | The answer began and broke off. Read the pod as in step 1 and run the check once more; the same line again is a fault of the site. |
+| `status` with anything but `200` (a `403`, a `500`, a `502`) | A fault of the site: the application answered with an error. The lines after it are about the error's own page and decide nothing. |
+| a `Content-Encoding` that is neither `gzip` nor `None`, then `body: not decoded, ...` | On this path the application sends gzip or nothing: its compression marks an answer with `gzip` alone. So the answer was changed between the application and the check, which asks the process directly, or the build is not the pinned one. Read steps 1 and 2 again; it is a failed check, told to the owner of the application, and the way back is weighed once the digest is known to be right. |
+| one `Vary` line `False` beside `gzip` | A failed check like the first row: told to the owner of the application, alone no reason to go back. |
+| `no answer: <class>` (`ConnectionRefusedError`, `TimeoutError`), exit code 2 | No result: nothing listened or nothing answered within 10 seconds. The pod is read as in step 1, and the check is run again when `web` is Ready. |
+| an error of kubectl, and no line of the program | No result, as the row above. |
+
+**Later: the memory of `web`.** Validation's view now stays in the memory of the one process that serves every
+workspace, and nothing watches that after the merge. These two commands only read. They are run once a member has
+opened **Validation** (step 4), or the morning after if no member has:
+
+```sh
+K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].status.containerStatuses[*]}{.name}={.restartCount} {.lastState.terminated.reason}{"\n"}{end}'
+K top pod -l app.kubernetes.io/name=specpulse-hosted --containers
+```
+
+The first prints `web=0` and `provision=0` with nothing after the number. A `web` with restarts and the reason
+`OOMKilled` was stopped at its limit of 4Gi. One such restart is noted in the pull request with its time, and the
+owner of the application is told. A second one, or memory in `top` that stays near the limit and grows from one
+reading to the next, is a fault of the site, and the way back is the one below: the previous digest, under which
+Validation keeps nothing. Any other reason, or restarts without one, is read as in step 1. The numbers of `top` are
+noted in the pull request; there is no earlier reading to compare them with.
 
 **Through Cloudflare this cannot be told.** `https://specpulse.ai/login` comes through Cloudflare, which may
 compress a plain answer or code a compressed one again, so a `Content-Encoding` seen there proves nothing about the
