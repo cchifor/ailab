@@ -17,6 +17,7 @@ import contextlib
 import io
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "scripts/tests")]
 import relay_agent_forge as forge  # noqa: E402
 import relay_agent_path_of_merges as path_of_merges  # noqa: E402
+import relay_agent_site as site_files  # noqa: E402
 
 WORKFLOWS = ROOT / ".gitea/workflows"
 NAMES = ("relay-agent-offline-check", "relay-agent-site-render", "relay-agent-plan-review", "relay-agent-applier-upstream")
@@ -194,6 +196,7 @@ case "$1 $2" in
   "scripts/relay_agent_site.py check") grep -q new {values} ;;
   "scripts/relay_agent_site.py render") echo new >{values} ;;
   "scripts/relay_agent_site.py files") echo {values} ;;
+  "scripts/relay_agent_site.py patch") exec {shlex.quote(sys.executable)} -B {shlex.quote(str(ROOT))}/scripts/relay_agent_site.py patch "$3" ;;
 esac
 """
         tofu = """#!/bin/sh
@@ -202,7 +205,7 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
 """
         everything = {*locks, inputs, table, values}
         page = (ROOT / "docs/runbooks/relay-agent-automation.md").read_text(encoding="utf-8")
-        (command,) = re.findall(r"(?m)^sed -nE .* job\.log \| git apply --index$", page)
+        (command,) = re.findall(r"(?m)^python3 scripts/relay_agent_site\.py patch job\.log \| git apply --index$", page)
         # what the pull request changes -> what the patch holds
         for change, wanted in (([f"{modules[0]}/main.tf", inputs], everything), (["inventory/hosts.yml"], {table, values})):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
@@ -234,8 +237,8 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
                 git("commit", "-q", "-a", "-m", "the change")
                 git("push", "-q", "origin", "topic")
                 write("left-behind.txt", "not generated\n")
-                for name, text in (("python3", python), ("tofu", tofu)):
-                    (tmp / "bin" / name).write_text(text, encoding="ascii")
+                for name, text in (("python3", python), ("tofu", tofu), ("sleep", '#!/bin/sh\necho "sleep $*" >>"$CALLS"\n')):
+                    (tmp / "bin" / name).write_text(text, encoding="utf-8")  # a path of this computer is in it
                     (tmp / "bin" / name).chmod(0o755)
                 env = {**{key: value for key, value in job["env"].items() if "${{" not in str(value)},
                        "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "HOME": str(tmp), "TMPDIR": str(tmp / "tmp"),
@@ -264,11 +267,27 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
                     self.assertEqual(order, sorted(order), "the signature is judged before anything is written")
                     self.assertIn("-m unittest scripts.tests.test_relay_agent_vm_image", calls)
                 self.assertEqual(list((tmp / "tmp").iterdir()), [], "nothing of the release stays behind")
+                self.assertRegex(calls.splitlines()[-1], "^sleep [1-9]$", "the runner reads the last rows while the step still runs")
                 # What the page tells whoever holds the branch, with the log as the forge gives it: a time before each line.
                 git("clone", "-q", "-b", "topic", str(tmp / "origin"), "../held")
-                (tmp / "held/job.log").write_text("".join(f"2026-12-27T13:20:00.{number:07}Z {line}\n" for number, line in
-                                                          enumerate(said.splitlines())), encoding="utf-8")
-                done = subprocess.run(["bash", "-c", command], cwd=tmp / "held", env=env, capture_output=True, text=True, timeout=60)
+                lines = said.splitlines()
+                begin, end = (next(number for number, line in enumerate(lines) if line.startswith(f"----- {word} PATCH")) for word in ("BEGIN", "END"))
+                self.assertGreater(end - begin, 2, "two rows or more, or this loses none in the middle")
+
+                def applied(rows):
+                    """With the text of the step above, as the runner prints it: that names the line which begins a patch too."""
+                    (tmp / "held/job.log").write_text("".join(f"2026-12-27T13:20:00.{number:07}Z {line}\n" for number, line in
+                                                              enumerate([*job["steps"][-1]["run"].splitlines(), *rows])), encoding="utf-8")
+                    return subprocess.run(["bash", "-c", command], cwd=tmp / "held", env=env, capture_output=True, text=True, timeout=60)
+
+                # The log lost its end, or one row in the middle.
+                for rows in (lines[:end - 1], lines[:begin + 2] + lines[begin + 3:]):
+                    lost = applied(rows)
+                    self.assertNotEqual(lost.returncode, 0)
+                    self.assertIn("NOT WHOLE", lost.stderr)
+                    self.assertEqual(git("diff", "--cached", "--name-only", at="held"), "")
+                # A line of the runner between two rows, as it was once.
+                done = applied([*lines[:end - 1], "  \u274c  Failure - Main The site files", *lines[end - 1:]])
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 self.assertEqual(set(git("diff", "--cached", "--name-only", at="held").split()), wanted)
                 git("commit", "-q", "-m", "everything generated", at="held")
@@ -393,10 +412,11 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
     def test_the_last_step_of_the_render_and_the_step_of_main(self):
         """The steps themselves. `python3` is a stand-in that answers for the generator, the checks and the forge tool."""
         jobs = self.doc["relay-agent-site-render"]["jobs"]
-        stub = """#!/bin/sh
+        stub = f"""#!/bin/sh
 echo "$*" >>"$CALLS"
 case "$2 $3" in " "*) exit 0 ;; esac
 case "$1 $2" in
+  "scripts/relay_agent_site.py patch") exec {shlex.quote(sys.executable)} -B {shlex.quote(str(ROOT))}/scripts/relay_agent_site.py patch "$3" ;;
   "scripts/relay_agent_site.py check") if [ -e "$TMPDIR/rendered" ]; then exit 0; fi; exit "$WANT_SITE" ;;
   "scripts/relay_agent_site.py render") : >"$TMPDIR/rendered"
     case "$STALE" in "" | "no list" | "empty list") ;; missing) echo new >missing ;; *) echo new >generated ;; esac
@@ -439,8 +459,9 @@ esac
                 git("commit", "-q", "-m", "x")
                 git("remote", "add", "origin", str(tmp / "origin"))
                 git("push", "-q", "origin", "main", "main:refs/heads/topic")
-                (tmp / "bin/python3").write_text(stub, encoding="ascii")
-                (tmp / "bin/python3").chmod(0o755)
+                for name, text in (("python3", stub), ("sleep", "#!/bin/sh\n")):
+                    (tmp / "bin" / name).write_text(text, encoding="utf-8")  # a path of this computer is in it
+                    (tmp / "bin" / name).chmod(0o755)
                 env = {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "HOME": str(tmp), "TMPDIR": str(tmp), "CALLS": str(tmp / "calls"),
                        "WANT_SITE": str(site), "WANT_APPROVAL": str(approval), "STALE": stale, "RUNNER_TEMP": str(tmp)}
                 if job == main:  # the other one gets none of it, and `set -u` would say so
@@ -461,8 +482,26 @@ esac
                     self.assertRegex(calls, rf"propose .* to main {changed}\n", "exactly the changed file")
                     self.assertIn(" --label no-automerge ", calls, "the review bots merge none that has it")
                     self.assertEqual((tmp / "token").read_text(encoding="ascii"), "CANARYtoken\n")
-                for line in ("----- BEGIN PATCH -----", "----- END PATCH -----", "+new"):
-                    self.assertEqual(done.stdout.splitlines().count(line), wanted == "patch", done.stdout)
+                if wanted == "patch":
+                    self.assertIn(b"\n+new\n", site_files.patch_of(done.stdout))
+                    self.assertTrue(done.stdout.endswith("\n----- END PATCH -----\nThe log is whole up to here.\n"), done.stdout)
+                    # A fault of the packing is found by the job itself, and nothing is printed that looks like a patch. Either a program of it
+                    # says so, or the command that takes the patch out does, and then its reason stands in the log.
+                    refused = "refuses the "
+                    for name, text, what in (("od", "exit 1", "could not pack"), ("od", "cat >/dev/null", refused),
+                                             ("od", 'command -p od "$@" | sed 1d', refused), ("gzip", 'command -p gzip "$@"; exit 1', "could not pack"),
+                                             ("tr", "command -p tr -d ' ' | sed '1s/^../00/'", refused)):
+                        with self.subTest(name=name, text=text):
+                            (tmp / "bin" / name).write_text(f"#!/bin/sh\n{text}\n", encoding="ascii")
+                            (tmp / "bin" / name).chmod(0o755)
+                            fault = subprocess.run(["bash", "-c", script], cwd=tmp / "work", env=env, capture_output=True, text=True, timeout=60)
+                            (tmp / "bin" / name).unlink()
+                            self.assertEqual(fault.returncode, 1, fault.stdout + fault.stderr)
+                            self.assertRegex(fault.stdout, rf"\nA generated file is stale, and this job .*{what}")
+                            self.assertEqual("NOT WHOLE" in fault.stderr, what == refused, fault.stderr)
+                            self.assertNotIn(" PATCH", fault.stdout)
+                else:
+                    self.assertNotIn(" PATCH", done.stdout)
                 self.assertEqual("changed what the generator does not write, and nothing is pushed: reviewed\n" in done.stdout,
                                  stale == "another", done.stdout)
 
