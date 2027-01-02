@@ -401,18 +401,23 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None, report=F
                       file=sys.stderr)
                 rc = rc or 7
     finally:
-        for s, h in prev.items():
-            signal.signal(s, h)
-        sys.stdout, sys.stderr = saved_streams
+        try:
+            state["cleanup"] = True  # until the handlers are back a signal is counted, and hides no rc
+            streams = [x for x in saved_streams if x is not None and rc != 0]  # after a 0 an output that was lost is still an error
+            for stream in streams:
+                _let_go(stream)
+            if state["deferred"]:
+                print(f"relay-operator: {state['deferred']} signal(s) deferred until cleanup finished", file=words)
+                for stream in streams:  # these words as well
+                    _let_go(stream)
+        finally:
+            for s, h in prev.items():
+                signal.signal(s, h)
+            sys.stdout, sys.stderr = saved_streams
         # read after both handlers are back: a signal deferred at any point of the cleanup or the restore reaches the
         # batch (a later one goes to the restored handler), so it does not go on
-        if state["deferred"]:
-            print(f"relay-operator: {state['deferred']} signal(s) deferred until cleanup finished", file=words)
-            if on_deferred is not None:
-                on_deferred(state["deferred"])
-        for stream in saved_streams if rc != 0 else ():  # after a 0 an output that was lost is still an error
-            if stream is not None:
-                _let_go(stream)
+        if state["deferred"] and on_deferred is not None:
+            on_deferred(state["deferred"])
     return rc
 
 
@@ -858,10 +863,13 @@ def send_task(a) -> int:
     else:
         return _send_task(a, tries)
     finally:
-        if fd is not None:
-            os.close(fd)
-        for s, h in before.items():  # `_send_task` has its own from `call` on
-            signal.signal(s, h)
+        try:
+            if fd is not None:
+                with contextlib.suppress(OSError):  # the outcome is told by now, and an error here must not replace it
+                    os.close(fd)
+        finally:
+            for s, h in before.items():  # `_send_task` has its own from `call` on
+                signal.signal(s, h)
 
 
 def _send_task(a, tries: list[dict]) -> int:
