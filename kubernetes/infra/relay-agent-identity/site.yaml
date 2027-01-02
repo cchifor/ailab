@@ -82,7 +82,7 @@ image:
   # commit get the same packages from Ubuntu. With `none` they stay those of the Ubuntu image, and what it installs is of its day.
   # A FIRST TIME AND EVERY OTHER ONE REPLACE THE TEMPLATE. It is later than the day of the Ubuntu image above and never in the
   # future. How to move it: docs/runbooks/relay-agent-vm-image.md, "A new image of the same relay release".
-  apt_snapshot: 20261231T235959Z
+  apt_snapshot: 20270101T235959Z
   # WHICH HOST RELEASE THE IMAGE IS BUILT FROM is `image_release_tag` of host-facts.yaml, recorded by the automation's
   # pull request.
 
@@ -92,12 +92,12 @@ template:
   cores: 4
   memory_mib: 8192
   root_disk_gb: 40
-  # FOR THE IMAGE OF 31 DECEMBER 2026 PEOPLE TAKE THE PROTECTION OFF AND PUT IT BACK, and no request of the automation does:
-  # relay-vm/image-7-a-way-free sets `false` on 1 January 2027, so that the new image can replace the template, and
-  # relay-vm/image-7-d-image sets `true` again. RelayAgentVmTemplateNotReplaced tells when that takes longer than a day.
+  # THE BUILD FOR THE IMAGE OF 31 DECEMBER 2026 FAILED, AND PEOPLE ALSO PUT THE PROTECTION BACK FOR THE NEXT ONE, of 1 January 2027:
+  # relay-vm/image-7b-1-way-free sets `false` on 2 January 2027, so that a new build VM can replace the one that failed, and
+  # relay-vm/image-7b-3-image sets `true` again. RelayAgentVmTemplateNotReplaced tells when that takes longer than a day.
   # Proxmox `protection` on the build VM and the template. For a rebuild the automation proposes `false` and, once the
   # new template exists, `true` (pull request relay-agent/template-protection). A teardown sets it to false for good.
-  protection: false
+  protection: true
 
 test_vm:
   # VMID of the one test VM (R0, R1). Inside vmid.build_band of identity.yaml.
