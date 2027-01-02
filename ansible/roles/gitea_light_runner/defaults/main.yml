@@ -76,6 +76,8 @@ gitea_light_registration_token: "{{ gitea_runner_registration_token | default(''
 gitea_light_heavy_service: gitea-act-runner.service
 gitea_light_heavy_timers: [gitea-runner-cleanup.timer, gitea-runner-reclaim.timer, gitea-runner-cache-verify.timer]
 gitea_light_docker_units: [docker.socket, docker.service, containerd.service]
+# What the stopped docker.socket leaves (/var/run is a link to /run on Ubuntu).
+gitea_light_docker_sockets: [/run/docker.sock]
 gitea_light_heavy_user: runner
 gitea_light_heavy_leftovers:
   - /home/runner/act-runner/.runner

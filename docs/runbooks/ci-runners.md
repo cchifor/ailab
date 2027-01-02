@@ -997,7 +997,7 @@ the day. The moved jobs gave back about 0.1 slot of heavy time on average.
 ### The design: a VM to itself
 
 - The pool has the VM to itself. On ci-runner-2 the heavy act_runner is drained, stopped, disabled and
-  masked, and so are docker and containerd. The light role deletes the heavy registration, work trees, caches,
+  masked, and so are docker and containerd; the socket file the stopped docker.socket keeps is deleted. The light role deletes the heavy registration, work trees, caches,
   docker client config, and what trusted jobs left in /tmp, /var/tmp and /dev/shm. No trusted heavy push job
   runs on that kernel any more. The heavy role refuses a host with `gitea_light_runner_enabled: true`, and the
   light role refuses one with `gitea_runner_enabled: true`. The chunked trim timer keeps running: it reads
@@ -1027,7 +1027,7 @@ the day. The moved jobs gave back about 0.1 slot of heavy time on average.
 - **Filesystem.** HOME, the work tree and act's action and tool caches live in a tmpfs (2G) that each start
   creates empty and each stop discards. /tmp (1G), /var/tmp (256M) and /dev/shm (256M) are tmpfs mounts of the
   slot's own, so nothing a job writes reaches the VM's disk, and the slot's 3G MemoryMax caps them all together. The rest of the system is read-only
-  (ProtectSystem=strict), /home is hidden (ProtectHome=tmpfs), and the docker, containerd, system bus and snapd
+  (ProtectSystem=strict), /home, /root and /run/user are inaccessible (ProtectHome=yes), and the docker, containerd, system bus and snapd
   paths are inaccessible, along with the heavy instance's state. Also set: no capabilities, NoNewPrivileges,
   RestrictSUIDSGID and RestrictNamespaces. Each slot's config in `/etc/gitea-light` is root 0644, so a job
   cannot change the label its next start declares.
