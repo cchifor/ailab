@@ -7,7 +7,10 @@
 		format filter {
 			wrap json
 			fields {
-				request>uri regexp `\?.*$` `?REDACTED`
+				request>uri multi_regexp {
+					regexp `(?i)(/|%(25)*2f)(s|%(25)*[57]3)(h|%(25)*[46]8)(a|%(25)*[46]1)(r|%(25)*[57]2)(e|%(25)*[46]5)(/|%(25)*2f)[^?]*[a-z0-9_.%-]{48}.*$` `/share/REDACTED`
+					regexp `\?.*$` `?REDACTED`
+				}
 				request>headers>Cf-Access-Jwt-Assertion delete
 				request>headers>Cf-Access-Client-Id delete
 				request>headers>Cf-Access-Client-Secret delete
@@ -68,7 +71,10 @@
 		format filter {
 			wrap json
 			fields {
-				request>uri regexp `\?.*$` `?REDACTED`
+				request>uri multi_regexp {
+					regexp `(?i)(/|%(25)*2f)(s|%(25)*[57]3)(h|%(25)*[46]8)(a|%(25)*[46]1)(r|%(25)*[57]2)(e|%(25)*[46]5)(/|%(25)*2f)[^?]*[a-z0-9_.%-]{48}.*$` `/share/REDACTED`
+					regexp `\?.*$` `?REDACTED`
+				}
 				request>headers>Cf-Access-Jwt-Assertion delete
 				request>headers>Cf-Access-Client-Id delete
 				request>headers>Cf-Access-Client-Secret delete

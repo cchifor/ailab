@@ -2349,6 +2349,77 @@ class Rendering(unittest.TestCase):
             self.assertEqual(self.text.count(f"\t\t\t\t{field} delete\n"), 2, field)
         self.assertNotIn("log_credentials", self.text)
 
+    def test_log_uri_rewrites(self):
+        # One multi_regexp filter on request>uri, twice (the site access logs and the default logger), its rules in
+        # order: the share path segment, then the query string. No other filter on the field.
+        block = ("\t\t\t\trequest>uri multi_regexp {\n"
+                 + "".join(f"\t\t\t\t\tregexp `{p}` `{r}`\n" for p, r in render.LOG_URI_REWRITES)
+                 + "\t\t\t\t}\n")
+        self.assertEqual(self.text.count(block), 2)
+        self.assertEqual(self.text.count("request>uri "), 2)
+        self.assertEqual([r for _, r in render.LOG_URI_REWRITES], ["/share/REDACTED", "?REDACTED"])
+        for pattern, _ in render.LOG_URI_REWRITES:
+            self.assertNotIn("`", pattern)
+
+        def logged(uri):
+            # Caddy applies each rule as Go's ReplaceAllString. These patterns use only what RE2 and Python's re read
+            # alike ((?i), groups, alternation, classes, a counted repeat), and the replacements are literal.
+            for pattern, replacement in render.LOG_URI_REWRITES:
+                uri = re.sub(pattern, lambda _m: replacement, uri)
+            return uri
+
+        link = "eyJ2IjoxLCJpYXQiOjE3OTgwMDAwMDAsImV4cCI6MTc5ODAwMzYwMCwiaHJzIjoyNH0" + "_-" + "A" * 41
+        for uri, want in (
+            (f"/share/{link}", "/share/REDACTED"),
+            (f"/share/{link}?download=1", "/share/REDACTED"),
+            (f"/share/{link}/", "/share/REDACTED"),
+            (f"/share/{link}/x", "/share/REDACTED"),
+            (f"/share//{link}", "/share/REDACTED"),
+            (f"/share/./{link}", "/share/REDACTED"),
+            (f"/share/x/{link}", "/share/REDACTED"),
+            (f"/share/={link}", "/share/REDACTED"),
+            (f"/Share/{link}", "/share/REDACTED"),
+            (f"/SHARE/{link}", "/share/REDACTED"),
+            (f"//share/{link}", "//share/REDACTED"),
+            (f"/%73hare/{link}", "/share/REDACTED"),
+            (f"/%53%48%41%52%45/{link}", "/share/REDACTED"),
+            (f"/share%2F{link}", "/share/REDACTED"),
+            (f"/%2573hare/{link}", "/share/REDACTED"),
+            (f"/%252573hare/{link}", "/share/REDACTED"),
+            (f"/share%252F{link}", "/share/REDACTED"),
+            (f"http%3A//team%2Fuser@nibe.chifor.me/share/{link}", "http%3A//team%2Fuser@nibe.chifor.me/share/REDACTED"),
+            (f"/share/%41{link}", "/share/REDACTED"),
+            (f"/./share/{link}", "/./share/REDACTED"),
+            (f"/x/../share/{link}", "/x/../share/REDACTED"),
+            (f"https://nibe.chifor.me/share/{link}", "https://nibe.chifor.me/share/REDACTED"),
+            (f"/share/{'A' * 48}", "/share/REDACTED"),
+            # what stays: shorter segments (nibe's own settings routes among them) and other paths; queries as before
+            (f"/share/{'A' * 47}", f"/share/{'A' * 47}"),
+            ("/share/", "/share/"),
+            ("/share", "/share"),
+            ("/api/settings/share", "/api/settings/share"),
+            ("/api/settings/share/link", "/api/settings/share/link"),
+            ("/api/settings/share/revoke", "/api/settings/share/revoke"),
+            ("/api/settings/share/download", "/api/settings/share/download"),
+            (f"/shared/{link}", f"/shared/{link}"),
+            (f"/shares/{link}", f"/shares/{link}"),
+            ("http://team%2Fshare%2Fuser@nibe.chifor.me/api/health", "http://team%2Fshare%2Fuser@nibe.chifor.me/api/health"),
+            (f"/api/settings/share/link?x={link}", "/api/settings/share/link?REDACTED"),
+            ("/x?token=SENTINEL", "/x?REDACTED"),
+            (f"/auth/login?next=/share/{link}", "/auth/login?REDACTED"),
+            ("/", "/"),
+        ):
+            with self.subTest(uri=uri):
+                self.assertEqual(logged(uri), want)
+
+        # Every path the nibe host's share route admits is written /share/REDACTED (its minimum is the rule's 48).
+        share_routes = [r["match"]["path_regexp"] for r in self.reg["hosts"]["nibe"]["routes"]
+                        if r["match"].get("path_regexp", "").startswith("^/share/")]
+        self.assertEqual(share_routes, ["^/share/[A-Za-z0-9_-]{48,}$"])
+        for path in (f"/share/{'A' * 48}", f"/share/{link}", "/share/" + "-_" * 24):
+            self.assertRegex(path, share_routes[0])
+            self.assertEqual(logged(path), "/share/REDACTED", path)
+
     def test_https_upstreams_send_the_public_host(self):
         direct = self.site("https://:8443 {")
         for name in ("dw1", "proxmox", "qnap", "openbao"):

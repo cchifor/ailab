@@ -136,6 +136,27 @@ LOG_REDACT = ["Cf-Access-Jwt-Assertion", "Cf-Access-Client-Id", "Cf-Access-Clien
 # one, query included (an OAuth code and state, a Keycloak action token); `request>uri` has its query redacted, these
 # are other fields. Cookie and Set-Cookie are redacted by Caddy unless log_credentials is set; deleted here as well.
 LOG_DELETE = ["request>headers>Referer", "request>headers>Cookie", "resp_headers>Location", "resp_headers>Set-Cookie"]
+# How `request>uri` is written, rule after rule (one multi_regexp filter: Caddy takes one filter per field).
+# 1. The share path segment is not logged: a path with a `share` segment and, anywhere after it, a run of at least 48
+#    characters of the link alphabet (the nibe host's /share/<link> route, hostnames.yaml; the app's minimum length)
+#    is written /share/REDACTED from the segment on, the rest of the uri included: in any letter case, plain or
+#    percent-encoded to any depth, in origin or absolute form. It reads the field, not the host, so it holds on every
+#    host; a path with no such run stays as it is, nibe's own /api/settings/share/(link|revoke|download) among them.
+#    RE2 matches it in linear time.
+# 2. The query string is written ?REDACTED.
+LOG_URI_REWRITES = [
+    (r"(?i)(/|%(25)*2f)(s|%(25)*[57]3)(h|%(25)*[46]8)(a|%(25)*[46]1)(r|%(25)*[57]2)(e|%(25)*[46]5)(/|%(25)*2f)"
+     r"[^?]*[a-z0-9_.%-]{48}.*$", "/share/REDACTED"),
+    (r"\?.*$", "?REDACTED"),
+]
+
+
+def _log_uri_filter(w) -> None:
+    """The `request>uri` field filter of the access and default loggers (LOG_URI_REWRITES, in order)."""
+    w("\t\t\t\trequest>uri multi_regexp {")
+    for pattern, replacement in LOG_URI_REWRITES:
+        w(f"\t\t\t\t\tregexp `{pattern}` `{replacement}`")
+    w("\t\t\t\t}")
 
 
 class RegistryError(Exception):
@@ -1225,7 +1246,7 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("\t\tformat filter {")
     w("\t\t\twrap json")
     w("\t\t\tfields {")
-    w("\t\t\t\trequest>uri regexp `\\?.*$` `?REDACTED`")
+    _log_uri_filter(w)
     for hname in LOG_REDACT:
         w(f"\t\t\t\trequest>headers>{hname} delete")
     for field in LOG_DELETE:
@@ -1294,7 +1315,7 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("\t\tformat filter {")
     w("\t\t\twrap json")
     w("\t\t\tfields {")
-    w("\t\t\t\trequest>uri regexp `\\?.*$` `?REDACTED`")
+    _log_uri_filter(w)
     for hname in LOG_REDACT:
         w(f"\t\t\t\trequest>headers>{hname} delete")
     for field in LOG_DELETE:

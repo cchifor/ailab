@@ -86,6 +86,8 @@ SENTINELS = ["SENTINEL-JWT-7f3a", "SENTINEL-KEY-91bc", "SENTINEL-AUTH-22de", "SE
 SIGNIN_SENTINELS = ["SENTINEL-REF-0d7e", "SENTINEL-COOKIE-a915", "SENTINEL-BODY-c3f0"]
 # what the echo puts in its `X-Test-Reply: oauth` answer's Location and Set-Cookie (edge_runtime/servers.py)
 REPLY_SENTINELS = ["SENTINEL-LOC-4b1d", "SENTINEL-STATE-8e2f", "SENTINEL-SETCOOKIE-6a0c"]
+# a share link's path segment (the nibe host's /share/<link>, at least 48 characters of the link alphabet)
+SHARE_SENTINEL = "SENTINEL-SHARE-e5b7" + "x" * 40
 
 
 @functools.cache
@@ -617,6 +619,7 @@ def target_kept(res, target):
 
 
 SP, SPA = "specpulse.ai", "auth.specpulse.ai"
+NIBE = "nibe.chifor.me"
 DISCOVERY = "/realms/sp-login/.well-known/openid-configuration"
 
 
@@ -961,7 +964,44 @@ def sentinel_cases(reg):
          lambda r: signin_kept(r, reg["hosts"]["specpulse-ai-auth"]["backend"]["url"], SPA)),
         ("tunnel", signin_post("log-signin-tun", "router.chifor.me", listener="tunnel"),
          lambda r: signin_kept(r, router, "router.chifor.me", "203.0.113.7")),
+    ] + share_cases(reg)
+
+
+def share_cases(reg):
+    """The nibe host's share links on both listeners, answered by the backend or by the edge's own 404: the access
+    log writes each /share/REDACTED (check_share_logs)."""
+    nibe = reg["hosts"]["nibe"]["backend"]["url"]
+    link = "/share/" + SHARE_SENTINEL
+    return [
+        ("trusted", direct("log-share", NIBE, link), lambda r: expect(r, 200, nibe)),
+        ("trusted", direct("log-share-q", NIBE, link + "?download=1"), lambda r: expect(r, 200, nibe)),
+        ("trusted", direct("log-share-enc", NIBE, "/%73hare/" + SHARE_SENTINEL), lambda r: expect(r, 200, nibe)),
+        ("trusted", direct("log-share-extra", NIBE, link + "/x"), lambda r: expect(r, 404)),
+        # a stray slash before the link: the route matches with repeated slashes merged
+        ("trusted", direct("log-share-gap", NIBE, "/share//" + SHARE_SENTINEL), lambda r: expect(r, 200, nibe)),
+        # refused by the host's uri_guard (an encoded %), before routing
+        ("trusted", direct("log-share-enc2", NIBE, "/share%252F" + SHARE_SENTINEL), lambda r: expect(r, 404)),
+        ("tunnel", tunnel("log-share-tun", NIBE, link), lambda r: expect(r, 200, nibe)),
     ]
+
+
+def check_share_logs(text):
+    """No share link's path segment in the proxy's output, and the share requests' access-log entries read
+    /share/REDACTED: the six direct ones and the tunnel one (share_cases)."""
+    redacted = {"direct": 0, "tunnel": 0}
+    for line in text.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        request = entry.get("request") or {}
+        if (str(entry.get("logger", "")).startswith("http.log.access") and request.get("host") == NIBE
+                and request.get("uri") == "/share/REDACTED"):
+            redacted["direct" if "tls" in request else "tunnel"] += 1
+    failures = check("the share path segment is in neither the access nor the error log", SHARE_SENTINEL not in text)
+    failures += check("the share requests' access-log entries read /share/REDACTED, on both listeners",
+                      redacted["direct"] >= 6 and redacted["tunnel"] >= 1, str(redacted))
+    return failures
 
 
 APPS = "app1.c1.sandbox.chifor.me"  # one label under the Workbricks cell c1's wildcard (registry sandbox-c1-apps)
@@ -1996,6 +2036,8 @@ def main() -> int:
         failures += check("no credential, query or sign-in sentinel in the access or error log", not leaked,
                           f"leaked {leaked}" if leaked else "")
         failures += check("the access log was exercised with the sign-in callback", '"uri":"/auth/callback"' in text)
+        failures += check_share_logs(text)
+
         failures += check("forward auth and unrelated proxy failures remain visible as 502",
                           handled_logged(text, "dsh.chifor.me", 502, target="auth:9091")
                           and handled_logged(text, "router.chifor.me", 502, target="echo:8080"))

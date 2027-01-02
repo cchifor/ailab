@@ -199,7 +199,9 @@ and `cloudflared` in their NetworkPolicy.
 - **In access logs**, redact credentials (`Authorization`, `Cookie`, `Cf-Access-Jwt-Assertion`,
   `Cf-Access-Client-*`, `Cf-Access-Authenticated-User-Email`) and replace query strings. Also drop `Referer`,
   `Location`, `Cookie` and `Set-Cookie` from access and error logs: OAuth `state`, `code` and `iss` travel in the
-  first two.
+  first two. The share path segment is not logged either: a path with a `share` segment and a link-length run after
+  it (the nibe host's `/share/<link>`) is written `/share/REDACTED` from the segment on, with the rest of the URI
+  (`render.py` `LOG_URI_REWRITES`).
 
 ### 5.3 Private access
 
